@@ -1,11 +1,11 @@
 ---
-description: Run the autonomous ReviewAgent audit on branch diff and produce a PR review report
+description: Audit branch diff against REVIEW.md and produce a PR review report in docs/reviews/
 ---
 
-Execute `make review-pr` or `make verify && make eval` to run the autonomous multi-pass review agent:
-1. Pass 1: Secret & Credential Scanning (no hardcoded tokens or keys).
-2. Pass 2: AST Security & Anti-Pattern Analysis (eval, exec, shell injection).
-3. Pass 3: Spec Acceptance Compliance (checks Gherkin criteria in `docs/specs/`).
-4. Pass 4: Semantic Review (Gemini, Claude, or OpenAI review if API keys are configured).
+Run `make verify && make eval && make audit && make check-bands` and conduct a multi-pass adversarial review of the branch diff against `REVIEW.md`:
+1. Pass 1: Architectural 3-rule `depguard` firewall compliance (zero `k9s`/TUI in `kaiscore`; `k8s.io/*` only in `kaiscore/pkg/{k8s,remote}`; `adk/v2` + `genai` only in `kaiscore/pkg/agent/**`).
+2. Pass 2: Security, redaction & safety checks (`SafeProjection` allowlist default, zero secret/PII leakage, `observe` read-only default).
+3. Pass 3: Spec acceptance compliance (all Gherkin criteria in `docs/specs/NNN-*.md` covered by race-free tests).
+4. Pass 4: Anti-shortcut audit (zero `TODO:` / `FIXME:` stubs, zero weakened assertions).
 
-Report the verdict (`PASS`, `CHANGES_REQUESTED`, `BLOCKED`) and findings categorized by severity (Blocker, Important, Nit).
+Save the audit report to `docs/reviews/NNN-slug.md` using `docs/templates/review.template.md` with verdict (`PASS`, `CHANGES REQUESTED`, `BLOCKED`) and findings categorized by severity (`Blocker`, `Important`, `Nit`).
