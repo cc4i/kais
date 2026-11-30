@@ -1,0 +1,11 @@
+---
+description: kais AI-Native SDLC lifecycle guardrails, Go 3-rule architectural firewall, TDD, and verification
+globs: ["kaiscore/**/*", "cmd/**/*", "internal/**/*", "pkg/**/*", "docs/**/*", "scripts/**/*"]
+alwaysApply: true
+---
+
+# kais AI-Native SDLC Rules
+1. Unbroken Chain: Changes to `kaiscore/`, `cmd/`, `internal/`, or `pkg/` require approved `docs/intent/`, `docs/specs/`, and `docs/plans/`.
+2. Strict TDD: Write failing Go tests first (`go test -race ./...`).
+3. 3-Rule Firewall: Zero `k9s`/TUI in `kaiscore`; `k8s.io/*` only in `kaiscore/pkg/{k8s,remote}`; `adk/v2` + `genai` only in `kaiscore/pkg/agent/**`.
+4. Verification: Run `make verify && make eval` before completion.

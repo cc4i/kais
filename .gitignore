@@ -1,0 +1,26 @@
+# Untouched upstream k9s reference checkout (read-only local reference)
+reference/k9s/
+
+# Go build & coverage artifacts
+execs/
+bin/
+dist/
+*.out
+cov.out
+coverage.html
+
+# Python / tooling caches
+.venv/
+.uv_cache/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.pyc
+
+# Editor / OS / Secrets
+.DS_Store
+.idea/
+.vscode/
+.env
+.env.local
+*.swp

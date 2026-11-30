@@ -1,0 +1,66 @@
+{
+  "version": "1.0.0",
+  "description": "Continuous AI SDLC & architectural invariant evaluation suite for kais",
+  "evals": [
+    {
+      "id": "eval-intent-template",
+      "name": "Stage 1 Intent Template Contract",
+      "type": "template",
+      "target": "docs/templates/intent.template.md",
+      "required_sections": [
+        "Problem Statement",
+        "Proposed Outcome",
+        "Constraints & Boundaries",
+        "Open Questions"
+      ]
+    },
+    {
+      "id": "eval-spec-template",
+      "name": "Stage 2 Spec Gherkin Template Contract",
+      "type": "template",
+      "target": "docs/templates/spec.template.md",
+      "required_sections": [
+        "User Stories & Acceptance Criteria",
+        "Architecture & Interface Contracts",
+        "Policy, Security & Quality Constraints"
+      ],
+      "must_contain": ["Given", "When", "Then"]
+    },
+    {
+      "id": "eval-plan-template",
+      "name": "Stage 3 TDD Plan Template Contract",
+      "type": "template",
+      "target": "docs/templates/plan.template.md",
+      "required_sections": [
+        "File Change Map",
+        "Micro-Stepped Execution Groups",
+        "Risk Matrix",
+        "Proof of Correctness"
+      ],
+      "must_contain": ["Red", "Green", "Refactor", "make verify"]
+    },
+    {
+      "id": "eval-kais-architectural-firewalls",
+      "name": "kais 3-Rule Firewall & Safety Directives Integrity",
+      "type": "directive",
+      "targets": ["AGENTS.md", "GEMINI.md", "REVIEW.md"],
+      "must_contain": [
+        "kaiscore",
+        "SafeProjection",
+        "observe",
+        "depguard",
+        "make verify"
+      ]
+    },
+    {
+      "id": "eval-milestone-artifact-chain",
+      "name": "Active Milestone Intent -> Spec -> Plan Chain Quality",
+      "type": "chain"
+    },
+    {
+      "id": "eval-docs-hygiene",
+      "name": "Zero Workstation Path Leaks & Deprecated Model Hygiene in docs/",
+      "type": "hygiene"
+    }
+  ]
+}

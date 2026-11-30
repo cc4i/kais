@@ -1,0 +1,56 @@
+name: SDLC Artifact Chain & Go Quality Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+
+jobs:
+  verify-chain:
+    name: Verify Artifact Chain, Firewall & Go Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.13.2
+          skip-build: true
+
+      - name: Run Single-Command Verification Harness
+        run: make verify
+
+      - name: Run Continuous AI Evals & Control Bands
+        run: make eval && make check-bands
+
+      - name: Verify Source Traceability on PR
+        if: github.event_name == 'pull_request'
+        run: |
+          CHANGED_GO=$(git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -E '^(kaiscore|cmd|internal|pkg)/' || true)
+          if [ -n "$CHANGED_GO" ]; then
+            echo "Go production code modified in PR:"
+            echo "$CHANGED_GO"
+            INTENT_COUNT=$(find docs/intent -maxdepth 1 -name "[0-9][0-9][0-9]-*.md" 2>/dev/null | wc -l | tr -d ' ')
+            SPEC_COUNT=$(find docs/specs -maxdepth 1 -name "[0-9][0-9][0-9]-*.md" 2>/dev/null | wc -l | tr -d ' ')
+            PLAN_COUNT=$(find docs/plans -maxdepth 1 -name "[0-9][0-9][0-9]-*.md" 2>/dev/null | wc -l | tr -d ' ')
+            if [ "$INTENT_COUNT" -eq 0 ] || [ "$SPEC_COUNT" -eq 0 ] || [ "$PLAN_COUNT" -eq 0 ]; then
+              echo "❌ Error: PR modifies Go source without complete artifact chain in docs/{intent,specs,plans}."
+              exit 1
+            fi
+            echo "✅ Source changes grounded in verified artifacts."
+          fi

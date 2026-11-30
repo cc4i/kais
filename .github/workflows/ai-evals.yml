@@ -1,0 +1,21 @@
+name: Continuous AI Evals
+
+on:
+  pull_request:
+    paths: ['AGENTS.md', 'GEMINI.md', 'CLAUDE.md', 'REVIEW.md', '.gemini/**', '.agents/**', 'docs/**', 'evals/**']
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 2 * * *'
+
+jobs:
+  evals:
+    name: Run AI SDLC & Architecture Evals
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: make eval
+      - run: make check-bands

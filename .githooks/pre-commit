@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# AI-Native SDLC Pre-Commit Hook (.githooks/pre-commit) — kais (Go)
+# ==============================================================================
+# Enforces the unbroken artifact chain:
+# docs/intent ➔ docs/specs ➔ docs/plans ➔ make verify ➔ commit
+# ==============================================================================
+
+set -euo pipefail
+
+RED="\033[0;31m"
+GREEN="\033[0;32m"
+YELLOW="\033[0;33m"
+CYAN="\033[0;36m"
+BOLD="\033[1m"
+RESET="\033[0m"
+
+echo -e "${CYAN}${BOLD}🛡️  [kais SDLC Pre-Commit] Validating branch, artifact chain, and harness...${RESET}"
+
+# 0. Forbid direct commits on main/master
+CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+if [ "$CURRENT_BRANCH" = "main" ] || [ "$CURRENT_BRANCH" = "master" ]; then
+    echo -e "${RED}${BOLD}❌ SDLC VIOLATION: Direct commits to '$CURRENT_BRANCH' are forbidden.${RESET}"
+    echo -e "👉 Create a feature branch first: ${CYAN}git checkout -b feat/NNN-feature-slug${RESET}"
+    exit 1
+fi
+
+# 1. Enforce artifact chain when staging Go production source files
+STAGED_GO_SRC=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '^(kaiscore|cmd|internal|pkg)/' || true)
+if [ -n "$STAGED_GO_SRC" ]; then
+    echo -e "${YELLOW}🔍 Source code changes detected:${RESET}"
+    echo "$STAGED_GO_SRC" | sed 's/^/  - /'
+
+    INTENT_COUNT=$(find docs/intent -maxdepth 1 -name "[0-9][0-9][0-9]-*.md" 2>/dev/null | wc -l | tr -d ' ')
+    SPEC_COUNT=$(find docs/specs -maxdepth 1 -name "[0-9][0-9][0-9]-*.md" 2>/dev/null | wc -l | tr -d ' ')
+    PLAN_COUNT=$(find docs/plans -maxdepth 1 -name "[0-9][0-9][0-9]-*.md" 2>/dev/null | wc -l | tr -d ' ')
+
+    if [ "$INTENT_COUNT" -eq 0 ] || [ "$SPEC_COUNT" -eq 0 ] || [ "$PLAN_COUNT" -eq 0 ]; then
+        echo -e "${RED}${BOLD}❌ SDLC VIOLATION: Production source modified without complete artifact chain (docs/intent, docs/specs, docs/plans).${RESET}"
+        exit 1
+    fi
+fi
+
+# 2. Run single-command verification harness
+if command -v make >/dev/null 2>&1; then
+    make verify
+else
+    bash ./scripts/verify.sh
+fi
+
+echo -e "${GREEN}${BOLD}✅ [kais SDLC Pre-Commit] All checks passed. Commit allowed.${RESET}"
+exit 0

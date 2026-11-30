@@ -1,0 +1,7 @@
+# Cursor IDE Agent Rules (.cursorrules) — kais
+
+1. ARTIFACTS BEFORE CODE: Do not write Go code in kaiscore/, cmd/, internal/, or pkg/ without approved docs/intent/, docs/specs/, and docs/plans/.
+2. TEST-DRIVEN DEVELOPMENT: Write failing Go tests first; never weaken test assertions.
+3. ARCHITECTURAL FIREWALL: Zero k9s/TUI imports in kaiscore/**; k8s.io/* only in kaiscore/pkg/{k8s,remote}; adk/v2 & genai only in kaiscore/pkg/agent/**.
+4. SAFETY DEFAULTS: Enforce SafeProjection allowlist redaction and observe read-only default.
+5. MANDATORY VERIFICATION: Run make verify && make eval before completion. Zero TODO/FIXME stubs.

@@ -1,0 +1,48 @@
+# ==============================================================================
+# Stage 6 Control Bands Specification (bands.yaml) — kais
+# ==============================================================================
+# Defines operational, safety, and cost control bands for Stage 6 monitoring.
+#
+# Tiers:
+#   1  log       Normal variation (< 2.0 sigma)
+#   2  diagnose  Elevated deviation (>= 2.0 sigma)
+#   3  act       Critical breach (>= 3.0 sigma) -> draft docs/intent/incident-NNN.md
+# ==============================================================================
+
+version: 1.0.0
+defaults:
+  baseline_days: 28
+  min_baseline_points: 14
+  sigma:
+    log: 1.0
+    diagnose: 2.0
+    act: 3.0
+
+metrics:
+  - name: test_failure_count
+    description: Automated Go test and verification failures in CI
+    unit: count
+    target: 0
+    upper_threshold_3sigma: 0
+    action: block_deployment
+
+  - name: redaction_leak_count
+    description: Adversarial SafeProjection / Secret / PII leak vector failures
+    unit: count
+    target: 0
+    upper_threshold_3sigma: 0
+    action: block_deployment
+
+  - name: informer_rss_mb
+    description: InformerReader RSS memory usage on 200-node / 5000-pod load fixture
+    unit: MB
+    target: 250
+    upper_threshold_3sigma: 300
+    action: open_intent_pr
+
+  - name: daily_llm_cost_usd
+    description: Total LLM inference spend per day across eval and SRE sessions
+    unit: USD
+    target: 10.0
+    upper_threshold_3sigma: 25.0
+    action: open_intent_pr
