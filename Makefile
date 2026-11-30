@@ -11,7 +11,7 @@ GO_TAGS         ?= netgo
 CGO_ENABLED     ?= 0
 GIT_REV         ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 
-.PHONY: default all help init install-hooks verify test lint format build build-cli cover eval check-bands new-intent audit release release-push clean
+.PHONY: default all help init install-hooks verify test lint format build build-cli cover eval check-bands new-intent docs-index audit release release-push clean
 
 default: help
 
@@ -22,26 +22,27 @@ help:
 	@echo "  make help           - Display this command reference"
 	@echo "  make init           - Initialize workspace directories and install git hooks"
 	@echo "  make install-hooks  - Configure .githooks as git core.hooksPath"
-	@echo "  make verify         - Run full local verification loop (artifacts + syntax + Go vet/lint/test + anti-shortcuts)"
+	@echo "  make verify         - Run full local verification loop (docs chain + index + directives + feature map + Go vet/lint/test + anti-shortcuts)"
 	@echo "  make test           - Run Go test suite with race detector across kaiscore and root module"
 	@echo "  make lint           - Run artifact checks, go vet, and golangci-lint (3-rule depguard firewall)"
-	@echo "  make format         - Format all Go source files (gofmt -w)"
+	@echo "  make format         - Format all Go source files (gofmt -s -w)"
 	@echo "  make build-cli      - Build standalone zero-k9s kais-cli binary from kaiscore/"
 	@echo "  make build          - Build full kais binary"
 	@echo "  make cover          - Run Go test coverage profile"
-	@echo "  make eval           - Run continuous AI regression evaluation suite"
+	@echo "  make eval           - Run continuous AI regression evals + Tier 3 dataset SHA-256 & grader mutant checks"
 	@echo "  make check-bands    - Evaluate Stage 6 operational control bands (bands.yaml)"
-	@echo "  make new-intent     - Scaffold a new Stage 1 intent artifact (TITLE='...')"
-	@echo "  make audit          - Check SDLC artifact chain integrity and traceability"
+	@echo "  make new-intent     - Scaffold a new Stage 1 dated YAML intent artifact (TITLE='...')"
+	@echo "  make docs-index     - Regenerate docs/INDEX.md from YAML front matter"
+	@echo "  make audit          - Run docs-chain, index, directive, and feature-map governance gates"
 	@echo "  make release        - Cut and tag a semantic release locally (VERSION=vX.Y.Z)"
 	@echo "  make release-push   - Cut, tag, and push release tag (VERSION=vX.Y.Z)"
 	@echo "  make clean          - Remove build outputs and temporary caches"
 
 init: install-hooks
 	@echo "🚀 Initializing kais AI-Native SDLC workspace..."
-	@mkdir -p docs/intent docs/specs docs/plans docs/reviews docs/templates docs/reference docs/architecture evals scripts .githooks .gemini/skills .gemini/agents .agents/skills .claude/commands .cursor/rules
+	@mkdir -p docs/intent docs/specs docs/plans docs/reviews docs/templates docs/references docs/architecture evals scripts .githooks .gemini/skills .gemini/agents .agents/skills .claude/commands .claude/agents .cursor/rules
 	@chmod +x scripts/*.sh evals/*.py scripts/*.py .githooks/* 2>/dev/null || true
-	@echo "✅ Initialization complete. Review AGENTS.md, GEMINI.md, and docs/plans/00-ROADMAP.md."
+	@echo "✅ Initialization complete. Review AGENTS.md, GEMINI.md, docs/INDEX.md, and docs/plans/00-ROADMAP.md."
 
 install-hooks:
 	@bash ./scripts/install-hooks.sh
@@ -68,6 +69,7 @@ test:
 
 lint:
 	@bash ./scripts/check-artifacts.sh
+	@python3 ./scripts/check_agents_md.py
 	@if [ -f "kaiscore/go.mod" ]; then \
 		(cd kaiscore && go vet ./...); \
 		if command -v golangci-lint >/dev/null 2>&1; then (cd kaiscore && golangci-lint run); fi; \
@@ -87,7 +89,7 @@ format:
 
 build-cli:
 	@if [ ! -f "kaiscore/cmd/kais-cli/main.go" ]; then \
-		echo "❌ kaiscore/cmd/kais-cli/main.go not yet implemented (Milestone 002 / Phase 1)."; \
+		echo "❌ kaiscore/cmd/kais-cli/main.go not yet implemented (Phase 1)."; \
 		exit 1; \
 	fi
 	@mkdir -p "$(dir $(CLI_BIN))"
@@ -124,8 +126,13 @@ new-intent:
 	fi
 	@bash ./scripts/new-intent.sh "$(TITLE)"
 
+docs-index:
+	@python3 ./scripts/generate_docs_index.py
+
 audit:
 	@bash ./scripts/check-artifacts.sh
+	@python3 ./scripts/check_agents_md.py
+	@python3 ./scripts/check_feature_map.py
 
 release:
 	@if [ -z "$(VERSION)" ]; then \

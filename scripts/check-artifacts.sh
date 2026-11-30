@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# check-artifacts.sh - Verify kais SDLC Artifact Chain Integrity & Traceability
+# check-artifacts.sh - Verify kais SDLC Artifact Chain Integrity & Index Lock
 # ==============================================================================
 
 set -euo pipefail
@@ -16,11 +16,12 @@ REQUIRED_DIRS=(
     "docs/plans"
     "docs/reviews"
     "docs/templates"
-    "docs/reference"
+    "docs/references"
     "evals"
     ".agents/skills"
     ".gemini/skills"
     ".gemini/agents"
+    ".claude/agents"
 )
 
 for dir in "${REQUIRED_DIRS[@]}"; do
@@ -35,33 +36,17 @@ if [ ! -f "docs/plans/00-ROADMAP.md" ]; then
     exit 1
 fi
 
-# Check that every spec references a linked intent
-echo "  - Verifying spec -> intent traceability..."
-for spec in docs/specs/[0-9][0-9][0-9]-*.md; do
-    if [ -f "$spec" ]; then
-        if ! grep -qi "Linked Intent" "$spec"; then
-            echo "  ❌ Spec $spec is missing a 'Linked Intent' reference."
-            exit 1
-        fi
-    fi
-done
+# Strict YAML front-matter, state-machine, SHA reachability & citation checks
+if [ -f "./scripts/check_docs_chain.py" ]; then
+    echo "  - Running strict YAML docs-chain verification..."
+    python3 ./scripts/check_docs_chain.py
+fi
 
-# Check that every plan references a linked spec and completed plans track Shipped SHA
-echo "  - Verifying plan -> spec traceability and shipped status..."
-for plan in docs/plans/[0-9][0-9][0-9]-*.md; do
-    if [ -f "$plan" ]; then
-        if ! grep -qi "Linked Spec" "$plan"; then
-            echo "  ❌ Plan $plan is missing a 'Linked Spec' reference."
-            exit 1
-        fi
-        if grep -qiE "\*\*Status\*\*:.*Completed" "$plan"; then
-            if ! grep -qi "Shipped:" "$plan"; then
-                echo "  ❌ Completed plan $plan is missing 'Shipped: <SHA>' commit hash."
-                exit 1
-            fi
-        fi
-    fi
-done
+# Check generated artifact index lockfile when present
+if [ -f "./scripts/generate_docs_index.py" ] && [ -f "docs/INDEX.md" ]; then
+    echo "  - Verifying docs/INDEX.md matches front matter..."
+    python3 ./scripts/generate_docs_index.py --check
+fi
 
 if [ -d ".codegraph" ]; then
     echo "  ✓ CodeGraph knowledge index active (.codegraph/ detected)."

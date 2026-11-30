@@ -1,6 +1,13 @@
+---
+slug: phase0-kaiscore-foundation
+kind: plan
+status: draft
+parent: docs/specs/2026-11-30-phase0-kaiscore-foundation-design.md
+---
+
 # Plan: Phase 0 — Standalone `kaiscore` Module, 3-Rule Firewall & Config Foundation
 
-**Linked Spec**: [`docs/specs/001-phase0-kaiscore-foundation.md`](../specs/001-phase0-kaiscore-foundation.md)  
+**Linked Spec**: [`docs/specs/2026-11-30-phase0-kaiscore-foundation-design.md`](../specs/2026-11-30-phase0-kaiscore-foundation-design.md)  
 **Author**: Architect Agent  
 **Date**: 2026-11-30  
 **Status**: Draft  
@@ -9,8 +16,8 @@
 
 ## 1. Scope & Strategy
 
-- **Objective**: Stand up the standalone Go module `github.com/cc4i/kais/kaiscore` (`go.work`), lock `docs/adr/001-kaiscore-architecture.md`, enforce the 3-rule `depguard` firewall (both via `.golangci.yml` and a deterministic Go AST test), and build `kaiscore/pkg/engine` + `kaiscore/pkg/config` (`kais.yaml v1alpha1` Draft-07 schema + `--airgapped` + read-only `k9s` fallback) using strict TDD.
-- **Strategy**: Pure TDD (`Red -> Green -> Refactor -> make verify`) inside `kaiscore/` on branch `feat/001-phase0-kaiscore-foundation`. Zero modifications to `reference/k9s/`.
+- **Objective**: Stand up the standalone Go module `github.com/cc4i/kais/kaiscore` (`go.work`), lock `docs/adr/001-kaiscore-architecture.md`, enforce the 3-rule `depguard` firewall (both via `.golangci.yml` and a deterministic Go AST test), and build `kaiscore/pkg/engine` + `kaiscore/pkg/config` (`kais.yaml v1alpha1` Draft-07 schema + `--airgapped` + read-only `k9s` fallback) using strict behavioral TDD.
+- **Strategy**: Vertical-slice behavioral TDD (`.gemini/skills/tdd/SKILL.md`: `Red -> Green -> Refactor -> make verify`) inside `kaiscore/` on branch `feat/001-phase0-kaiscore-foundation`. Zero modifications to `reference/k9s/`.
 - **Estimated Execution Groups**: 4 sequential execution groups (each ending with `make verify`).
 
 ---
@@ -25,13 +32,14 @@
 | `kaiscore/go.mod` | New | Standalone zero-`k9s` module `github.com/cc4i/kais/kaiscore` (Go `1.26`) |
 | `kaiscore/.golangci.yml` | New | Module-scoped `golangci-lint v2` config mirroring the 3-rule `depguard` firewall for `cd kaiscore && golangci-lint run` |
 | `kaiscore/pkg/engine/types.go` | New | Pure-domain types (`PolicyMode`, `RedactionMode`, `ResourceRef`, `ModelProfile`) with validation helpers |
-| `kaiscore/pkg/engine/types_test.go` | New | Unit tests for enum validation and `ResourceRef` formatting |
+| `kaiscore/pkg/engine/types_test.go` | New | Behavioral unit tests for enum validation and `ResourceRef` formatting |
 | `kaiscore/pkg/engine/firewall_test.go` | New | Deterministic `go/parser` AST test enforcing Rules 1, 2, and 3 across all `kaiscore/**/*.go` files |
 | `kaiscore/pkg/config/schema/kais.v1alpha1.json` | New | Embedded Draft-07 JSON Schema for `kais.yaml` (`apiVersion: kais.io/v1alpha1`, `additionalProperties: false`) |
 | `kaiscore/pkg/config/config.go` | New | `Config` struct, `LoadOptions`, `FallbackPaths`, structured error types (`ValidationError`, `AirgappedViolationError`) |
 | `kaiscore/pkg/config/loader.go` | New | `Load(opts)` with XDG/`KAIS_CONFIG_DIR` resolution, embedded JSON schema validation, `--readonly` override, `--airgapped` host checker, and read-only `k9s` fallback |
-| `kaiscore/pkg/config/loader_test.go` | New | Table-driven TDD unit tests covering all Spec Stories 2 & 3 Gherkin scenarios |
-| `evals/eval-config.json` | Modify | Add Phase 0 regression check asserting `docs/adr/001-kaiscore-architecture.md` and `.golangci.yml` firewall rules exist |
+| `kaiscore/pkg/config/loader_test.go` | New | Table-driven behavioral TDD unit tests covering all Spec Stories 2 & 3 Gherkin scenarios |
+| `docs/FEATURE-MAP.md` | Modify | Update Section 3 (`kaiscore` Engine) with shipped Phase 0 packages and commit stamp |
+| `evals/eval-config.json` & `evals/manifest.json` | Modify | Add Phase 0 regression check asserting `docs/adr/001-kaiscore-architecture.md` and `.golangci.yml` firewall rules exist, and refresh SHA-256 lock |
 
 ---
 
@@ -44,7 +52,7 @@
 - [ ] **Step 1.4**: Run `make verify` to confirm workspace and harness remain green.
 
 ### Execution Group 2: Pure-Domain Types & AST Firewall Test (`kaiscore/pkg/engine`) — TDD
-- [ ] **Step 2.1 (Red)**: Write failing tests in `kaiscore/pkg/engine/types_test.go` (valid/invalid `PolicyMode`, `RedactionMode`, `ResourceRef.FQN()`) and `kaiscore/pkg/engine/firewall_test.go` (AST import check scanning `kaiscore/**/*.go` for Rule 1/2/3 violations, including a negative test case on an in-memory AST fixture). Verify tests fail before implementation.
+- [ ] **Step 2.1 (Red)**: Write failing behavioral tests in `kaiscore/pkg/engine/types_test.go` (valid/invalid `PolicyMode`, `RedactionMode`, `ResourceRef.FQN()`) and `kaiscore/pkg/engine/firewall_test.go` (AST import check scanning `kaiscore/**/*.go` for Rule 1/2/3 violations, including a negative test case on an in-memory AST fixture). Verify tests fail before implementation.
 - [ ] **Step 2.2 (Green)**: Implement `kaiscore/pkg/engine/types.go` to make all tests in `pkg/engine` pass.
 - [ ] **Step 2.3 (Refactor)**: Format with `make format` and run `make verify` (`go test -race ./...` green).
 
@@ -59,10 +67,10 @@
 - [ ] **Step 3.2 (Green)**: Add `kaiscore/pkg/config/schema/kais.v1alpha1.json` (embedded via `//go:embed`), `kaiscore/pkg/config/config.go`, and `kaiscore/pkg/config/loader.go` using pure-Go YAML + Draft-07 schema validation (`gopkg.in/yaml.v3` + `github.com/santhosh-tekuri/jsonschema/v6`). Run `go mod tidy` inside `kaiscore/`.
 - [ ] **Step 3.3 (Refactor)**: Verify zero `k8s.io/*`, zero `adk/*`, zero `k9s` imports in `kaiscore/go.mod`; run `make format && make verify`.
 
-### Execution Group 4: Evals Update, Audit & PR Preparation
-- [ ] **Step 4.1**: Extend `evals/eval-config.json` (and `evals/run_evals.py` if needed) to verify `docs/adr/001-kaiscore-architecture.md` and `.golangci.yml` `depguard` rules stay intact.
-- [ ] **Step 4.2**: Run `make verify && make eval && make check-bands`.
-- [ ] **Step 4.3**: Prepare `docs/reviews/001-phase0-kaiscore-foundation.md` and mark `docs/plans/00-ROADMAP.md` ready for human review before merging into `main`.
+### Execution Group 4: Surface Map, Evals Integrity, Audit & PR Preparation
+- [ ] **Step 4.1**: Update `docs/FEATURE-MAP.md` Section 3 with shipped Phase 0 `kaiscore` packages and commit stamp, extend `evals/eval-config.json` to verify `docs/adr/001-kaiscore-architecture.md` + `.golangci.yml` `depguard` rules, and refresh `evals/manifest.json` SHA-256 via `python3 scripts/audit_eval_integrity.py --update-manifest`.
+- [ ] **Step 4.2**: Run `make verify && make eval && make audit && make check-bands`, invoke the read-only verifier (`.claude/agents/verifier.md` / `.gemini/agents/auditor.md`), and regenerate `docs/INDEX.md` (`make docs-index`).
+- [ ] **Step 4.3**: Write `docs/reviews/2026-11-30-phase0-kaiscore-foundation-review.md`, stamp `status: shipped` + `shipped: <sha>` once committed, and merge via `gh pr merge --merge`.
 
 ---
 
@@ -79,7 +87,7 @@
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `make verify && make eval && make check-bands` exits code `0`.
+- [ ] **Command**: `make verify && make eval && make audit && make check-bands` exits code `0`.
 - [ ] **Unit Tests**: `cd kaiscore && go test -race -v ./...` passes 100% of `pkg/engine` and `pkg/config` tests (including negative firewall & air-gapped tests).
 - [ ] **Firewall Proof**: `kaiscore/go.mod` contains `0` `derailed/k9s`, `tview`, `tcell`, `k8s.io/*`, or `adk` entries; `firewall_test.go` passes `0` violations.
 - [ ] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, skipped tests, or placeholder stubs in `kaiscore/`.

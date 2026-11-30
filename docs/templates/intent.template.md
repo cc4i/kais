@@ -1,3 +1,9 @@
+---
+slug: [feature-slug]
+kind: intent
+status: proposed
+---
+
 # Intent: [Short Feature / Improvement Title]
 
 **Author**: [Name or Agent ID]  
@@ -54,4 +60,4 @@
 
 ## 6. Approval & Handover
 - **Product Owner Review**: [ ] Approved by @username on YYYY-MM-DD
-- **Ready for Stage 2 (Design)**: `docs/specs/[NNN-title].md`
+- **Ready for Stage 2 (Design)**: `docs/specs/YYYY-MM-DD-[feature-slug]-design.md`

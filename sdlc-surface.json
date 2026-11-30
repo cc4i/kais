@@ -1,0 +1,35 @@
+{
+  "map_path": "docs/FEATURE-MAP.md",
+  "registry_triggers": [
+    {
+      "path": "Makefile",
+      "section": "1. Developer Lifecycle & Build Commands"
+    },
+    {
+      "path": "sdlc-guard.json",
+      "section": "2. AI-Native SDLC Enforcement Gates & Hooks"
+    },
+    {
+      "path": "evals/manifest.json",
+      "section": "2. AI-Native SDLC Enforcement Gates & Hooks"
+    }
+  ],
+  "surface_dir_triggers": [
+    {
+      "path": "scripts/",
+      "section": "2. AI-Native SDLC Enforcement Gates & Hooks"
+    },
+    {
+      "path": "kaiscore/cmd/",
+      "section": "3. kaiscore Engine & Headless CLI"
+    },
+    {
+      "path": "kaiscore/pkg/",
+      "section": "3. kaiscore Engine & Headless CLI"
+    },
+    {
+      "path": "cmd/",
+      "section": "4. Terminal UI Shell (Path C / Path D)"
+    }
+  ]
+}

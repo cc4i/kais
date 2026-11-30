@@ -1,6 +1,12 @@
+---
+slug: phase0-kaiscore-foundation
+kind: spec
+status: draft
+---
+
 # Spec: Phase 0 — Standalone `kaiscore` Module, 3-Rule Firewall & Config Foundation
 
-**Linked Intent**: [`docs/intent/001-phase0-kaiscore-foundation.md`](../intent/001-phase0-kaiscore-foundation.md)  
+**Linked Intent**: [`docs/intent/2026-11-30-phase0-kaiscore-foundation-intent.md`](../intent/2026-11-30-phase0-kaiscore-foundation-intent.md)  
 **Author**: Architect Agent  
 **Date**: 2026-11-30  
 **Status**: Draft  
@@ -16,7 +22,7 @@
   - `go.work`, `kaiscore/go.mod`, `.golangci.yml`, `kaiscore/.golangci.yml`
   - `kaiscore/pkg/engine` pure-domain value types and validation enums
   - `kaiscore/pkg/config` (`kais.yaml` Draft-07 JSON Schema, XDG/`KAIS_CONFIG_DIR` loader, defaults, `--airgapped` endpoint validator, read-only `~/.config/k9s/` fallback discovery)
-  - Unit tests (`go test -race ./...`) and firewall verification tests
+  - Behavioral unit tests (`go test -race ./...`) and AST firewall verification tests
 - **Out of Scope**:
   - Live K8s client (`pkg/k8s`), analyzers (`pkg/health`), graph (`pkg/graph`), redactor (`pkg/redact`), ADK runtime (`pkg/agent`), headless CLI (`cmd/kais-cli`) -> Milestone 002.
   - Any modification of `reference/k9s/` -> read-only baseline; Path C overlay deferred to Phase-1 Decision Gate.
@@ -248,4 +254,4 @@ func Load(opts LoadOptions) (*Config, error)
 
 - **Spec Gate Verdict**: [ ] PASSED by `spec-validator` (optional pre-plan gate)
 - **Sign-off**: [ ] Tech Lead / Product Owner approval by @cc4i on YYYY-MM-DD
-- **Ready for Stage 3 (Build)**: [`docs/plans/001-phase0-kaiscore-foundation.md`](../plans/001-phase0-kaiscore-foundation.md)
+- **Ready for Stage 3 (Build)**: [`docs/plans/2026-11-30-phase0-kaiscore-foundation-phase-1.md`](../plans/2026-11-30-phase0-kaiscore-foundation-phase-1.md)

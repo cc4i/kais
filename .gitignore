@@ -17,10 +17,24 @@ coverage.html
 __pycache__/
 *.pyc
 
-# Editor / OS / Secrets
+# Editor / OS / Local Environment
 .DS_Store
 .idea/
 .vscode/
 .env
 .env.local
+*.local
 *.swp
+
+# Claude Code team-vs-personal split: track shared settings, hooks, skills, agents, commands;
+# keep personal settings.local.json and local scratch ignored.
+.claude/*
+!.claude/settings.json
+!.claude/hooks/
+!.claude/skills/
+!.claude/agents/
+!.claude/commands/
+
+# Verification screenshots & temporary CI credentials
+.playwright-mcp/
+gha-creds-*.json

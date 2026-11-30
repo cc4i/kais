@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "datasets": [
+    {
+      "path": "evals/eval-config.json",
+      "sha256": "842593a0d7ca2b797395f877a1cb18f241bc6c8405fc2a094b3ed6781f1a7208",
+      "split": "core",
+      "description": "Continuous kais SDLC & architectural firewall regression eval config"
+    }
+  ],
+  "anti_contamination": {
+    "scan_dirs": [
+      "kaiscore",
+      ".gemini/skills",
+      ".gemini/agents",
+      ".agents/skills"
+    ],
+    "forbidden_tokens": []
+  },
+  "saturation": {
+    "results_file": "evals/last-results.json",
+    "threshold_pass_rate": 1.0,
+    "min_consecutive_runs": 3,
+    "fail_on_saturated": false
+  },
+  "grader_validation": {
+    "module": "evals/run_evals.py",
+    "reference_cases": [
+      {
+        "id": "ref-intent-template",
+        "type": "template",
+        "target": "docs/templates/intent.template.md",
+        "required_sections": [
+          "Problem Statement",
+          "Proposed Outcome"
+        ],
+        "must_contain": [
+          "slug:",
+          "kind: intent"
+        ]
+      },
+      {
+        "id": "ref-kais-directives",
+        "type": "directive",
+        "targets": [
+          "AGENTS.md",
+          "GEMINI.md",
+          "REVIEW.md"
+        ],
+        "must_contain": [
+          "kaiscore",
+          "SafeProjection",
+          "observe",
+          "depguard"
+        ]
+      }
+    ],
+    "planted_fault_mutants": [
+      {
+        "id": "mutant-missing-template-section",
+        "description": "Template grader must reject nonexistent required heading",
+        "type": "template",
+        "target": "docs/templates/intent.template.md",
+        "required_sections": [
+          "Nonexistent Required Heading 404"
+        ]
+      },
+      {
+        "id": "mutant-missing-firewall-invariant",
+        "description": "Directive grader must reject nonexistent firewall token",
+        "type": "directive",
+        "targets": [
+          "AGENTS.md"
+        ],
+        "must_contain": [
+          "nonexistent-firewall-token-404"
+        ]
+      }
+    ]
+  }
+}

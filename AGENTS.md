@@ -9,17 +9,19 @@ Stack: **Go (`github.com/cc4i/kais` / `github.com/cc4i/kais/kaiscore`)**
 
 All coding agents (Antigravity, Claude Code, DeepSeek Harness, OpenAI Codex, Cursor, GitHub Copilot) MUST follow these non-negotiable rules:
 
-1. **Artifact Chain Before Code**:
-   - Never write non-trivial Go code under `kaiscore/`, `cmd/`, `internal/`, or `pkg/` without an approved implementation plan in `docs/plans/NNN-*.md`.
-   - Every plan traces back to a validated Gherkin spec (`docs/specs/NNN-*.md`) and approved intent (`docs/intent/NNN-*.md`).
-   - `.githooks/pre-commit` blocks direct commits on `main` and blocks Go source commits missing the artifact chain.
-2. **Strict Test-Driven Development (TDD)**:
-   - Features: failing test (Red) -> minimal implementation (Green) -> Refactor -> `make verify`.
-   - Bug fixes: failing reproducing test -> fix implementation without weakening assertions -> `make verify`.
-3. **Single-Command Verification**:
+1. **Artifact Chain & Hard Pause Before Code**:
+   - Never write non-trivial Go code under `kaiscore/`, `cmd/`, `internal/`, or `pkg/` while any YAML plan sits at `status: draft` or without an active (`approved` / `in-progress`) plan in `docs/plans/`.
+   - Every new artifact uses dated naming (`YYYY-MM-DD-<slug>-<kind>.md`) and YAML front matter (`slug`, `kind`, `status`, plus `parent` on plans), validated by `scripts/check_docs_chain.py` and indexed in `docs/INDEX.md`.
+   - `scripts/agent_guard.py` (`sdlc-guard.json`) and `.githooks/pre-commit` enforce branch-first development, explicit staging, merge-commit preservation (`gh pr merge --merge`), and the hard pause before implementation.
+2. **Behavioral Test-Driven Development (TDD)**:
+   - Follow `.agents/skills/tdd/SKILL.md`: vertical slices testing public seams (`Red -> Green -> Refactor -> make verify`), boundary-only mocking, zero tautological assertions.
+   - Never weaken or skip failing tests.
+3. **Single-Command Verification & Read-Only Audit**:
    - Run `make verify` and `make eval` before completing any task. Zero test failures, zero race conditions, zero formatting drift, zero anti-shortcuts (`TODO:` / `FIXME:`).
-4. **Branch-First Development**:
-   - Always work on a dedicated feature branch (`git checkout -b feat/NNN-slug`). Direct commits to `main` are forbidden.
+   - Run independent read-only verification (`.claude/agents/verifier.md` or `.gemini/agents/auditor.md`) before PR creation.
+4. **Surface Map & Knowledge Routing**:
+   - Update `docs/FEATURE-MAP.md` whenever modifying paths listed in `sdlc-surface.json` (or include a `Feature-map: none - <reason>` commit trailer).
+   - Route post-mortems and measured failure forensics to `docs/references/lessons.md`, keeping root directives concise.
 5. **Read-Only Upstream Reference**:
    - `reference/k9s/` is a gitignored, read-only upstream `derailed/k9s` checkout used for reference and Path C spike evaluation. Never commit files under `reference/k9s/`.
 
@@ -38,11 +40,13 @@ Enforced by `.golangci.yml` `depguard` and `evals/run_evals.py`:
 ## 🛠️ Essential Commands
 
 ```bash
-make verify       # Artifact chain + shell/python syntax + gofmt + go vet + golangci-lint + go test -race + anti-shortcut scan
+make verify       # Docs chain + INDEX + directives + feature map + syntax + Go vet/lint/test + anti-shortcuts
 make test         # Run Go unit/integration tests with -race
-make lint         # Run artifact checks + go vet + golangci-lint
+make lint         # Run artifact checks + directive checks + go vet + golangci-lint
 make format       # Run gofmt -s -w across kais Go packages
-make eval         # Run continuous AI SDLC & architecture eval suite
+make eval         # Run AI SDLC evals + Tier 3 SHA-256 dataset lock & planted-mutant grader checks
+make docs-index   # Regenerate docs/INDEX.md from YAML front matter
+make audit        # Run docs-chain, index, directive, and feature-map gates
 make check-bands  # Validate Stage 6 control bands (bands.yaml)
 ```
 
@@ -50,10 +54,9 @@ make check-bands  # Validate Stage 6 control bands (bands.yaml)
 
 ## 📋 Artifact & Reference Locations
 
-- `docs/reference/`: Kick-off architecture plan (`kais_master_design_plan.md`), TUI prototype (`kais_tui_mockup.html`), and v1 `k9s` analysis baseline (`kais_architecture_and_roadmap_report.md`).
+- `docs/references/`: Kick-off architecture plan (`docs/references/kais_master_design_plan.md`), TUI prototype (`docs/references/kais_tui_mockup.html`), v1 `k9s` baseline (`docs/references/kais_architecture_and_roadmap_report.md`), `docs/references/lessons.md`, and `docs/references/operational-recipes.md`.
 - `reference/k9s/`: Untouched local `derailed/k9s` `v0.51.0` reference checkout (gitignored).
-- `docs/intent/`: Stage 1 problem statements and constraints (`NNN-slug.md`).
-- `docs/specs/`: Stage 2 Gherkin specifications and interface contracts (`NNN-slug.md`).
-- `docs/plans/`: Stage 3 micro-stepped TDD plans (`NNN-slug.md`) and `00-ROADMAP.md`.
-- `docs/reviews/`: Stage 5 PR review audit reports (`NNN-slug.md`).
+- `docs/INDEX.md`: Auto-generated artifact index (`scripts/generate_docs_index.py`).
+- `docs/FEATURE-MAP.md`: Feature & governance surface map (`sdlc-surface.json`).
+- `docs/plans/00-ROADMAP.md`: Release milestones and phase roadmap.
 - `REVIEW.md`: PR review severity ladder (`Blocker` / `Important` / `Nit`).

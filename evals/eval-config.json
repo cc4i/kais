@@ -1,10 +1,10 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Continuous AI SDLC & architectural invariant evaluation suite for kais",
   "evals": [
     {
       "id": "eval-intent-template",
-      "name": "Stage 1 Intent Template Contract",
+      "name": "Stage 1 Intent Template Contract (YAML Front Matter)",
       "type": "template",
       "target": "docs/templates/intent.template.md",
       "required_sections": [
@@ -12,11 +12,12 @@
         "Proposed Outcome",
         "Constraints & Boundaries",
         "Open Questions"
-      ]
+      ],
+      "must_contain": ["slug:", "kind: intent", "status: proposed"]
     },
     {
       "id": "eval-spec-template",
-      "name": "Stage 2 Spec Gherkin Template Contract",
+      "name": "Stage 2 Spec Gherkin Template Contract (YAML Front Matter)",
       "type": "template",
       "target": "docs/templates/spec.template.md",
       "required_sections": [
@@ -24,11 +25,11 @@
         "Architecture & Interface Contracts",
         "Policy, Security & Quality Constraints"
       ],
-      "must_contain": ["Given", "When", "Then"]
+      "must_contain": ["slug:", "kind: spec", "status: draft", "Given", "When", "Then"]
     },
     {
       "id": "eval-plan-template",
-      "name": "Stage 3 TDD Plan Template Contract",
+      "name": "Stage 3 TDD Plan Template Contract (YAML Front Matter)",
       "type": "template",
       "target": "docs/templates/plan.template.md",
       "required_sections": [
@@ -37,7 +38,7 @@
         "Risk Matrix",
         "Proof of Correctness"
       ],
-      "must_contain": ["Red", "Green", "Refactor", "make verify"]
+      "must_contain": ["slug:", "kind: plan", "status: draft", "parent:", "Red", "Green", "Refactor", "make verify"]
     },
     {
       "id": "eval-kais-architectural-firewalls",

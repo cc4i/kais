@@ -2,13 +2,18 @@
 """
 Continuous AI Evaluation Runner for kais (zero external dependencies).
 Validates SDLC templates, architectural directives, milestone artifact chain
-traceability (Gherkin + TDD), and documentation hygiene.
+traceability (Gherkin + TDD), documentation hygiene, and Tier 3 dataset
+integrity + planted-fault mutant grader validation.
 """
+
+from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 DEPRECATED_MODEL_RE = re.compile(
     r"(?i)\b(gemini-[12]\.[05]|palm-?2|claude-(?:1|2|3(?:\.[057])?|opus-4|sonnet-4|haiku-4)|argon-[abc]|argon-sum)\b"
@@ -18,25 +23,37 @@ LEAK_PATTERNS = (
     ("raw file:// URI", re.compile(r"file://")),
     ("raw .gemini/ brain path", re.compile(r"\.gemini/antigravity/brain")),
 )
+_ARTIFACT_RE = re.compile(r"^(?:\d{3}-|\d{4}-\d{2}-\d{2}-).+\.md$")
 
 
-def eval_template(case: dict, root: Path) -> tuple[bool, list[str]]:
+def eval_template(case: dict[str, Any], root: Path) -> tuple[bool, list[str]]:
     errors: list[str] = []
-    target = root / case["target"]
+    target_rel = case.get("target")
+    if not target_rel:
+        eval_id = str(case.get("id") or "")
+        if "intent" in eval_id:
+            target_rel = "docs/templates/intent.template.md"
+        elif "spec" in eval_id:
+            target_rel = "docs/templates/spec.template.md"
+        elif "plan" in eval_id:
+            target_rel = "docs/templates/plan.template.md"
+        else:
+            target_rel = "GEMINI.md"
+    target = root / str(target_rel)
     if not target.exists():
-        return False, [f"Missing target file: {case['target']}"]
+        return False, [f"Missing target file: {target_rel}"]
     content = target.read_text(encoding="utf-8")
     low = content.lower()
     for sec in case.get("required_sections", []):
         if sec.lower() not in low:
-            errors.append(f"Missing required section '{sec}' in {case['target']}")
+            errors.append(f"Missing required section '{sec}' in {target_rel}")
     for token in case.get("must_contain", []):
         if token.lower() not in low:
-            errors.append(f"Missing required token '{token}' in {case['target']}")
+            errors.append(f"Missing required token '{token}' in {target_rel}")
     return not errors, errors
 
 
-def eval_directive(case: dict, root: Path) -> tuple[bool, list[str]]:
+def eval_directive(case: dict[str, Any], root: Path) -> tuple[bool, list[str]]:
     errors: list[str] = []
     for rel in case.get("targets", []):
         p = root / rel
@@ -53,11 +70,19 @@ def eval_directive(case: dict, root: Path) -> tuple[bool, list[str]]:
     return not errors, errors
 
 
+def _list_artifacts(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    return sorted(
+        p for p in folder.glob("*.md") if p.name not in ("README.md", "00-ROADMAP.md") and _ARTIFACT_RE.match(p.name)
+    )
+
+
 def eval_chain(root: Path) -> tuple[bool, list[str]]:
     errors: list[str] = []
-    specs = sorted((root / "docs" / "specs").glob("[0-9][0-9][0-9]-*.md"))
-    plans = sorted((root / "docs" / "plans").glob("[0-9][0-9][0-9]-*.md"))
-    intents = sorted((root / "docs" / "intent").glob("[0-9][0-9][0-9]-*.md"))
+    intents = _list_artifacts(root / "docs" / "intent")
+    specs = _list_artifacts(root / "docs" / "specs")
+    plans = _list_artifacts(root / "docs" / "plans")
 
     if not intents or not specs or not plans:
         errors.append(
@@ -98,6 +123,19 @@ def eval_hygiene(root: Path) -> tuple[bool, list[str]]:
     return not errors, errors
 
 
+def run_eval_case(case: dict[str, Any], root: Path) -> tuple[bool, list[str]]:
+    ctype = str(case.get("type", "template"))
+    if ctype in ("template", "static"):
+        return eval_template(case, root)
+    if ctype == "directive":
+        return eval_directive(case, root)
+    if ctype == "chain":
+        return eval_chain(root)
+    if ctype == "hygiene":
+        return eval_hygiene(root)
+    return False, [f"Unknown eval type: {ctype}"]
+
+
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
     cfg_path = root / "evals" / "eval-config.json"
@@ -115,19 +153,8 @@ def main() -> int:
     passed = 0
     failed = 0
     for idx, case in enumerate(cases, 1):
-        ctype = case.get("type", "template")
         name = case.get("name", case.get("id"))
-        if ctype == "template":
-            ok, errs = eval_template(case, root)
-        elif ctype == "directive":
-            ok, errs = eval_directive(case, root)
-        elif ctype == "chain":
-            ok, errs = eval_chain(root)
-        elif ctype == "hygiene":
-            ok, errs = eval_hygiene(root)
-        else:
-            ok, errs = False, [f"Unknown eval type: {ctype}"]
-
+        ok, errs = run_eval_case(case, root)
         if ok:
             print(f"  [{idx}/{len(cases)}] PASS: {name}")
             passed += 1
@@ -140,7 +167,33 @@ def main() -> int:
     print("==================================================")
     print(f"📊 Summary: {passed} Passed, {failed} Failed.")
     print("==================================================")
-    return 0 if failed == 0 else 1
+
+    if failed > 0:
+        return 1
+
+    manifest_file = root / "evals" / "manifest.json"
+    if manifest_file.is_file() and "--skip-integrity" not in sys.argv:
+        for script_rel in (
+            "scripts/audit_eval_integrity.py",
+            "scripts/validate_eval_graders.py",
+        ):
+            script_path = root / script_rel
+            if script_path.is_file():
+                res = subprocess.run(
+                    [sys.executable, str(script_path), "--repo", str(root)],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                )
+                if res.stdout.strip():
+                    print(res.stdout.strip())
+                if res.returncode != 0:
+                    if res.stderr.strip():
+                        print(res.stderr.strip(), file=sys.stderr)
+                    return res.returncode
+
+    print("✅ All kais AI regression evaluations and integrity gates passed.")
+    return 0
 
 
 if __name__ == "__main__":

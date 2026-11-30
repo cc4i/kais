@@ -12,9 +12,15 @@ echo "=================================================="
 echo "🚀 [kais SDLC Verify] Running Verification Loop..."
 echo "=================================================="
 
-# 1. Artifact Chain Integrity
-echo "🔍 (1/5) Checking SDLC artifact integrity and linkages..."
+# 1. Artifact Chain Integrity, Index, Directives & Feature Map
+echo "🔍 (1/5) Checking artifact chain, index, directives, and feature map..."
 bash ./scripts/check-artifacts.sh
+if [ -f "./scripts/check_agents_md.py" ]; then
+    python3 ./scripts/check_agents_md.py
+fi
+if [ -f "./scripts/check_feature_map.py" ] && [ -f "./sdlc-surface.json" ] && [ -f "./docs/FEATURE-MAP.md" ]; then
+    python3 ./scripts/check_feature_map.py
+fi
 
 # 2. Shell & Python Harness Syntax Checks
 echo "🧹 (2/5) Validating shell scripts, git hooks, and Python harness..."
@@ -23,7 +29,7 @@ for script in scripts/*.sh .githooks/pre-commit .githooks/pre-push; do
         bash -n "$script"
     fi
 done
-python3 -m py_compile evals/run_evals.py scripts/agent_guard.py scripts/check-control-bands.py
+python3 -m py_compile evals/run_evals.py scripts/*.py
 echo "  ✓ Shell scripts, hooks, and Python helpers syntax valid."
 
 # 3. Go Formatting, Vet & Linter Checks (excludes reference/k9s/)

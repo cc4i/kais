@@ -1,7 +1,13 @@
+---
+slug: [feature-slug]
+kind: report
+status: final
+---
+
 # PR Review Audit Report
 
 **Pull Request**: # [PR Number / Branch Name]  
-**Linked Plan**: [`docs/plans/NNN-title.md`](../plans/NNN-title.md)  
+**Linked Plan**: [`docs/plans/YYYY-MM-DD-feature-slug-phase-1.md`](../plans/YYYY-MM-DD-feature-slug-phase-1.md)  
 **Reviewer**: [Auditor Agent / Implementation Validator / Human]  
 **Date**: [YYYY-MM-DD]  
 **Verdict**: [PASS | CHANGES REQUESTED | BLOCKED]  

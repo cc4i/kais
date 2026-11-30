@@ -1,6 +1,12 @@
+---
+slug: [feature-slug]
+kind: spec
+status: draft
+---
+
 # Spec: [Feature / Improvement Name]
 
-**Linked Intent**: [`docs/intent/NNN-title.md`](../intent/NNN-title.md)  
+**Linked Intent**: [`docs/intent/YYYY-MM-DD-feature-slug-intent.md`](../intent/YYYY-MM-DD-feature-slug-intent.md)  
 **Author**: [Architect / Product Owner / Agent]  
 **Date**: [YYYY-MM-DD]  
 **Status**: [Draft | Validated | Approved]  
@@ -80,4 +86,4 @@ And [no internal system details or stack traces are leaked]
 
 - **Spec Gate Verdict**: [ ] PASSED by `spec-validator` (2-of-3 skeptic majority)
 - **Sign-off**: [ ] Tech Lead / Architect approval on YYYY-MM-DD
-- **Ready for Stage 3 (Build)**: `docs/plans/[NNN-title].md`
+- **Ready for Stage 3 (Build)**: `docs/plans/YYYY-MM-DD-[feature-slug]-phase-1.md`
