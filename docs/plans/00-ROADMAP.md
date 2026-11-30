@@ -11,7 +11,7 @@ Active Release: **v0.1-foundation (Phase 0–1 Core Engine & Headless CLI)**
 
 | Milestone | Phase Mapping | Linked Intent | Linked Spec | Linked Plan | Status | Shipped Commit | Owner |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **001: `kaiscore` Workspace, 3-Rule Firewall & Config Foundation** | Phase 0 (Wk 1–2) | [`001-phase0-kaiscore-foundation.md`](../intent/001-phase0-kaiscore-foundation.md) | [`001-phase0-kaiscore-foundation.md`](../specs/001-phase0-kaiscore-foundation.md) | [`001-phase0-kaiscore-foundation.md`](001-phase0-kaiscore-foundation.md) | PROPOSED | - | @cc4i |
+| **001: `kaiscore` Workspace, 3-Rule Firewall & Config Foundation** | Phase 0 (Wk 1–2) | [`001-phase0-kaiscore-foundation.md`](../intent/001-phase0-kaiscore-foundation.md) | [`001-phase0-kaiscore-foundation.md`](../specs/001-phase0-kaiscore-foundation.md) | [`001-phase0-kaiscore-foundation.md`](001-phase0-kaiscore-foundation.md) | PLAN_DRAFT | - | @cc4i |
 | **002: `ClusterReader`, `SafeProjection`, 13 Tier-1 Analyzers, `BlastRadiusGraph`, Encapsulated `ADK-Go v2` + `SKILL.md` & `kais-cli`** | Phase 1 (Wk 3–6) | - | - | - | PROPOSED | - | @cc4i |
 
 ---

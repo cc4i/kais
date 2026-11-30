@@ -4,7 +4,7 @@
 
 ### 🚨 Tier 1: Blocker (Must Fix Before Merge)
 - Broken functional behavior or violated Gherkin acceptance criteria in `docs/specs/`.
-- Architectural firewall breach:
+- Architectural `depguard` firewall breach:
   - `kaiscore/**` importing `derailed/k9s`, `tview`, `tcell`, or `charmbracelet`.
   - `k8s.io/*` imported outside `kaiscore/pkg/{k8s,remote}`.
   - `google.golang.org/adk/...` or `google.golang.org/genai/...` imported outside `kaiscore/pkg/agent/**`.
