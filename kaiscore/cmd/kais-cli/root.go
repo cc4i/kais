@@ -246,12 +246,12 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 				return err
 			}
 			defer cleanup()
-			_ = sessionID
 			view, err := orch.Dispatch(cmd.Context(), engine.Action{
 				Kind:      engine.ActionNaturalLanguage,
 				Input:     query,
 				Namespace: flags.namespace,
 				Format:    flags.format,
+				SessionID: sessionID,
 			}, nil)
 			if err != nil {
 				return err
@@ -275,9 +275,13 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_ = checkFlag
-			client := &http.Client{Timeout: 3 * time.Second}
-			results := agent.CheckConfiguredModels(cmd.Context(), cfg.AI, cfg.Airgapped, client)
+			var results []engine.ModelHealth
+			if checkFlag {
+				client := &http.Client{Timeout: 3 * time.Second}
+				results = agent.CheckConfiguredModels(cmd.Context(), cfg.AI, cfg.Airgapped, client)
+			} else {
+				results = agent.ListConfiguredModels(cfg.AI, cfg.Airgapped)
+			}
 			return renderModelHealth(deps.stdout, results, flags.format)
 		},
 	}
@@ -291,6 +295,9 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		Short: "Preview or apply a Server-Side Dry-Run rollback from audit.jsonl",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if !undoDryRun && !undoYes {
+				return fmt.Errorf("undo requires --dry-run to preview or --yes to apply rollback for audit %q", args[0])
+			}
 			orch, _, cleanup, err := buildOrch(cmd.Context(), false)
 			if err != nil {
 				return err
@@ -300,7 +307,6 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			if undoDryRun {
 				input += " --dry-run"
 			}
-			_ = undoYes
 			view, err := orch.Dispatch(cmd.Context(), engine.Action{
 				Kind:      engine.ActionUndo,
 				Input:     input,

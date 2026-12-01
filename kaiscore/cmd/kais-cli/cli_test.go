@@ -241,8 +241,8 @@ ai:
 		t.Fatalf("diagnose unexpected: err=%v out=%s", err, outDiag)
 	}
 
-	// 5. ask (offline/airgapped deterministic Tier-0 routing)
-	outAsk, err := runCLI("ask", "analyze checkout-api performance", "-n", "prod", "--airgapped", "--format", "json")
+	// 5. ask (offline/airgapped deterministic Tier-0 routing with --session)
+	outAsk, err := runCLI("ask", "analyze checkout-api performance", "-n", "prod", "--airgapped", "--session", "sess-cli-1", "--format", "json")
 	if err != nil {
 		t.Fatalf("ask --airgapped failed: %v\n%s", err, outAsk)
 	}
@@ -251,7 +251,7 @@ ai:
 		t.Fatalf("ask JSON unexpected: err=%v view=%+v", err, askView)
 	}
 
-	// 6. models --check
+	// 6. models --check (live probe) and --check=false (offline listing)
 	outModels, err := runCLI("models", "--check", "--airgapped", "--format", "json")
 	if err != nil {
 		t.Fatalf("models --check failed: %v\n%s", err, outModels)
@@ -260,14 +260,21 @@ ai:
 	if err := json.Unmarshal([]byte(outModels), &mh); err != nil || len(mh) != 2 || !mh[0].Healthy {
 		t.Fatalf("models --check JSON unexpected: err=%v mh=%+v", err, mh)
 	}
+	outModelsNoCheck, err := runCLI("models", "--check=false", "--airgapped", "--format", "table")
+	if err != nil || !strings.Contains(outModelsNoCheck, "configured (not probed)") {
+		t.Fatalf("models --check=false unexpected: err=%v out=%s", err, outModelsNoCheck)
+	}
 
-	// 7. undo (--dry-run succeeds; live undo under --readonly is blocked by PolicyGate)
+	// 7. undo (--dry-run succeeds; without --dry-run/--yes errors; --yes under --readonly denied by PolicyGate)
 	outUndoDry, err := runCLI("undo", "aud-test-1", "--dry-run", "--format", "table")
 	if err != nil || !strings.Contains(outUndoDry, "Undo Rollback Preview") {
 		t.Fatalf("undo --dry-run failed: err=%v out=%s", err, outUndoDry)
 	}
-	if _, err := runCLI("undo", "aud-test-1", "--readonly"); err == nil {
-		t.Fatalf("expected undo under --readonly to be denied by PolicyGate")
+	if _, err := runCLI("undo", "aud-test-1"); err == nil || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("expected undo without --dry-run/--yes to require confirmation, got %v", err)
+	}
+	if _, err := runCLI("undo", "aud-test-1", "--yes", "--readonly"); err == nil || !strings.Contains(strings.ToLower(err.Error()), "readonly") {
+		t.Fatalf("expected undo --yes under --readonly to be denied by PolicyGate, got %v", err)
 	}
 	_ = config.APIVersionV1Alpha1
 }

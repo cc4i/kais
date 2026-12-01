@@ -201,6 +201,54 @@ func (r *Runtime) CheckModels(ctx context.Context) ([]engine.ModelHealth, error)
 	return CheckConfiguredModels(ctx, r.cfg.AIConfig, r.cfg.Airgapped, r.cfg.HTTPClient), nil
 }
 
+// ListConfiguredModels returns configured profile metadata and airgap compliance without network probes.
+func ListConfiguredModels(aiCfg config.AIConfig, airgapped bool) []engine.ModelHealth {
+	names := make([]string, 0, len(aiCfg.Profiles))
+	for name := range aiCfg.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	results := make([]engine.ModelHealth, 0, len(names))
+	for _, name := range names {
+		p := aiCfg.Profiles[name]
+		ep := resolveDefaultEndpoint(p)
+		airOK := !airgapped || isLocalURL(ep)
+		msg := "configured (not probed)"
+		if !airOK {
+			msg = "blocked by --airgapped policy"
+		}
+		results = append(results, engine.ModelHealth{
+			Profile:          name,
+			Provider:         p.Provider,
+			Model:            p.Model,
+			Endpoint:         ep,
+			Healthy:          airOK,
+			AirgappedAllowed: airOK,
+			Message:          msg,
+		})
+	}
+	return results
+}
+
+func resolveDefaultEndpoint(p engine.ModelProfile) string {
+	if p.BaseURL != "" {
+		return p.BaseURL
+	}
+	switch p.Provider {
+	case engine.ProviderGeminiDecision:
+		return defaultDecisionsEndpoint
+	case engine.ProviderGemini:
+		return "https://generativelanguage.googleapis.com"
+	case engine.ProviderAnthropic:
+		return "https://api.anthropic.com"
+	case engine.ProviderOpenAICompat:
+		return "http://127.0.0.1:11434/v1"
+	default:
+		return ""
+	}
+}
+
 // CheckConfiguredModels inspects all profiles in aiCfg without requiring an initialized ADK Runtime.
 func CheckConfiguredModels(ctx context.Context, aiCfg config.AIConfig, airgapped bool, httpClient *http.Client) []engine.ModelHealth {
 	if httpClient == nil {
@@ -215,19 +263,7 @@ func CheckConfiguredModels(ctx context.Context, aiCfg config.AIConfig, airgapped
 	results := make([]engine.ModelHealth, 0, len(names))
 	for _, name := range names {
 		p := aiCfg.Profiles[name]
-		ep := p.BaseURL
-		if ep == "" {
-			switch p.Provider {
-			case engine.ProviderGeminiDecision:
-				ep = defaultDecisionsEndpoint
-			case engine.ProviderGemini:
-				ep = "https://generativelanguage.googleapis.com"
-			case engine.ProviderAnthropic:
-				ep = "https://api.anthropic.com"
-			case engine.ProviderOpenAICompat:
-				ep = "http://127.0.0.1:11434/v1"
-			}
-		}
+		ep := resolveDefaultEndpoint(p)
 		airOK := !airgapped || isLocalURL(ep)
 		mh := engine.ModelHealth{
 			Profile:          name,

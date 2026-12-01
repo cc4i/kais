@@ -252,6 +252,11 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 }
 
 func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Action, ns string, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+	if act.SessionID != "" {
+		o.mu.Lock()
+		o.workspace.SessionID = act.SessionID
+		o.mu.Unlock()
+	}
 	ws := o.Workspace()
 	if ns != "" {
 		ws.Namespace = ns

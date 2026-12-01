@@ -202,7 +202,6 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 	}
 
 	// 9. Streaming scrubbed container logs (up to 3 Pods to keep CLI latency crisp).
-	var allLatencies []float64
 	totalErrLines := 0
 	for i, p := range matchedPods {
 		if i >= 3 {
@@ -218,15 +217,6 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 			continue
 		}
 		totalErrLines += lRep.ErrorLines
-		if lRep.P50Ms > 0 {
-			allLatencies = append(allLatencies, lRep.P50Ms)
-		}
-		if lRep.P95Ms > 0 {
-			allLatencies = append(allLatencies, lRep.P95Ms)
-		}
-		if lRep.P99Ms > 0 {
-			allLatencies = append(allLatencies, lRep.P99Ms)
-		}
 		for _, s := range samples {
 			if len(rep.LogSamples) < 10 {
 				rep.LogSamples = append(rep.LogSamples, s)
@@ -242,7 +232,6 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 			rep.LatencyP99Ms = lRep.P99Ms
 		}
 	}
-	_ = allLatencies
 	rep.LogErrorRatePerMin = math.Round((float64(totalErrLines)/5.0)*100) / 100
 
 	sort.Strings(rep.DegradedSources)

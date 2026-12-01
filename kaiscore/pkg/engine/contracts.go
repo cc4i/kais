@@ -394,6 +394,7 @@ type Action struct {
 	Target    *ResourceRef `json:"target,omitempty"`
 	Format    string       `json:"format,omitempty"`
 	Deep      bool         `json:"deep,omitempty"`
+	SessionID string       `json:"sessionId,omitempty"`
 }
 
 // Validate checks that Kind is valid and Input is non-empty.
