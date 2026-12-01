@@ -28,49 +28,35 @@
 
 ## 2. System Architecture & Module Topology
 
-### 2.1 High-Level Centralized Architecture (v3.0)
+### 2.1 High-Level 4-Layer Architecture (v3.0 — At a Glance)
 
 ```mermaid
 flowchart TD
-    TUI["Layer 1: Generative Bubble Tea TUI (cmd/kais-tui, Path D + k9s keymap) and kais-cli"]
+    TUI["1. Terminal UI — Bubble Tea + k9s Keys & Dynamic ViewSpec Screens"]
 
-    subgraph ORCH["Layer 2: Centralized Middle Layer (pkg/orchestrator + Shared WorkspaceState)"]
-        T0["Tier 0: Local Fast-Path (0 ms k9s shortcuts, view pop, kais undo, offline fallback)"]
-        T1["Tier 1: System 1 Decision Model (gemini-decision-1 Decisions API — 0 output tokens, Choice/Binary/Score)"]
-        T2["Tier 2: System 2 Deep Reasoning (pkg/agent ADK-Go v2: gemini-4-neon / gemini-4-hydrogen / claude-opus-5-5, SKILL.md, HITL)"]
+    subgraph ORCH["2. Centralized Brain — pkg/orchestrator + Shared WorkspaceState"]
+        direction LR
+        T0["Fast Path (0 ms): k9s keys & kais undo"]
+        T1["System 1 (gemini-decision-1): routes view, tools & chips"]
+        T2["System 2 (gemini-4-neon / gemini-4-hydrogen / claude-opus-5-5): deep RCA & fixes"]
+        T0 -. "async score" .-> T1
+        T1 -- "escalate if complex" --> T2
     end
 
-    subgraph PURE["Layer 3: Pure-Go K8s-Native Signals, SRE & Safety Core (Zero ADK, Zero k9s, Zero k8s.io)"]
-        SIG["pkg/signals (CFS Throttling, OOM, HPA/PDB, Probes/Ingress, Live Log Err/p95)"]
-        HLTH["pkg/health (13 Analyzers) + pkg/graph (Blast-Radius DAG)"]
-        SAFE["pkg/redact (SafeProjection + Ctrl-V) + pkg/policy (observe/DryRun/undo) + pkg/config"]
+    subgraph PURE["3. App Signals & Safety Guard (Pure Go Core)"]
+        direction LR
+        SIG["Real Signals: CFS throttling, OOM, HPA/PDB, probes, log p95 + 13 health checks & DAG"]
+        SAFE["Safety Shield: SafeProjection redaction (Ctrl-V) + observe/propose DryRun policy"]
     end
 
-    subgraph K8S["Layer 4: Isolated Kubernetes & Remote Adapter (ONLY packages importing k8s.io/*)"]
-        READER["pkg/k8s ClusterReader (DirectReader CLI | LRU InformerReader TUI | DiscoveryRegistry)"]
-        REM["pkg/remote (SSH ProxyJump/SOCKS5, IAP/SSM/Tailscale, remotecommand, EphemeralDebug, Auto-PF)"]
-    end
+    K8S["4. Cluster Layer — pkg/k8s Cached Reader & pkg/remote SSH/IAP Tunnels"]
+    API["Kubernetes API Server"]
 
-    TUI -- "Typed Action (Shortcut / Chip / NL)" --> T0
-    TUI -- "NL / Ambiguous / Async Enrich" --> T1
-    T0 -- "Instant ViewSpec" --> TUI
-    T0 -- "Non-Blocking Async Enrich" --> T1
-    T1 -- "Typed ViewSpec + [1..4] Chips" --> TUI
-    T1 -- "Escalate Complex Root Cause / Propose" --> T2
-    T2 -- "Deep ViewSpec + DiffModal" --> TUI
-    T0 --> SIG
-    T0 --> HLTH
-    T0 --> SAFE
-    T1 --> SIG
-    T1 --> HLTH
-    T1 --> SAFE
-    T2 --> SIG
-    T2 --> HLTH
-    T2 --> SAFE
-    SIG --> READER
-    HLTH --> READER
-    SAFE --> READER
-    READER --> REM
+    TUI -- "Shortcuts, [1-4] Chips, or Plain English" --> ORCH
+    ORCH -- "Live ViewSpec Screen + Next-Step Chips" --> TUI
+    ORCH -- "Scrubbed Signals & Policy-Gated Actions" --> PURE
+    PURE --> K8S
+    K8S --> API
 ```
 
 ### 2.2 Repository & Go Workspace (`go.work`) Layout

@@ -140,46 +140,34 @@ And when both profiles exist in `ai.profiles`, `config.Load(opts)` resolves both
 3. **Tier 2 — System 2 Deep Reasoning (`gemini-4-neon` / `gemini-4-hydrogen` / `claude-opus-5-5` via encapsulated `ADK-Go v2` in `pkg/agent`)**: Invoked when System 1's calibrated escalation probability crosses threshold (or on explicit deep-analysis/remediation requests). Runs multi-signal root-cause synthesis, `SKILL.md` runbook execution, and opt-in `propose` remediation (`CanI` + Server-Side `DryRunAll` + PDB check -> ADK `RequireConfirmation` -> `DiffConfirmationView` modal -> `audit.jsonl` rollback).
 4. **K8s-Native Deep Signals (`pkg/signals`)**: Extracts zero-setup application performance metrics beyond `metrics-server` CPU/Mem: kubelet/cAdvisor CPU CFS throttling, OOM/exit-code history, HPA/PDB saturation and disruption budgets, readiness/liveness probe failures, EndpointSlice/Ingress/Gateway edge health, and streaming log error velocity & latency percentiles (`p50`/`p95`/`p99`) scrubbed via `SafeProjection` (`BeforeModel` / `AfterTool`).
 
-#### Centralized v3.0 Component Topology
+#### High-Level 4-Layer Architecture (At a Glance)
 
 ```mermaid
 flowchart TD
-    TUI["Layer 1: Generative Bubble Tea TUI (cmd/kais-tui, Path D + k9s keymap) and kais-cli"]
+    TUI["1. Terminal UI — Bubble Tea + k9s Keys & Dynamic ViewSpec Screens"]
 
-    subgraph ORCH["Layer 2: Centralized Middle Layer (pkg/orchestrator + Shared WorkspaceState)"]
-        T0["Tier 0: Local Fast-Path (0 ms k9s shortcuts, view pop, kais undo, offline fallback)"]
-        T1["Tier 1: System 1 Decision Model (gemini-decision-1 Decisions API — 0 output tokens, Choice/Binary/Score)"]
-        T2["Tier 2: System 2 Deep Reasoning (pkg/agent ADK-Go v2: gemini-4-neon / gemini-4-hydrogen / claude-opus-5-5, SKILL.md, HITL)"]
+    subgraph ORCH["2. Centralized Brain — pkg/orchestrator + Shared WorkspaceState"]
+        direction LR
+        T0["Fast Path (0 ms): k9s keys & kais undo"]
+        T1["System 1 (gemini-decision-1): routes view, tools & chips"]
+        T2["System 2 (gemini-4-neon / gemini-4-hydrogen / claude-opus-5-5): deep RCA & fixes"]
+        T0 -. "async score" .-> T1
+        T1 -- "escalate if complex" --> T2
     end
 
-    subgraph CORE["Layer 3: Pure-Go K8s-Native Signals, SRE & Safety Core (Zero ADK / Zero k8s.io / Zero TUI)"]
-        SIG["pkg/signals (CFS Throttling, OOM, HPA/PDB, Probes/Ingress, Live Log Err/p95)"]
-        HLTH["pkg/health (13 Analyzers) + pkg/graph (Blast-Radius DAG)"]
-        SAFE["pkg/redact (SafeProjection + Ctrl-V) + pkg/policy (observe/DryRun/undo) + pkg/config"]
+    subgraph CORE["3. App Signals & Safety Guard (Pure Go Core)"]
+        direction LR
+        SIG["Real Signals: CFS throttling, OOM, HPA/PDB, probes, log p95 + 13 health checks & DAG"]
+        SAFE["Safety Shield: SafeProjection redaction (Ctrl-V) + observe/propose DryRun policy"]
     end
 
-    K8S["Layer 4: Isolated Cluster Adapter (ONLY pkg/k8s & pkg/remote import k8s.io/*)"]
+    K8S["4. Cluster Layer — pkg/k8s Cached Reader & pkg/remote SSH/IAP Tunnels"]
     API["Kubernetes API Server"]
 
-    TUI -- "Typed Action (Shortcut / Chip / NL)" --> T0
-    TUI -- "NL / Ambiguous / Async Score" --> T1
-    T0 -- "Instant ViewSpec" --> TUI
-    T0 -- "Non-Blocking Async Score" --> T1
-    T1 -- "Calibrated ViewSpec + Guidance Chips" --> TUI
-    T1 -- "Escalate (p >= threshold) / Propose" --> T2
-    T2 -- "Deep ViewSpec + Narrative / DiffModal" --> TUI
-    T0 --> SIG
-    T0 --> HLTH
-    T0 --> SAFE
-    T1 --> SIG
-    T1 --> HLTH
-    T1 --> SAFE
-    T2 --> SIG
-    T2 --> HLTH
-    T2 --> SAFE
-    SIG --> K8S
-    HLTH --> K8S
-    SAFE --> K8S
+    TUI -- "Shortcuts, [1-4] Chips, or Plain English" --> ORCH
+    ORCH -- "Live ViewSpec Screen + Next-Step Chips" --> TUI
+    ORCH -- "Scrubbed Signals & Policy-Gated Actions" --> CORE
+    CORE --> K8S
     K8S --> API
 ```
 
