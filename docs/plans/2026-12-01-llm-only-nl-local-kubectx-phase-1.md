@@ -1,7 +1,8 @@
 ---
 slug: llm-only-nl-local-kubectx
 kind: plan
-status: in-progress
+status: shipped
+shipped: 3948d64
 parent: docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md
 **Linked Spec**: [`docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md`](../specs/2026-12-01-llm-only-nl-local-kubectx-design.md)  
 **Author**: Architect Agent  
 **Date**: 2026-12-01  
-**Status**: In Progress
+**Status**: Shipped (`3948d64`)
 
 ---
 
@@ -99,7 +100,7 @@ parent: docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md
 - [x] **Step 5.3 (Commit 1 — Verified Implementation)**:
   - Write adversarial review artifact `docs/reviews/2026-12-01-llm-only-nl-local-kubectx-review.md`.
   - Tick Steps 1.0–5.2 and Step 5.3 while keeping Step 5.4 unticked (`status: in-progress`), run `make docs-index && make verify && make eval && make audit && make check-bands && make build-cli`, and commit all code, Step 1.0 activated spec/roadmap/index, hooks, evals, feature map, and review cleanly (explicit `git add` paths only) -> produces `<commit1-sha>`.
-- [ ] **Step 5.4 (Commit 2 — Docs-Only Ship Stamp & Black-Hat Gate)**:
+- [x] **Step 5.4 (Commit 2 — Docs-Only Ship Stamp & Black-Hat Gate)**:
   - Tick Step 5.4 and all Section 5 proof boxes, stamp `status: shipped` and `shipped: <commit1-sha>` in this plan, update `docs/plans/00-ROADMAP.md` (`COMPLETED` + `<commit1-sha>`), run `make docs-index && make verify && make eval && make audit`, commit docs-only stamp, and execute the 2-Stage Black-Hat Critic Gate (`black-hat-goldfish` -> `black-hat-judge`) with `DISCREPANCY_COUNT: 0` and `CRITIC_VERDICT: APPROVED`.
 
 ---
@@ -120,10 +121,10 @@ parent: docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `make verify && make eval && make audit && make check-bands && make build-cli` all exit code `0`.
-- [ ] **Coverage**: `cd kaiscore && go test -count=1 -race -cover ./...` passes across all packages with `>= 80.0%` in all 8 pure-Go packages and `cmd/kais-cli`.
-- [ ] **Firewall**: `TestArchitecturalFirewallOnKaiscoreSource` enforces Rules 1–3, CLI boundary, zero `pkg/agent -> pkg/orchestrator`, and zero non-test `pkg/k8s` umbrella imports.
-- [ ] **Binary Budget**: `bin/kais-cli` builds strictly `< 35 MB`.
-- [ ] **Zero Regex NLP & Local-Only `kubectx`**: `DeterministicRoute` and `extractTargetWorkload` are absent; `kais-cli ask "list all nodes"` fails fast without AI config and renders a real Nodes table against a local mock Ollama server; `switch_kube_context` / `:ctx` allowlist local contexts only and fail closed on cross-context `undo`.
-- [ ] **Pre-Commit Guard**: Hermetic seeded `mktemp -d` test confirms `.githooks/pre-commit` rejects staged code under `draft` / zero-active-plan states and allows under `in-progress`.
-- [ ] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or weakened tests.
+- [x] **Command**: `make verify && make eval && make audit && make check-bands && make build-cli` all exit code `0`.
+- [x] **Coverage**: `cd kaiscore && go test -count=1 -race -cover ./...` passes across all packages with `>= 80.0%` in all 8 pure-Go packages and `cmd/kais-cli`.
+- [x] **Firewall**: `TestArchitecturalFirewallOnKaiscoreSource` enforces Rules 1–3, CLI boundary, zero `pkg/agent -> pkg/orchestrator`, and zero non-test `pkg/k8s` umbrella imports.
+- [x] **Binary Budget**: `bin/kais-cli` builds strictly `< 35 MB`.
+- [x] **Zero Regex NLP & Local-Only `kubectx`**: `DeterministicRoute` and `extractTargetWorkload` are absent; `kais-cli ask "list all nodes"` fails fast without AI config and renders a real Nodes table against a local mock Ollama server; `switch_kube_context` / `:ctx` allowlist local contexts only and fail closed on cross-context `undo`.
+- [x] **Pre-Commit Guard**: Hermetic seeded `mktemp -d` test confirms `.githooks/pre-commit` rejects staged code under `draft` / zero-active-plan states and allows under `in-progress`.
+- [x] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or weakened tests.

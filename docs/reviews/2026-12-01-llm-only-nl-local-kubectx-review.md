@@ -1,6 +1,7 @@
 # Adversarial Review: Milestone 002b / Phase 1.5 — LLM-Only Natural Language Pipeline & Local-Only `kubectx` Switching
 
 **Branch**: `feat/002b-llm-only-nl-local-kubectx`  
+**Implementation Commit**: `3948d64`  
 **Linked Spec**: [`docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md`](../specs/2026-12-01-llm-only-nl-local-kubectx-design.md)  
 **Linked Plan**: [`docs/plans/2026-12-01-llm-only-nl-local-kubectx-phase-1.md`](../plans/2026-12-01-llm-only-nl-local-kubectx-phase-1.md)  
 **Pre-Build Validation**: [`spec R1`](2026-12-01-llm-only-nl-local-kubectx-spec-validation.md), [`spec R2`](2026-12-01-llm-only-nl-local-kubectx-spec-validation-r2.md), [`plan R1`](2026-12-01-llm-only-nl-local-kubectx-plan-validation.md), [`plan R2`](2026-12-01-llm-only-nl-local-kubectx-plan-validation-r2.md)  
