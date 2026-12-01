@@ -8,24 +8,25 @@ status: draft
 
 **Linked Intent**: [`docs/intent/2026-11-30-phase0-kaiscore-foundation-intent.md`](../intent/2026-11-30-phase0-kaiscore-foundation-intent.md)  
 **Author**: Architect Agent  
-**Date**: 2026-11-30  
+**Date**: 2026-11-30 (Updated 2026-12-01 for v3.0 Centralized Orchestrator)  
 **Status**: Draft  
 
 ---
 
 ## 1. Overview & Scope
 
-- **Summary**: Establish the standalone Go module `github.com/cc4i/kais/kaiscore`, root `go.work`, 3-rule `depguard` architectural firewall, architectural decision record `docs/adr/001-kaiscore-architecture.md`, foundational pure-domain types (`kaiscore/pkg/engine`), and schema-validated `kais.yaml` (`apiVersion: kais.io/v1alpha1`) configuration loader (`kaiscore/pkg/config`).
+- **Summary**: Establish the standalone Go module `github.com/cc4i/kais/kaiscore`, root `go.work`, 3-rule `depguard` architectural firewall, v3.0 architectural decision record `docs/adr/001-kaiscore-architecture.md`, foundational pure-domain types (`kaiscore/pkg/engine`, including `RoutingTier`, `ViewKind`, and `ActionChip` contracts for the centralized orchestrator and generative Bubble Tea TUI), and schema-validated `kais.yaml` (`apiVersion: kais.io/v1alpha1`) configuration loader (`kaiscore/pkg/config`) supporting System 1 / System 2 model routing profiles.
 - **Target Users**: Kubernetes SREs configuring `kais`, and `kais` contributors implementing Milestones 002–006.
 - **In Scope**:
-  - `docs/adr/001-kaiscore-architecture.md`
+  - `docs/adr/001-kaiscore-architecture.md` (locking v3.0 Centralized System-1/System-2 Orchestrator, typed `ViewSpec` generative TUI on Bubble Tea Path D with `k9s` keybindings, and K8s-native deep signals)
   - `go.work`, `kaiscore/go.mod`, `.golangci.yml`, `kaiscore/.golangci.yml`
-  - `kaiscore/pkg/engine` pure-domain value types and validation enums
-  - `kaiscore/pkg/config` (`kais.yaml` Draft-07 JSON Schema, XDG/`KAIS_CONFIG_DIR` loader, defaults, `--airgapped` endpoint validator, read-only `~/.config/k9s/` fallback discovery)
+  - `kaiscore/pkg/engine` pure-domain value types and validation enums (`PolicyMode`, `RedactionMode`, `ResourceRef`, `ModelProfile`, `RoutingTier`, `ViewKind`, `ActionChip`)
+  - `kaiscore/pkg/config` (`kais.yaml` Draft-07 JSON Schema with `system1Profile`/`system2Profile`/`asyncEnrichment`, XDG/`KAIS_CONFIG_DIR` loader, defaults, `--airgapped` endpoint validator, read-only `~/.config/k9s/` fallback discovery)
   - Behavioral unit tests (`go test -race ./...`) and AST firewall verification tests
 - **Out of Scope**:
-  - Live K8s client (`pkg/k8s`), analyzers (`pkg/health`), graph (`pkg/graph`), redactor (`pkg/redact`), ADK runtime (`pkg/agent`), headless CLI (`cmd/kais-cli`) -> Milestone 002.
-  - Any modification of `reference/k9s/` -> read-only baseline; Path C overlay deferred to Phase-1 Decision Gate.
+  - Live K8s client (`pkg/k8s`), K8s-native signal extractor (`pkg/signals`), analyzers (`pkg/health`), graph (`pkg/graph`), redactor (`pkg/redact`), centralized `pkg/orchestrator`, ADK runtime (`pkg/agent`), headless CLI (`cmd/kais-cli`) -> Milestone 002.
+  - Bubble Tea Generative TUI (`cmd/kais-tui`) -> Milestone 003.
+  - Any modification of `reference/k9s/` -> read-only reference only (Path C `tview` fork retired).
 
 ---
 
@@ -68,6 +69,7 @@ Then it succeeds without creating or modifying any files in `~/.config/k9s/`
 And returns `APIVersion == "kais.io/v1alpha1"`
 And returns `Policy.DefaultMode == engine.PolicyObserve`
 And returns `Redaction.Mode == engine.RedactionSafeProjection`
+And returns `AI.AsyncEnrichment == true`
 ```
 
 #### Scenario 2.2: Strict Draft-07 schema validation rejects unknown fields and bad apiVersion
@@ -89,15 +91,15 @@ And file modification timestamps in `K9S_CONFIG_DIR` remain unchanged
 
 ---
 
-### Story 3: Air-Gapped Mode & Model Profile Hygiene
+### Story 3: Air-Gapped Mode & System 1 / System 2 Profile Hygiene
 **As a** security-conscious platform engineer in an isolated VPC  
-**I want** `--airgapped` mode to reject public LLM endpoints and require env-var credential references  
+**I want** `--airgapped` mode to reject public LLM endpoints across both System 1 and System 2 profiles and require env-var credential references  
 **So that** cluster metadata can never accidentally leave my network boundary or leak secrets on disk.
 
 #### Scenario 3.1: Air-gapped mode blocks public endpoints
 ```gherkin
 Given a `kais.yaml` with `airgapped: true` (or CLI override `Airgapped: true`)
-And a model profile pointing to `https://api.openai.com/v1` or `provider: gemini` without a private/localhost `baseURL`
+And a System 1 (`provider: gemini-decision`) or System 2 (`provider: gemini` / `openai-compat`) profile pointing to a public endpoint or omitting a local/private `baseURL`
 When `config.Load(opts)` validates the configuration
 Then it returns an `AirgappedViolationError` identifying the non-local profile
 ```
@@ -117,46 +119,67 @@ When `config.Load(opts)` validates against the Draft-07 JSON Schema
 Then validation fails because `additionalProperties: false` rejects `apiKey`
 ```
 
+#### Scenario 3.4: System 1 (`gemini-decision-1`) and System 2 profile references validated
+```gherkin
+Given a `kais.yaml` declaring `ai.system1Profile: "s1-decision"` (`provider: gemini-decision`, `model: gemini-decision-1`) and `ai.system2Profile: "deep"`
+When `ai.profiles` is missing the referenced `"deep"` profile
+Then `config.Load(opts)` returns a structured `ValidationError` naming `ai.system2Profile`
+And when both profiles exist in `ai.profiles`, `config.Load(opts)` resolves both cleanly
+```
+
 ---
 
 ## 3. Architecture & Interface Contracts
 
-### 3.1 System Dual-Path Architecture, End-to-End Flow & 3-Rule Firewall
+### 3.1 Centralized System-1/System-2 Orchestrator, Generative TUI & 3-Rule Firewall (v3.0)
 
-`kais` uses a **Dual-Path Architecture**: the AI agent (`kaiscore/pkg/agent`, encapsulating `google.golang.org/adk/v2`) is an **on-demand copilot path, never a mandatory inline proxy**. Everyday K8s browsing, live `:dash` views, deterministic health/upgrade scans, and `kais undo` **bypass `pkg/agent` completely** (zero LLM latency, zero tokens, 100% offline-capable). When the user explicitly invokes AI (`Shift-I`, `Shift-E`, `:ai`, `Ctrl-T`, `kais diagnose`, `kais ask`), `pkg/agent` reuses the exact same `pkg/health`, `pkg/graph`, `pkg/redact` (`SafeProjection`), `pkg/policy`, and `pkg/k8s` layers.
+`kais` uses a **Centralized Middle Layer (`kaiscore/pkg/orchestrator` + single shared `WorkspaceState`)** paired with a **Typed Generative Bubble Tea TUI (`cmd/kais-tui`, Path D locked with `k9s`-compatible keymap)**. Every interaction — whether a `k9s` shortcut (`j`/`k`, `:po`, `l`, `d`, `Esc`), a next-step guidance chip (`[1]`..`[4]`), a CLI command, or a natural-language request (`"analyze payment-api performance"`) — flows through one typed `Action` bus and mutates the exact same `WorkspaceState`.
 
-#### Compact Dual-Path Topology (Bypass vs. On-Demand AI)
+1. **Tier 0 — Local Fast-Path (`0 ms`, offline-ready)**: Exact `k9s` shortcuts, view-stack navigation (`Esc`), and `kais undo` resolve instantaneously inside the Orchestrator via Pure-Go Core and emit an immediate `ViewSpec`, optionally firing non-blocking **async System 1 scoring** (`gemini-decision-1`) to surface anomalous columns or next-step guidance chips without stalling keystrokes.
+2. **Tier 1 — System 1 Decision Model (`gemini-decision-1` via Google Decisions API; zero output tokens)**: Evaluates closed-set **Binary (Yes/No)**, **Choice (2–255 discrete options)**, and **Score (rubric levels)** questions in a single prefill pass (~150–250 ms, zero autoregressive text generation) over the redacted `WorkspaceState` + prompt. Returns calibrated probabilities directly to Go code to select `ViewKind` (`DynamicTableView`, `PerformanceCanvasView`, `TopologyGraphView`, `LogAnomalyView`), select K8s-native signal tools (`pkg/signals`, `pkg/health`, `pkg/graph`), select `[1..4]` next-step guidance chips, run guardrail/mutation checks, and decide whether to escalate to System 2 (`p >= threshold`). High confidence swaps the viewport proactively; medium confidence surfaces a hotkey suggestion chip. Offline/air-gapped clusters fall back cleanly to local Ollama or deterministic Tier-0 rule routing.
+3. **Tier 2 — System 2 Deep Reasoning (`gemini-4-neon` / `gemini-4-hydrogen` / `claude-opus-5-5` via encapsulated `ADK-Go v2` in `pkg/agent`)**: Invoked when System 1's calibrated escalation probability crosses threshold (or on explicit deep-analysis/remediation requests). Runs multi-signal root-cause synthesis, `SKILL.md` runbook execution, and opt-in `propose` remediation (`CanI` + Server-Side `DryRunAll` + PDB check -> ADK `RequireConfirmation` -> `DiffConfirmationView` modal -> `audit.jsonl` rollback).
+4. **K8s-Native Deep Signals (`pkg/signals`)**: Extracts zero-setup application performance metrics beyond `metrics-server` CPU/Mem: kubelet/cAdvisor CPU CFS throttling, OOM/exit-code history, HPA/PDB saturation and disruption budgets, readiness/liveness probe failures, EndpointSlice/Ingress/Gateway edge health, and streaming log error velocity & latency percentiles (`p50`/`p95`/`p99`) scrubbed via `SafeProjection` (`BeforeModel` / `AfterTool`).
+
+#### Centralized v3.0 Component Topology
 
 ```mermaid
 flowchart TD
-    SH["Layer 1: Presentation Shells (kais-cli | Path C k9s | Path D Bubble Tea)"]
-    ENG["Layer 2: Engine Facade (kaiscore/pkg/engine — Phase 0 Pure Domain Types)"]
+    TUI["Layer 1: Generative Bubble Tea TUI (cmd/kais-tui, Path D + k9s keymap) and kais-cli"]
 
-    subgraph DIRECT["Fast Direct Path — BYPASSES Agent (0 LLM Tokens)"]
-        CORE["Pure-Go Core: pkg/health (13 Analyzers) + pkg/graph (DAG)"]
-        POL["pkg/policy (observe, DryRun, Undo) + pkg/config (Phase 0)"]
+    subgraph ORCH["Layer 2: Centralized Middle Layer (pkg/orchestrator + Shared WorkspaceState)"]
+        T0["Tier 0: Local Fast-Path (0 ms k9s shortcuts, view pop, kais undo, offline fallback)"]
+        T1["Tier 1: System 1 Decision Model (gemini-decision-1 Decisions API — 0 output tokens, Choice/Binary/Score)"]
+        T2["Tier 2: System 2 Deep Reasoning (pkg/agent ADK-Go v2: gemini-4-neon / gemini-4-hydrogen / claude-opus-5-5, SKILL.md, HITL)"]
     end
 
-    subgraph AI["On-Demand AI Copilot Path (Explicit Trigger Only)"]
-        AGT["pkg/agent (ADK-Go v2: llmagent, SKILL.md, MCP, HITL)"]
-        RED["pkg/redact (SafeProjection Allowlist + Scrubbers)"]
-        LLM["External or Local model.LLM (Gemini, Claude, Ollama)"]
+    subgraph CORE["Layer 3: Pure-Go K8s-Native Signals, SRE & Safety Core (Zero ADK / Zero k8s.io / Zero TUI)"]
+        SIG["pkg/signals (CFS Throttling, OOM, HPA/PDB, Probes/Ingress, Live Log Err/p95)"]
+        HLTH["pkg/health (13 Analyzers) + pkg/graph (Blast-Radius DAG)"]
+        SAFE["pkg/redact (SafeProjection + Ctrl-V) + pkg/policy (observe/DryRun/undo) + pkg/config"]
     end
 
-    K8S["Layer 4: pkg/k8s ClusterReader (Direct / Informer) + pkg/remote"]
+    K8S["Layer 4: Isolated Cluster Adapter (ONLY pkg/k8s & pkg/remote import k8s.io/*)"]
     API["Kubernetes API Server"]
 
-    SH -- "Browse, :dash, health, undo" --> ENG
-    SH -- "Shift-I, :ai, diagnose" --> ENG
-    ENG -- "Direct (Bypass Agent)" --> CORE
-    ENG -- "Direct (Bypass Agent)" --> POL
-    ENG -- "On-Demand AI" --> AGT
-    AGT -- "Turn-0 Grounding & Tools" --> CORE
-    AGT -- "BeforeTool Policy Gate" --> POL
-    AGT -- "BeforeModel / AfterTool Scrub" --> RED
-    RED -- "Redacted Payload Only" --> LLM
-    CORE --> K8S
-    POL --> K8S
+    TUI -- "Typed Action (Shortcut / Chip / NL)" --> T0
+    TUI -- "NL / Ambiguous / Async Score" --> T1
+    T0 -- "Instant ViewSpec" --> TUI
+    T0 -- "Non-Blocking Async Score" --> T1
+    T1 -- "Calibrated ViewSpec + Guidance Chips" --> TUI
+    T1 -- "Escalate (p >= threshold) / Propose" --> T2
+    T2 -- "Deep ViewSpec + Narrative / DiffModal" --> TUI
+    T0 --> SIG
+    T0 --> HLTH
+    T0 --> SAFE
+    T1 --> SIG
+    T1 --> HLTH
+    T1 --> SAFE
+    T2 --> SIG
+    T2 --> HLTH
+    T2 --> SAFE
+    SIG --> K8S
+    HLTH --> K8S
+    SAFE --> K8S
     K8S --> API
 ```
 
@@ -165,45 +188,49 @@ flowchart TD
 ```mermaid
 sequenceDiagram
     actor User as SRE User
-    participant Shell as TUI / CLI Shell
-    participant Engine as pkg/engine
-    participant Core as Pure-Go Core (health/graph/policy/redact)
-    participant Agent as pkg/agent (ADK-Go v2)
-    participant LLM as model.LLM (Gemini/Claude/Ollama)
+    participant TUI as Bubble Tea TUI (k9s Keymap + ViewSpec)
+    participant Orch as Centralized pkg/orchestrator (WorkspaceState)
+    participant S1 as System 1 (gemini-decision-1 Decisions API)
+    participant S2 as System 2 (ADK-Go v2 Deep Agent)
+    participant Core as Pure-Go Core (signals/health/graph/redact/policy)
     participant K8s as pkg/k8s ClusterReader and K8s API
 
     rect rgba(52, 168, 83, 0.12)
-        Note over User,K8s: Path 1 — Direct Deterministic Path (BYPASSES Agent: 0 ms LLM, 0 tokens)
-        User->>Shell: Browse :po, open :dash, run kais health / upgrade-check / undo
-        Shell->>Engine: RunHealth() / BuildGraph() / SnapshotDash() / Undo()
-        Engine->>Core: Execute local analyzers, DAG, or audit rollback
-        Core->>K8s: Read via LRU InformerReader (TUI) or DirectReader (CLI)
-        K8s-->>Shell: Immediate cluster state, scores, blast radius, or rollback
+        Note over User,K8s: Flow 1 — Tier 0 k9s Shortcut (0 ms) + Non-Blocking Async gemini-decision-1 Scoring
+        User->>TUI: Press :po or j/k / l / d / Esc
+        TUI->>Orch: Dispatch(KeyAction) -> update shared WorkspaceState
+        Orch->>Core: Fetch live view via InformerReader
+        Core->>K8s: Read cached pods/metrics/signals
+        K8s-->>TUI: Render DynamicTableView immediately (0 ms LLM overhead)
+        Orch--)S1: Async Decide(redacted WorkspaceState, anomaly + chip choices)
+        S1-->>TUI: Append calibrated guidance chips (e.g. [1] 3 pods CFS-throttled)
     end
 
     rect rgba(66, 133, 244, 0.12)
-        Note over User,K8s: Path 2 — On-Demand AI Diagnose (Turn-0 Grounding + Redaction)
-        User->>Shell: Press Shift-I / :ai / kais diagnose
-        Shell->>Engine: StreamChat(ref, prompt)
-        Engine->>Agent: Start ADK Runner turn
-        Agent->>Core: Turn-0 local health + BlastRadiusGraph + SafeProjection scrub
-        Core->>K8s: Fetch targeted manifests, events, logs
-        K8s-->>Core: Raw objects (scrubbed in-process before leaving Core)
-        Core-->>Agent: Redacted context bundle (inspectable via Ctrl-V)
-        Agent->>LLM: Stream sanitized prompt + SKILL.md metadata + tool schemas
-        LLM-->>Shell: Stream grounded root cause & action chips
+        Note over User,K8s: Flow 2 — Conversational Canvas Swap ("analyze payment-api performance")
+        User->>TUI: Type "analyze payment-api performance" (or hit chip [1])
+        TUI->>Orch: Dispatch(PromptAction) with active WorkspaceState
+        Orch->>S1: Single prefill Decide(ViewKind Choice, Signal Tools, Guardrail, Escalate Binary)
+        S1-->>Orch: Calibrated probabilities (0 output tokens: PerformanceCanvasView + pkg/signals)
+        Orch->>Core: Collect pkg/signals (CFS throttling, OOM, HPA/PDB, probes, log err/p95) + DAG
+        Core->>K8s: Targeted pod/HPA/Ingress/log reads
+        K8s-->>Core: Raw data scrubbed in-process via SafeProjection (Ctrl-V inspectable)
+        Core-->>TUI: Push PerformanceCanvasView (replaces CPU/Mem table) + [1..4] chips
+        opt System 1 escalate_to_system2 >= threshold
+            Orch->>S2: Escalate grounded SafeProjection bundle + SKILL.md runbooks
+            S2-->>TUI: Stream root-cause synthesis + updated ViewSpec highlights
+        end
     end
 
     rect rgba(251, 188, 4, 0.12)
-        Note over User,K8s: Path 3 — HITL Remediation (Blocked in observe; DryRun + Confirm in propose)
-        Agent->>Core: BeforeTool PolicyGate + CanI + DryRunPatch + PDB blast check
+        Note over User,K8s: Flow 3 — HITL Remediation (Blocked in observe; DryRun in propose) + Direct Undo
+        S2->>Core: BeforeTool PolicyGate + CanI + DryRunPatch + PDB blast check
         Core->>K8s: Server-Side DryRunAll patch
-        K8s-->>Agent: Exact unified diff preview
-        Agent-->>Shell: Pause on ADK RequireConfirmation (show diff modal)
-        User->>Shell: Explicit Approve (or Reject)
-        Shell->>Engine: ResumeApproval(sessionID, approved=true)
-        Engine->>Core: ApplyPatch + 60s readiness watch + write audit.jsonl
-        Core->>K8s: Live patch (reversible via Path 1 kais undo)
+        K8s-->>S2: Exact unified diff preview
+        S2-->>TUI: Pause on ADK RequireConfirmation -> render DiffConfirmationView
+        User->>TUI: Explicit Approve (or Reject)
+        TUI->>Orch: Dispatch(ApprovalAction) -> ApplyPatch + 60s watch + audit.jsonl
+        Orch->>K8s: Live patch (reversible in 0 ms via Tier 0 kais undo)
     end
 ```
 
@@ -211,8 +238,8 @@ sequenceDiagram
 
 | Layer | Package Scope | Allowed External Boundaries | Prohibited Imports (Enforced by `.golangci.yml` `depguard` + `firewall_test.go`) |
 | :--- | :--- | :--- | :--- |
-| **Presentation Shells** | `kaiscore/cmd/kais-cli`, `cmd/kais-tui`, `internal/kaisglue` | `kaiscore/pkg/engine`, TUI/CLI frameworks | `k8s.io/*`, `google.golang.org/adk/*`, `google.golang.org/genai/*` |
-| **Pure-Go Core** | `kaiscore/pkg/{engine,config,redact,policy,health,graph}` | Go stdlib, YAML/JSON schema, domain interfaces | `github.com/derailed/k9s/*`, `tview`, `tcell`, `charmbracelet/*`, `k8s.io/*`, `adk/*`, `genai/*` |
+| **Presentation Shells** | `kaiscore/cmd/kais-cli`, `cmd/kais-tui` (Bubble Tea Path D) | `kaiscore/pkg/engine`, `charmbracelet/*` (TUI only) | `k8s.io/*`, `google.golang.org/adk/*`, `google.golang.org/genai/*` |
+| **Pure-Go Core** | `kaiscore/pkg/{engine,config,orchestrator,signals,redact,policy,health,graph}` | Go stdlib, YAML/JSON schema, domain interfaces | `github.com/derailed/k9s/*`, `tview`, `tcell`, `charmbracelet/*`, `k8s.io/*`, `adk/*`, `genai/*` |
 | **Encapsulated AI Runtime** | `kaiscore/pkg/agent/**` | `google.golang.org/adk/v2`, `google.golang.org/genai` | `github.com/derailed/k9s/*`, `tview`, `tcell`, `charmbracelet/*`, `k8s.io/*` |
 | **K8s & Remote Adapter** | `kaiscore/pkg/{k8s,remote}` | `k8s.io/api/*`, `k8s.io/client-go/*`, `golang.org/x/crypto/ssh` | `github.com/derailed/k9s/*`, `tview`, `tcell`, `charmbracelet/*`, `adk/*`, `genai/*` |
 
@@ -222,36 +249,36 @@ Phase 0 initializes the standalone `kaiscore` Go module and deterministic config
 
 ```text
 kais/
-├── go.work                                      # Workspace joining ./kaiscore (and future shell modules)
+├── go.work                                      # Workspace joining ./kaiscore (and future cmd/kais-tui)
 ├── .golangci.yml                                # Root 3-rule depguard firewall & Go linters
-├── docs/adr/001-kaiscore-architecture.md        # Locked v2.1 ADR (kaiscore, ADK encapsulation, Path C/D gate)
-├── reference/k9s/                               # Gitignored read-only upstream derailed/k9s baseline
-└── kaiscore/                                    # Standalone zero-k9s Go module (github.com/cc4i/kais/kaiscore)
+├── docs/adr/001-kaiscore-architecture.md        # Locked v3.0 ADR (Centralized S1/S2, ViewSpec, Bubble Tea Path D)
+├── reference/k9s/                               # Gitignored read-only upstream derailed/k9s UX reference
+└── kaiscore/                                    # Standalone zero-k9s/zero-TUI Go module (github.com/cc4i/kais/kaiscore)
     ├── go.mod                                   # Go 1.26 (Phase 0 deps: yaml.v3 + jsonschema/v6 only)
     ├── .golangci.yml                            # Module-scoped 3-rule depguard firewall
     └── pkg/
         ├── engine/
-        │   ├── types.go                         # PolicyMode, RedactionMode, ResourceRef, ModelProfile
+        │   ├── types.go                         # PolicyMode, RedactionMode, ResourceRef, ModelProfile, RoutingTier, ViewKind, ActionChip
         │   ├── types_test.go                    # Behavioral unit tests
         │   └── firewall_test.go                 # go/parser AST test enforcing Rules 1-3 offline
         └── config/
             ├── schema/kais.v1alpha1.json        # Embedded Draft-07 JSON Schema (additionalProperties: false)
             ├── config.go                        # Config, LoadOptions, FallbackPaths, structured errors
-            ├── loader.go                        # Load(opts), airgapped validator, read-only k9s fallback
+            ├── loader.go                        # Load(opts), S1/S2 profile resolver, airgapped validator, read-only k9s fallback
             └── loader_test.go                   # Table-driven TDD suite (Stories 2 & 3)
 ```
 
 ```mermaid
 flowchart LR
     OPTS["LoadOptions (KAIS_CONFIG_DIR, K9S_CONFIG_DIR, --airgapped, --readonly)"] --> FIND{"kais.yaml exists?"}
-    FIND -- "No" --> DEF["Safe Defaults (v1alpha1, observe, safe-projection)"]
+    FIND -- "No" --> DEF["Safe Defaults (v1alpha1, observe, safe-projection, asyncEnrichment)"]
     FIND -- "Yes" --> YAML["Parse YAML (gopkg.in/yaml.v3)"]
     YAML --> SCHEMA["Draft-07 Schema Validation (additionalProperties: false, blocks plaintext apiKey)"]
     SCHEMA -- "Invalid" --> VERR["Return ValidationError"]
-    SCHEMA -- "Valid" --> MERGE["Apply Defaults + --readonly Hard Override (PolicyObserve)"]
+    SCHEMA -- "Valid" --> MERGE["Apply Defaults, Resolve S1/S2 Profiles, Enforce --readonly Override"]
     DEF --> MERGE
     MERGE --> AIR{"airgapped == true?"}
-    AIR -- "Yes" --> HOST["Validate Profile Hosts (localhost, loopback, RFC1918, .local, .internal)"]
+    AIR -- "Yes" --> HOST["Validate All Profile Hosts (localhost, loopback, RFC1918, .local, .internal)"]
     HOST -- "Public / Missing BaseURL" --> AERR["Return AirgappedViolationError"]
     HOST -- "Allowed" --> K9S["Read-Only k9s Fallback Discovery (skins, plugins, aliases, views, jumps)"]
     AIR -- "No" --> K9S
@@ -278,6 +305,31 @@ const (
     RedactionDeepScrubbed   RedactionMode = "deep-scrubbed"
 )
 
+type RoutingTier string
+
+const (
+    TierLocalFast   RoutingTier = "tier0-local"
+    TierSystem1Fast RoutingTier = "system1-fast"
+    TierSystem2Deep RoutingTier = "system2-deep"
+)
+
+type ViewKind string
+
+const (
+    ViewDynamicTable      ViewKind = "dynamic-table"
+    ViewPerformanceCanvas ViewKind = "performance-canvas"
+    ViewTopologyGraph     ViewKind = "topology-graph"
+    ViewLogAnomaly        ViewKind = "log-anomaly"
+    ViewDiffConfirmation  ViewKind = "diff-confirmation"
+)
+
+type ActionChip struct {
+    Hotkey  string `json:"hotkey"`
+    Label   string `json:"label"`
+    Command string `json:"command"`
+    Tier    RoutingTier `json:"tier"`
+}
+
 type ResourceRef struct {
     Group     string `json:"group,omitempty" yaml:"group,omitempty"`
     Version   string `json:"version" yaml:"version"`
@@ -288,7 +340,7 @@ type ResourceRef struct {
 
 type ModelProfile struct {
     Name            string `json:"name" yaml:"name"`
-    Provider        string `json:"provider" yaml:"provider"` // gemini | anthropic | openai-compat
+    Provider        string `json:"provider" yaml:"provider"` // gemini-decision | gemini | anthropic | openai-compat
     Model           string `json:"model" yaml:"model"`
     BaseURL         string `json:"baseURL,omitempty" yaml:"baseURL,omitempty"`
     APIKeyEnv       string `json:"apiKeyEnv,omitempty" yaml:"apiKeyEnv,omitempty"`
@@ -333,6 +385,9 @@ type ModelProfile struct {
       "additionalProperties": false,
       "properties": {
         "defaultProfile": { "type": "string" },
+        "system1Profile": { "type": "string" },
+        "system2Profile": { "type": "string" },
+        "asyncEnrichment": { "type": "boolean", "default": true },
         "profiles": {
           "type": "object",
           "additionalProperties": {
@@ -340,7 +395,7 @@ type ModelProfile struct {
             "required": ["provider", "model"],
             "additionalProperties": false,
             "properties": {
-              "provider": { "type": "string", "enum": ["gemini", "anthropic", "openai-compat"] },
+              "provider": { "type": "string", "enum": ["gemini-decision", "gemini", "anthropic", "openai-compat"] },
               "model": { "type": "string", "minLength": 1 },
               "baseURL": { "type": "string", "format": "uri" },
               "apiKeyEnv": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
@@ -380,7 +435,7 @@ func Load(opts LoadOptions) (*Config, error)
 ## 4. Policy, Security & Quality Constraints
 
 - [ ] **3-Rule `depguard` Firewall**: Enforced via `.golangci.yml` AND a Go AST unit test (`kaiscore/pkg/engine/firewall_test.go`) that runs under `go test -race ./...` even when `golangci-lint` is not installed locally.
-- [ ] **Strict Schema Validation**: `additionalProperties: false` on every object; rejects plaintext `apiKey` fields and unknown keys.
+- [ ] **Strict Schema Validation**: `additionalProperties: false` on every object; rejects plaintext `apiKey` fields, unknown keys, and dangling `system1Profile`/`system2Profile`/`defaultProfile` references.
 - [ ] **Read-Only Safety Default**: `--readonly` forces `PolicyObserve` across all contexts regardless of `contextOverrides`.
 - [ ] **Zero Network I/O in Tests**: All unit tests run deterministically offline in `<2s`.
 - [ ] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or unimplemented stubs.

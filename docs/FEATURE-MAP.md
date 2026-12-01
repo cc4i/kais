@@ -32,8 +32,8 @@ Authoritative inventory of `kais` user-facing and developer-facing surfaces. `sc
 
 ## 3. `kaiscore` Engine & Headless CLI
 
-- Planned for Milestone 001 (Phase 0: `go.work`, `kaiscore/go.mod`, 3-rule `depguard`, `pkg/engine`, `pkg/config`) and Milestone 002 (Phase 1: `pkg/k8s`, `pkg/redact`, `pkg/policy`, `pkg/health`, `pkg/graph`, encapsulated `ADK-Go v2` in `pkg/agent`, `cmd/kais-cli`).
+- Planned for Milestone 001 (Phase 0: `go.work`, `kaiscore/go.mod`, 3-rule `depguard`, `pkg/engine` pure `ViewSpec`/`RoutingTier` types, `pkg/config` with `gemini-decision-1` System 1 & `gemini-4-neon`/`gemini-4-hydrogen`/`claude-opus-5-5` System 2 profiles) and Milestone 002 (Phase 1: `pkg/k8s`, `pkg/signals` K8s-native deep perf signals, `pkg/redact`, `pkg/policy`, `pkg/health`, `pkg/graph`, centralized `pkg/orchestrator` + `WorkspaceState`, encapsulated `gemini-decision-1` Decisions API + `ADK-Go v2` in `pkg/agent`, `cmd/kais-cli`).
 
-## 4. Terminal UI Shell (Path C / Path D)
+## 4. Generative Terminal UI Shell (Bubble Tea Path D)
 
-- Deferred to the 3-day Phase 1 Decision Gate comparing Path C thin `k9s` overlay (against `reference/k9s/`) vs Path D clean-sheet Bubble Tea TUI.
+- Locked to clean-sheet Bubble Tea (`cmd/kais-tui`, Milestone 003 / Phase 2) with `k9s`-compatible keybindings and typed `ViewSpec` rendering (`DynamicTableView`, `PerformanceCanvasView`, `TopologyGraphView`, `LogAnomalyView`, `DiffConfirmationView`); `reference/k9s/` stays untouched as read-only UX reference.
