@@ -3,12 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>kais — Interactive Terminal UI Mockup</title>
+  <title>kais v3.0 — Generative Bubble Tea TUI Mockup</title>
   <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
   <style>
-    .tui-sharp * { border-radius: 0px !important; }
-    .tui-modern .tui-panel { border-radius: 10px !important; }
-    .tui-modern .tui-chip { border-radius: 6px !important; }
+    .tui-panel { border-radius: 8px; }
+    .tui-chip { border-radius: 6px; }
     .blink-cursor { animation: blink 1s steps(1, end) infinite; }
     @keyframes blink { 0%, 50% { opacity: 1; } 51%, 100% { opacity: 0; } }
     .bar-track { background: color-mix(in srgb, var(--foreground) 12%, transparent); }
@@ -20,52 +19,58 @@
     .row-hover:hover { background: color-mix(in srgb, var(--foreground) 6%, transparent); }
   </style>
 </head>
-<body class="bg-[var(--background)] text-[var(--foreground)] antialiased p-0 m-0">
-  <div class="w-full p-4 space-y-3">
+<body class="bg-transparent text-[var(--foreground)] antialiased p-0 m-0">
+  <div class="w-full p-3 space-y-2.5">
 
-    <!-- Simulator Controls Bar -->
-    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2.5">
+    <!-- Simulator Controls Bar (v3.0: Bubble Tea Path D Locked + System 1/System 2 Controls) -->
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-2.5 space-y-2">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="font-mono font-bold text-sm text-[var(--primary)]">kais</span>
-          <span class="text-xs text-[var(--muted-foreground)]">Interactive Terminal UI Mockup (Click rows, nodes, tabs, or type in AI Copilot)</span>
+          <span class="font-mono font-bold text-sm text-[var(--primary)]">kais v3.0</span>
+          <span class="text-xs text-[var(--muted-foreground)]">Bubble Tea Generative TUI (Path D Locked · k9s keymap · try asking &quot;analyze payments-api performance&quot;)</span>
         </div>
-        <div class="flex flex-wrap items-center gap-2 text-xs">
-          <!-- Path C vs Path D toggle -->
-          <div class="inline-flex border border-[var(--border)] rounded-md overflow-hidden" role="group" aria-label="Shell style">
-            <button id="btn-path-c" onclick="setShellMode('pathc')" class="px-2.5 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer transition-colors">Path C: k9s (tview)</button>
-            <button id="btn-path-d" onclick="setShellMode('pathd')" class="px-2.5 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer transition-colors border-l border-[var(--border)]">Path D: Bubble Tea</button>
-          </div>
-          <!-- Safety Mode toggle -->
+        <div class="flex flex-wrap items-center gap-1.5 text-xs">
+          <!-- Policy Mode toggle -->
           <div class="inline-flex border border-[var(--border)] rounded-md overflow-hidden" role="group" aria-label="Safety mode">
-            <button id="btn-observe" onclick="setPolicyMode('observe')" class="px-2.5 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer transition-colors">observe (RO)</button>
-            <button id="btn-propose" onclick="setPolicyMode('propose')" class="px-2.5 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer transition-colors border-l border-[var(--border)]">propose (Dry-Run)</button>
+            <button id="btn-observe" onclick="setPolicyMode('observe')" class="px-2 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer transition-colors">observe (RO)</button>
+            <button id="btn-propose" onclick="setPolicyMode('propose')" class="px-2 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer transition-colors border-l border-[var(--border)]">propose (Dry-Run)</button>
           </div>
-          <!-- Model Profile selector -->
-          <select id="model-select" onchange="setModelProfile(this.value)" class="bg-[var(--sidebar)] text-[var(--foreground)] border border-[var(--border)] rounded-md px-2 py-1 font-mono text-xs cursor-pointer">
-            <option value="fast">profile: fast (gemini-3.8-flash)</option>
-            <option value="deep">profile: deep (claude-sonnet-5)</option>
-            <option value="local">profile: local (ollama/gemma-4-26b-a4b-it · air-gapped)</option>
+          <!-- System 1 Decision Model selector -->
+          <select id="s1-select" onchange="setS1Profile(this.value)" class="bg-[var(--sidebar)] text-[var(--foreground)] border border-[var(--border)] rounded-md px-2 py-1 font-mono text-xs cursor-pointer" aria-label="System 1 decision model">
+            <option value="decision1">S1: gemini-decision-1 (Decisions API · 0 out tok)</option>
+            <option value="ollama">S1: ollama/local (air-gapped)</option>
+            <option value="offline">S1: deterministic Tier-0 (offline fallback)</option>
           </select>
+          <!-- System 2 Deep Reasoning selector -->
+          <select id="s2-select" onchange="setS2Profile(this.value)" class="bg-[var(--sidebar)] text-[var(--foreground)] border border-[var(--border)] rounded-md px-2 py-1 font-mono text-xs cursor-pointer" aria-label="System 2 deep model">
+            <option value="neon">S2: gemini-4-neon</option>
+            <option value="hydrogen">S2: gemini-4-hydrogen</option>
+            <option value="opus">S2: claude-opus-5-5</option>
+            <option value="local">S2: ollama/gemma-4-26b-a4b-it (air-gapped)</option>
+          </select>
+          <!-- Async S1 Enrichment toggle -->
+          <button id="btn-async-s1" onclick="toggleAsyncS1()" class="px-2 py-1 font-mono rounded-md border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)] whitespace-nowrap shrink-0 cursor-pointer">Async S1: ON</button>
           <!-- Drawer toggle -->
-          <button id="btn-drawer" onclick="toggleDrawer()" class="px-2.5 py-1 font-mono rounded-md border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)] whitespace-nowrap shrink-0 cursor-pointer">Ctrl-T: AI Drawer ON</button>
+          <button id="btn-drawer" onclick="toggleDrawer()" class="px-2 py-1 font-mono rounded-md border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)] whitespace-nowrap shrink-0 cursor-pointer">Ctrl-T: Copilot ON</button>
         </div>
       </div>
 
-      <!-- Command / View Tabs -->
+      <!-- ViewSpec & :dash Quick Jump Bar -->
       <div class="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[var(--card-border)] text-xs font-mono">
-        <span class="text-[var(--muted-foreground)] mr-1">Views:</span>
-        <button data-tab="pods" onclick="setTab('pods')" class="tab-btn px-2.5 py-1 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">:po Pods + AI</button>
-        <button data-tab="sre" onclick="setTab('sre')" class="tab-btn px-2.5 py-1 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">:dash sre (Health)</button>
-        <button data-tab="compute" onclick="setTab('compute')" class="tab-btn px-2.5 py-1 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">:dash compute (Nodes/GPU)</button>
-        <button data-tab="topo" onclick="setTab('topo')" class="tab-btn px-2.5 py-1 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">:dash topo (Blast-Radius)</button>
-        <button data-tab="net" onclick="setTab('net')" class="tab-btn px-2.5 py-1 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">:dash net (Traffic/NetPol)</button>
-        <span class="ml-auto text-[var(--muted-foreground)] hidden sm:inline">Keys: [1-5] Views · [Shift-I] Diagnose · [Ctrl-T] Drawer · [Ctrl-V] Redaction</span>
+        <span class="text-[var(--muted-foreground)] mr-0.5">ViewSpecs:</span>
+        <button data-view="pods" onclick="dispatchTier0View('pods', ':po')" class="tab-btn px-2 py-0.5 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">:po DynamicTable</button>
+        <button data-view="perf" onclick="dispatchPrompt('analyze payments-api performance')" class="tab-btn px-2 py-0.5 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">PerfCanvas (pkg/signals)</button>
+        <button data-view="logs" onclick="dispatchPrompt('show payments-api log anomalies')" class="tab-btn px-2 py-0.5 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">LogAnomaly</button>
+        <button data-view="sre" onclick="dispatchTier0View('sre', ':dash sre')" class="tab-btn px-2 py-0.5 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">:dash sre</button>
+        <button data-view="compute" onclick="dispatchTier0View('compute', ':dash compute')" class="tab-btn px-2 py-0.5 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">:dash compute</button>
+        <button data-view="topo" onclick="dispatchTier0View('topo', ':dash topo')" class="tab-btn px-2 py-0.5 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">:dash topo</button>
+        <button data-view="net" onclick="dispatchTier0View('net', ':dash net')" class="tab-btn px-2 py-0.5 rounded border border-[var(--border)] whitespace-nowrap shrink-0 cursor-pointer">:dash net</button>
+        <span class="ml-auto text-[var(--muted-foreground)] hidden xl:inline">Keys: [j/k] Select · [1-4] S1 Chips · [Esc] Pop View · [Shift-I] Diagnose · [Ctrl-V] Redaction</span>
       </div>
     </div>
 
-    <!-- Simulated Terminal Frame -->
-    <div id="tui-shell" class="tui-sharp bg-[var(--sidebar)] border-2 border-[var(--border)] font-mono text-xs overflow-hidden">
+    <!-- Bubble Tea Generative Terminal Frame -->
+    <div id="tui-shell" class="bg-[var(--sidebar)] border-2 border-[var(--border)] rounded-lg font-mono text-xs overflow-hidden">
 
       <!-- Terminal Window Chrome -->
       <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[var(--card)] border-b border-[var(--border)]">
@@ -73,361 +78,388 @@
           <span class="inline-block w-2.5 h-2.5 rounded-full bg-[var(--error)]"></span>
           <span class="inline-block w-2.5 h-2.5 rounded-full bg-[var(--warning)]"></span>
           <span class="inline-block w-2.5 h-2.5 rounded-full bg-[var(--success)]"></span>
-          <span id="term-title" class="text-[var(--muted-foreground)] ml-1">ssh bastion-eu-01 — kais --context prod-eu-west (k8s v1.37.2)</span>
+          <span class="text-[var(--muted-foreground)] ml-1">ssh bastion-eu-01 — kais --context prod-eu-west (k8s v1.37.2)</span>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <span id="badge-tunnel" class="tui-chip px-2 py-0.5 border tint-success whitespace-nowrap shrink-0">SSH ProxyJump: active</span>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="tui-chip px-2 py-0.5 border tint-success whitespace-nowrap shrink-0">SSH ProxyJump: active</span>
           <span id="badge-policy" class="tui-chip px-2 py-0.5 border tint-warning whitespace-nowrap shrink-0">Policy: observe (RO)</span>
-          <span id="badge-redact" onclick="openRedactModal()" class="tui-chip px-2 py-0.5 border tint-primary whitespace-nowrap shrink-0 cursor-pointer">Redacted: 4 secrets [Ctrl-V]</span>
+          <span id="badge-redact" onclick="openRedactModal()" class="tui-chip px-2 py-0.5 border tint-primary whitespace-nowrap shrink-0 cursor-pointer">SafeProjection: 4 redacted [Ctrl-V]</span>
         </div>
       </div>
 
-      <!-- Classic k9s Header (Path C) vs Compact Ribbon (Path D) -->
-      <div id="k9s-header" class="grid grid-cols-1 lg:grid-cols-12 gap-2 px-3 py-2 bg-[var(--background)] border-b border-[var(--border)]">
-        <div class="lg:col-span-4 space-y-0.5">
-          <div><span class="text-[var(--warning)]">Context:</span> <span class="font-bold">prod-eu-west</span> <span class="text-[var(--muted-foreground)]">[RO:off]</span></div>
-          <div><span class="text-[var(--warning)]">Cluster:</span> <span>gke-prod-eu-west-01</span> <span class="text-[var(--success)]">● K8s v1.37.2</span></div>
-          <div><span class="text-[var(--warning)]">Health :</span> <span class="text-[var(--warning)] font-bold">78/100</span> <span class="text-[var(--error)]">(2 Critical · 4 Warn)</span></div>
-          <div><span class="text-[var(--warning)]">CPU/MEM:</span> <span>71% CPU · 84% MEM · 6/8 GPU</span></div>
-        </div>
-        <div class="lg:col-span-5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[var(--muted-foreground)]">
-          <div><span class="text-[var(--primary)]">&lt;Shift-I&gt;</span> AI Diagnose</div>
-          <div><span class="text-[var(--primary)]">&lt;Ctrl-T&gt;</span> Toggle AI Drawer</div>
-          <div><span class="text-[var(--primary)]">&lt;Shift-D&gt;</span> SRE Dashboard</div>
-          <div><span class="text-[var(--primary)]">&lt;Shift-B&gt;</span> Ephemeral Debug</div>
-          <div><span class="text-[var(--primary)]">&lt;l / p&gt;</span> Logs / Prev Logs</div>
-          <div><span class="text-[var(--primary)]">&lt;y / d&gt;</span> YAML / Describe</div>
-          <div><span class="text-[var(--primary)]">&lt;Shift-F&gt;</span> Auto-Reconnect PF</div>
-          <div><span class="text-[var(--primary)]">&lt;Ctrl-V&gt;</span> Inspect Redacted</div>
-        </div>
-        <div id="ascii-logo" class="lg:col-span-3 flex flex-col items-end justify-center leading-tight text-[var(--primary)] font-bold select-none">
-          <pre class="text-xs leading-none"> _  __    _    ___ ____
-| |/ /   / \  |_ _/ ___|
-| ' /   / _ \  | |\___ \
-| . \  / ___ \ | | ___) |
-|_|\_\/_/   \_\___|____/</pre>
-          <span id="header-model-tag" class="text-[var(--muted-foreground)] font-normal mt-1">AI: gemini-3.8-flash</span>
-        </div>
-      </div>
-
-      <!-- Compact Header for Path D (Bubble Tea) -->
-      <div id="bt-header" class="hidden flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[var(--background)] border-b border-[var(--border)]">
+      <!-- Compact Bubble Tea Header (Path D Locked + k9s-Compatible Context Ribbon) -->
+      <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[var(--background)] border-b border-[var(--border)]">
         <div class="flex flex-wrap items-center gap-2">
           <span class="tui-chip px-2 py-0.5 font-bold bg-[var(--primary)] text-[var(--primary-foreground)]">KAIS</span>
           <span class="font-bold">prod-eu-west</span>
           <span class="text-[var(--muted-foreground)]">ns:</span>
-          <span class="text-[var(--primary)] font-bold">all</span>
+          <span id="ws-ns" class="text-[var(--primary)] font-bold">all</span>
+          <span class="text-[var(--muted-foreground)]">selected:</span>
+          <span id="ws-selected" class="font-bold text-[var(--foreground)]">payments/payments-api-7f9d</span>
           <span class="tui-chip px-2 py-0.5 border tint-warning">Health 78/100</span>
-          <span class="text-[var(--muted-foreground)]">CPU 71% · MEM 84% · GPU 6/8</span>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <span id="bt-model-tag" class="tui-chip px-2 py-0.5 border border-[var(--border)] bg-[var(--card)]">model: gemini-3.8-flash</span>
-          <span class="text-[var(--muted-foreground)]">[:cmd] [Shift-I] [Ctrl-T]</span>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span id="header-s1-tag" class="tui-chip px-2 py-0.5 border tint-primary">S1: gemini-decision-1</span>
+          <span id="header-s2-tag" class="tui-chip px-2 py-0.5 border border-[var(--border)] bg-[var(--card)]">S2: gemini-4-neon</span>
         </div>
       </div>
 
-      <!-- Main Workspace Flex (Left: Active View | Right: Persistent AI Copilot Drawer) -->
+      <!-- Centralized Orchestrator & System 1 Probability Trace Strip -->
+      <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-1 bg-[var(--card)] border-b border-[var(--border)] text-[11px]">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span id="orch-tier-badge" class="tui-chip px-1.5 py-0.5 border tint-success font-bold">Tier 0 (0ms) + Async S1</span>
+          <span id="orch-trace-text" class="text-[var(--muted-foreground)]">WorkspaceState synced · gemini-decision-1 (175ms, 0 out tok): PerfCanvas p=0.94 · EscalateS2 p=0.81</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <span class="text-[var(--muted-foreground)]">ViewStack:</span>
+          <span id="view-stack-crumbs" class="font-bold text-[var(--primary)]">&lt;pods&gt;</span>
+          <button id="btn-pop-view" onclick="popViewStack()" class="hidden tui-chip px-1.5 py-0.5 border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)] cursor-pointer">Esc: Back</button>
+        </div>
+      </div>
+
+      <!-- Main Workspace Flex (Left: Generative ViewSpec Canvas | Right: Conversation & Deep S2 Feed) -->
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-0 bg-[var(--background)]">
 
-        <!-- LEFT PANE: Active View Content -->
-        <div id="left-pane" class="lg:col-span-7 p-2.5 border-b lg:border-b-0 lg:border-r border-[var(--border)] space-y-2.5 min-w-0">
+        <!-- LEFT PANE: Active Typed ViewSpec Canvas -->
+        <div id="left-pane" class="lg:col-span-7 p-2.5 border-b lg:border-b-0 lg:border-r border-[var(--border)] flex flex-col justify-between gap-2.5 min-w-0">
+          <div class="space-y-2.5">
 
-          <!-- TAB 1: PODS BROWSER -->
-          <div id="view-pods" class="view-section space-y-2">
-            <div class="flex flex-wrap items-center justify-between gap-2 px-2 py-1 bg-[var(--card)] border border-[var(--border)] tui-panel">
-              <div><span class="font-bold text-[var(--primary)]">Pods(all)</span> <span class="text-[var(--muted-foreground)]">[7 shown · 3 faults]</span></div>
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="tui-chip px-1.5 py-0.5 border tint-error">Ctrl-Z Faults</span>
-                <span class="text-[var(--muted-foreground)]">Click any pod to inspect in AI Drawer</span>
+            <!-- VIEW 1: DynamicTableView (:po Pods) -->
+            <div id="view-pods" class="view-section space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2 px-2 py-1 bg-[var(--card)] border border-[var(--border)] tui-panel">
+                <div>
+                  <span class="font-bold text-[var(--primary)]">DynamicTableView · Pods(all)</span>
+                  <span class="text-[var(--muted-foreground)]"> [6 shown · 3 faults]</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button id="btn-col-mode" onclick="togglePodColumns()" class="tui-chip px-2 py-0.5 border tint-primary cursor-pointer whitespace-nowrap shrink-0">Columns: Standard k9s</button>
+                  <span class="text-[var(--muted-foreground)]">j/k select</span>
+                </div>
+              </div>
+
+              <!-- Non-Blocking Async System-1 Enrichment Banner -->
+              <div id="async-s1-banner" class="tui-panel border tint-primary px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2">
+                <span><strong>Async gemini-decision-1 (0 out tok):</strong> payments-api CFS throttled 42.8% + 14x OOMKilled + log p95 1,420ms (Choice: PerformanceCanvasView p=0.94)</span>
+                <button onclick="dispatchPrompt('analyze payments-api performance')" class="tui-chip px-2 py-0.5 bg-[var(--primary)] text-[var(--primary-foreground)] font-bold cursor-pointer whitespace-nowrap shrink-0">[1] Open PerfCanvas</button>
+              </div>
+
+              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
+                <table class="w-full text-left border-collapse">
+                  <thead id="pods-thead"></thead>
+                  <tbody id="pods-tbody" class="divide-y divide-[var(--card-border)]"></tbody>
+                </table>
               </div>
             </div>
-            <div class="tui-panel border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
-              <table class="w-full text-left border-collapse">
-                <thead>
-                  <tr class="border-b border-[var(--border)] text-[var(--warning)]">
-                    <th class="py-1.5 px-2 whitespace-nowrap">NAMESPACE</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap">NAME</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap">PF</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap">READY</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap">STATUS</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap text-right">RESTARTS</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap text-right">%MEM/L</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap">NODE</th>
-                  </tr>
-                </thead>
-                <tbody id="pods-tbody" class="divide-y divide-[var(--card-border)]"></tbody>
-              </table>
-            </div>
-            <!-- Context Bottom Mini Strip -->
-            <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 flex flex-wrap items-center justify-between gap-2">
-              <div><span class="text-[var(--muted-foreground)]">Selected:</span> <span id="selected-pod-label" class="font-bold text-[var(--primary)]">payments/payments-api-7f9d</span></div>
-              <div class="flex flex-wrap items-center gap-1.5">
-                <button onclick="diagnoseSelectedPod()" class="tui-chip px-2 py-0.5 border tint-primary cursor-pointer whitespace-nowrap shrink-0">Shift-I: AI Diagnose</button>
-                <button onclick="openDryRunModal()" class="tui-chip px-2 py-0.5 border tint-warning cursor-pointer whitespace-nowrap shrink-0">Preview Fix Diff</button>
-                <button onclick="streamCustomPrompt('Run Ephemeral Debug container strategy for payments-api-7f9d (distroless)')" class="tui-chip px-2 py-0.5 border border-[var(--border)] bg-[var(--sidebar)] cursor-pointer whitespace-nowrap shrink-0">Shift-B: Debug</button>
+
+            <!-- VIEW 2: PerformanceCanvasView (NEW v3.0 — pkg/signals Beyond CPU/Mem) -->
+            <div id="view-perf" class="view-section hidden space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-[var(--card)] border border-[var(--primary)] tui-panel">
+                <div>
+                  <span class="font-bold text-[var(--primary)]">PerformanceCanvasView · payments/payments-api</span>
+                  <span class="text-[var(--muted-foreground)]"> (pkg/signals · K8s-native, 0 external APM)</span>
+                </div>
+                <span class="tui-chip px-1.5 py-0.5 border tint-error font-bold">DEGRADED · p95 1,420ms</span>
+              </div>
+
+              <!-- 4 Deep Signal Cards (Beyond metrics-server CPU/Mem) -->
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div class="tui-panel border border-[var(--error)] bg-[var(--card)] p-2">
+                  <div class="text-[var(--muted-foreground)]">CFS THROTTLING</div>
+                  <div class="text-base font-bold text-[var(--error)] mt-0.5">42.8%</div>
+                  <div class="text-[var(--muted-foreground)]">318 periods/m · 500m lim</div>
+                </div>
+                <div class="tui-panel border border-[var(--error)] bg-[var(--card)] p-2">
+                  <div class="text-[var(--muted-foreground)]">MEM HEADROOM / OOM</div>
+                  <div class="text-base font-bold text-[var(--error)] mt-0.5">98% · 14x</div>
+                  <div class="text-[var(--muted-foreground)]">1.08Gi peak · Exit 137</div>
+                </div>
+                <div class="tui-panel border border-[var(--warning)] bg-[var(--card)] p-2">
+                  <div class="text-[var(--muted-foreground)]">HPA &amp; PDB STATUS</div>
+                  <div class="text-base font-bold text-[var(--warning)] mt-0.5">10/10 Max</div>
+                  <div class="text-[var(--error)]">ScalingLimited · PDB=0</div>
+                </div>
+                <div class="tui-panel border border-[var(--warning)] bg-[var(--card)] p-2">
+                  <div class="text-[var(--muted-foreground)]">LOG 5XX &amp; P95</div>
+                  <div class="text-base font-bold text-[var(--warning)] mt-0.5">18.4/m</div>
+                  <div class="text-[var(--muted-foreground)]">p50 140ms · p95 1,420ms</div>
+                </div>
+              </div>
+
+              <!-- Signal Breakdown Bars (cAdvisor + Probes + Edge) -->
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 space-y-1.5">
+                  <div class="font-bold text-[var(--warning)] border-b border-[var(--card-border)] pb-1">CONTAINER &amp; PROBE SIGNALS (kubelet/cAdvisor)</div>
+                  <div class="space-y-1">
+                    <div class="flex justify-between"><span>CPU Throttled (payments-api-7f9d)</span><span class="text-[var(--error)] font-bold">42.8%</span></div>
+                    <div class="bar-track h-1.5 w-full"><div class="h-full bg-[var(--error)]" style="width:43%"></div></div>
+                    <div class="flex justify-between"><span>WorkingSet vs 1Gi Limit</span><span class="text-[var(--error)] font-bold">98.0%</span></div>
+                    <div class="bar-track h-1.5 w-full"><div class="h-full bg-[var(--error)]" style="width:98%"></div></div>
+                    <div class="flex justify-between"><span>Readiness Probe (/healthz)</span><span class="text-[var(--warning)] font-bold">9 fails / 10m</span></div>
+                    <div class="flex justify-between"><span>EndpointSlice Readiness</span><span class="text-[var(--error)] font-bold">1 / 3 Ready</span></div>
+                  </div>
+                </div>
+                <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 space-y-1.5">
+                  <div class="font-bold text-[var(--primary)] border-b border-[var(--card-border)] pb-1">LIVE LOG EXTRACTOR (SafeProjection Scrubbed)</div>
+                  <div class="flex justify-between gap-2"><span class="text-[var(--error)]">x19 HTTP 500 OOM alloc</span><span class="text-[var(--muted-foreground)]">p95 1,840ms</span></div>
+                  <div class="flex justify-between gap-2"><span class="text-[var(--error)]">x11 Secret noref 503</span><span class="text-[var(--muted-foreground)]">stripe-key</span></div>
+                  <div class="flex justify-between gap-2"><span class="text-[var(--warning)]">x9 /healthz timeout</span><span class="text-[var(--muted-foreground)]">&gt;2,000ms</span></div>
+                  <div class="flex justify-between gap-2"><span class="text-[var(--warning)]">Ingress api-edge TLS</span><span class="text-[var(--warning)]">Expires 5d 14h</span></div>
+                </div>
               </div>
             </div>
+
+            <!-- VIEW 3: LogAnomalyView (NEW v3.0) -->
+            <div id="view-logs" class="view-section hidden space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-[var(--card)] border border-[var(--primary)] tui-panel">
+                <span class="font-bold text-[var(--primary)]">LogAnomalyView · Clustered Error Signatures &amp; Latency</span>
+                <span class="tui-chip px-1.5 py-0.5 border tint-success">SafeProjection scrubbed</span>
+              </div>
+              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
+                <table class="w-full text-left border-collapse">
+                  <thead>
+                    <tr class="border-b border-[var(--border)] text-[var(--warning)]">
+                      <th class="py-1 px-2 whitespace-nowrap">COUNT</th>
+                      <th class="py-1 px-2 whitespace-nowrap">SIGNATURE (SCRUBBED)</th>
+                      <th class="py-1 px-2 whitespace-nowrap">CORRELATED EVENT</th>
+                      <th class="py-1 px-2 whitespace-nowrap text-right">P95</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-[var(--card-border)]">
+                    <tr onclick="dispatchPrompt('explain OOMKilled error signature on payments-api')" class="row-hover cursor-pointer">
+                      <td class="py-1.5 px-2 text-[var(--error)] font-bold">x19</td>
+                      <td class="py-1.5 px-2">fatal runtime OOM alloc=1.08Gi bearer=&lt;REDACTED:jwt&gt;</td>
+                      <td class="py-1.5 px-2 text-[var(--error)]">OOMKilling (Exit 137)</td>
+                      <td class="py-1.5 px-2 text-right text-[var(--error)] font-bold">1,840ms</td>
+                    </tr>
+                    <tr onclick="dispatchPrompt('trace Blast-Radius for missing secret payment-stripe-key')" class="row-hover cursor-pointer">
+                      <td class="py-1.5 px-2 text-[var(--error)] font-bold">x11</td>
+                      <td class="py-1.5 px-2">HTTP 503 stripe client init failed dsn=&lt;REDACTED:dsn&gt;</td>
+                      <td class="py-1.5 px-2 text-[var(--warning)]">Secret noref</td>
+                      <td class="py-1.5 px-2 text-right text-[var(--warning)]">1,420ms</td>
+                    </tr>
+                    <tr onclick="dispatchPrompt('analyze CPU CFS throttling impact on /healthz probe timeouts')" class="row-hover cursor-pointer">
+                      <td class="py-1.5 px-2 text-[var(--warning)] font-bold">x9</td>
+                      <td class="py-1.5 px-2">GET /healthz context deadline exceeded (CFS 42.8%)</td>
+                      <td class="py-1.5 px-2 text-[var(--warning)]">Unhealthy Probe</td>
+                      <td class="py-1.5 px-2 text-right text-[var(--warning)]">2,010ms</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 flex flex-wrap items-center justify-between gap-2 text-[var(--muted-foreground)]">
+                <span>Log Latency Percentiles (15m): <strong class="text-[var(--foreground)]">p50 140ms</strong> · <strong class="text-[var(--warning)]">p95 1,420ms</strong> · <strong class="text-[var(--error)]">p99 2,890ms</strong></span>
+                <button onclick="openRedactModal()" class="tui-chip px-2 py-0.5 border tint-primary cursor-pointer">Ctrl-V Redaction Proof</button>
+              </div>
+            </div>
+
+            <!-- VIEW 4: :dash sre -->
+            <div id="view-sre" class="view-section hidden space-y-2">
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2">
+                  <div class="text-[var(--muted-foreground)]">CLUSTER HEALTH</div>
+                  <div class="text-base font-bold text-[var(--warning)] mt-0.5">78 / 100</div>
+                  <div class="text-[var(--muted-foreground)]">13 analyzers · 0 tok</div>
+                </div>
+                <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2">
+                  <div class="text-[var(--muted-foreground)]">ROOT INCIDENTS</div>
+                  <div class="text-base font-bold text-[var(--error)] mt-0.5">2 Root</div>
+                  <div class="text-[var(--error)]">14 alerts collapsed</div>
+                </div>
+                <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2">
+                  <div class="text-[var(--muted-foreground)]">UPGRADE CHECK</div>
+                  <div class="text-base font-bold text-[var(--warning)] mt-0.5">3 Blockers</div>
+                  <div class="text-[var(--muted-foreground)]">PDB=0 · 2 dep APIs</div>
+                </div>
+                <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2">
+                  <div class="text-[var(--muted-foreground)]">TLS &amp; QUOTAS</div>
+                  <div class="text-base font-bold text-[var(--warning)] mt-0.5">1 Cert &lt; 6d</div>
+                  <div class="text-[var(--muted-foreground)]">payments 91% MEM</div>
+                </div>
+              </div>
+              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
+                <div class="flex items-center justify-between px-2.5 py-1 border-b border-[var(--border)]">
+                  <span class="font-bold text-[var(--primary)]">CORRELATED ROOT INCIDENTS (Click to inspect)</span>
+                  <span class="text-[var(--muted-foreground)]">Tier-0 Deterministic</span>
+                </div>
+                <table class="w-full text-left border-collapse">
+                  <thead>
+                    <tr class="border-b border-[var(--border)] text-[var(--warning)]">
+                      <th class="py-1 px-2">SEV</th>
+                      <th class="py-1 px-2">ROOT RESOURCE</th>
+                      <th class="py-1 px-2">SYMPTOM</th>
+                      <th class="py-1 px-2">BLAST RADIUS</th>
+                      <th class="py-1 px-2 text-right">AGE</th>
+                    </tr>
+                  </thead>
+                  <tbody id="incidents-tbody" class="divide-y divide-[var(--card-border)]"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- VIEW 5: :dash compute -->
+            <div id="view-compute" class="view-section hidden space-y-2">
+              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-bold text-[var(--primary)]">POD-PER-NODE HEATMAP BY AZ (Click node)</span>
+                  <span class="text-[var(--muted-foreground)]">eu-1a 81% vs eu-1b 46% · GPU 6/8</span>
+                </div>
+                <div id="nodes-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-2"></div>
+              </div>
+              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
+                <div class="flex items-center justify-between px-2.5 py-1 border-b border-[var(--border)]">
+                  <span id="packer-title" class="font-bold text-[var(--warning)]">PODS ON worker-03</span>
+                  <span class="text-[var(--muted-foreground)]">Sorted by %MEM/L</span>
+                </div>
+                <table class="w-full text-left border-collapse">
+                  <thead>
+                    <tr class="border-b border-[var(--border)] text-[var(--warning)]">
+                      <th class="py-1 px-2">POD</th>
+                      <th class="py-1 px-2 text-right">CFS THR%</th>
+                      <th class="py-1 px-2 text-right">MEM/L</th>
+                      <th class="py-1 px-2">QOS</th>
+                      <th class="py-1 px-2">STATUS</th>
+                    </tr>
+                  </thead>
+                  <tbody id="packer-tbody" class="divide-y divide-[var(--card-border)]"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- VIEW 6: TopologyGraphView (:dash topo) -->
+            <div id="view-topo" class="view-section hidden space-y-2">
+              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 flex flex-wrap items-center justify-between gap-2">
+                <span class="font-bold text-[var(--primary)]">TopologyGraphView · Blast-Radius DAG</span>
+                <div class="inline-flex border border-[var(--border)] overflow-hidden tui-chip">
+                  <button id="btn-topo-down" onclick="setTopoDir('down')" class="px-2 py-0.5 cursor-pointer whitespace-nowrap shrink-0">Top-Down (Traffic)</button>
+                  <button id="btn-topo-up" onclick="setTopoDir('up')" class="px-2 py-0.5 cursor-pointer border-l border-[var(--border)] whitespace-nowrap shrink-0">Bottom-Up (Node)</button>
+                </div>
+              </div>
+              <div id="topo-canvas" class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2.5 overflow-x-auto"></div>
+            </div>
+
+            <!-- VIEW 7: :dash net -->
+            <div id="view-net" class="view-section hidden space-y-2">
+              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 space-y-1.5">
+                <div class="font-bold text-[var(--primary)]">L4/L7 TRAFFIC PATH &amp; NETWORKPOLICY REACHABILITY</div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="tui-chip px-2 py-0.5 border tint-warning">Ingress: api-edge (TLS 5d!)</span>
+                  <span class="text-[var(--muted-foreground)]">&#8594;</span>
+                  <span class="tui-chip px-2 py-0.5 border tint-primary">Svc: payments-svc:8443</span>
+                  <span class="text-[var(--muted-foreground)]">&#8594;</span>
+                  <span class="tui-chip px-2 py-0.5 border tint-error">EPS: 1/3 Ready</span>
+                </div>
+              </div>
+              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
+                <table class="w-full text-left border-collapse">
+                  <thead>
+                    <tr class="border-b border-[var(--border)] text-[var(--warning)]">
+                      <th class="py-1 px-2">SOURCE \ TARGET</th>
+                      <th class="py-1 px-2">payments-svc:8443</th>
+                      <th class="py-1 px-2">redis-cache:6379</th>
+                      <th class="py-1 px-2">kube-dns:53</th>
+                    </tr>
+                  </thead>
+                  <tbody id="netpol-tbody" class="divide-y divide-[var(--card-border)]"></tbody>
+                </table>
+              </div>
+            </div>
+
           </div>
 
-          <!-- TAB 2: :dash sre -->
-          <div id="view-sre" class="view-section hidden space-y-2.5">
-            <!-- Top Health Score & Summary Cards -->
-            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2">
-                <div class="text-[var(--muted-foreground)]">CLUSTER HEALTH</div>
-                <div class="text-base font-bold text-[var(--warning)] mt-0.5">78 / 100</div>
-                <div class="text-[var(--muted-foreground)]">13/13 analyzers · 0 tokens</div>
-              </div>
-              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2">
-                <div class="text-[var(--muted-foreground)]">CORRELATED INCIDENTS</div>
-                <div class="text-base font-bold text-[var(--error)] mt-0.5">2 Root <span class="text-xs font-normal text-[var(--muted-foreground)]">(14 alerts)</span></div>
-                <div class="text-[var(--error)]">10x noise collapsed</div>
-              </div>
-              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2">
-                <div class="text-[var(--muted-foreground)]">UPGRADE CHECK</div>
-                <div class="text-base font-bold text-[var(--warning)] mt-0.5">3 Blockers</div>
-                <div class="text-[var(--muted-foreground)]">1 PDB=0 · 2 deprecated APIs</div>
-              </div>
-              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2">
-                <div class="text-[var(--muted-foreground)]">TLS &amp; QUOTAS</div>
-                <div class="text-base font-bold text-[var(--warning)] mt-0.5">1 Cert &lt; 6d</div>
-                <div class="text-[var(--muted-foreground)]">payments quota 91% MEM</div>
-              </div>
+          <!-- Context-Aware System-1 Next-Step Guidance Chips ([1..4] ActionChips) -->
+          <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 space-y-1.5">
+            <div class="flex items-center justify-between gap-2 text-[11px] text-[var(--muted-foreground)]">
+              <span class="font-bold text-[var(--primary)]">SYSTEM-1 NEXT-STEP GUIDANCE CHIPS (Keys 1-4)</span>
+              <span>Shared WorkspaceState · Esc pops view</span>
             </div>
-
-            <!-- Correlated Root Incidents Table -->
-            <div class="tui-panel border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
-              <div class="flex items-center justify-between px-2.5 py-1.5 border-b border-[var(--border)]">
-                <span class="font-bold text-[var(--primary)]">CORRELATED ROOT INCIDENTS (Tier-1 Deterministic)</span>
-                <span class="text-[var(--muted-foreground)]">Click incident → AI RCA</span>
-              </div>
-              <table class="w-full text-left border-collapse">
-                <thead>
-                  <tr class="border-b border-[var(--border)] text-[var(--warning)]">
-                    <th class="py-1 px-2 whitespace-nowrap">SEV</th>
-                    <th class="py-1 px-2 whitespace-nowrap">ROOT RESOURCE</th>
-                    <th class="py-1 px-2 whitespace-nowrap">SYMPTOM</th>
-                    <th class="py-1 px-2 whitespace-nowrap">BLAST RADIUS</th>
-                    <th class="py-1 px-2 whitespace-nowrap text-right">AGE</th>
-                  </tr>
-                </thead>
-                <tbody id="incidents-tbody" class="divide-y divide-[var(--card-border)]"></tbody>
-              </table>
-            </div>
-
-            <!-- Event Storm & Risk Watchlist -->
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 space-y-1">
-                <div class="font-bold text-[var(--warning)] border-b border-[var(--card-border)] pb-1">WARNING EVENT STORM (15m)</div>
-                <div class="flex justify-between gap-2"><span class="text-[var(--error)]">x19 OOMKilling</span><span class="text-[var(--muted-foreground)]">payments-api-7f9d</span></div>
-                <div class="flex justify-between gap-2"><span class="text-[var(--error)]">x11 FailedMount</span><span class="text-[var(--muted-foreground)]">orders-worker-0 (PVC)</span></div>
-                <div class="flex justify-between gap-2"><span class="text-[var(--warning)]">x7 FailedScheduling</span><span class="text-[var(--muted-foreground)]">ml-train-job-9c (GPU)</span></div>
-                <div class="flex justify-between gap-2"><span class="text-[var(--warning)]">x4 BackOff</span><span class="text-[var(--muted-foreground)]">checkout-svc-5c2a</span></div>
-              </div>
-              <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 space-y-1">
-                <div class="font-bold text-[var(--primary)] border-b border-[var(--card-border)] pb-1">RISK WATCHLIST (HPA / PDB / TLS)</div>
-                <div class="flex justify-between gap-2"><span class="text-[var(--error)]">PDB checkout-pdb</span><span class="text-[var(--error)]">DisruptionsAllowed=0</span></div>
-                <div class="flex justify-between gap-2"><span class="text-[var(--warning)]">TLS api-edge-cert</span><span class="text-[var(--warning)]">Expires in 5d 14h</span></div>
-                <div class="flex justify-between gap-2"><span class="text-[var(--warning)]">HPA payments-hpa</span><span class="text-[var(--warning)]">10/10 (ScalingLimited)</span></div>
-                <div class="flex justify-between gap-2"><span class="text-[var(--muted-foreground)]">Quota payments</span><span class="text-[var(--warning)]">MEM 91% (58/64Gi)</span></div>
-              </div>
-            </div>
+            <div id="guidance-chips" class="flex flex-wrap items-center gap-1.5"></div>
           </div>
-
-          <!-- TAB 3: :dash compute (Pod-per-Node + CPU/MEM/GPU) -->
-          <div id="view-compute" class="view-section hidden space-y-2.5">
-            <!-- Cluster Resource Bars -->
-            <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2.5 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div>
-                <div class="flex justify-between"><span>CPU (48/68c)</span><span class="text-[var(--warning)] font-bold">71%</span></div>
-                <div class="bar-track h-2 mt-1 w-full overflow-hidden"><div class="h-full bg-[var(--chart-1)]" style="width:71%"></div></div>
-                <div class="text-[var(--muted-foreground)] mt-0.5">Req 62% · Lim 118% (overcommit)</div>
-              </div>
-              <div>
-                <div class="flex justify-between"><span>MEM (214/256Gi)</span><span class="text-[var(--error)] font-bold">84%</span></div>
-                <div class="bar-track h-2 mt-1 w-full overflow-hidden"><div class="h-full bg-[var(--error)]" style="width:84%"></div></div>
-                <div class="text-[var(--muted-foreground)] mt-0.5">Req 79% · Peak +11% / 1h</div>
-              </div>
-              <div>
-                <div class="flex justify-between"><span>GPU &amp; POD SLOTS</span><span class="text-[var(--success)] font-bold">6/8 GPU</span></div>
-                <div class="bar-track h-2 mt-1 w-full overflow-hidden"><div class="h-full bg-[var(--success)]" style="width:75%"></div></div>
-                <div class="text-[var(--muted-foreground)] mt-0.5">Pods 239/550 · Pending: 2</div>
-              </div>
-            </div>
-
-            <!-- Node Heatmap Grid -->
-            <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 space-y-2">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="font-bold text-[var(--primary)]">POD-PER-NODE HEATMAP BY AZ (Click node to inspect pods)</span>
-                <span class="text-[var(--muted-foreground)]">Zone skew: eu-1a 81% vs eu-1b 46%</span>
-              </div>
-              <div id="nodes-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-2"></div>
-            </div>
-
-            <!-- Selected Node Pod Packer -->
-            <div class="tui-panel border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
-              <div class="flex items-center justify-between px-2.5 py-1.5 border-b border-[var(--border)]">
-                <span id="packer-title" class="font-bold text-[var(--warning)]">PODS ON worker-03 (96/110 pods · MemoryPressure)</span>
-                <span class="text-[var(--muted-foreground)]">Sorted by %MEM/L</span>
-              </div>
-              <table class="w-full text-left border-collapse">
-                <thead>
-                  <tr class="border-b border-[var(--border)] text-[var(--warning)]">
-                    <th class="py-1 px-2 whitespace-nowrap">POD</th>
-                    <th class="py-1 px-2 whitespace-nowrap text-right">CPU/L</th>
-                    <th class="py-1 px-2 whitespace-nowrap text-right">MEM/L</th>
-                    <th class="py-1 px-2 whitespace-nowrap">QOS</th>
-                    <th class="py-1 px-2 whitespace-nowrap">STATUS</th>
-                  </tr>
-                </thead>
-                <tbody id="packer-tbody" class="divide-y divide-[var(--card-border)]"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- TAB 4: :dash topo (Pod & Blast-Radius Topology) -->
-          <div id="view-topo" class="view-section hidden space-y-2.5">
-            <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 flex flex-wrap items-center justify-between gap-2">
-              <span class="font-bold text-[var(--primary)]">BLAST-RADIUS TOPOLOGY GRAPH (Fixed XRay + ScanForRefs)</span>
-              <div class="inline-flex border border-[var(--border)] overflow-hidden tui-chip">
-                <button id="btn-topo-down" onclick="setTopoDir('down')" class="px-2 py-0.5 cursor-pointer whitespace-nowrap shrink-0">Top-Down (Traffic)</button>
-                <button id="btn-topo-up" onclick="setTopoDir('up')" class="px-2 py-0.5 cursor-pointer border-l border-[var(--border)] whitespace-nowrap shrink-0">Bottom-Up (Node Impact)</button>
-              </div>
-            </div>
-            <div id="topo-canvas" class="tui-panel border border-[var(--border)] bg-[var(--card)] p-3 space-y-1.5 overflow-x-auto"></div>
-            <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2 flex flex-wrap items-center justify-between gap-2">
-              <span class="text-[var(--muted-foreground)]">Broken edges preserved (never pruned): <span class="text-[var(--error)]">0/3 endpoints · noref secret · PDB=0</span></span>
-              <button onclick="streamCustomPrompt('Analyze full blast radius of worker-03 and broken secret ref payment-stripe-key')" class="tui-chip px-2 py-0.5 border tint-primary cursor-pointer whitespace-nowrap shrink-0">Shift-I: Analyze Subgraph</button>
-            </div>
-          </div>
-
-          <!-- TAB 5: :dash net (Networking & Policy) -->
-          <div id="view-net" class="view-section hidden space-y-2.5">
-            <!-- Traffic Path -->
-            <div class="tui-panel border border-[var(--border)] bg-[var(--card)] p-2.5 space-y-1.5">
-              <div class="font-bold text-[var(--primary)]">L4/L7 CONTROL-PLANE TRAFFIC PATH (Native K8s Informers)</div>
-              <div class="flex flex-wrap items-center gap-1.5 py-1">
-                <span class="tui-chip px-2 py-1 border tint-success">Ingress: api-edge (TLS 5d!)</span>
-                <span class="text-[var(--muted-foreground)]">──▶</span>
-                <span class="tui-chip px-2 py-1 border tint-primary">Svc: payments-svc :8443</span>
-                <span class="text-[var(--muted-foreground)]">──▶</span>
-                <span class="tui-chip px-2 py-1 border tint-warning">EndpointSlice: 1/3 Ready</span>
-                <span class="text-[var(--muted-foreground)]">──▶</span>
-                <span class="tui-chip px-2 py-1 border tint-error">Pod: 10.42.3.18 (CrashLoop)</span>
-              </div>
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="tui-chip px-2 py-1 border tint-success">CoreDNS: 2/2 Ready</span>
-                <span class="tui-chip px-2 py-1 border tint-success">Auto-PF: payments-svc :8443→8443 (reconnected x1)</span>
-              </div>
-            </div>
-
-            <!-- Static NetworkPolicy Reachability Matrix -->
-            <div class="tui-panel border border-[var(--border)] bg-[var(--card)] overflow-x-auto">
-              <div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 border-b border-[var(--border)]">
-                <span class="font-bold text-[var(--primary)]">STATIC NETWORKPOLICY REACHABILITY MATRIX (Click cell to test)</span>
-                <span class="text-[var(--muted-foreground)]">Evaluated locally in Go</span>
-              </div>
-              <table class="w-full text-left border-collapse">
-                <thead>
-                  <tr class="border-b border-[var(--border)] text-[var(--warning)]">
-                    <th class="py-1.5 px-2 whitespace-nowrap">SOURCE POD \ TARGET</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap">payments-svc:8443</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap">redis-cache:6379</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap">kube-dns:53</th>
-                    <th class="py-1.5 px-2 whitespace-nowrap">egress:0.0.0.0/0</th>
-                  </tr>
-                </thead>
-                <tbody id="netpol-tbody" class="divide-y divide-[var(--card-border)]"></tbody>
-              </table>
-            </div>
-          </div>
-
         </div>
 
-        <!-- RIGHT PANE: Persistent AI Copilot Drawer -->
+        <!-- RIGHT PANE: Centralized Conversational Copilot (System 1 -> System 2 ADK-Go v2) -->
         <div id="ai-drawer" class="lg:col-span-5 p-2.5 flex flex-col justify-between gap-2 bg-[var(--sidebar)] min-w-0">
-          <!-- Drawer Top Status -->
           <div class="tui-panel border border-[var(--border)] bg-[var(--card)] px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-1.5">
             <div class="flex items-center gap-1.5">
-              <span class="font-bold text-[var(--primary)]">AI SRE COPILOT</span>
-              <span id="drawer-context-pill" class="tui-chip px-1.5 py-0.5 border border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)]">pod/payments-api-7f9d</span>
+              <span class="font-bold text-[var(--primary)]">ORCHESTRATOR CHAT</span>
+              <span id="drawer-context-pill" class="tui-chip px-1.5 py-0.5 border border-[var(--border)] bg-[var(--sidebar)]">pod/payments-api-7f9d</span>
             </div>
             <div class="flex items-center gap-1.5">
-              <span id="stream-badge" class="tui-chip px-1.5 py-0.5 border tint-success">Idle · 1.2k tok</span>
+              <span id="stream-badge" class="tui-chip px-1.5 py-0.5 border tint-success">Idle · S1 0 out tok</span>
               <button id="btn-cancel-stream" onclick="cancelStream()" class="hidden tui-chip px-1.5 py-0.5 border tint-error cursor-pointer">Ctrl-C Stop</button>
             </div>
           </div>
 
-          <!-- Streaming Markdown Conversation Feed -->
-          <div id="chat-feed" class="tui-panel border border-[var(--border)] bg-[var(--background)] p-2.5 space-y-2.5 overflow-y-auto" style="min-height: 300px; max-height: 360px;"></div>
+          <!-- Conversation Feed -->
+          <div id="chat-feed" class="tui-panel border border-[var(--border)] bg-[var(--background)] p-2.5 space-y-2 overflow-y-auto" style="min-height: 270px; max-height: 330px;"></div>
 
-          <!-- Quick SRE Prompt Chips -->
+          <!-- Quick Conversational Triggers that Transform the Left Viewport -->
           <div class="flex flex-wrap items-center gap-1.5">
-            <button onclick="streamCustomPrompt('Why is payments-api-7f9d crashing?')" class="tui-chip px-2 py-0.5 border border-[var(--border)] bg-[var(--card)] row-hover cursor-pointer whitespace-nowrap shrink-0">Why crashing?</button>
-            <button onclick="streamCustomPrompt('Run kais upgrade-check for K8s 1.38')" class="tui-chip px-2 py-0.5 border border-[var(--border)] bg-[var(--card)] row-hover cursor-pointer whitespace-nowrap shrink-0">Upgrade check</button>
-            <button onclick="openDryRunModal()" class="tui-chip px-2 py-0.5 border tint-warning cursor-pointer whitespace-nowrap shrink-0">[1] Preview Diff</button>
-            <button onclick="openRedactModal()" class="tui-chip px-2 py-0.5 border tint-primary cursor-pointer whitespace-nowrap shrink-0">Ctrl-V Payload</button>
+            <button onclick="dispatchPrompt('analyze payments-api performance')" class="tui-chip px-2 py-0.5 border tint-primary cursor-pointer whitespace-nowrap shrink-0">&quot;analyze app perf&quot;</button>
+            <button onclick="dispatchPrompt('show payments-api log anomalies')" class="tui-chip px-2 py-0.5 border border-[var(--border)] bg-[var(--card)] row-hover cursor-pointer whitespace-nowrap shrink-0">&quot;log anomalies&quot;</button>
+            <button onclick="dispatchPrompt('run kais upgrade-check for 1.38')" class="tui-chip px-2 py-0.5 border border-[var(--border)] bg-[var(--card)] row-hover cursor-pointer whitespace-nowrap shrink-0">&quot;upgrade check&quot;</button>
+            <button onclick="dispatchPrompt('propose fix for payments-api OOM and throttling')" class="tui-chip px-2 py-0.5 border tint-warning cursor-pointer whitespace-nowrap shrink-0">&quot;propose fix&quot;</button>
           </div>
 
-          <!-- Custom Multi-line ChatInput -->
+          <!-- Multi-line Command & Conversation Input -->
           <div class="tui-panel border border-[var(--primary)] bg-[var(--card)] p-2 space-y-1.5">
-            <textarea id="chat-input" rows="2" placeholder="Ask about selected resource, paste logs (bracketed paste), or /runbook... (Enter to send)" class="w-full bg-transparent text-[var(--foreground)] placeholder-[var(--muted-foreground)] focus:outline-none resize-none font-mono text-xs"></textarea>
+            <textarea id="chat-input" rows="2" placeholder="Ask anything to reshape the terminal (e.g. &quot;analyze payments-api performance&quot;) or type :po / :dash..." class="w-full bg-transparent text-[var(--foreground)] placeholder-[var(--muted-foreground)] focus:outline-none resize-none font-mono text-xs"></textarea>
             <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--card-border)] text-[var(--muted-foreground)]">
-              <span>Enter: Send · Ctrl-J: Newline · Ctrl-X: $EDITOR</span>
-              <button onclick="sendChatInput()" class="tui-chip px-2.5 py-0.5 bg-[var(--primary)] text-[var(--primary-foreground)] font-bold cursor-pointer whitespace-nowrap shrink-0">Send ↵</button>
+              <span>Enter: Dispatch · Ctrl-V: Redaction · Esc: Pop View</span>
+              <button onclick="sendChatInput()" class="tui-chip px-2.5 py-0.5 bg-[var(--primary)] text-[var(--primary-foreground)] font-bold cursor-pointer whitespace-nowrap shrink-0">Dispatch &#8629;</button>
             </div>
           </div>
         </div>
 
       </div>
 
-      <!-- Crumbs + Flash Status Footer -->
-      <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[var(--card)] border-t border-[var(--border)]">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="tui-chip px-2 py-0.5 bg-[var(--primary)] text-[var(--primary-foreground)] font-bold" id="crumb-active">&lt;pods&gt;</span>
-          <span class="tui-chip px-2 py-0.5 border border-[var(--border)] text-[var(--muted-foreground)]">&lt;ai-copilot&gt;</span>
-          <span id="flash-msg" class="text-[var(--success)] ml-2">● SafeProjection active · audit.jsonl synced</span>
+      <!-- Unified Status Footer -->
+      <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-[var(--card)] border-t border-[var(--border)] text-[11px]">
+        <div class="flex flex-wrap items-center gap-2">
+          <span id="flash-msg" class="text-[var(--success)]">&#9679; Centralized Orchestrator active · SafeProjection ON · audit.jsonl synced</span>
         </div>
         <div class="text-[var(--muted-foreground)]">
-          <span>kaiscore v2.0 · 0 k9s singleton deps · JSONL local state</span>
+          <span>kaiscore v3.0 · Bubble Tea Path D · ADK-Go v2 · JSONL state</span>
         </div>
       </div>
 
     </div>
 
-    <!-- MODAL 1: Server-Side Dry-Run Diff Confirmation Modal -->
+    <!-- MODAL 1: DiffConfirmationView (ADK RequireConfirmation + DryRunAll + 0ms kais undo) -->
     <div id="modal-dryrun" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4" style="background: color-mix(in srgb, var(--background) 78%, transparent);">
       <div class="w-full max-w-2xl bg-[var(--card)] border-2 border-[var(--warning)] rounded-lg shadow-xl font-mono text-xs overflow-hidden">
         <div class="flex items-center justify-between px-3 py-2 border-b border-[var(--border)] bg-[var(--sidebar)]">
-          <span class="font-bold text-[var(--warning)]">SERVER-SIDE DRY-RUN CONFIRMATION (propose mode)</span>
+          <span class="font-bold text-[var(--warning)]">DiffConfirmationView · ADK RequireConfirmation PAUSE (Server-Side DryRunAll)</span>
           <button onclick="closeModals()" class="px-2 py-0.5 border border-[var(--border)] rounded cursor-pointer">Esc</button>
         </div>
         <div class="p-3 space-y-2.5">
           <div id="dryrun-policy-banner" class="p-2 border rounded"></div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <div class="p-2 border border-[var(--border)] bg-[var(--background)] rounded">
-              <div class="text-[var(--muted-foreground)]">TARGET &amp; RBAC CHECK</div>
-              <div class="font-bold mt-0.5">apps/v1 Deployment payments/payments-api</div>
-              <div class="text-[var(--success)]">✓ CanI(patch) ALLOWED · DryRunAll PASSED</div>
+              <div class="text-[var(--muted-foreground)]">BEFORE-TOOL POLICY &amp; RBAC</div>
+              <div class="font-bold mt-0.5">Deployment payments/payments-api</div>
+              <div class="text-[var(--success)]">&#10003; CanI(patch) ALLOWED · DryRunAll PASSED</div>
             </div>
             <div class="p-2 border border-[var(--border)] bg-[var(--background)] rounded">
               <div class="text-[var(--muted-foreground)]">BLAST-RADIUS &amp; PDB CHECK</div>
               <div class="mt-0.5">3 replicas · RollingUpdate (maxUnavailable: 1)</div>
-              <div class="text-[var(--warning)]">⚠ PDB checkout-pdb minAvailable=2 (safe for 1-by-1)</div>
+              <div class="text-[var(--warning)]">&#9888; PDB checkout-pdb minAvailable=2 (safe 1-by-1)</div>
             </div>
           </div>
           <div class="p-2.5 border border-[var(--border)] bg-[var(--background)] rounded overflow-x-auto leading-relaxed">
             <div class="text-[var(--muted-foreground)]">--- live/payments/payments-api (rv: 849201)</div>
             <div class="text-[var(--muted-foreground)]">+++ dry-run/payments/payments-api</div>
             <div>&nbsp; spec.template.spec.containers[name=api].resources:</div>
-            <div class="text-[var(--error)]">-   requests.memory: 1Gi</div>
-            <div class="text-[var(--error)]">-   limits.memory:   1Gi</div>
-            <div class="text-[var(--success)]">+   requests.memory: 2Gi</div>
+            <div class="text-[var(--error)]">-   limits.cpu:      500m   (42.8% CFS throttled)</div>
+            <div class="text-[var(--error)]">-   limits.memory:   1Gi    (14x OOMKilled)</div>
+            <div class="text-[var(--success)]">+   limits.cpu:      1500m</div>
             <div class="text-[var(--success)]">+   limits.memory:   3Gi</div>
           </div>
-          <div id="dryrun-result" class="hidden p-2 border tint-success rounded"></div>
+          <div id="dryrun-result" class="hidden p-2 border tint-success rounded flex flex-wrap items-center justify-between gap-2">
+            <span id="dryrun-result-text"></span>
+            <button id="btn-undo-fix" onclick="runTier0Undo()" class="tui-chip px-2 py-0.5 border tint-warning font-bold cursor-pointer whitespace-nowrap shrink-0">0ms Tier-0: kais undo aud-9f21</button>
+          </div>
           <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)]">
-            <span class="text-[var(--muted-foreground)]">Pre-change snapshot logged to audit.jsonl (rollback: kais undo aud-9f21)</span>
+            <span class="text-[var(--muted-foreground)]">preApplyYAML logged to audit.jsonl (direct Tier-0 rollback without AI)</span>
             <div class="flex items-center gap-2">
               <button onclick="closeModals()" class="px-3 py-1 border border-[var(--border)] rounded cursor-pointer">Cancel</button>
               <button id="btn-apply-dryrun" onclick="applyDryRunFix()" class="px-3 py-1 bg-[var(--primary)] text-[var(--primary-foreground)] font-bold rounded cursor-pointer">Approve &amp; Apply + Watch 60s</button>
@@ -437,36 +469,32 @@
       </div>
     </div>
 
-    <!-- MODAL 2: SafeProjection & Redaction Inspector (Ctrl-V) -->
+    <!-- MODAL 2: SafeProjection Inspector (Ctrl-V — Covers Both System 1 & System 2) -->
     <div id="modal-redact" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4" style="background: color-mix(in srgb, var(--background) 78%, transparent);">
       <div class="w-full max-w-2xl bg-[var(--card)] border-2 border-[var(--primary)] rounded-lg shadow-xl font-mono text-xs overflow-hidden">
         <div class="flex items-center justify-between px-3 py-2 border-b border-[var(--border)] bg-[var(--sidebar)]">
-          <span class="font-bold text-[var(--primary)]">OUTBOUND LLM PAYLOAD INSPECTOR (SafeProjection Allowlist + Redactor)</span>
+          <span class="font-bold text-[var(--primary)]">OUTBOUND SAFEPROJECTION INSPECTOR (Shared by System 1 &amp; System 2)</span>
           <button onclick="closeModals()" class="px-2 py-0.5 border border-[var(--border)] rounded cursor-pointer">Esc</button>
         </div>
         <div class="p-3 space-y-2">
-          <div class="flex flex-wrap gap-2">
+          <div class="flex flex-wrap gap-1.5">
             <span class="px-2 py-0.5 border tint-success rounded">4 Secrets Redacted</span>
+            <span class="px-2 py-0.5 border tint-primary rounded">Decisions API (S1) + ADK BeforeModel (S2)</span>
             <span class="px-2 py-0.5 border tint-primary rounded">managedFields Stripped (-68% tokens)</span>
-            <span class="px-2 py-0.5 border tint-primary rounded">last-applied-configuration Stripped</span>
           </div>
-          <pre class="p-2.5 border border-[var(--border)] bg-[var(--background)] rounded overflow-x-auto leading-relaxed">kind: Pod (SafeProjection)
-metadata: { name: payments-api-7f9d, namespace: payments, owner: Deployment/payments-api }
-status:
-  phase: Running
-  containerStatuses[0]:
-    name: api
-    restartCount: 14
-    lastState.terminated: { reason: OOMKilled, exitCode: 137, finishedAt: "2m ago" }
-spec_skeleton:
-  nodeName: worker-03
-  resources: { requests: { mem: 1Gi }, limits: { mem: 1Gi } }
-  env_keys_only: [APP_ENV, STRIPE_API_KEY=&lt;REDACTED:env_pattern&gt;, DB_DSN=&lt;REDACTED:dsn&gt;]
+          <pre class="p-2.5 border border-[var(--border)] bg-[var(--background)] rounded overflow-x-auto leading-relaxed">workspace_state: { context: prod-eu-west, view: PerformanceCanvasView, selected: payments/payments-api-7f9d }
+pkg_signals_scrubbed:
+  cfs_throttled_pct: 42.8 (318 periods/m)
+  oom_kills_22m: 14 (exitCode: 137, peak_rss: 1.08Gi, limit: 1Gi)
+  hpa: { current: 10, max: 10, condition: ScalingLimited }
+  pdb: { name: checkout-pdb, disruptionsAllowed: 0 }
+  log_signals: { http_5xx_per_min: 18.4, p50_ms: 140, p95_ms: 1420 }
+  log_samples_scrubbed:
+    - "fatal runtime OOM alloc=1.08Gi bearer=&lt;REDACTED:jwt&gt;"
+    - "HTTP 503 stripe client init failed dsn=&lt;REDACTED:dsn&gt;"
 secret_refs:
-  - name: api-edge-cert (type: kubernetes.io/tls, tls.crt: NotAfter +5d14h, tls.key: &lt;REDACTED:1679 bytes&gt;)
-  - name: payment-stripe-key (&lt;MISSING: noref&gt;)
-log_tail_scrubbed:
-  "ERROR fatal runtime out of memory alloc=1.08Gi bearer=&lt;REDACTED:jwt&gt;"</pre>
+  - name: api-edge-cert (tls.crt: NotAfter +5d14h, tls.key: &lt;REDACTED:1679 bytes&gt;)
+  - name: payment-stripe-key (&lt;MISSING: noref&gt;)</pre>
         </div>
       </div>
     </div>
@@ -474,92 +502,82 @@ log_tail_scrubbed:
   </div>
 
   <script>
-    const state = {
-      tab: 'pods',
-      shell: 'pathc',
+    const workspaceState = {
+      viewStack: [{ view: 'pods', crumb: '<pods>' }],
       policy: 'observe',
-      model: 'fast',
+      s1: 'decision1',
+      s2: 'neon',
+      asyncS1: true,
       drawerOpen: true,
-      selectedPod: 'payments/payments-api-7f9d',
+      perfColumns: false,
+      selectedPodIdx: 0,
       selectedNode: 'worker-03',
       topoDir: 'down',
-      streamTimer: null
+      streamTimer: null,
+      activeChips: []
     };
 
-    const models = {
-      fast: { label: 'gemini-3.8-flash', airgap: false },
-      deep: { label: 'claude-sonnet-5', airgap: false },
-      local: { label: 'ollama/gemma-4-26b-a4b-it [Air-Gapped]', airgap: true }
+    const s1Profiles = {
+      decision1: { label: 'gemini-decision-1', detail: 'Decisions API · 0 out tok', offline: false },
+      ollama: { label: 'ollama/local', detail: 'Air-gapped local router', offline: false },
+      offline: { label: 'deterministic Tier-0', detail: 'Offline rule fallback · 0ms', offline: true }
+    };
+
+    const s2Profiles = {
+      neon: { label: 'gemini-4-neon', airgap: false },
+      hydrogen: { label: 'gemini-4-hydrogen', airgap: false },
+      opus: { label: 'claude-opus-5-5', airgap: false },
+      local: { label: 'ollama/gemma-4-26b-a4b-it', airgap: true }
     };
 
     const pods = [
-      { fqn: 'payments/payments-api-7f9d', ns: 'payments', name: 'payments-api-7f9d', pf: 'Ⓕ', ready: '0/1', status: 'CrashLoopBackOff', restarts: 14, memL: '98%', node: 'worker-03', sev: 'error',
-        rca: '1. LastTerminationState: ExitCode 137 (OOMKilled) 14x in 22m; peak RSS 1.08Gi vs 1Gi limit.\n2. Missing Secret ref payment-stripe-key (noref) detected in BlastRadiusGraph.\n3. Node worker-03 is in MemoryPressure (94% MEM) with 14 BestEffort pods competing for page cache.' },
-      { fqn: 'orders/orders-worker-0', ns: 'orders', name: 'orders-worker-0', pf: '', ready: '0/1', status: 'ContainerCreating', restarts: 0, memL: '0%', node: 'worker-02', sev: 'error',
-        rca: '1. FailedAttachVolume on PVC data-orders-worker-0 (ReadWriteOnce multi-attach lock still held by terminated worker-04).\n2. WaitForFirstConsumer zone matches eu-1a, CSI driver reports detach timeout.' },
-      { fqn: 'ml/ml-train-job-9c', ns: 'ml', name: 'ml-train-job-9c', pf: '', ready: '0/1', status: 'Pending', restarts: 0, memL: '0%', node: '<none>', sev: 'warning',
-        rca: '1. PodScheduled=False: 0/5 nodes available (1 node insufficient nvidia.com/gpu: req 4, avail 2; 4 nodes untolerated taint).' },
-      { fqn: 'checkout/checkout-svc-5c2a', ns: 'checkout', name: 'checkout-svc-5c2a', pf: '', ready: '1/1', status: 'Running', restarts: 4, memL: '76%', node: 'worker-03', sev: 'warning',
-        rca: '1. Healthy currently, but 4 restarts in 1h correlate with worker-03 MemoryPressure.\n2. Protected by checkout-pdb (DisruptionsAllowed=0), which will block node drain.' },
-      { fqn: 'frontend/web-app-8b4d', ns: 'frontend', name: 'web-app-8b4d', pf: '', ready: '2/2', status: 'Running', restarts: 0, memL: '41%', node: 'worker-01', sev: 'ok',
-        rca: 'Healthy (2/2 Ready, 0 restarts). Static NetworkPolicy check: egress to payments-svc:8443 ALLOWED, redis-cache:6379 DENIED (expected).' },
-      { fqn: 'kube-system/coredns-69cb', ns: 'kube-system', name: 'coredns-69cb', pf: '', ready: '1/1', status: 'Running', restarts: 0, memL: '28%', node: 'worker-01', sev: 'ok',
-        rca: 'Healthy CoreDNS replica (2/2 total endpoints ready). No DNS fault spikes detected.' }
+      { fqn: 'payments/payments-api-7f9d', ns: 'payments', name: 'payments-api-7f9d', ready: '0/1', status: 'CrashLoopBackOff', restarts: 14, memL: '98%', cfs: '42.8%', hpa: '10/10 Max', probes: '9 fail', logErr: '18.4/m', p95: '1,420ms', node: 'worker-03', sev: 'error' },
+      { fqn: 'orders/orders-worker-0', ns: 'orders', name: 'orders-worker-0', ready: '0/1', status: 'ContainerCreating', restarts: 0, memL: '0%', cfs: '0.0%', hpa: 'n/a', probes: 'pending', logErr: '11.0/m', p95: 'n/a', node: 'worker-02', sev: 'error' },
+      { fqn: 'ml/ml-train-job-9c', ns: 'ml', name: 'ml-train-job-9c', ready: '0/1', status: 'Pending', restarts: 0, memL: '0%', cfs: '0.0%', hpa: 'n/a', probes: 'n/a', logErr: '0.0/m', p95: 'n/a', node: '<none>', sev: 'warning' },
+      { fqn: 'checkout/checkout-svc-5c2a', ns: 'checkout', name: 'checkout-svc-5c2a', ready: '1/1', status: 'Running', restarts: 4, memL: '76%', cfs: '19.2%', hpa: '6/8', probes: '2 fail', logErr: '2.1/m', p95: '610ms', node: 'worker-03', sev: 'warning' },
+      { fqn: 'frontend/web-app-8b4d', ns: 'frontend', name: 'web-app-8b4d', ready: '2/2', status: 'Running', restarts: 0, memL: '41%', cfs: '1.1%', hpa: '3/10', probes: 'ok', logErr: '0.1/m', p95: '88ms', node: 'worker-01', sev: 'ok' },
+      { fqn: 'kube-system/coredns-69cb', ns: 'kube-system', name: 'coredns-69cb', ready: '1/1', status: 'Running', restarts: 0, memL: '28%', cfs: '0.4%', hpa: 'n/a', probes: 'ok', logErr: '0.0/m', p95: '4ms', node: 'worker-01', sev: 'ok' }
     ];
 
     const incidents = [
-      { id: 'INC-01', sev: 'CRIT', root: 'node/worker-03 + payments-api', symptom: 'MemoryPressure (94%) + 14x OOMKilled', blast: '1 Node · 11 Pods · 2 Svcs', age: '22m',
-        rca: 'Correlated 11 pod alerts into 1 root incident: payments-api-7f9d leaks past 1Gi limit on worker-03 (94% MEM). Raise payments-api memory limit to 3Gi and add requests to 14 BestEffort ingest-worker pods.' },
-      { id: 'INC-02', sev: 'CRIT', root: 'pvc/data-orders-worker-0', symptom: 'RWO Multi-Attach FailedMount', blast: '1 StatefulSet · 1 PVC', age: '9m',
-        rca: 'VolumeAttachment on old node worker-04 failed graceful detach after node reboot. Verify worker-04 VolumeAttachment state before force-detaching.' },
-      { id: 'INC-03', sev: 'WARN', root: 'secret/api-edge-cert', symptom: 'TLS Certificate Expires in 5d 14h', blast: 'Ingress api-edge (Public)', age: '1h',
-        rca: 'Local x509 NotAfter check flagged api-edge-cert (<7d threshold). cert-manager Challenge shows HTTP-01 solver blocked by NetworkPolicy ingress-deny-all.' }
+      { id: 'INC-01', sev: 'CRIT', root: 'payments/payments-api + worker-03', symptom: '42.8% CFS Throttle + 14x OOMKilled + p95 1,420ms', blast: '1 Node · 11 Pods · 2 Svcs', age: '22m' },
+      { id: 'INC-02', sev: 'CRIT', root: 'pvc/data-orders-worker-0', symptom: 'RWO Multi-Attach FailedMount', blast: '1 StatefulSet · 1 PVC', age: '9m' },
+      { id: 'INC-03', sev: 'WARN', root: 'secret/api-edge-cert', symptom: 'TLS Expires in 5d 14h (HTTP-01 blocked)', blast: 'Ingress api-edge', age: '1h' }
     ];
 
     const nodes = [
       { name: 'worker-01', zone: 'eu-1a', status: 'Ready', sev: 'ok', pods: '42/110', cpu: 58, mem: 61, gpu: '0/0',
         podList: [
-          { name: 'frontend/web-app-8b4d', cpu: '34%', mem: '41%', qos: 'Burstable', status: 'Running', sev: 'ok' },
-          { name: 'kube-system/coredns-69cb', cpu: '12%', mem: '28%', qos: 'Guaranteed', status: 'Running', sev: 'ok' }
+          { name: 'frontend/web-app-8b4d', cfs: '1.1%', mem: '41%', qos: 'Burstable', status: 'Running', sev: 'ok' },
+          { name: 'kube-system/coredns-69cb', cfs: '0.4%', mem: '28%', qos: 'Guaranteed', status: 'Running', sev: 'ok' }
         ] },
       { name: 'worker-03', zone: 'eu-1a', status: 'MemPressure', sev: 'error', pods: '96/110', cpu: 78, mem: 94, gpu: '0/0',
         podList: [
-          { name: 'payments/payments-api-7f9d', cpu: '62%', mem: '98%', qos: 'Burstable', status: 'OOMKilled', sev: 'error' },
-          { name: 'ingest/ingest-worker-2a1', cpu: '84%', mem: '81%', qos: 'BestEffort', status: 'Running', sev: 'warning' },
-          { name: 'checkout/checkout-svc-5c2a', cpu: '22%', mem: '76%', qos: 'Guaranteed', status: 'Running', sev: 'ok' }
+          { name: 'payments/payments-api-7f9d', cfs: '42.8%', mem: '98%', qos: 'Burstable', status: 'OOMKilled', sev: 'error' },
+          { name: 'checkout/checkout-svc-5c2a', cfs: '19.2%', mem: '76%', qos: 'Guaranteed', status: 'Running', sev: 'warning' }
         ] },
       { name: 'worker-02', zone: 'eu-1b', status: 'Ready', sev: 'warning', pods: '51/110', cpu: 49, mem: 55, gpu: '0/0',
-        podList: [
-          { name: 'orders/orders-worker-0', cpu: '0%', mem: '0%', qos: 'Burstable', status: 'FailedMount', sev: 'error' },
-          { name: 'catalog/catalog-api-4e1', cpu: '31%', mem: '44%', qos: 'Burstable', status: 'Running', sev: 'ok' }
-        ] },
+        podList: [{ name: 'orders/orders-worker-0', cfs: '0.0%', mem: '0%', qos: 'Burstable', status: 'FailedMount', sev: 'error' }] },
       { name: 'gpu-node-01', zone: 'eu-1b', status: 'Ready (GPU)', sev: 'ok', pods: '12/110', cpu: 41, mem: 49, gpu: '6/8 A100',
-        podList: [
-          { name: 'ml/vllm-serve-0 (4 GPU)', cpu: '55%', mem: '68%', qos: 'Guaranteed', status: 'Running', sev: 'ok' },
-          { name: 'ml/embed-worker-1 (2 GPU)', cpu: '28%', mem: '42%', qos: 'Guaranteed', status: 'Running', sev: 'ok' }
-        ] }
+        podList: [{ name: 'ml/vllm-serve-0 (4 GPU)', cfs: '2.3%', mem: '68%', qos: 'Guaranteed', status: 'Running', sev: 'ok' }] }
     ];
 
     const netpolRows = [
       { src: 'frontend/web-app', cells: [
-        { txt: 'ALLOW (np-pay-in)', sev: 'ok', detail: 'Ingress rule np-pay-in allows namespace=frontend -> port 8443/TCP.' },
-        { txt: 'DENY (default-deny)', sev: 'error', detail: 'Blocked by default-deny-all in namespace cache; no ingress rule matches frontend.' },
-        { txt: 'ALLOW (egress-dns)', sev: 'ok', detail: 'Egress UDP/TCP 53 to kube-system/kube-dns permitted.' },
-        { txt: 'DENY (egress-lock)', sev: 'warning', detail: 'Public internet egress restricted by np-zero-egress.' }
-      ]},
-      { src: 'payments/payments-api', cells: [
-        { txt: 'SELF', sev: 'ok', detail: 'Same-service loopback.' },
-        { txt: 'ALLOW (np-redis)', sev: 'ok', detail: 'Ingress rule np-redis allows label app=payments-api -> 6379/TCP.' },
-        { txt: 'ALLOW (egress-dns)', sev: 'ok', detail: 'DNS egress allowed.' },
-        { txt: 'ALLOW (stripe-cidr)', sev: 'ok', detail: 'Restricted ipBlock 54.187.0.0/16:443.' }
+        { txt: 'ALLOW (np-pay-in)', sev: 'ok', detail: 'Ingress rule np-pay-in allows namespace=frontend -> 8443/TCP.' },
+        { txt: 'DENY (default-deny)', sev: 'error', detail: 'Blocked by default-deny-all in namespace cache.' },
+        { txt: 'ALLOW (egress-dns)', sev: 'ok', detail: 'DNS UDP/TCP 53 permitted.' }
       ]},
       { src: 'cert-manager/solver', cells: [
-        { txt: 'DENY (ingress-deny)', sev: 'error', detail: 'ROOT CAUSE OF TLS EXPIRY: HTTP-01 ACME solver blocked by ingress-deny-all on payments namespace!' },
+        { txt: 'DENY (ingress-deny)', sev: 'error', detail: 'ROOT CAUSE OF TLS EXPIRY: HTTP-01 ACME solver blocked by ingress-deny-all.' },
         { txt: 'DENY', sev: 'error', detail: 'Not permitted.' },
-        { txt: 'ALLOW', sev: 'ok', detail: 'DNS egress allowed.' },
-        { txt: 'ALLOW', sev: 'ok', detail: 'ACME Let\'s Encrypt endpoint allowed.' }
+        { txt: 'ALLOW', sev: 'ok', detail: 'DNS egress allowed.' }
       ]}
     ];
+
+    function currentViewEntry() {
+      return workspaceState.viewStack[workspaceState.viewStack.length - 1];
+    }
 
     function sevClass(sev) {
       if (sev === 'error' || sev === 'CRIT') return 'text-[var(--error)] font-bold';
@@ -568,249 +586,375 @@ log_tail_scrubbed:
     }
 
     function renderPods() {
-      const tb = document.getElementById('pods-tbody');
-      tb.innerHTML = pods.map(p => `
-        <tr onclick="selectPod('${p.fqn}')" class="row-hover cursor-pointer ${state.selectedPod === p.fqn ? 'row-selected' : ''}">
-          <td class="py-1.5 px-2 whitespace-nowrap text-[var(--muted-foreground)]">${p.ns}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap font-bold">${p.name}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap text-[var(--warning)]">${p.pf}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap">${p.ready}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap ${sevClass(p.sev)}">${p.status}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap text-right">${p.restarts}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap text-right ${p.memL === '98%' ? 'text-[var(--error)] font-bold' : ''}">${p.memL}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap text-[var(--muted-foreground)]">${p.node}</td>
-        </tr>
-      `).join('');
-      document.getElementById('selected-pod-label').textContent = state.selectedPod;
+      const thead = document.getElementById('pods-thead');
+      const tbody = document.getElementById('pods-tbody');
+      const btn = document.getElementById('btn-col-mode');
+      if (workspaceState.perfColumns) {
+        btn.textContent = 'Columns: AI Perf Signals';
+        thead.innerHTML = `<tr class="border-b border-[var(--border)] text-[var(--primary)]">
+          <th class="py-1 px-2">NAME</th><th class="py-1 px-2 text-right">CFS_THR%</th><th class="py-1 px-2 text-right">MEM/L</th>
+          <th class="py-1 px-2">HPA_SAT</th><th class="py-1 px-2">PROBES</th><th class="py-1 px-2 text-right">LOG_ERR/m</th><th class="py-1 px-2 text-right">P95_LOG</th>
+        </tr>`;
+        tbody.innerHTML = pods.map((p, i) => `
+          <tr onclick="selectPodByIdx(${i})" class="row-hover cursor-pointer ${workspaceState.selectedPodIdx === i ? 'row-selected' : ''}">
+            <td class="py-1.5 px-2 whitespace-nowrap font-bold">${p.name}</td>
+            <td class="py-1.5 px-2 text-right ${parseFloat(p.cfs) > 15 ? 'text-[var(--error)] font-bold' : ''}">${p.cfs}</td>
+            <td class="py-1.5 px-2 text-right ${p.memL === '98%' ? 'text-[var(--error)] font-bold' : ''}">${p.memL}</td>
+            <td class="py-1.5 px-2 whitespace-nowrap ${p.hpa.includes('Max') ? 'text-[var(--warning)] font-bold' : 'text-[var(--muted-foreground)]'}">${p.hpa}</td>
+            <td class="py-1.5 px-2 whitespace-nowrap ${p.probes.includes('fail') ? 'text-[var(--error)]' : 'text-[var(--muted-foreground)]'}">${p.probes}</td>
+            <td class="py-1.5 px-2 text-right ${parseFloat(p.logErr) > 5 ? 'text-[var(--error)] font-bold' : ''}">${p.logErr}</td>
+            <td class="py-1.5 px-2 text-right ${p.p95.includes('1,420') ? 'text-[var(--error)] font-bold' : ''}">${p.p95}</td>
+          </tr>`).join('');
+      } else {
+        btn.textContent = 'Columns: Standard k9s';
+        thead.innerHTML = `<tr class="border-b border-[var(--border)] text-[var(--warning)]">
+          <th class="py-1 px-2">NAMESPACE</th><th class="py-1 px-2">NAME</th><th class="py-1 px-2">READY</th>
+          <th class="py-1 px-2">STATUS</th><th class="py-1 px-2 text-right">RESTARTS</th><th class="py-1 px-2 text-right">%MEM/L</th><th class="py-1 px-2">NODE</th>
+        </tr>`;
+        tbody.innerHTML = pods.map((p, i) => `
+          <tr onclick="selectPodByIdx(${i})" class="row-hover cursor-pointer ${workspaceState.selectedPodIdx === i ? 'row-selected' : ''}">
+            <td class="py-1.5 px-2 whitespace-nowrap text-[var(--muted-foreground)]">${p.ns}</td>
+            <td class="py-1.5 px-2 whitespace-nowrap font-bold">${p.name}</td>
+            <td class="py-1.5 px-2 whitespace-nowrap">${p.ready}</td>
+            <td class="py-1.5 px-2 whitespace-nowrap ${sevClass(p.sev)}">${p.status}</td>
+            <td class="py-1.5 px-2 text-right">${p.restarts}</td>
+            <td class="py-1.5 px-2 text-right ${p.memL === '98%' ? 'text-[var(--error)] font-bold' : ''}">${p.memL}</td>
+            <td class="py-1.5 px-2 whitespace-nowrap text-[var(--muted-foreground)]">${p.node}</td>
+          </tr>`).join('');
+      }
+      const sel = pods[workspaceState.selectedPodIdx] || pods[0];
+      document.getElementById('ws-selected').textContent = sel.fqn;
+      document.getElementById('drawer-context-pill').textContent = `pod/${sel.name}`;
+      document.getElementById('async-s1-banner').classList.toggle('hidden', !workspaceState.asyncS1);
     }
 
     function renderIncidents() {
-      const tb = document.getElementById('incidents-tbody');
-      tb.innerHTML = incidents.map(inc => `
-        <tr onclick="inspectIncident('${inc.id}')" class="row-hover cursor-pointer">
-          <td class="py-1.5 px-2 whitespace-nowrap ${sevClass(inc.sev)}">${inc.sev}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap font-bold">${inc.root}</td>
+      document.getElementById('incidents-tbody').innerHTML = incidents.map(inc => `
+        <tr onclick="dispatchPrompt('analyze ${inc.root} performance')" class="row-hover cursor-pointer">
+          <td class="py-1.5 px-2 ${sevClass(inc.sev)}">${inc.sev}</td>
+          <td class="py-1.5 px-2 font-bold whitespace-nowrap">${inc.root}</td>
           <td class="py-1.5 px-2">${inc.symptom}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap text-[var(--muted-foreground)]">${inc.blast}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap text-right text-[var(--muted-foreground)]">${inc.age}</td>
-        </tr>
-      `).join('');
+          <td class="py-1.5 px-2 text-[var(--muted-foreground)] whitespace-nowrap">${inc.blast}</td>
+          <td class="py-1.5 px-2 text-right text-[var(--muted-foreground)]">${inc.age}</td>
+        </tr>`).join('');
     }
 
     function renderNodes() {
-      const grid = document.getElementById('nodes-grid');
-      grid.innerHTML = nodes.map(n => `
-        <div onclick="selectNode('${n.name}')" class="tui-panel border p-2 cursor-pointer row-hover ${state.selectedNode === n.name ? 'border-[var(--primary)] row-selected' : 'border-[var(--border)]'}">
+      document.getElementById('nodes-grid').innerHTML = nodes.map(n => `
+        <div onclick="selectNode('${n.name}')" class="tui-panel border p-2 cursor-pointer row-hover ${workspaceState.selectedNode === n.name ? 'border-[var(--primary)] row-selected' : 'border-[var(--border)]'}">
           <div class="flex items-center justify-between gap-1">
             <span class="font-bold">${n.name} <span class="text-[var(--muted-foreground)] font-normal">(${n.zone})</span></span>
             <span class="${sevClass(n.sev)}">${n.status}</span>
           </div>
-          <div class="mt-1.5 space-y-1">
+          <div class="mt-1 space-y-1">
             <div class="flex justify-between"><span>Pods: <b>${n.pods}</b></span><span>GPU: <b>${n.gpu}</b></span></div>
-            <div class="flex items-center gap-2">
-              <span class="w-16 shrink-0">CPU ${n.cpu}%</span>
-              <div class="bar-track h-1.5 flex-1"><div class="h-full bg-[var(--chart-1)]" style="width:${n.cpu}%"></div></div>
-            </div>
-            <div class="flex items-center gap-2">
-              <span class="w-16 shrink-0 ${n.mem > 85 ? 'text-[var(--error)] font-bold' : ''}">MEM ${n.mem}%</span>
-              <div class="bar-track h-1.5 flex-1"><div class="h-full ${n.mem > 85 ? 'bg-[var(--error)]' : 'bg-[var(--chart-2)]'}" style="width:${n.mem}%"></div></div>
-            </div>
+            <div class="flex items-center gap-2"><span class="w-14 shrink-0">CPU ${n.cpu}%</span><div class="bar-track h-1.5 flex-1"><div class="h-full bg-[var(--chart-1)]" style="width:${n.cpu}%"></div></div></div>
+            <div class="flex items-center gap-2"><span class="w-14 shrink-0 ${n.mem > 85 ? 'text-[var(--error)] font-bold' : ''}">MEM ${n.mem}%</span><div class="bar-track h-1.5 flex-1"><div class="h-full ${n.mem > 85 ? 'bg-[var(--error)]' : 'bg-[var(--chart-2)]'}" style="width:${n.mem}%"></div></div></div>
           </div>
-        </div>
-      `).join('');
-
-      const active = nodes.find(n => n.name === state.selectedNode) || nodes[1];
-      document.getElementById('packer-title').textContent = `PODS ON ${active.name} (${active.pods} pods · ${active.status})`;
+        </div>`).join('');
+      const active = nodes.find(n => n.name === workspaceState.selectedNode) || nodes[1];
+      document.getElementById('packer-title').textContent = `PODS ON ${active.name} (${active.pods} · ${active.status})`;
       document.getElementById('packer-tbody').innerHTML = active.podList.map(p => `
-        <tr onclick="streamCustomPrompt('Analyze pod ${p.name} on ${active.name}')" class="row-hover cursor-pointer">
-          <td class="py-1.5 px-2 font-bold whitespace-nowrap">${p.name}</td>
-          <td class="py-1.5 px-2 text-right whitespace-nowrap">${p.cpu}</td>
-          <td class="py-1.5 px-2 text-right whitespace-nowrap">${p.mem}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap text-[var(--muted-foreground)]">${p.qos}</td>
-          <td class="py-1.5 px-2 whitespace-nowrap ${sevClass(p.sev)}">${p.status}</td>
-        </tr>
-      `).join('');
+        <tr onclick="dispatchPrompt('analyze ${p.name} performance')" class="row-hover cursor-pointer">
+          <td class="py-1.5 px-2 font-bold">${p.name}</td>
+          <td class="py-1.5 px-2 text-right ${parseFloat(p.cfs) > 15 ? 'text-[var(--error)] font-bold' : ''}">${p.cfs}</td>
+          <td class="py-1.5 px-2 text-right">${p.mem}</td>
+          <td class="py-1.5 px-2 text-[var(--muted-foreground)]">${p.qos}</td>
+          <td class="py-1.5 px-2 ${sevClass(p.sev)}">${p.status}</td>
+        </tr>`).join('');
     }
 
     function renderTopo() {
       const box = document.getElementById('topo-canvas');
-      document.getElementById('btn-topo-down').className = `px-2 py-0.5 cursor-pointer whitespace-nowrap shrink-0 ${state.topoDir === 'down' ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)]'}`;
-      document.getElementById('btn-topo-up').className = `px-2 py-0.5 cursor-pointer border-l border-[var(--border)] whitespace-nowrap shrink-0 ${state.topoDir === 'up' ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)]'}`;
-
-      if (state.topoDir === 'down') {
-        box.innerHTML = `
-<pre class="leading-relaxed text-xs"><span class="text-[var(--warning)] font-bold">● Ingress/api-edge</span> <span class="text-[var(--muted-foreground)]">(TLS api-edge-cert expires 5d!)</span>
- └── <span class="text-[var(--primary)] font-bold">Service/payments-svc</span> <span class="text-[var(--muted-foreground)]">(:8443 ClusterIP)</span>
-      ├── <span class="text-[var(--warning)] font-bold">EndpointSlice/payments-svc-9x</span> <span class="text-[var(--warning)]">[1/3 Ready]</span>
-      ├── <span class="text-[var(--error)] font-bold">Deployment/payments-api</span> <span class="text-[var(--error)]">[1/3 Avail · HPA 10/10 Max]</span>
-      │    └── ReplicaSet/payments-api-7f9d
-      │         ├── <span class="text-[var(--error)] font-bold">Pod/payments-api-7f9d</span> <span class="text-[var(--error)]">[OOMKilled x14 · worker-03]</span>
-      │         │    ├── Container/api <span class="text-[var(--error)]">(Exit 137 · 1.08Gi/1Gi)</span>
-      │         │    ├── <span class="text-[var(--error)] font-bold">Secret/payment-stripe-key [MISSING: noref]</span>
-      │         │    └── ServiceAccount/payments-sa <span class="text-[var(--success)]">[ok]</span>
-      │         └── <span class="text-[var(--success)]">Pod/payments-api-9a1b</span> <span class="text-[var(--success)]">[Running · worker-01]</span>
-      └── <span class="text-[var(--error)] font-bold">Service/orphan-metrics-svc</span> <span class="text-[var(--error)]">[0/0 Endpoints — preserved, never pruned!]</span></pre>`;
+      document.getElementById('btn-topo-down').className = `px-2 py-0.5 cursor-pointer whitespace-nowrap shrink-0 ${workspaceState.topoDir === 'down' ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)]'}`;
+      document.getElementById('btn-topo-up').className = `px-2 py-0.5 cursor-pointer border-l border-[var(--border)] whitespace-nowrap shrink-0 ${workspaceState.topoDir === 'up' ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)]'}`;
+      if (workspaceState.topoDir === 'down') {
+        box.innerHTML = `<pre class="leading-relaxed text-xs"><span class="text-[var(--warning)] font-bold">&#9679; Ingress/api-edge</span> (TLS expires 5d)
+ └── <span class="text-[var(--primary)] font-bold">Service/payments-svc</span> (:8443)
+      ├── <span class="text-[var(--warning)] font-bold">EndpointSlice/payments-svc-9x</span> [1/3 Ready]
+      └── <span class="text-[var(--error)] font-bold">Deployment/payments-api</span> [HPA 10/10 Max · CFS 42.8%]
+           └── <span class="text-[var(--error)] font-bold">Pod/payments-api-7f9d</span> [14x OOMKilled · Secret payment-stripe-key MISSING]</pre>`;
       } else {
-        box.innerHTML = `
-<pre class="leading-relaxed text-xs"><span class="text-[var(--error)] font-bold">● Node/worker-03</span> <span class="text-[var(--error)]">[MemoryPressure 94% · 96/110 Pods]</span>
- ├── <span class="text-[var(--error)] font-bold">Pod/payments-api-7f9d</span> ──▶ Deployment/payments-api ──▶ <span class="text-[var(--warning)]">Service/payments-svc (degraded)</span>
- ├── <span class="text-[var(--warning)] font-bold">Pod/checkout-svc-5c2a</span> ──▶ Deployment/checkout-svc ──▶ <span class="text-[var(--error)] font-bold">PDB/checkout-pdb [DisruptionsAllowed=0 (Drain Blocker!)]</span>
- └── <span class="text-[var(--warning)]">14x Pod/ingest-worker-*</span> <span class="text-[var(--muted-foreground)]">[QoS: BestEffort · no memory requests/limits]</span></pre>`;
+        box.innerHTML = `<pre class="leading-relaxed text-xs"><span class="text-[var(--error)] font-bold">&#9679; Node/worker-03</span> [MemoryPressure 94% · 96/110 Pods]
+ ├── <span class="text-[var(--error)] font-bold">Pod/payments-api-7f9d</span> &#8594; Service/payments-svc (degraded)
+ └── <span class="text-[var(--warning)] font-bold">Pod/checkout-svc-5c2a</span> &#8594; <span class="text-[var(--error)] font-bold">PDB/checkout-pdb [DisruptionsAllowed=0]</span></pre>`;
       }
     }
 
     function renderNetPol() {
-      const tb = document.getElementById('netpol-tbody');
-      tb.innerHTML = netpolRows.map((row, ri) => `
+      document.getElementById('netpol-tbody').innerHTML = netpolRows.map((row, ri) => `
         <tr>
           <td class="py-1.5 px-2 font-bold whitespace-nowrap">${row.src}</td>
-          ${row.cells.map((c, ci) => `
-            <td onclick="inspectNetCell(${ri}, ${ci})" class="py-1.5 px-2 whitespace-nowrap cursor-pointer row-hover ${sevClass(c.sev)}">${c.txt}</td>
-          `).join('')}
-        </tr>
-      `).join('');
+          ${row.cells.map((c, ci) => `<td onclick="inspectNetCell(${ri},${ci})" class="py-1.5 px-2 whitespace-nowrap cursor-pointer row-hover ${sevClass(c.sev)}">${c.txt}</td>`).join('')}
+        </tr>`).join('');
     }
 
-    function appendChat(role, title, body, chipsHtml = '') {
-      const feed = document.getElementById('chat-feed');
-      const isUser = role === 'user';
-      const card = document.createElement('div');
-      card.className = `tui-panel p-2 border ${isUser ? 'border-[var(--border)] bg-[var(--card)]' : 'border-[var(--primary)] bg-[var(--sidebar)]'}`;
-      card.innerHTML = `
-        <div class="flex items-center justify-between gap-2 mb-1">
-          <span class="font-bold ${isUser ? 'text-[var(--warning)]' : 'text-[var(--primary)]'}">${title}</span>
-          <span class="text-[var(--muted-foreground)]">${isUser ? 'you' : models[state.model].label}</span>
-        </div>
-        <div class="whitespace-pre-wrap leading-relaxed text-[var(--foreground)]">${body}</div>
-        ${chipsHtml ? `<div class="flex flex-wrap gap-1.5 mt-2 pt-1.5 border-t border-[var(--card-border)]">${chipsHtml}</div>` : ''}
-      `;
-      feed.appendChild(card);
-      feed.scrollTop = feed.scrollHeight;
-      return card;
+    function renderGuidanceChips(view) {
+      const chipSets = {
+        pods: [
+          { key: '1', label: 'PerfCanvas: payments-api (p=0.94)', tone: 'tint-primary', fn: () => dispatchPrompt('analyze payments-api performance') },
+          { key: '2', label: workspaceState.perfColumns ? 'Standard k9s Columns' : 'Promote Perf Columns (CFS/p95)', tone: 'tint-success', fn: togglePodColumns },
+          { key: '3', label: 'LogAnomalyView (18.4 5xx/m)', tone: 'tint-warning', fn: () => dispatchPrompt('show payments-api log anomalies') },
+          { key: '4', label: 'Blast-Radius Topology', tone: '', fn: () => dispatchTier0View('topo', ':dash topo') }
+        ],
+        perf: [
+          { key: '1', label: 'Drill Log Anomalies (p95 1,420ms)', tone: 'tint-primary', fn: () => dispatchPrompt('show payments-api log anomalies') },
+          { key: '2', label: 'Trace Blast-Radius DAG', tone: '', fn: () => dispatchTier0View('topo', ':dash topo') },
+          { key: '3', label: 'Preview Dry-Run Fix (ADK HITL)', tone: 'tint-warning', fn: openDryRunModal },
+          { key: '4', label: 'Inspect SafeProjection (Ctrl-V)', tone: 'tint-success', fn: openRedactModal }
+        ],
+        logs: [
+          { key: '1', label: 'Back to PerfCanvas', tone: 'tint-primary', fn: () => dispatchPrompt('analyze payments-api performance') },
+          { key: '2', label: 'Trace Missing Secret DAG', tone: '', fn: () => dispatchTier0View('topo', ':dash topo') },
+          { key: '3', label: 'Preview Dry-Run Fix', tone: 'tint-warning', fn: openDryRunModal },
+          { key: '4', label: 'Ctrl-V Redaction Proof', tone: 'tint-success', fn: openRedactModal }
+        ]
+      };
+      const chips = chipSets[view] || chipSets.pods;
+      workspaceState.activeChips = chips;
+      const box = document.getElementById('guidance-chips');
+      box.innerHTML = '';
+      chips.forEach((c) => {
+        const b = document.createElement('button');
+        b.className = `tui-chip px-2 py-0.5 border cursor-pointer whitespace-nowrap shrink-0 ${c.tone || 'border-[var(--border)] bg-[var(--sidebar)] text-[var(--foreground)] row-hover'}`;
+        b.textContent = `[${c.key}] ${c.label}`;
+        b.onclick = c.fn;
+        box.appendChild(b);
+      });
     }
 
-    function resetInitialChat(contextLabel, title, rcaText) {
-      document.getElementById('drawer-context-pill').textContent = contextLabel;
-      document.getElementById('chat-feed').innerHTML = '';
-      const chips = `
-        <button onclick="setTab('topo')" class="tui-chip px-2 py-0.5 border tint-primary cursor-pointer">[Jump: Blast-Radius]</button>
-        <button onclick="openDryRunModal()" class="tui-chip px-2 py-0.5 border tint-warning cursor-pointer">[Preview Dry-Run Diff]</button>
-        <button onclick="flash('Copied redacted diagnostic bundle via OSC52 clipboard')" class="tui-chip px-2 py-0.5 border border-[var(--border)] bg-[var(--card)] cursor-pointer">[Copy OSC52]</button>
-      `;
-      appendChat('ai', title, rcaText, chips);
+    function renderViewStack() {
+      const top = currentViewEntry();
+      document.querySelectorAll('.view-section').forEach(el => el.classList.add('hidden'));
+      document.getElementById(`view-${top.view}`).classList.remove('hidden');
+      document.querySelectorAll('.tab-btn').forEach(btn => {
+        const active = btn.dataset.view === top.view;
+        btn.className = `tab-btn px-2 py-0.5 rounded border whitespace-nowrap shrink-0 cursor-pointer ${active ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)] border-[var(--border)]'}`;
+      });
+      document.getElementById('view-stack-crumbs').textContent = workspaceState.viewStack.map(x => x.crumb).join(' › ');
+      document.getElementById('btn-pop-view').classList.toggle('hidden', workspaceState.viewStack.length <= 1);
+      renderGuidanceChips(top.view);
     }
 
-    function selectPod(fqn) {
-      state.selectedPod = fqn;
-      renderPods();
-      const p = pods.find(x => x.fqn === fqn);
-      if (p) {
-        resetInitialChat(`pod/${p.name}`, `Turn-0 Grounded RCA · ${p.fqn}`, p.rca);
-        flash(`Context bound to ${p.fqn} (SafeProjection: 4 secrets redacted)`);
+    function pushView(view, crumb) {
+      const top = currentViewEntry();
+      if (top.view !== view) {
+        workspaceState.viewStack.push({ view, crumb });
+      }
+      renderViewStack();
+    }
+
+    function popViewStack() {
+      if (workspaceState.viewStack.length > 1) {
+        workspaceState.viewStack.pop();
+        setOrchestratorTrace('Tier 0 (0ms)', 'tint-success', 'Esc popped ViewStack synchronously (0 ms · 0 tokens)');
+        renderViewStack();
       }
     }
 
-    function diagnoseSelectedPod() {
-      const p = pods.find(x => x.fqn === state.selectedPod) || pods[0];
-      if (!state.drawerOpen) toggleDrawer();
-      streamCustomPrompt(`Shift-I Diagnose ${p.fqn} with previous logs & BlastRadiusGraph`);
+    function setOrchestratorTrace(badge, tone, text) {
+      const b = document.getElementById('orch-tier-badge');
+      b.textContent = badge;
+      b.className = `tui-chip px-1.5 py-0.5 border font-bold ${tone}`;
+      document.getElementById('orch-trace-text').textContent = text;
     }
 
-    function inspectIncident(id) {
-      const inc = incidents.find(x => x.id === id);
-      if (!inc) return;
-      if (!state.drawerOpen) toggleDrawer();
-      resetInitialChat(inc.root, `Incident ${inc.id} (${inc.sev})`, inc.rca);
-      flash(`Loaded correlated incident ${inc.id}`);
+    function dispatchTier0View(view, cmd) {
+      const crumbMap = { pods: '<pods>', sre: '<dash:sre>', compute: '<dash:compute>', topo: '<dash:topo>', net: '<dash:net>' };
+      workspaceState.viewStack = [{ view, crumb: crumbMap[view] || `<${view}>` }];
+      const s1 = s1Profiles[workspaceState.s1];
+      if (workspaceState.asyncS1 && !s1.offline) {
+        setOrchestratorTrace('Tier 0 (0ms) + Async S1', 'tint-success', `${cmd} rendered in 0ms · Async ${s1.label} (175ms, 0 out tok): PerfCanvas p=0.94`);
+      } else {
+        setOrchestratorTrace('Tier 0 (0ms local)', 'tint-success', `${cmd} rendered locally in 0ms (0 LLM tokens · WorkspaceState synced)`);
+      }
+      renderViewStack();
+      flash(`Tier 0 executed ${cmd} (0ms)`);
+    }
+
+    function togglePodColumns() {
+      workspaceState.perfColumns = !workspaceState.perfColumns;
+      renderPods();
+      renderGuidanceChips(currentViewEntry().view);
+      flash(workspaceState.perfColumns ? 'DynamicTableView promoted pkg/signals columns (CFS_THR%, HPA, LOG_ERR/m, P95)' : 'DynamicTableView restored standard k9s columns');
+    }
+
+    function selectPodByIdx(idx) {
+      workspaceState.selectedPodIdx = (idx + pods.length) % pods.length;
+      renderPods();
+      const sel = pods[workspaceState.selectedPodIdx];
+      setOrchestratorTrace('Tier 0 (0ms)', 'tint-success', `Selected ${sel.fqn} in shared WorkspaceState (0ms)`);
     }
 
     function selectNode(name) {
-      state.selectedNode = name;
+      workspaceState.selectedNode = name;
       renderNodes();
-      const n = nodes.find(x => x.name === name);
-      if (n) {
-        resetInitialChat(`node/${n.name}`, `Node Pack Audit · ${n.name} (${n.zone})`,
-          `Status: ${n.status} | Pods: ${n.pods} | CPU: ${n.cpu}% | MEM: ${n.mem}% | GPU: ${n.gpu}\n` +
-          (n.sev === 'error'
-            ? 'Action: Eviction risk imminent. Do NOT drain yet (checkout-pdb DisruptionsAllowed=0). Raise payments-api limit and cap BestEffort ingest-worker pods first.'
-            : 'Node capacity within healthy envelope. Available headroom for scheduling or drain target.'));
-      }
+    }
+
+    function setTopoDir(dir) {
+      workspaceState.topoDir = dir;
+      renderTopo();
     }
 
     function inspectNetCell(ri, ci) {
       const row = netpolRows[ri];
       const cell = row.cells[ci];
-      if (!state.drawerOpen) toggleDrawer();
-      resetInitialChat(`netpol/${row.src}`, `Static Reachability Proof`, `Source: ${row.src}\nResult: ${cell.txt}\nRule Trace: ${cell.detail}`);
+      if (!workspaceState.drawerOpen) toggleDrawer();
+      appendChat('ai', `Static NetPol Proof · ${row.src}`, `Result: ${cell.txt}\nTrace: ${cell.detail}`);
     }
 
-    function setTab(tab) {
-      state.tab = tab;
-      document.querySelectorAll('.view-section').forEach(el => el.classList.add('hidden'));
-      document.getElementById(`view-${tab}`).classList.remove('hidden');
-      document.querySelectorAll('.tab-btn').forEach(btn => {
-        const active = btn.dataset.tab === tab;
-        btn.className = `tab-btn px-2.5 py-1 rounded border whitespace-nowrap shrink-0 cursor-pointer ${active ? 'bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)] border-[var(--border)]'}`;
-      });
-      const crumbMap = { pods: '<pods>', sre: '<dash:sre>', compute: '<dash:compute>', topo: '<dash:topo>', net: '<dash:net>' };
-      document.getElementById('crumb-active').textContent = crumbMap[tab];
+    function appendChat(role, title, body) {
+      const feed = document.getElementById('chat-feed');
+      const isUser = role === 'user';
+      const s2Label = s2Profiles[workspaceState.s2].label;
+      const card = document.createElement('div');
+      card.className = `tui-panel p-2 border ${isUser ? 'border-[var(--border)] bg-[var(--card)]' : 'border-[var(--primary)] bg-[var(--sidebar)]'}`;
+      card.innerHTML = `
+        <div class="flex items-center justify-between gap-2 mb-1">
+          <span class="font-bold ${isUser ? 'text-[var(--warning)]' : 'text-[var(--primary)]'}">${title}</span>
+          <span class="text-[var(--muted-foreground)]">${isUser ? 'you' : s2Label}</span>
+        </div>
+        <div class="whitespace-pre-wrap leading-relaxed text-[var(--foreground)]">${body}</div>`;
+      feed.appendChild(card);
+      feed.scrollTop = feed.scrollHeight;
+      return card;
     }
 
-    function setTopoDir(dir) {
-      state.topoDir = dir;
-      renderTopo();
-    }
-
-    function setShellMode(mode) {
-      state.shell = mode;
-      const shell = document.getElementById('tui-shell');
-      const k9sH = document.getElementById('k9s-header');
-      const btH = document.getElementById('bt-header');
-      if (mode === 'pathc') {
-        shell.classList.remove('tui-modern'); shell.classList.add('tui-sharp');
-        k9sH.classList.remove('hidden'); btH.classList.add('hidden'); btH.classList.remove('flex');
-      } else {
-        shell.classList.remove('tui-sharp'); shell.classList.add('tui-modern');
-        k9sH.classList.add('hidden'); btH.classList.remove('hidden'); btH.classList.add('flex');
+    function dispatchPrompt(rawPrompt) {
+      const prompt = rawPrompt.trim();
+      if (!prompt) return;
+      if (prompt === ':po') { dispatchTier0View('pods', ':po'); return; }
+      if (prompt.startsWith(':dash ')) {
+        const sub = prompt.slice(6).trim();
+        if (['sre', 'compute', 'topo', 'net'].includes(sub)) { dispatchTier0View(sub, prompt); return; }
       }
-      document.getElementById('btn-path-c').className = `px-2.5 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer ${mode === 'pathc' ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)]'}`;
-      document.getElementById('btn-path-d').className = `px-2.5 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer border-l border-[var(--border)] ${mode === 'pathd' ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)]'}`;
-      flash(mode === 'pathc' ? 'Switched to Path C: Thin k9s Overlay (100% k9s parity)' : 'Switched to Path D: Clean-Sheet Bubble Tea TUI (~35MB binary)');
+      if (!workspaceState.drawerOpen) toggleDrawer();
+      cancelStream();
+      appendChat('user', 'Prompt', prompt);
+
+      const q = prompt.toLowerCase();
+      const s1 = s1Profiles[workspaceState.s1];
+      const s2 = s2Profiles[workspaceState.s2];
+
+      let targetView = 'perf';
+      let targetCrumb = '<perf:payments-api>';
+      let s1Trace = `Choice: PerformanceCanvasView p=0.94 | Tools: pkg/signals+graph | EscalateS2 p=0.81`;
+      let reply = `[S1 ${s1.label} -> ViewSpec: PerformanceCanvasView]\n[S2 ${s2.label} via ADK-Go v2 · SafeProjection verified]\n\nRoot Performance Bottlenecks (payments-api):\n• CPU CFS Throttling at 42.8% (318 throttled periods/m on 500m limit) driving /healthz probe timeouts & p95 1,420ms.\n• Memory WorkingSet 1.08Gi > 1Gi limit causing 14x ExitCode 137 OOMKills.\n• HPA capped at 10/10 (ScalingLimited) while missing Secret payment-stripe-key triggers 503 errors.\nNext: Press [3] to preview Server-Side Dry-Run diff (raise limits to 1500m / 3Gi).`;
+
+      if (q.includes('fix') || q.includes('propose') || q.includes('patch') || q.includes('increase')) {
+        setOrchestratorTrace('S1 Guardrail -> S2 HITL', 'tint-warning', `${s1.label}: MutatingIntent p=0.96 -> BeforeTool PolicyGate (${workspaceState.policy})`);
+        appendChat('ai', `ADK RequireConfirmation (${workspaceState.policy})`, 'PolicyGate intercepted mutating intent and opened DiffConfirmationView with Server-Side DryRunAll preview.');
+        openDryRunModal();
+        return;
+      } else if (q.includes('log') || q.includes('5xx') || q.includes('oom') || q.includes('error')) {
+        targetView = 'logs';
+        targetCrumb = '<logs:anomalies>';
+        s1Trace = `Choice: LogAnomalyView p=0.93 | Tools: pkg/signals.LogExtractor | EscalateS2 p=0.68`;
+        reply = `[S1 ${s1.label} -> ViewSpec: LogAnomalyView]\n\nTop Scrubbed Error Clusters:\n• x19 OOM alloc=1.08Gi (JWT redacted before model)\n• x11 HTTP 503 missing secret payment-stripe-key (DSN redacted)\n• x9 /healthz probe timeouts >2,000ms correlated with 42.8% CFS throttling.`;
+      } else if (q.includes('topo') || q.includes('blast') || q.includes('secret')) {
+        targetView = 'topo';
+        targetCrumb = '<topo:payments-api>';
+        s1Trace = `Choice: TopologyGraphView p=0.95 | Tools: pkg/graph | EscalateS2 p=0.41 (S1 only)`;
+        reply = `[S1 ${s1.label} -> ViewSpec: TopologyGraphView · No S2 escalation needed (p=0.41)]\n\nSwapped main viewport to Blast-Radius DAG preserving missing Secret/payment-stripe-key and degraded EndpointSlice 1/3 Ready.`;
+      } else if (q.includes('upgrade') || q.includes('1.38')) {
+        targetView = 'sre';
+        targetCrumb = '<dash:sre>';
+        s1Trace = `Choice: SreCockpit p=0.91 | Tools: Analyzer#13 | EscalateS2 p=0.72`;
+        reply = `[S1 ${s1.label} -> ViewSpec: :dash sre + SKILL.md k8s-upgrade-preflight]\n\nK8s 1.38 Pre-Flight:\n• 2 deprecated APIs (policy/v1beta1) in Helm releases.\n• 1 drain blocker: PDB checkout-pdb DisruptionsAllowed=0.\n• Node kubelet skew OK (all v1.37.2).`;
+      }
+
+      if (s1.offline) {
+        setOrchestratorTrace('Tier 0 Offline Fallback', 'tint-warning', `Offline rule matcher routed to ${targetCrumb} (0ms · local deterministic mode)`);
+      } else {
+        setOrchestratorTrace(`Tier 1→2 (${s1.label})`, 'tint-primary', `${s1.label} (185ms · 0 out tok): ${s1Trace}`);
+      }
+      pushView(targetView, targetCrumb);
+
+      const card = appendChat('ai', `ADK-Go v2 Stream (${s2.label})`, '<span class="blink-cursor">&#9612;</span>');
+      const bodyEl = card.querySelectorAll('div')[1];
+      document.getElementById('btn-cancel-stream').classList.remove('hidden');
+      document.getElementById('stream-badge').textContent = 'Streaming S2...';
+      document.getElementById('stream-badge').className = 'tui-chip px-1.5 py-0.5 border tint-primary';
+
+      let idx = 0;
+      workspaceState.streamTimer = setInterval(() => {
+        idx += 18;
+        bodyEl.textContent = reply.slice(0, idx) + (idx < reply.length ? ' ▌' : '');
+        const feed = document.getElementById('chat-feed');
+        feed.scrollTop = feed.scrollHeight;
+        if (idx >= reply.length) {
+          clearInterval(workspaceState.streamTimer);
+          workspaceState.streamTimer = null;
+          document.getElementById('btn-cancel-stream').classList.add('hidden');
+          document.getElementById('stream-badge').textContent = 'Ready · S1 0 out tok';
+          document.getElementById('stream-badge').className = 'tui-chip px-1.5 py-0.5 border tint-success';
+        }
+      }, 35);
+    }
+
+    function sendChatInput() {
+      const inp = document.getElementById('chat-input');
+      const val = inp.value.trim();
+      inp.value = '';
+      if (val) dispatchPrompt(val);
+    }
+
+    function cancelStream() {
+      if (workspaceState.streamTimer) {
+        clearInterval(workspaceState.streamTimer);
+        workspaceState.streamTimer = null;
+      }
+      document.getElementById('btn-cancel-stream').classList.add('hidden');
+      document.getElementById('stream-badge').textContent = 'Idle · S1 0 out tok';
+      document.getElementById('stream-badge').className = 'tui-chip px-1.5 py-0.5 border tint-success';
     }
 
     function setPolicyMode(mode) {
-      state.policy = mode;
+      workspaceState.policy = mode;
       const badge = document.getElementById('badge-policy');
       badge.textContent = mode === 'observe' ? 'Policy: observe (RO)' : 'Policy: propose (Dry-Run)';
       badge.className = `tui-chip px-2 py-0.5 border whitespace-nowrap shrink-0 ${mode === 'observe' ? 'tint-warning' : 'tint-primary'}`;
-      document.getElementById('btn-observe').className = `px-2.5 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer ${mode === 'observe' ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)]'}`;
-      document.getElementById('btn-propose').className = `px-2.5 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer border-l border-[var(--border)] ${mode === 'propose' ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)]'}`;
-      flash(mode === 'observe' ? 'Safety Gate: observe (read-only) — mutating tools stripped from LLM' : 'Safety Gate: propose — Server-Side Dry-Run diff + confirm enabled');
+      document.getElementById('btn-observe').className = `px-2 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer ${mode === 'observe' ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)]'}`;
+      document.getElementById('btn-propose').className = `px-2 py-1 font-mono whitespace-nowrap shrink-0 cursor-pointer border-l border-[var(--border)] ${mode === 'propose' ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-bold' : 'bg-[var(--sidebar)] text-[var(--foreground)]'}`;
+      flash(mode === 'observe' ? 'BeforeTool PolicyGate: observe (RO) — mutations blocked' : 'BeforeTool PolicyGate: propose — DryRunAll + ADK RequireConfirmation enabled');
     }
 
-    function setModelProfile(profile) {
-      state.model = profile;
-      const info = models[profile];
-      document.getElementById('header-model-tag').textContent = `AI: ${info.label}`;
-      document.getElementById('bt-model-tag').textContent = `model: ${info.label}`;
-      flash(info.airgap ? 'Air-gapped profile active: 0 external API egress (local Ollama)' : `Model profile switched to ${info.label}`);
+    function setS1Profile(key) {
+      workspaceState.s1 = key;
+      const p = s1Profiles[key];
+      document.getElementById('header-s1-tag').textContent = `S1: ${p.label}`;
+      flash(`System 1 router switched to ${p.label} (${p.detail})`);
+    }
+
+    function setS2Profile(key) {
+      workspaceState.s2 = key;
+      const p = s2Profiles[key];
+      document.getElementById('header-s2-tag').textContent = `S2: ${p.label}`;
+      flash(p.airgap ? `Air-gapped System 2 active: ${p.label}` : `System 2 deep model switched to ${p.label}`);
+    }
+
+    function toggleAsyncS1() {
+      workspaceState.asyncS1 = !workspaceState.asyncS1;
+      document.getElementById('btn-async-s1').textContent = `Async S1: ${workspaceState.asyncS1 ? 'ON' : 'OFF'}`;
+      renderPods();
+      flash(`Async System 1 enrichment ${workspaceState.asyncS1 ? 'enabled' : 'disabled'}`);
     }
 
     function toggleDrawer() {
-      state.drawerOpen = !state.drawerOpen;
+      workspaceState.drawerOpen = !workspaceState.drawerOpen;
       const drawer = document.getElementById('ai-drawer');
       const left = document.getElementById('left-pane');
       const btn = document.getElementById('btn-drawer');
-      if (state.drawerOpen) {
+      if (workspaceState.drawerOpen) {
         drawer.classList.remove('hidden');
         left.classList.remove('lg:col-span-12');
         left.classList.add('lg:col-span-7', 'lg:border-r');
-        btn.textContent = 'Ctrl-T: AI Drawer ON';
+        btn.textContent = 'Ctrl-T: Copilot ON';
       } else {
         drawer.classList.add('hidden');
         left.classList.remove('lg:col-span-7', 'lg:border-r');
         left.classList.add('lg:col-span-12');
-        btn.textContent = 'Ctrl-T: AI Drawer OFF';
+        btn.textContent = 'Ctrl-T: Copilot OFF';
       }
     }
 
@@ -819,14 +963,14 @@ log_tail_scrubbed:
       const banner = document.getElementById('dryrun-policy-banner');
       const applyBtn = document.getElementById('btn-apply-dryrun');
       document.getElementById('dryrun-result').classList.add('hidden');
-      if (state.policy === 'observe') {
+      if (workspaceState.policy === 'observe') {
         banner.className = 'p-2 border tint-warning rounded';
-        banner.textContent = 'observe (Read-Only) mode active: Apply is disabled. Switch to "propose (Dry-Run)" in the top bar to enable Server-Side Dry-Run apply, or copy the patch command.';
+        banner.textContent = 'observe (Read-Only) active: BeforeTool blocks Apply. Switch to "propose (Dry-Run)" in the top bar to approve Server-Side DryRunAll patches.';
         applyBtn.disabled = true;
         applyBtn.classList.add('opacity-40', 'cursor-not-allowed');
       } else {
         banner.className = 'p-2 border tint-primary rounded';
-        banner.textContent = 'propose mode active: Server-Side Dry-Run succeeded. Explicit confirmation required before applying patch.';
+        banner.textContent = 'propose mode active: ADK RequireConfirmation paused execution after Server-Side DryRunAll passed.';
         applyBtn.disabled = false;
         applyBtn.classList.remove('opacity-40', 'cursor-not-allowed');
       }
@@ -836,71 +980,22 @@ log_tail_scrubbed:
     function applyDryRunFix() {
       const res = document.getElementById('dryrun-result');
       res.classList.remove('hidden');
-      res.textContent = '✓ Patch applied (rv: 849202) · Watch 60s: payments-api-8c1d 1/1 Ready in 14s · Saved rollback snapshot aud-9f21 in audit.jsonl.';
-      flash('Remediation applied & verified (rollback: kais undo aud-9f21)');
+      document.getElementById('dryrun-result-text').textContent = 'Applied (rv: 849202) · 60s watch: 3/3 Ready · preApplyYAML saved to audit.jsonl';
+      document.getElementById('btn-undo-fix').classList.remove('hidden');
+      flash('Patch applied & verified (reversible via 0ms Tier-0 kais undo aud-9f21)');
     }
 
-    function openRedactModal() {
-      document.getElementById('modal-redact').classList.remove('hidden');
+    function runTier0Undo() {
+      document.getElementById('dryrun-result-text').textContent = 'Rolled back aud-9f21 directly on Tier 0 (0ms, 0 LLM tokens) -> restored rv: 849201.';
+      document.getElementById('btn-undo-fix').classList.add('hidden');
+      setOrchestratorTrace('Tier 0 (0ms undo)', 'tint-success', 'kais undo aud-9f21 restored preApplyYAML directly without AI');
+      flash('Tier-0 kais undo aud-9f21 succeeded (0ms, 0 LLM tokens)');
     }
 
+    function openRedactModal() { document.getElementById('modal-redact').classList.remove('hidden'); }
     function closeModals() {
       document.getElementById('modal-dryrun').classList.add('hidden');
       document.getElementById('modal-redact').classList.add('hidden');
-    }
-
-    function cancelStream() {
-      if (state.streamTimer) {
-        clearInterval(state.streamTimer);
-        state.streamTimer = null;
-      }
-      document.getElementById('btn-cancel-stream').classList.add('hidden');
-      document.getElementById('stream-badge').textContent = 'Canceled · 0.6k tok';
-      document.getElementById('stream-badge').className = 'tui-chip px-1.5 py-0.5 border tint-warning';
-      flash('Stream canceled cleanly (Ctrl-C intercepted inside AI drawer)');
-    }
-
-    function streamCustomPrompt(prompt) {
-      if (!state.drawerOpen) toggleDrawer();
-      cancelStream();
-      appendChat('user', 'Prompt', prompt);
-      const replyMap = {
-        upgrade: 'K8s 1.38 Upgrade Pre-Flight (Analyzer #13):\n• 2 deprecated APIs found in Helm release charts (policy/v1beta1).\n• 1 node drain blocker: PDB checkout-pdb has DisruptionsAllowed=0.\n• Node kubelet skew OK (all v1.37.2).\nNext: Patch checkout-pdb minAvailable -> 1 before draining eu-1a.',
-        debug: 'Native Ephemeral Debug Plan (Shift-B):\n• Target: payments/payments-api-7f9d (distroless image, no bash).\n• Command: kaiscore remote.EphemeralDebug(image=registry.internal/netshoot:v1, target=api, shareProcessNamespace=true).\n• Zero local kubectl binary required; runs over SSH ProxyJump.',
-        default: 'Tool trace: [get_health_findings -> get_blast_radius -> get_pod_logs(prev=true, redacted)]\n\nDiagnosis:\n• Primary fault: ExitCode 137 OOMKilled (1.08Gi > 1Gi limit) + missing Secret payment-stripe-key.\n• Correlated impact: EndpointSlice payments-svc-9x degraded to 1/3 Ready.\n• Suggested fix: Raise memory limit to 3Gi and recreate payment-stripe-key via ExternalSecrets.'
-      };
-      let fullText = replyMap.default;
-      if (prompt.toLowerCase().includes('upgrade')) fullText = replyMap.upgrade;
-      if (prompt.toLowerCase().includes('debug') || prompt.toLowerCase().includes('ephemeral')) fullText = replyMap.debug;
-
-      const card = appendChat('ai', 'Streaming Response (40ms coalesced)', '<span class="blink-cursor">▌</span>');
-      const bodyEl = card.querySelectorAll('div')[1];
-      document.getElementById('btn-cancel-stream').classList.remove('hidden');
-      document.getElementById('stream-badge').textContent = 'Streaming...';
-      document.getElementById('stream-badge').className = 'tui-chip px-1.5 py-0.5 border tint-primary';
-
-      let idx = 0;
-      state.streamTimer = setInterval(() => {
-        idx += 14;
-        bodyEl.textContent = fullText.slice(0, idx) + (idx < fullText.length ? ' ▌' : '');
-        const feed = document.getElementById('chat-feed');
-        feed.scrollTop = feed.scrollHeight;
-        if (idx >= fullText.length) {
-          clearInterval(state.streamTimer);
-          state.streamTimer = null;
-          document.getElementById('btn-cancel-stream').classList.add('hidden');
-          document.getElementById('stream-badge').textContent = 'Ready · 1.5k tok';
-          document.getElementById('stream-badge').className = 'tui-chip px-1.5 py-0.5 border tint-success';
-        }
-      }, 40);
-    }
-
-    function sendChatInput() {
-      const inp = document.getElementById('chat-input');
-      const val = inp.value.trim();
-      if (!val) return;
-      inp.value = '';
-      streamCustomPrompt(val);
     }
 
     function flash(msg) {
@@ -919,14 +1014,22 @@ log_tail_scrubbed:
         if (e.key === 'Escape') document.getElementById('chat-input').blur();
         return;
       }
-      if (e.key === 'Escape') closeModals();
-      if (e.key === '1') setTab('pods');
-      if (e.key === '2') setTab('sre');
-      if (e.key === '3') setTab('compute');
-      if (e.key === '4') setTab('topo');
-      if (e.key === '5') setTab('net');
-      if (e.shiftKey && e.key === 'I') diagnoseSelectedPod();
-      if (e.ctrlKey && e.key.toLowerCase() === 't') { e.preventDefault(); toggleDrawer(); }
+      const dryOpen = !document.getElementById('modal-dryrun').classList.contains('hidden');
+      const redOpen = !document.getElementById('modal-redact').classList.contains('hidden');
+      if (e.key === 'Escape') {
+        if (dryOpen || redOpen) { closeModals(); return; }
+        popViewStack();
+        return;
+      }
+      if (e.key === 'j') { selectPodByIdx(workspaceState.selectedPodIdx + 1); return; }
+      if (e.key === 'k') { selectPodByIdx(workspaceState.selectedPodIdx - 1); return; }
+      if (['1', '2', '3', '4'].includes(e.key)) {
+        const chip = workspaceState.activeChips[Number(e.key) - 1];
+        if (chip) chip.fn();
+        return;
+      }
+      if (e.shiftKey && e.key === 'I') { dispatchPrompt(`analyze ${pods[workspaceState.selectedPodIdx].name} performance`); return; }
+      if (e.ctrlKey && e.key.toLowerCase() === 't') { e.preventDefault(); toggleDrawer(); return; }
       if (e.ctrlKey && e.key.toLowerCase() === 'v') { e.preventDefault(); openRedactModal(); }
     });
 
@@ -936,10 +1039,10 @@ log_tail_scrubbed:
     renderNodes();
     renderTopo();
     renderNetPol();
-    setShellMode('pathc');
     setPolicyMode('observe');
-    setTab('pods');
-    selectPod('payments/payments-api-7f9d');
+    renderViewStack();
+    appendChat('ai', 'Centralized Orchestrator Ready',
+      'Shared WorkspaceState initialized on prod-eu-west.\n• Tier 0 (0ms): use j/k, :po, or Esc anytime.\n• Tier 1 (gemini-decision-1, 0 out tok): click [1] or type "analyze payments-api performance" to swap the viewport from CPU/Mem to PerformanceCanvasView.');
   </script>
 </body>
 </html>
