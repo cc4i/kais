@@ -1,7 +1,7 @@
 ---
 slug: phase0-kaiscore-foundation
 kind: plan
-status: draft
+status: in-progress
 parent: docs/specs/2026-11-30-phase0-kaiscore-foundation-design.md
 ---
 
@@ -10,7 +10,7 @@ parent: docs/specs/2026-11-30-phase0-kaiscore-foundation-design.md
 **Linked Spec**: [`docs/specs/2026-11-30-phase0-kaiscore-foundation-design.md`](../specs/2026-11-30-phase0-kaiscore-foundation-design.md)  
 **Author**: Architect Agent  
 **Date**: 2026-11-30 (Updated 2026-12-01 for v3.0 Centralized Orchestrator)  
-**Status**: Draft  
+**Status**: In Progress  
 
 ---
 

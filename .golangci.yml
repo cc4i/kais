@@ -1,0 +1,61 @@
+version: "2"
+
+run:
+  allow-parallel-runners: true
+  timeout: 5m
+  issues-exit-code: 1
+  tests: true
+
+linters:
+  enable:
+    - bodyclose
+    - copyloopvar
+    - depguard
+    - errcheck
+    - errorlint
+    - gosec
+    - govet
+    - ineffassign
+    - misspell
+    - revive
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+
+  settings:
+    depguard:
+      rules:
+        kaiscore_isolation:
+          files:
+            - "**/kaiscore/**.go"
+          deny:
+            - pkg: "github.com/derailed/k9s"
+              desc: "Rule 1: kaiscore must not import upstream derailed/k9s packages."
+            - pkg: "github.com/derailed/tview"
+              desc: "Rule 1: kaiscore must not import tview UI packages."
+            - pkg: "github.com/derailed/tcell"
+              desc: "Rule 1: kaiscore must not import tcell terminal packages."
+            - pkg: "github.com/charmbracelet"
+              desc: "Rule 1: kaiscore must not import Bubble Tea / Charmbracelet TUI packages."
+
+        k8s_boundary:
+          files:
+            - "**/kaiscore/pkg/**.go"
+            - "!**/kaiscore/pkg/k8s/**.go"
+            - "!**/kaiscore/pkg/remote/**.go"
+          deny:
+            - pkg: "k8s.io/api"
+              desc: "Rule 2: only kaiscore/pkg/k8s and kaiscore/pkg/remote may import k8s.io/api."
+            - pkg: "k8s.io/client-go"
+              desc: "Rule 2: only kaiscore/pkg/k8s and kaiscore/pkg/remote may import k8s.io/client-go."
+
+        adk_genai_encapsulation:
+          files:
+            - "**/*.go"
+            - "!**/kaiscore/pkg/agent/**.go"
+          deny:
+            - pkg: "google.golang.org/adk"
+              desc: "Rule 3: only kaiscore/pkg/agent/** may import google.golang.org/adk."
+            - pkg: "google.golang.org/genai"
+              desc: "Rule 3: only kaiscore/pkg/agent/** may import google.golang.org/genai."

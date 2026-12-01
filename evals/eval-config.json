@@ -62,6 +62,13 @@
       "id": "eval-docs-hygiene",
       "name": "Zero Workstation Path Leaks & Deprecated Model Hygiene in docs/",
       "type": "hygiene"
+    },
+    {
+      "id": "eval-phase0-adr-and-firewall",
+      "name": "Phase 0 ADR & 3-Rule depguard Firewall Configuration",
+      "type": "directive",
+      "targets": ["docs/adr/001-kaiscore-architecture.md", ".golangci.yml", "kaiscore/.golangci.yml"],
+      "must_contain": ["depguard", "kaiscore", "k8s.io", "google.golang.org/adk"]
     }
   ]
 }

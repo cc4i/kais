@@ -1,7 +1,7 @@
 ---
 slug: phase0-kaiscore-foundation
 kind: spec
-status: draft
+status: approved
 ---
 
 # Spec: Phase 0 — Standalone `kaiscore` Module, 3-Rule Firewall & Config Foundation
@@ -9,7 +9,7 @@ status: draft
 **Linked Intent**: [`docs/intent/2026-11-30-phase0-kaiscore-foundation-intent.md`](../intent/2026-11-30-phase0-kaiscore-foundation-intent.md)  
 **Author**: Architect Agent  
 **Date**: 2026-11-30 (Updated 2026-12-01 for v3.0 Centralized Orchestrator)  
-**Status**: Draft  
+**Status**: Approved  
 
 ---
 
@@ -433,5 +433,5 @@ func Load(opts LoadOptions) (*Config, error)
 ## 5. Adversarial Review & Sign-Off
 
 - **Spec Gate Verdict**: [ ] PASSED by `spec-validator` (optional pre-plan gate)
-- **Sign-off**: [ ] Tech Lead / Product Owner approval by @cc4i on YYYY-MM-DD
+- **Sign-off**: [x] Tech Lead / Product Owner approval by @cc4i on 2026-12-01
 - **Ready for Stage 3 (Build)**: [`docs/plans/2026-11-30-phase0-kaiscore-foundation-phase-1.md`](../plans/2026-11-30-phase0-kaiscore-foundation-phase-1.md)

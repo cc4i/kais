@@ -12,7 +12,7 @@ Active Release: **v0.1-foundation (Phase 0–1 Centralized Orchestrator, K8s-Nat
 
 | Milestone | Phase Mapping | Linked Intent | Linked Spec | Linked Plan | Status | Shipped Commit | Owner |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **001: `kaiscore` Workspace, 3-Rule Firewall, `ViewSpec` Types & S1/S2 Config Foundation** | Phase 0 (Wk 1–2) | [`2026-11-30-phase0-kaiscore-foundation-intent.md`](../intent/2026-11-30-phase0-kaiscore-foundation-intent.md) | [`2026-11-30-phase0-kaiscore-foundation-design.md`](../specs/2026-11-30-phase0-kaiscore-foundation-design.md) | [`2026-11-30-phase0-kaiscore-foundation-phase-1.md`](../plans/2026-11-30-phase0-kaiscore-foundation-phase-1.md) | PLAN_DRAFT | - | @cc4i |
+| **001: `kaiscore` Workspace, 3-Rule Firewall, `ViewSpec` Types & S1/S2 Config Foundation** | Phase 0 (Wk 1–2) | [`2026-11-30-phase0-kaiscore-foundation-intent.md`](../intent/2026-11-30-phase0-kaiscore-foundation-intent.md) | [`2026-11-30-phase0-kaiscore-foundation-design.md`](../specs/2026-11-30-phase0-kaiscore-foundation-design.md) | [`2026-11-30-phase0-kaiscore-foundation-phase-1.md`](../plans/2026-11-30-phase0-kaiscore-foundation-phase-1.md) | IN_CONSTRUCTION | - | @cc4i |
 | **002: `ClusterReader`, `pkg/signals` (K8s-Native Deep Perf), `SafeProjection`, 13 Analyzers, `BlastRadiusGraph`, Centralized `pkg/orchestrator` + `gemini-decision-1` S1 + `ADK-Go v2` S2 (`gemini-4-neon`/`gemini-4-hydrogen`/`claude-opus-5-5` + `SKILL.md`) & `kais-cli`** | Phase 1 (Wk 3–6) | - | - | - | PROPOSED | - | @cc4i |
 
 ---

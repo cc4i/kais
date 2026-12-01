@@ -1,0 +1,64 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "KaisConfig",
+  "type": "object",
+  "required": ["apiVersion"],
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": { "type": "string", "const": "kais.io/v1alpha1" },
+    "airgapped": { "type": "boolean", "default": false },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defaultMode": { "type": "string", "enum": ["observe", "propose", "auto-safe"], "default": "observe" },
+        "contextOverrides": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "enum": ["observe", "propose", "auto-safe"] }
+        }
+      }
+    },
+    "redaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["safe-projection", "deep-scrubbed"], "default": "safe-projection" },
+        "allowDeepContext": { "type": "boolean", "default": false },
+        "customPatterns": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "ai": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defaultProfile": { "type": "string" },
+        "system1Profile": { "type": "string" },
+        "system2Profile": { "type": "string" },
+        "asyncEnrichment": { "type": "boolean", "default": true },
+        "profiles": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["provider", "model"],
+            "additionalProperties": false,
+            "properties": {
+              "provider": { "type": "string", "enum": ["gemini-decision", "gemini", "anthropic", "openai-compat"] },
+              "model": { "type": "string", "minLength": 1 },
+              "baseURL": { "type": "string", "format": "uri" },
+              "apiKeyEnv": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
+              "fallbackProfile": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "k9sFallback": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "configDir": { "type": "string" }
+      }
+    }
+  }
+}

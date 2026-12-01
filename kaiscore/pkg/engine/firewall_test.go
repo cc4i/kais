@@ -1,0 +1,235 @@
+package engine_test
+
+import (
+	"fmt"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type firewallViolation struct {
+	rule       string
+	file       string
+	importPath string
+}
+
+func (v firewallViolation) String() string {
+	return fmt.Sprintf("%s violated by %s importing %q", v.rule, v.file, v.importPath)
+}
+
+func checkImports(relPath string, imports []string) []firewallViolation {
+	rel := filepath.ToSlash(relPath)
+	var violations []firewallViolation
+
+	rule1Denied := []string{
+		"github.com/derailed/k9s",
+		"github.com/derailed/tview",
+		"github.com/derailed/tcell",
+		"github.com/charmbracelet",
+	}
+	rule2Denied := []string{
+		"k8s.io/api",
+		"k8s.io/client-go",
+	}
+	rule3Denied := []string{
+		"google.golang.org/adk",
+		"google.golang.org/genai",
+	}
+
+	inK8sBoundary := strings.HasPrefix(rel, "pkg/k8s/") || strings.HasPrefix(rel, "pkg/remote/")
+	inAgentBoundary := strings.HasPrefix(rel, "pkg/agent/")
+
+	for _, imp := range imports {
+		for _, denied := range rule1Denied {
+			if hasImportPrefix(imp, denied) {
+				violations = append(violations, firewallViolation{rule: "Rule 1 (kaiscore isolation)", file: rel, importPath: imp})
+			}
+		}
+		if strings.HasPrefix(rel, "pkg/") && !inK8sBoundary {
+			for _, denied := range rule2Denied {
+				if hasImportPrefix(imp, denied) {
+					violations = append(violations, firewallViolation{rule: "Rule 2 (k8s.io boundary)", file: rel, importPath: imp})
+				}
+			}
+		}
+		if !inAgentBoundary {
+			for _, denied := range rule3Denied {
+				if hasImportPrefix(imp, denied) {
+					violations = append(violations, firewallViolation{rule: "Rule 3 (adk/genai encapsulation)", file: rel, importPath: imp})
+				}
+			}
+		}
+	}
+	return violations
+}
+
+func hasImportPrefix(imp, prefix string) bool {
+	return imp == prefix || strings.HasPrefix(imp, prefix+"/")
+}
+
+func kaiscoreRoot(t *testing.T) string {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller failed")
+	}
+	// .../kaiscore/pkg/engine/firewall_test.go -> .../kaiscore
+	return filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+}
+
+func TestArchitecturalFirewallOnKaiscoreSource(t *testing.T) {
+	t.Parallel()
+
+	root := kaiscoreRoot(t)
+	fset := token.NewFileSet()
+	var violations []firewallViolation
+	scanned := 0
+
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") {
+			return nil
+		}
+		scanned++
+		fileAST, parseErr := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if parseErr != nil {
+			return parseErr
+		}
+		var imports []string
+		for _, spec := range fileAST.Imports {
+			unquoted, unqErr := strconv.Unquote(spec.Path.Value)
+			if unqErr != nil {
+				return unqErr
+			}
+			imports = append(imports, unquoted)
+		}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		violations = append(violations, checkImports(rel, imports)...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking kaiscore failed: %v", err)
+	}
+	if scanned == 0 {
+		t.Fatal("expected to scan at least one .go file in kaiscore")
+	}
+	for _, v := range violations {
+		t.Errorf("architectural firewall failure: %s", v)
+	}
+}
+
+func TestKaiscoreGoModContainsZeroProhibitedModules(t *testing.T) {
+	t.Parallel()
+
+	goModPath := filepath.Join(kaiscoreRoot(t), "go.mod")
+	data, err := os.ReadFile(goModPath)
+	if err != nil {
+		t.Fatalf("reading kaiscore/go.mod: %v", err)
+	}
+	content := string(data)
+	prohibited := []string{
+		"github.com/derailed/k9s",
+		"github.com/derailed/tview",
+		"github.com/derailed/tcell",
+		"github.com/charmbracelet/",
+	}
+	for _, mod := range prohibited {
+		if strings.Contains(content, mod) {
+			t.Errorf("kaiscore/go.mod must not depend on prohibited module %q", mod)
+		}
+	}
+}
+
+func TestFirewallRejectsProhibitedImports(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		relPath   string
+		src       string
+		wantCount int
+	}{
+		{
+			name:      "Rule 1 rejects derailed/k9s in pkg/engine",
+			relPath:   "pkg/engine/bad.go",
+			src:       `package engine; import _ "github.com/derailed/k9s/internal/dao"`,
+			wantCount: 1,
+		},
+		{
+			name:      "Rule 1 rejects charmbracelet bubbletea in pkg/config",
+			relPath:   "pkg/config/bad.go",
+			src:       `package config; import _ "github.com/charmbracelet/bubbletea"`,
+			wantCount: 1,
+		},
+		{
+			name:      "Rule 2 rejects k8s.io/client-go in pkg/config",
+			relPath:   "pkg/config/bad.go",
+			src:       `package config; import _ "k8s.io/client-go/kubernetes"`,
+			wantCount: 1,
+		},
+		{
+			name:      "Rule 2 permits k8s.io/client-go in pkg/k8s",
+			relPath:   "pkg/k8s/reader.go",
+			src:       `package k8s; import _ "k8s.io/client-go/kubernetes"`,
+			wantCount: 0,
+		},
+		{
+			name:      "Rule 3 rejects adk/v2 in pkg/engine",
+			relPath:   "pkg/engine/bad.go",
+			src:       `package engine; import _ "google.golang.org/adk/v2/agent"`,
+			wantCount: 1,
+		},
+		{
+			name:      "Rule 3 rejects genai in pkg/config",
+			relPath:   "pkg/config/bad.go",
+			src:       `package config; import _ "google.golang.org/genai"`,
+			wantCount: 1,
+		},
+		{
+			name:      "Rule 3 permits adk/v2 and genai in pkg/agent",
+			relPath:   "pkg/agent/runtime.go",
+			src:       `package agent; import (_ "google.golang.org/adk/v2/agent"; _ "google.golang.org/genai")`,
+			wantCount: 0,
+		},
+	}
+
+	fset := token.NewFileSet()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fileAST, err := parser.ParseFile(fset, tc.relPath, tc.src, parser.ImportsOnly)
+			if err != nil {
+				t.Fatalf("parse fixture: %v", err)
+			}
+			var imports []string
+			for _, spec := range fileAST.Imports {
+				unquoted, err := strconv.Unquote(spec.Path.Value)
+				if err != nil {
+					t.Fatalf("unquote: %v", err)
+				}
+				imports = append(imports, unquoted)
+			}
+			got := checkImports(tc.relPath, imports)
+			if len(got) != tc.wantCount {
+				t.Errorf("checkImports(%s) returned %d violations (%v), want %d", tc.relPath, len(got), got, tc.wantCount)
+			}
+		})
+	}
+}
