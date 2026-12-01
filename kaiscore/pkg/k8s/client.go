@@ -56,23 +56,36 @@ func NewDirectReaderFromKubeconfig(kubeconfigPath, contextOverride string) (engi
 		}
 	}
 
-	restCfg.QPS = defaultClientQPS
-	restCfg.Burst = defaultClientBurst
-
-	httpClient, err := rest.HTTPClientFor(restCfg)
+	reader, err := newDirectReaderFromRESTConfig(restCfg, ctxName)
 	if err != nil {
-		return nil, ctxName, fmt.Errorf("create kubernetes HTTP client: %w", err)
+		return nil, ctxName, err
 	}
-	dyn, err := dynamic.NewForConfigAndClient(restCfg, httpClient)
+	return reader, ctxName, nil
+}
+
+// newDirectReaderFromRESTConfig builds a lean DirectReader (QPS=30, Burst=60) that retains its
+// HTTP client so Close can release idle connections when contexts are switched.
+func newDirectReaderFromRESTConfig(restCfg *rest.Config, ctxName string) (*DirectReader, error) {
+	cfg := rest.CopyConfig(restCfg)
+	cfg.QPS = defaultClientQPS
+	cfg.Burst = defaultClientBurst
+
+	httpClient, err := rest.HTTPClientFor(cfg)
 	if err != nil {
-		return nil, ctxName, fmt.Errorf("create dynamic kubernetes client: %w", err)
+		return nil, fmt.Errorf("create kubernetes HTTP client: %w", err)
+	}
+	dyn, err := dynamic.NewForConfigAndClient(cfg, httpClient)
+	if err != nil {
+		return nil, fmt.Errorf("create dynamic kubernetes client: %w", err)
 	}
 
 	helper := &restHelper{
-		baseURL: strings.TrimRight(restCfg.Host, "/"),
+		baseURL: strings.TrimRight(cfg.Host, "/"),
 		client:  httpClient,
 	}
-	return NewDirectReader(helper, dyn, ctxName), ctxName, nil
+	reader := NewDirectReader(helper, dyn, ctxName)
+	reader.httpClient = httpClient
+	return reader, nil
 }
 
 // restHelper implements ClusterHelper & DiscoverySource directly over rest.HTTPClientFor

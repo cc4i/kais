@@ -49,6 +49,70 @@ if [ -n "$STAGED_GO_SRC" ]; then
     fi
 fi
 
+# 1b. Hard pause: staged code (added/modified/renamed/deleted) requires zero `draft` plans and
+#     at least one `approved` / `in-progress` YAML plan (mirrors scripts/agent_guard.py).
+STAGED_CODE=$(git diff --cached --name-only --diff-filter=ACMRD | grep -E '^(kaiscore|cmd|internal|pkg|scripts)/|^(README\.md|AGENTS\.md)$' || true)
+if [ -n "$STAGED_CODE" ]; then
+    if ! python3 - <<'PY'
+import glob
+import subprocess
+import sys
+
+
+def front_matter_status(text):
+    if not text.startswith("---\n"):
+        return None
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        return None
+    for line in text[4:end].split("\n"):
+        key, sep, value = line.partition(":")
+        if sep and key.strip() == "status":
+            return value.split("#")[0].strip()
+    return None
+
+
+def plan_text(path):
+    staged = subprocess.run(["git", "show", ":" + path], capture_output=True, text=True)
+    if staged.returncode == 0:
+        return staged.stdout
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+staged_plans = subprocess.run(
+    ["git", "diff", "--cached", "--name-only", "--", "docs/plans"], capture_output=True, text=True
+).stdout.split()
+paths = sorted(set(glob.glob("docs/plans/*.md")) | {p for p in staged_plans if p.endswith(".md")})
+statuses = {}
+for path in paths:
+    if path.endswith(("/README.md", "/00-ROADMAP.md")):
+        continue
+    text = plan_text(path)
+    if text is None:
+        continue
+    status = front_matter_status(text)
+    if status is not None:
+        statuses[path] = status
+
+drafts = [p for p, s in statuses.items() if s == "draft"]
+active = [p for p, s in statuses.items() if s in ("approved", "in-progress")]
+if drafts:
+    print("draft plan(s) awaiting human approval: " + ", ".join(sorted(drafts)))
+    sys.exit(1)
+if not active:
+    print("no YAML plan in docs/plans/ is `approved` or `in-progress`")
+    sys.exit(1)
+PY
+    then
+        echo -e "${RED}${BOLD}❌ SDLC VIOLATION: staged code requires zero draft plans and an approved/in-progress plan in docs/plans/ (hard pause before implementation).${RESET}"
+        exit 1
+    fi
+fi
+
 # 2. Strict YAML docs-chain check
 if [ -f "./scripts/check_docs_chain.py" ]; then
     if ! python3 ./scripts/check_docs_chain.py; then

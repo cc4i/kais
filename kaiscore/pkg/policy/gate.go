@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -196,25 +197,69 @@ func (g *Gate) ApplyApprovedPatch(
 	return doc, &rec, nil
 }
 
-// Undo previews and optionally applies a Server-Side Dry-Run rollback for a prior applied AuditRecord.
+// Undo previews and optionally applies a Server-Side Dry-Run rollback for a prior applied AuditRecord,
+// evaluating policy against the context recorded on the audit entry.
 func (g *Gate) Undo(
 	ctx context.Context,
 	reader engine.ClusterReader,
 	auditID string,
 	dryRunOnly bool,
 ) (*engine.PatchPreview, *AuditRecord, error) {
-	if g.store == nil {
-		return nil, nil, errors.New("audit store not configured")
-	}
-	orig, err := g.store.FindByID(auditID)
+	orig, err := g.findAudit(auditID)
 	if err != nil {
 		return nil, nil, err
 	}
+	return g.undoWithTarget(ctx, reader, orig.Context, orig, dryRunOnly)
+}
+
+// UndoForContext is the context-aware rollback entry point used by the Orchestrator. It fails
+// closed when the active context is empty, the audit record carries no context, or the active
+// context differs from the record's context (on both preview and apply), so a rollback recorded
+// on one cluster can never be replayed against another.
+func (g *Gate) UndoForContext(
+	ctx context.Context,
+	reader engine.ClusterReader,
+	activeContext, auditID string,
+	dryRunOnly bool,
+) (*engine.PatchPreview, *AuditRecord, error) {
+	active := strings.TrimSpace(activeContext)
+	if active == "" {
+		return nil, nil, errors.New("undo requires an active context; none is selected")
+	}
+	orig, err := g.findAudit(auditID)
+	if err != nil {
+		return nil, nil, err
+	}
+	recorded := strings.TrimSpace(orig.Context)
+	if recorded == "" {
+		return nil, nil, fmt.Errorf("audit record %q has no recorded context; refusing rollback", auditID)
+	}
+	if recorded != active {
+		return nil, nil, fmt.Errorf("audit record %q belongs to context %s, active context is %s; switch context before undo", auditID, recorded, active)
+	}
+	return g.undoWithTarget(ctx, reader, active, orig, dryRunOnly)
+}
+
+func (g *Gate) findAudit(auditID string) (*AuditRecord, error) {
+	if g.store == nil {
+		return nil, errors.New("audit store not configured")
+	}
+	return g.store.FindByID(auditID)
+}
+
+func (g *Gate) undoWithTarget(
+	ctx context.Context,
+	reader engine.ClusterReader,
+	targetContext string,
+	orig *AuditRecord,
+	dryRunOnly bool,
+) (*engine.PatchPreview, *AuditRecord, error) {
+	auditID := orig.ID
 	if orig.PreApplyYAML == "" {
 		return nil, nil, fmt.Errorf("audit record %q has no preApplyYAML snapshot for rollback", auditID)
 	}
 	if !dryRunOnly {
-		if err := g.CheckMutation(orig.Context, "undo"); err != nil {
+		if err := g.CheckMutation(targetContext, "undo"); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -246,8 +291,8 @@ func (g *Gate) Undo(
 		APIVersion:      AuditAPIVersion,
 		ID:              newAuditID(),
 		Timestamp:       time.Now().UTC(),
-		Context:         orig.Context,
-		PolicyMode:      g.EffectiveMode(orig.Context),
+		Context:         targetContext,
+		PolicyMode:      g.EffectiveMode(targetContext),
 		Action:          "undo:" + orig.ID,
 		Target:          orig.Target,
 		PatchType:       engine.PatchMerge,

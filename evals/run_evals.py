@@ -53,20 +53,41 @@ def eval_template(case: dict[str, Any], root: Path) -> tuple[bool, list[str]]:
     return not errors, errors
 
 
+def _directive_files(root: Path, rel: str) -> list[tuple[str, Path]]:
+    """Expand a directive target: files map to themselves, directories to non-test *.go files."""
+    p = root / rel
+    if p.is_dir():
+        return [
+            (str(f.relative_to(root)), f)
+            for f in sorted(p.glob("*.go"))
+            if not f.name.endswith("_test.go")
+        ]
+    return [(rel, p)]
+
+
 def eval_directive(case: dict[str, Any], root: Path) -> tuple[bool, list[str]]:
     errors: list[str] = []
-    for rel in case.get("targets", []):
-        p = root / rel
-        if not p.exists():
-            errors.append(f"Missing directive file: {rel}")
+    for target in case.get("targets", []):
+        if not (root / target).exists():
+            errors.append(f"Missing directive file: {target}")
             continue
-        text = p.read_text(encoding="utf-8")
-        low = text.lower()
+        files = _directive_files(root, target)
+        if not files:
+            errors.append(f"Directive directory {target} contains no non-test .go files")
+            continue
+        combined = ""
+        for rel, p in files:
+            text = p.read_text(encoding="utf-8")
+            combined += text + "\n"
+            for token in case.get("must_not_contain", []):
+                if token in text:
+                    errors.append(f"Directive {rel} contains forbidden token '{token}'")
+            if DEPRECATED_MODEL_RE.search(text):
+                errors.append(f"Directive {rel} contains deprecated model slug")
+        low = combined.lower()
         for token in case.get("must_contain", []):
             if token.lower() not in low:
-                errors.append(f"Directive {rel} missing invariant '{token}'")
-        if DEPRECATED_MODEL_RE.search(text):
-            errors.append(f"Directive {rel} contains deprecated model slug")
+                errors.append(f"Directive {target} missing invariant '{token}'")
     return not errors, errors
 
 

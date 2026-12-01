@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,8 +14,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 )
 
@@ -30,6 +32,8 @@ func (f *cliFakeReader) ResolveGVR(_ context.Context, short string) (engine.GVR,
 	switch strings.ToLower(strings.TrimPrefix(short, ":")) {
 	case "deploy", "deployment", "deployments":
 		return engine.GVRDeployments, nil
+	case "no", "node", "nodes":
+		return engine.GVRNodes, nil
 	default:
 		return engine.GVRPods, nil
 	}
@@ -133,12 +137,98 @@ func newCLIFixture() *cliFakeReader {
 	}
 }
 
+// newMockOllama serves HEAD probes and an OpenAI-compatible chat endpoint that first calls
+// list_resources(nodes, allNamespaces) and answers once the tool result is present.
+func newMockOllama(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		var body struct {
+			Messages []map[string]any `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		hasToolResult := false
+		for _, m := range body.Messages {
+			if m["role"] == "tool" {
+				hasToolResult = true
+			}
+		}
+		msg := map[string]any{"role": "assistant", "content": "Two nodes: node-1 and node-old are Ready."}
+		if !hasToolResult {
+			msg = map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
+				"id": "call_nodes", "type": "function",
+				"function": map[string]any{"name": "list_resources", "arguments": `{"resource":"nodes","allNamespaces":true}`},
+			}}}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": msg}}})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func writeKaisYAML(t *testing.T, dir, body string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if body != "" {
+		if err := os.WriteFile(filepath.Join(dir, "kais.yaml"), []byte(body), 0o600); err != nil {
+			t.Fatalf("write kais.yaml: %v", err)
+		}
+	}
+	return dir
+}
+
+type cliHarness struct {
+	t          *testing.T
+	tmp        string
+	auditPath  string
+	ctxFactory contextManagerFactoryFunc
+	rdFactory  readerFactoryFunc
+}
+
+func newHarness(t *testing.T) *cliHarness {
+	t.Helper()
+	tmp := t.TempDir()
+	h := &cliHarness{t: t, tmp: tmp, auditPath: filepath.Join(tmp, "audit.jsonl")}
+	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
+		return k8s.NewStaticContextManager("staging-gke",
+			k8s.StaticContext{Name: "staging-gke", Cluster: "gke-staging", Reader: newCLIFixture()},
+			k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: newCLIFixture()},
+		), nil
+	}
+	h.rdFactory = func(_, _ string) (engine.ClusterReader, string, error) {
+		return newCLIFixture(), "in-cluster", nil
+	}
+	return h
+}
+
+func (h *cliHarness) run(cfgDir string, args ...string) (string, error) {
+	var out bytes.Buffer
+	cmd := newRootCmd(cliDeps{
+		stdout:                &out,
+		stderr:                &out,
+		auditPath:             h.auditPath,
+		sessionDir:            filepath.Join(h.tmp, "sessions"),
+		readerFactory:         h.rdFactory,
+		contextManagerFactory: h.ctxFactory,
+	})
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs(append([]string{"--config", cfgDir}, args...))
+	err := cmd.Execute()
+	return out.String(), err
+}
+
 func TestCLISubcommandsAndOutputFormats(t *testing.T) {
 	t.Parallel()
 
-	tmpDir := t.TempDir()
-	auditPath := filepath.Join(tmpDir, "audit.jsonl")
-	store := policy.NewAuditStore(auditPath)
+	h := newHarness(t)
+	store := policy.NewAuditStore(h.auditPath)
 	_ = store.Append(policy.AuditRecord{
 		ID:           "aud-test-1",
 		Context:      "staging-gke",
@@ -151,15 +241,8 @@ func TestCLISubcommandsAndOutputFormats(t *testing.T) {
 		DryRunPassed: true,
 	})
 
-	// Local mock endpoint for models --check
-	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer localSrv.Close()
-
-	cfgDir := filepath.Join(tmpDir, "cfg")
-	_ = os.MkdirAll(cfgDir, 0o700)
-	kaisYAML := `apiVersion: kais.io/v1alpha1
+	ollama := newMockOllama(t)
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cfg"), `apiVersion: kais.io/v1alpha1
 policy:
   defaultMode: observe
   contextOverrides:
@@ -171,37 +254,15 @@ ai:
     local-s1:
       provider: openai-compat
       model: gemma-4-26b-a4b-it
-      baseURL: ` + localSrv.URL + `/v1
+      baseURL: `+ollama.URL+`/v1
     local-s2:
       provider: openai-compat
       model: gemma-4-26b-a4b-it
-      baseURL: ` + localSrv.URL + `/v1
-`
-	if err := os.WriteFile(filepath.Join(cfgDir, "kais.yaml"), []byte(kaisYAML), 0o600); err != nil {
-		t.Fatalf("write kais.yaml: %v", err)
-	}
-
-	runCLI := func(args ...string) (string, error) {
-		var out bytes.Buffer
-		deps := cliDeps{
-			stdout:     &out,
-			stderr:     &out,
-			auditPath:  auditPath,
-			sessionDir: filepath.Join(tmpDir, "sessions"),
-			readerFactory: func(_, _ string) (engine.ClusterReader, string, error) {
-				return newCLIFixture(), "staging-gke", nil
-			},
-		}
-		cmd := newRootCmd(deps)
-		cmd.SetOut(&out)
-		cmd.SetErr(&out)
-		cmd.SetArgs(append([]string{"--config", cfgDir}, args...))
-		err := cmd.Execute()
-		return out.String(), err
-	}
+      baseURL: `+ollama.URL+`/v1
+`)
 
 	// 1. health across json, table, and md
-	outJSON, err := runCLI("health", "-n", "prod", "--format", "json")
+	outJSON, err := h.run(cfgDir, "health", "-n", "prod", "--format", "json")
 	if err != nil {
 		t.Fatalf("health --format json: %v\n%s", err, outJSON)
 	}
@@ -212,47 +273,66 @@ ai:
 	if healthView.Health == nil || len(healthView.Health.Analyzers) != 13 {
 		t.Errorf("expected 13 analyzers in health JSON, got %+v", healthView.Health)
 	}
-
-	outMD, err := runCLI("health", "-n", "prod", "--format", "md")
-	if err != nil || !strings.Contains(outMD, "# Cluster Health Report") {
+	if strings.Contains(healthView.Subtitle, "[tier0-local") {
+		t.Errorf("JSON subtitle must not carry rendered routing metadata: %q", healthView.Subtitle)
+	}
+	outMD, err := h.run(cfgDir, "health", "-n", "prod", "--format", "md")
+	if err != nil || !strings.Contains(outMD, "# Cluster Health Report") || !strings.Contains(outMD, "_[tier0-local]_") {
 		t.Fatalf("health --format md unexpected: err=%v out=%s", err, outMD)
 	}
-
-	outTable, err := runCLI("health", "-n", "prod", "--format", "table")
-	if err != nil || !strings.Contains(outTable, "OOMKilled") {
+	outTable, err := h.run(cfgDir, "health", "-n", "prod", "--format", "table")
+	if err != nil || !strings.Contains(outTable, "OOMKilled") || !strings.Contains(outTable, "[tier0-local]") {
 		t.Fatalf("health --format table unexpected: err=%v out=%s", err, outTable)
+	}
+	if _, err := h.run(cfgDir, "health", "--format", "xml"); err == nil {
+		t.Fatalf("expected unsupported format error")
 	}
 
 	// 2. upgrade-check
-	outUp, err := runCLI("upgrade-check", "-n", "prod", "--format", "table")
-	if err != nil || !strings.Contains(outUp, "Kubelet Version Skew") {
+	outUp, err := h.run(cfgDir, "upgrade-check", "-n", "prod", "--target-version", "v1.35", "--format", "table")
+	if err != nil || !strings.Contains(outUp, "Kubelet Version Skew") || !strings.Contains(outUp, "Target v1.35") {
 		t.Fatalf("upgrade-check unexpected: err=%v out=%s", err, outUp)
 	}
 
 	// 3. perf
-	outPerf, err := runCLI("perf", "checkout-api", "-n", "prod", "--format", "table")
+	outPerf, err := h.run(cfgDir, "perf", "checkout-api", "-n", "prod", "--format", "table")
 	if err != nil || !strings.Contains(outPerf, "35.0%") {
 		t.Fatalf("perf unexpected: err=%v out=%s", err, outPerf)
 	}
 
-	// 4. diagnose
-	outDiag, err := runCLI("diagnose", "deployment/checkout-api", "-n", "prod", "--format", "md")
+	// 4. diagnose (Tier 0)
+	outDiag, err := h.run(cfgDir, "diagnose", "deployment/checkout-api", "-n", "prod", "--format", "md")
 	if err != nil || !strings.Contains(outDiag, "Diagnosis:") {
 		t.Fatalf("diagnose unexpected: err=%v out=%s", err, outDiag)
 	}
 
-	// 5. ask (offline/airgapped deterministic Tier-0 routing with --session)
-	outAsk, err := runCLI("ask", "analyze checkout-api performance", "-n", "prod", "--airgapped", "--session", "sess-cli-1", "--format", "json")
+	// 5. ask --airgapped with local Ollama: real Nodes table + narrative, no health fallback
+	outAsk, err := h.run(cfgDir, "ask", "list", "all", "nodes", "--airgapped", "--session", "sess-cli-1", "--format", "table")
 	if err != nil {
 		t.Fatalf("ask --airgapped failed: %v\n%s", err, outAsk)
 	}
+	for _, want := range []string{"NAME", "STATUS", "ROLES", "VERSION", "node-1", "node-old", "v1.30.1", "Two nodes", "[system2-deep | openai-compat/gemma-4-26b-a4b-it]"} {
+		if !strings.Contains(outAsk, want) {
+			t.Errorf("ask table output missing %q:\n%s", want, outAsk)
+		}
+	}
+	if strings.Contains(outAsk, "Cluster Health") {
+		t.Fatalf("ask must not fall back to a health report:\n%s", outAsk)
+	}
+	outAskJSON, err := h.run(cfgDir, "ask", "list all nodes", "--format", "json")
+	if err != nil {
+		t.Fatalf("ask json failed: %v\n%s", err, outAskJSON)
+	}
 	var askView engine.ViewSpec
-	if err := json.Unmarshal([]byte(outAsk), &askView); err != nil || askView.Kind != engine.ViewPerformanceCanvas {
+	if err := json.Unmarshal([]byte(outAskJSON), &askView); err != nil || askView.Kind != engine.ViewDynamicTable || len(askView.Columns) != 4 || askView.Columns[0].Name != "NAME" || askView.Tier != engine.TierSystem2Deep {
 		t.Fatalf("ask JSON unexpected: err=%v view=%+v", err, askView)
+	}
+	if strings.Contains(askView.Subtitle, "[system2-deep") {
+		t.Fatalf("JSON subtitle must stay untouched: %q", askView.Subtitle)
 	}
 
 	// 6. models --check (live probe) and --check=false (offline listing)
-	outModels, err := runCLI("models", "--check", "--airgapped", "--format", "json")
+	outModels, err := h.run(cfgDir, "models", "--check", "--airgapped", "--format", "json")
 	if err != nil {
 		t.Fatalf("models --check failed: %v\n%s", err, outModels)
 	}
@@ -260,21 +340,194 @@ ai:
 	if err := json.Unmarshal([]byte(outModels), &mh); err != nil || len(mh) != 2 || !mh[0].Healthy {
 		t.Fatalf("models --check JSON unexpected: err=%v mh=%+v", err, mh)
 	}
-	outModelsNoCheck, err := runCLI("models", "--check=false", "--airgapped", "--format", "table")
+	outModelsNoCheck, err := h.run(cfgDir, "models", "--check=false", "--airgapped", "--format", "table")
 	if err != nil || !strings.Contains(outModelsNoCheck, "configured (not probed)") {
 		t.Fatalf("models --check=false unexpected: err=%v out=%s", err, outModelsNoCheck)
 	}
 
 	// 7. undo (--dry-run succeeds; without --dry-run/--yes errors; --yes under --readonly denied by PolicyGate)
-	outUndoDry, err := runCLI("undo", "aud-test-1", "--dry-run", "--format", "table")
+	outUndoDry, err := h.run(cfgDir, "undo", "aud-test-1", "--dry-run", "--format", "table")
 	if err != nil || !strings.Contains(outUndoDry, "Undo Rollback Preview") {
 		t.Fatalf("undo --dry-run failed: err=%v out=%s", err, outUndoDry)
 	}
-	if _, err := runCLI("undo", "aud-test-1"); err == nil || !strings.Contains(err.Error(), "--yes") {
+	if _, err := h.run(cfgDir, "undo", "aud-test-1"); err == nil || !strings.Contains(err.Error(), "--yes") {
 		t.Fatalf("expected undo without --dry-run/--yes to require confirmation, got %v", err)
 	}
-	if _, err := runCLI("undo", "aud-test-1", "--yes", "--readonly"); err == nil || !strings.Contains(strings.ToLower(err.Error()), "readonly") {
+	if _, err := h.run(cfgDir, "undo", "aud-test-1", "--yes", "--readonly"); err == nil || !strings.Contains(strings.ToLower(err.Error()), "readonly") {
 		t.Fatalf("expected undo --yes under --readonly to be denied by PolicyGate, got %v", err)
 	}
-	_ = config.APIVersionV1Alpha1
+}
+
+func TestCLIAskFailsFastWithoutSystem2Profile(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+
+	emptyCfg := writeKaisYAML(t, filepath.Join(h.tmp, "empty"), "")
+	out, err := h.run(emptyCfg, "ask", "list all nodes")
+	if err == nil || !strings.Contains(err.Error(), "no AI model configured") {
+		t.Fatalf("ask without AI config err = %v", err)
+	}
+	if strings.Contains(out, "Cluster Health") {
+		t.Fatalf("ask without AI must not emit a health report: %s", out)
+	}
+
+	s1Only := writeKaisYAML(t, filepath.Join(h.tmp, "s1only"), `apiVersion: kais.io/v1alpha1
+ai:
+  system1Profile: s1
+  profiles:
+    s1:
+      provider: gemini-decision
+      model: gemini-decision-1
+      baseURL: http://127.0.0.1:1
+`)
+	if _, err := h.run(s1Only, "ask", "list all nodes"); err == nil || !strings.Contains(err.Error(), "no AI model configured") {
+		t.Fatalf("ask with S1-only config err = %v", err)
+	}
+	if _, err := h.run(emptyCfg, "diagnose", "deployment/checkout-api", "--deep"); err == nil || !strings.Contains(err.Error(), "no AI model configured") {
+		t.Fatalf("diagnose --deep without AI err = %v", err)
+	}
+}
+
+func TestCLIAskSurfacesMisconfiguredSystem2Profile(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	h := newHarness(t)
+	badCloud := writeKaisYAML(t, filepath.Join(h.tmp, "badcloud"), `apiVersion: kais.io/v1alpha1
+ai:
+  system2Profile: cloud
+  profiles:
+    cloud:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: https://api.example.com/v1
+      apiKeyEnv: KAIS_TEST_UNSET_KEY_FOR_CLI
+`)
+	if _, err := h.run(badCloud, "ask", "list all nodes"); err == nil || !strings.Contains(err.Error(), "API key") {
+		t.Fatalf("misconfigured System 2 profile must surface init error, got %v", err)
+	}
+}
+
+func TestCLICtxListSwitchAndFallbackRules(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cfg"), `apiVersion: kais.io/v1alpha1
+policy:
+  defaultMode: observe
+  contextOverrides:
+    staging-gke: propose
+`)
+
+	out, err := h.run(cfgDir, "ctx")
+	if err != nil {
+		t.Fatalf("ctx: %v\n%s", err, out)
+	}
+	for _, want := range []string{"ACTIVE", "CONTEXT", "CLUSTER", "POLICY", "staging-gke", "gke-prod", "propose", "observe", "*"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("ctx output missing %q:\n%s", want, out)
+		}
+	}
+
+	outJSON, err := h.run(cfgDir, "ctx", "prod-gke", "--format", "json")
+	if err != nil {
+		t.Fatalf("ctx prod-gke: %v\n%s", err, outJSON)
+	}
+	var v engine.ViewSpec
+	if err := json.Unmarshal([]byte(outJSON), &v); err != nil {
+		t.Fatalf("ctx json must be pure JSON: %v\n%s", err, outJSON)
+	}
+	if !strings.Contains(v.Subtitle, "not modified") || len(v.Rows) != 2 || v.Rows[0].Cells[1] != "prod-gke" || v.Rows[0].Cells[0] != "*" {
+		t.Fatalf("unexpected ctx switch view: %+v", v)
+	}
+
+	if _, err := h.run(cfgDir, "ctx", "ghost"); err == nil || !strings.Contains(err.Error(), "prod-gke, staging-gke") {
+		t.Fatalf("ctx ghost err = %v", err)
+	}
+	if _, err := h.run(cfgDir, "ctx", "a", "b"); err == nil {
+		t.Fatalf("ctx must accept at most one argument")
+	}
+
+	unset := newHarness(t)
+	unset.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
+		return k8s.NewStaticContextManager("", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: newCLIFixture()}), nil
+	}
+	if out, err := unset.run(cfgDir, "ctx"); err != nil || !strings.Contains(out, "dev-gke") {
+		t.Fatalf("ctx with unset current-context: err=%v out=%s", err, out)
+	}
+
+	inCluster := newHarness(t)
+	inCluster.ctxFactory = func(_, _ string) (engine.ContextManager, error) { return nil, k8s.ErrNoLocalContexts }
+	if out, err := inCluster.run(cfgDir, "health", "--format", "json"); err != nil || !strings.Contains(out, "\"health\"") {
+		t.Fatalf("health must fall back to in-cluster reader on ErrNoLocalContexts: err=%v out=%s", err, out)
+	}
+	if _, err := inCluster.run(cfgDir, "ctx"); !errors.Is(err, k8s.ErrNoLocalContexts) {
+		t.Fatalf("ctx must never fall back to in-cluster config, got %v", err)
+	}
+	if _, err := inCluster.run(cfgDir, "--context", "prod-gke", "health"); !errors.Is(err, k8s.ErrNoLocalContexts) {
+		t.Fatalf("explicit --context must not silently fall back to in-cluster config, got %v", err)
+	}
+
+	badFlag := newHarness(t)
+	badFlag.ctxFactory = func(_, ctxName string) (engine.ContextManager, error) {
+		return nil, fmt.Errorf("kube context %q is not configured in local kubeconfig", ctxName)
+	}
+	if _, err := badFlag.run(cfgDir, "--context", "ghost", "health"); err == nil || !strings.Contains(err.Error(), "ghost") {
+		t.Fatalf("invalid --context must surface error, got %v", err)
+	}
+
+	legacy := newHarness(t)
+	legacy.ctxFactory = nil
+	if out, err := legacy.run(cfgDir, "health", "--format", "json"); err != nil || !strings.Contains(out, "\"health\"") {
+		t.Fatalf("legacy readerFactory path: err=%v out=%s", err, out)
+	}
+	none := newHarness(t)
+	none.ctxFactory, none.rdFactory = nil, nil
+	if _, err := none.run(cfgDir, "health"); err == nil {
+		t.Fatalf("expected error without any cluster access factory")
+	}
+}
+
+func TestRenderViewSpecLogGraphAndDiffViews(t *testing.T) {
+	t.Parallel()
+
+	logView := engine.FormatLogAnomalyView(&engine.LogAnomalyReport{
+		Target: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-1"}, TotalLines: 120, ErrorLines: 6,
+		ErrorRatePerMin: 1.5, P50Ms: 20, P95Ms: 412, P99Ms: 900,
+		Clusters: []engine.LogAnomalyCluster{{Signature: "status=503", Count: 6, SampleLine: "ERROR status=503 latency_ms=412"}},
+	}, engine.TierSystem2Deep, "anthropic/claude-opus-5-5", nil)
+	logView.Narrative = "5xx spike"
+	graphView := engine.FormatGraphView(&engine.BlastRadiusView{
+		Root:        engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "api"},
+		Direction:   "top-down",
+		Nodes:       []engine.GraphNode{{ID: "a"}, {ID: "b"}},
+		Edges:       []engine.GraphEdge{{From: "a", To: "b", Relation: "owns"}},
+		Affected:    []engine.ResourceRef{{Version: "v1", Resource: "services", Namespace: "prod", Name: "api-svc"}},
+		PDBBlockers: []engine.ResourceRef{{Group: "policy", Version: "v1", Resource: "poddisruptionbudgets", Namespace: "prod", Name: "api-pdb"}},
+	}, engine.TierLocalFast, "tier0-local", nil)
+	diffView := &engine.ViewSpec{
+		Kind: engine.ViewDiffConfirmation, Title: "Dry-Run Patch Preview", Tier: engine.TierSystem2Deep,
+		DiffPreview: &engine.PatchPreview{UnifiedDiff: "- replicas: 2\n+ replicas: 3\n"},
+	}
+
+	for _, format := range []string{"table", "md"} {
+		var buf bytes.Buffer
+		for _, v := range []*engine.ViewSpec{logView, graphView, diffView} {
+			if err := renderViewSpec(&buf, v, format); err != nil {
+				t.Fatalf("render %s: %v", format, err)
+			}
+		}
+		out := buf.String()
+		for _, want := range []string{"120", "412", "status=503", "ERROR status=503 latency_ms=412", "top-down", "prod/api-svc", "prod/api-pdb", "+ replicas: 3", "5xx spike", "anthropic/claude-opus-5-5"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s render missing %q:\n%s", format, want, out)
+			}
+		}
+		if !strings.Contains(out, "[tier0-local]") || strings.Contains(out, "[tier0-local | tier0-local]") {
+			t.Errorf("%s render must deduplicate routing metadata:\n%s", format, out)
+		}
+	}
+	if got := routingMeta(&engine.ViewSpec{}); got != "" {
+		t.Errorf("routingMeta for empty view = %q", got)
+	}
+	if err := renderModelHealth(&bytes.Buffer{}, nil, "xml"); err == nil {
+		t.Errorf("expected unsupported format error from renderModelHealth")
+	}
 }

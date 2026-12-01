@@ -1,7 +1,7 @@
 ---
 slug: llm-only-nl-local-kubectx
 kind: plan
-status: draft
+status: in-progress
 parent: docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md
 ---
 
@@ -10,7 +10,7 @@ parent: docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md
 **Linked Spec**: [`docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md`](../specs/2026-12-01-llm-only-nl-local-kubectx-design.md)  
 **Author**: Architect Agent  
 **Date**: 2026-12-01  
-**Status**: Draft
+**Status**: In Progress
 
 ---
 
@@ -48,16 +48,16 @@ parent: docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md
 ## 3. Micro-Stepped Execution Groups
 
 ### Execution Group 1: `pkg/engine` Contracts & Shared Views, `pkg/policy` Undo Guard, and `pkg/k8s` Single-Owner `ContextManager` (TDD)
-- [ ] **Step 1.0 (Activate Plan After Approval)**: Flip parent spec to `status: approved`, flip this plan to `status: in-progress`, update `docs/plans/00-ROADMAP.md` to `IN_CONSTRUCTION`, and run `make docs-index`.
-- [ ] **Step 1.1 (Red)**:
+- [x] **Step 1.0 (Activate Plan After Approval)**: Flip parent spec to `status: approved`, flip this plan to `status: in-progress`, update `docs/plans/00-ROADMAP.md` to `IN_CONSTRUCTION`, and run `make docs-index`.
+- [x] **Step 1.1 (Red)**:
   - Write unit tests in `kaiscore/pkg/engine/tables_test.go` covering `IsClusterScopedGVR`, `FormatResourceTable` (Node Ready/NotReady+SchedulingDisabled/Unknown/sorted roles/`<none>`, Pod `Terminating`/waiting status/`float64`+`int64` restarts/container denominator, Deployment omitted `replicas=1` vs explicit `replicas=0`, Service default `ClusterIP`/`<none>` ports, empty-title fallback, generic fallback), and shared `Format{Health,Perf,Graph,LogAnomaly,Contexts}View` builders.
   - Add fail-closed `UndoForContext` tests (mismatched context on both `dryRunOnly=true` and `dryRunOnly=false`, empty `activeContext`, empty `orig.Context`, and legacy `Undo` backward compatibility) in `kaiscore/pkg/policy/policy_test.go`.
   - Write unit tests in `kaiscore/pkg/k8s/context_test.go` covering `KubeContextManager` allowlist, `.Cluster` alias only (zero tokens/certs/server URLs), `ErrNoLocalContexts` on empty kubeconfig, eager invalid `initialContext` rejection, lazy `Current()`/`CurrentReader()`, atomic build-then-swap-then-close on `SwitchContext`, empty/whitespace rejection before self-switch, self-switch no-op, failed-build rollback preserving old reader, idempotent `Close()`, `DirectReader.Close()` + `InformerReader.Close()`, and `StaticContextManager`. Verify tests fail.
-- [ ] **Step 1.2 (Green)**: Update `kaiscore/pkg/engine/contracts.go`, create `kaiscore/pkg/engine/{tables.go,views.go}`, add `UndoForContext` in `kaiscore/pkg/policy/gate.go`, implement `kaiscore/pkg/k8s/context.go`, and wire `httpClient` + `Close()` in `kaiscore/pkg/k8s/{client.go,direct.go,informer.go}`. Verify `cd kaiscore && go test -count=1 -race -cover ./pkg/engine/... ./pkg/policy/... ./pkg/k8s/...` passes with `pkg/engine >= 80%` and `pkg/policy >= 80%`.
-- [ ] **Step 1.3 (Refactor & Firewall — `pkg/k8s` Lean Rule)**: Add the non-test `pkg/k8s/*.go` umbrella-import ban (`kubernetes`, `discovery`, `dynamic/dynamicinformer`) to `kaiscore/pkg/engine/firewall_test.go`, update synthetic fixture `firewall_test.go:190-195` to an allowed lean import (`k8s.io/client-go/dynamic`), add explicit non-test rejection and `*_test.go` allowance cases, and run `cd kaiscore && go test -count=1 -race ./pkg/engine/... && go vet ./pkg/engine/... ./pkg/policy/... ./pkg/k8s/...`.
+- [x] **Step 1.2 (Green)**: Update `kaiscore/pkg/engine/contracts.go`, create `kaiscore/pkg/engine/{tables.go,views.go}`, add `UndoForContext` in `kaiscore/pkg/policy/gate.go`, implement `kaiscore/pkg/k8s/context.go`, and wire `httpClient` + `Close()` in `kaiscore/pkg/k8s/{client.go,direct.go,informer.go}`. Verify `cd kaiscore && go test -count=1 -race -cover ./pkg/engine/... ./pkg/policy/... ./pkg/k8s/...` passes with `pkg/engine >= 80%` and `pkg/policy >= 80%`.
+- [x] **Step 1.3 (Refactor & Firewall — `pkg/k8s` Lean Rule)**: Add the non-test `pkg/k8s/*.go` umbrella-import ban (`kubernetes`, `discovery`, `dynamic/dynamicinformer`) to `kaiscore/pkg/engine/firewall_test.go`, update synthetic fixture `firewall_test.go:190-195` to an allowed lean import (`k8s.io/client-go/dynamic`), add explicit non-test rejection and `*_test.go` allowance cases, and run `cd kaiscore && go test -count=1 -race ./pkg/engine/... && go vet ./pkg/engine/... ./pkg/policy/... ./pkg/k8s/...`.
 
 ### Execution Group 2: `pkg/agent` Wire Parity, Complete Redaction & 10-Tool Single-Owner Runtime (TDD)
-- [ ] **Step 2.1 (Red)**: Expand `kaiscore/pkg/agent/agent_test.go` to cover:
+- [x] **Step 2.1 (Red)**: Expand `kaiscore/pkg/agent/agent_test.go` to cover:
   - `DecisionRouter.Route` returning `engine.ErrDecisionUnavailable` when airgapped/unreachable, propagating `context.Canceled` untouched, `Mode() == "unavailable"`, and `selectChips` returning `nil`.
   - Anthropic and OpenAI-compat/Ollama request payloads carrying `"tools"` with lowercase JSON schemas, empty-struct `{"type":"object","properties":{}}` on `list_kube_contexts`, coalesced assistant text + `tool_calls`, non-`"adk-"` ID synthesis & pairing across stripped IDs, empty `""` zero-arg acceptance, and explicit error on non-empty malformed JSON args.
   - Sensitive-key (`IsSensitiveKey`), typed-slice (`[]string`, `[]map[string]any`, `[][]string`), struct, `FunctionCall.Args`, `FunctionResponse.Response`, and `CapturedView` redaction across `BeforeModelCallback` (`SetEscapeHTML(false)` so `<REDACTED>` never false-positives), `AfterToolCallback`, `scrubViewSpec`, and `JSONLSessionService`.
@@ -66,37 +66,37 @@ parent: docs/specs/2026-12-01-llm-only-nl-local-kubectx-design.md
   - Parallel tool call `-race` test (multiple `FunctionCall`s in one response) confirming zero data races via `toolMu` + atomic `ContextManager.Current()`.
   - `MaxLLMCalls: 8` exhaustion test confirming `adkagent.ErrLLMCallsLimitExceeded` is trapped cleanly, emitting `StreamDelta{Done:true}` and returning `CapturedView` (or step-limit narrative if empty).
   - Defense-in-depth: `observe`-started runtime never registers `propose_resource_patch`; `PolicyGate == nil` fails closed; `--airgapped` checks both primary and `FallbackProfile` and rejects empty `openai-compat` `BaseURL`; unknown context switch lists allowed local contexts. Verify tests fail.
-- [ ] **Step 2.2 (Green)**: Update `kaiscore/pkg/agent/{decision.go,models.go,session_jsonl.go,callbacks.go,tools.go,runtime.go}` to satisfy all tests. Verify `cd kaiscore && go test -count=1 -race -cover ./pkg/agent/...` passes cleanly.
-- [ ] **Step 2.3 (Refactor & Firewall — `pkg/agent` Isolation)**: Add the zero `pkg/agent -> pkg/orchestrator` AST check to `kaiscore/pkg/engine/firewall_test.go` and run `cd kaiscore && go test -count=1 -race ./pkg/engine/... ./pkg/agent/... && go vet ./pkg/agent/...`.
+- [x] **Step 2.2 (Green)**: Update `kaiscore/pkg/agent/{decision.go,models.go,session_jsonl.go,callbacks.go,tools.go,runtime.go}` to satisfy all tests. Verify `cd kaiscore && go test -count=1 -race -cover ./pkg/agent/...` passes cleanly.
+- [x] **Step 2.3 (Refactor & Firewall — `pkg/agent` Isolation)**: Add the zero `pkg/agent -> pkg/orchestrator` AST check to `kaiscore/pkg/engine/firewall_test.go` and run `cd kaiscore && go test -count=1 -race ./pkg/engine/... ./pkg/agent/... && go vet ./pkg/agent/...`.
 
 ### Execution Group 3: `pkg/orchestrator` LLM-Only NL Pipeline & Tier-0 `:ctx` (TDD)
-- [ ] **Step 3.1 (Red)**: Rewrite `kaiscore/pkg/orchestrator/orchestrator_test.go` to verify:
+- [x] **Step 3.1 (Red)**: Rewrite `kaiscore/pkg/orchestrator/orchestrator_test.go` to verify:
   - Tier-0 `:no -n prod` (cluster-scoped Node columns, clean title without empty `()`), `:po -n prod` (Pod columns), `:ctx` (list local contexts, 0 AI calls; non-panicking error when `ContextManager == nil`), `:ctx prod-gke` (switches single-owner `ContextManager`, updates `PolicyMode` to `observe`, resets `Namespace` and `ActiveResource`, rejects unknown context), and cross-context `undo` denial via `UndoForContext`.
   - Fail-fast `*orchestrator.AINotConfiguredError` (with scrubbed query) on both `ActionNaturalLanguage` and `diagnose --deep` when `DeepAgent == nil`.
   - `DecisionRouter` `engine.ErrDecisionUnavailable` falling through cleanly to System 2, while `context.Canceled` aborts immediately.
   - System 1 `MutationIntent` blocking writes under `observe` (and failing closed when `PolicyGate == nil`) before System 2 runs.
   - System 2 `CapturedView`, narrative-only fallback `ViewSpec`, chip merge precedence (`deepRes.SuggestedChips` > `dec.Chips` > `CapturedView.Chips`, valid-only, clamped `<= 4`), safe `RouterMode`, `LastPayload` + `ViewStack` (`PushView`), `diagnose --deep` `RouterMode`/target/error-path sync, and `ContextManager` workspace re-sync even when `Analyze` errors after a context switch. Verify tests fail.
-- [ ] **Step 3.2 (Green)**: Delete `DeterministicRoute`, `defaultChipsForQuery`, `extractTargetWorkload`, `containsAny`, `resourceDocsToTable` from `router_tier0.go`; delete `kaiscore/pkg/orchestrator/views.go`; update `orchestrator.go` to delegate to atomic `ContextManager.Current()`, `engine.Format*View`, `UndoForContext`, and clean LLM-only `handleNaturalLanguage`. Verify `cd kaiscore && go test -count=1 -race -cover ./pkg/orchestrator/...` passes at `>= 80.0%` coverage.
-- [ ] **Step 3.3 (Refactor & Package Verification)**: Run `cd kaiscore && go test -count=1 -race ./pkg/... && go vet ./pkg/...` (scoped to `./pkg/...` before Group 4 updates `cmd/kais-cli`).
+- [x] **Step 3.2 (Green)**: Delete `DeterministicRoute`, `defaultChipsForQuery`, `extractTargetWorkload`, `containsAny`, `resourceDocsToTable` from `router_tier0.go`; delete `kaiscore/pkg/orchestrator/views.go`; update `orchestrator.go` to delegate to atomic `ContextManager.Current()`, `engine.Format*View`, `UndoForContext`, and clean LLM-only `handleNaturalLanguage`. Verify `cd kaiscore && go test -count=1 -race -cover ./pkg/orchestrator/...` passes at `>= 80.0%` coverage.
+- [x] **Step 3.3 (Refactor & Package Verification)**: Run `cd kaiscore && go test -count=1 -race ./pkg/... && go vet ./pkg/...` (scoped to `./pkg/...` before Group 4 updates `cmd/kais-cli`).
 
 ### Execution Group 4: `cmd/kais-cli` `ctx` Subcommand, Airgapped Local Ollama `ask` & Full View Renderers (TDD)
-- [ ] **Step 4.1 (Red)**: Update `kaiscore/cmd/kais-cli/cli_test.go` to verify:
+- [x] **Step 4.1 (Red)**: Update `kaiscore/cmd/kais-cli/cli_test.go` to verify:
   - `kais-cli ctx` (including kubeconfig with unset `current-context`) lists local contexts; `kais-cli ctx prod-gke --format json` outputs pure valid JSON with `"*"` and session-scoped notice in `Subtitle`; unknown context fails clearly without falling back to `InClusterConfig`.
   - `kais-cli ask "list all nodes" --airgapped --format table` and `--format json` against a local mock OpenAI-compat/Ollama server returning `list_resources(resource="nodes", allNamespaces=true)` renders the Nodes table, narrative, and deduplicated `[tier | routerMode]` metadata without mutating JSON `Subtitle`.
   - `kais-cli ask "list all nodes"` with an empty config directory fails fast with `no AI model configured` and does NOT emit a Cluster Health Report; S1-only config also fails fast with `AINotConfiguredError`.
   - `format.go` renders `ViewLogAnomaly`, `ViewTopologyGraph`, and `DiffPreview` in both `table` and `md` formats. Verify tests fail.
-- [ ] **Step 4.2 (Green)**: Update `kaiscore/cmd/kais-cli/{main.go,root.go,format.go}` (wire `contextManagerFactory: k8s.NewKubeContextManager` only in `main.go`, guard in-cluster fallback strictly on `errors.Is(err, k8s.ErrNoLocalContexts) && kubeconfig == "" && context == ""`, register `ctx [name]` with `MaximumNArgs(1)`, gate S1 on `ProviderGeminiDecision`, pass `needDeep=true` on `ask` even under `--airgapped`, propagate System 2 init errors, complete `format.go` renderers). Verify `cd kaiscore && go test -count=1 -race -cover ./...` passes across ALL 11 packages with `>= 80.0%` in all 8 pure-Go packages and `cmd/kais-cli`.
-- [ ] **Step 4.3 (Refactor & Binary Budget)**: Run `make format && make build-cli` and verify `bin/kais-cli` stays strictly `< 35 MB` and `make lint` passes cleanly with zero `unparam` or firewall warnings.
+- [x] **Step 4.2 (Green)**: Update `kaiscore/cmd/kais-cli/{main.go,root.go,format.go}` (wire `contextManagerFactory: k8s.NewKubeContextManager` only in `main.go`, guard in-cluster fallback strictly on `errors.Is(err, k8s.ErrNoLocalContexts) && kubeconfig == "" && context == ""`, register `ctx [name]` with `MaximumNArgs(1)`, gate S1 on `ProviderGeminiDecision`, pass `needDeep=true` on `ask` even under `--airgapped`, propagate System 2 init errors, complete `format.go` renderers). Verify `cd kaiscore && go test -count=1 -race -cover ./...` passes across ALL 11 packages with `>= 80.0%` in all 8 pure-Go packages and `cmd/kais-cli`.
+- [x] **Step 4.3 (Refactor & Binary Budget)**: Run `make format && make build-cli` and verify `bin/kais-cli` stays strictly `< 35 MB` and `make lint` passes cleanly with zero `unparam` or firewall warnings.
 
 ### Execution Group 5: SDLC Hook Hardening, Docs, Evals, 2-Commit Ship & Audit
-- [ ] **Step 5.1 (Pre-Commit Active-Plan Guard + Hermetic Test)**:
+- [x] **Step 5.1 (Pre-Commit Active-Plan Guard + Hermetic Test)**:
   - Update `.githooks/pre-commit` to inspect `git diff --cached --name-only --diff-filter=ACMRD` against `^(kaiscore|cmd|internal|pkg|scripts)/|^(README\.md|AGENTS\.md)$` and parse leading YAML front matter (via Python stdlib reading staged index via `git show :path` with working-tree fallback for unstaged plans) across `docs/plans/*.md`, rejecting whenever any plan is `status: draft` or zero plans are `approved`/`in-progress`.
   - Verify in a hermetic `mktemp -d` git repo seeded on branch `feat/test` with stub dated `docs/{intent,specs,plans}` and stub `Makefile` (`verify:\n\t@true`) covering all 3 cases (`draft` -> reject, all `shipped` -> reject, `in-progress` -> pass), then delete the temp directory.
-- [ ] **Step 5.2 (Feature Map, Evals & Post-Mortem)**:
+- [x] **Step 5.2 (Feature Map, Evals & Post-Mortem)**:
   - Update `docs/FEATURE-MAP.md` documenting Milestone 002b (`ContextManager`, `FormatResourceTable`, shared `pkg/engine/views.go`, `UndoForContext`, LLM-only NL pipeline, `kais-cli ctx`, and `.githooks/pre-commit` active-plan guard).
   - Add `must_not_contain` and non-test `*.go` directory expansion to `evals/run_evals.py` (`eval_directive`), add `"ctx"` to `eval-phase1-cli-commands`, add `eval-phase1-5-no-regex-nlp` in `evals/eval-config.json`, add a planted-mutant entry in `evals/manifest.json` verified by `python3 scripts/validate_eval_graders.py`, and refresh SHA-256 locks via `python3 scripts/audit_eval_integrity.py --update-manifest`.
   - Update `docs/references/lessons.md` if any new empirical findings emerge during implementation.
-- [ ] **Step 5.3 (Commit 1 — Verified Implementation)**:
+- [x] **Step 5.3 (Commit 1 — Verified Implementation)**:
   - Write adversarial review artifact `docs/reviews/2026-12-01-llm-only-nl-local-kubectx-review.md`.
   - Tick Steps 1.0–5.2 and Step 5.3 while keeping Step 5.4 unticked (`status: in-progress`), run `make docs-index && make verify && make eval && make audit && make check-bands && make build-cli`, and commit all code, Step 1.0 activated spec/roadmap/index, hooks, evals, feature map, and review cleanly (explicit `git add` paths only) -> produces `<commit1-sha>`.
 - [ ] **Step 5.4 (Commit 2 — Docs-Only Ship Stamp & Black-Hat Gate)**:

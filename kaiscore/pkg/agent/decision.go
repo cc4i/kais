@@ -8,22 +8,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
-	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
 const defaultDecisionsEndpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-decision-1:decide"
 
-// DecisionConfig configures the System 1 decision router (gemini-decision-1 + offline fallback).
+// ErrDecisionUnavailable aliases engine.ErrDecisionUnavailable so callers outside pkg/agent
+// can test for it without importing ADK/genai.
+var ErrDecisionUnavailable = engine.ErrDecisionUnavailable
+
+// DecisionConfig configures the optional System 1 decision router (gemini-decision-1).
 type DecisionConfig struct {
 	Profile           engine.ModelProfile
-	FallbackLocal     *engine.ModelProfile
 	APIKey            string
 	Airgapped         bool
 	EscalateThreshold float64
@@ -31,8 +34,9 @@ type DecisionConfig struct {
 	Scrubber          *redact.Scrubber
 }
 
-// DecisionRouter implements engine.DecisionRouter using zero-output-token Decisions API
-// prefill routing with deterministic Tier-0 fallback offline.
+// DecisionRouter implements engine.DecisionRouter using a zero-output-token Decisions API
+// prefill request. When the endpoint is offline, unconfigured, or blocked by --airgapped it
+// returns engine.ErrDecisionUnavailable; it never guesses intent with local heuristics.
 type DecisionRouter struct {
 	cfg DecisionConfig
 }
@@ -51,21 +55,26 @@ func NewDecisionRouter(cfg DecisionConfig) *DecisionRouter {
 	return &DecisionRouter{cfg: cfg}
 }
 
-// Mode returns the primary routing mode configured for this router.
+func (r *DecisionRouter) endpoint() string {
+	if ep := strings.TrimSpace(r.cfg.Profile.BaseURL); ep != "" {
+		return ep
+	}
+	return defaultDecisionsEndpoint
+}
+
+// Mode returns the routing mode configured for this router ("unavailable" when blocked).
 func (r *DecisionRouter) Mode() string {
-	if r.cfg.Airgapped && !isLocalURL(r.cfg.Profile.BaseURL) {
-		if r.cfg.FallbackLocal != nil {
-			return "ollama-local"
-		}
-		return "deterministic-tier0"
+	if r.cfg.Airgapped && !isLocalURL(r.endpoint()) {
+		return "unavailable"
 	}
-	if r.cfg.Profile.Provider == engine.ProviderGeminiDecision {
+	switch {
+	case r.cfg.Profile.Provider == engine.ProviderGeminiDecision:
 		return "gemini-decision"
-	}
-	if r.cfg.Profile.Provider != "" {
+	case r.cfg.Profile.Provider != "":
 		return r.cfg.Profile.Provider
+	default:
+		return "unavailable"
 	}
-	return "deterministic-tier0"
 }
 
 type decisionWireRequest struct {
@@ -86,40 +95,41 @@ type decisionWireResponse struct {
 	SuggestedChipID []string `json:"suggestedChipID"`
 }
 
-// Route dispatches a single zero-output-token prefill decision request to gemini-decision-1,
-// falling back cleanly to deterministic Tier-0 rules when offline or airgapped.
+func unavailable(reason string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrDecisionUnavailable, fmt.Sprintf(reason, args...))
+}
+
+// Route dispatches a single zero-output-token prefill decision request to gemini-decision-1.
+// Context cancellation is propagated unchanged; every other failure wraps ErrDecisionUnavailable.
 func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) (*engine.DecisionResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	start := time.Now()
 	thresh := req.EscalateThreshold
 	if thresh <= 0 {
 		thresh = r.cfg.EscalateThreshold
 	}
 
-	// Enforce --airgapped boundary before attempting any external network call.
-	endpoint := strings.TrimSpace(r.cfg.Profile.BaseURL)
-	if endpoint == "" {
-		endpoint = defaultDecisionsEndpoint
-	}
+	endpoint := r.endpoint()
 	if r.cfg.Airgapped && !isLocalURL(endpoint) {
-		return orchestrator.DeterministicRoute(req), nil
+		return nil, unavailable("--airgapped blocks non-local decision endpoint")
 	}
-
 	apiKey := r.cfg.APIKey
 	if apiKey == "" && r.cfg.Profile.APIKeyEnv != "" {
 		apiKey = os.Getenv(r.cfg.Profile.APIKeyEnv)
 	}
 	if apiKey == "" && !isLocalURL(endpoint) {
-		return orchestrator.DeterministicRoute(req), nil
+		return nil, unavailable("no API key configured for decision endpoint")
 	}
 
 	modelName := r.cfg.Profile.Model
 	if modelName == "" {
 		modelName = "gemini-decision-1"
 	}
-
-	wireReq := decisionWireRequest{
+	body, err := json.Marshal(decisionWireRequest{
 		Model:           modelName,
-		MaxOutputTokens: 0, // Zero output tokens: single prefill calibration pass.
+		MaxOutputTokens: 0,
 		Query:           r.cfg.Scrubber.ScrubText(req.Query),
 		Context: map[string]any{
 			"clusterContext": req.Workspace.ClusterContext,
@@ -135,15 +145,13 @@ func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) 
 			string(engine.ViewDiffConfirmation),
 		},
 		Tools: req.AvailableTools,
-	}
-
-	body, err := json.Marshal(wireReq)
+	})
 	if err != nil {
-		return orchestrator.DeterministicRoute(req), nil
+		return nil, unavailable("encode request: %v", err)
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return orchestrator.DeterministicRoute(req), nil
+		return nil, unavailable("build request: %v", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
@@ -152,23 +160,24 @@ func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) 
 
 	resp, err := r.cfg.HTTPClient.Do(httpReq)
 	if err != nil {
-		return orchestrator.DeterministicRoute(req), nil
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, unavailable("request failed: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return orchestrator.DeterministicRoute(req), nil
+		return nil, unavailable("HTTP %d", resp.StatusCode)
 	}
-
 	var wireResp decisionWireResponse
 	if err := json.NewDecoder(resp.Body).Decode(&wireResp); err != nil {
-		return orchestrator.DeterministicRoute(req), nil
+		return nil, unavailable("decode response: %v", err)
 	}
 
 	vk := engine.ViewKind(wireResp.ViewKind)
 	if !vk.Valid() {
 		vk = engine.ViewDynamicTable
 	}
-	chips := selectChips(req, wireResp.SuggestedChipID)
 	return &engine.DecisionResult{
 		ViewKind:        vk,
 		ViewConfidence:  wireResp.ViewConfidence,
@@ -176,31 +185,31 @@ func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) 
 		EscalateSystem2: wireResp.EscalateScore >= thresh,
 		EscalateScore:   wireResp.EscalateScore,
 		MutationIntent:  wireResp.MutationIntent,
-		Chips:           chips,
+		Chips:           selectChips(req, wireResp.SuggestedChipID),
 		RouterMode:      "gemini-decision",
 		LatencyMs:       time.Since(start).Milliseconds(),
 	}, nil
 }
 
+// selectChips maps suggested chip IDs onto caller-provided candidates; nil when none match.
 func selectChips(req engine.DecisionRequest, ids []string) []engine.ActionChip {
-	if len(req.CandidateChips) > 0 && len(ids) > 0 {
-		byID := make(map[string]engine.ActionChip, len(req.CandidateChips))
-		for _, c := range req.CandidateChips {
-			byID[c.Hotkey] = c
-		}
-		var chosen []engine.ActionChip
-		for _, id := range ids {
-			if c, ok := byID[id]; ok && len(chosen) < 4 {
-				chosen = append(chosen, c)
-			}
-		}
-		if len(chosen) > 0 {
-			return chosen
+	if len(req.CandidateChips) == 0 || len(ids) == 0 {
+		return nil
+	}
+	byID := make(map[string]engine.ActionChip, len(req.CandidateChips))
+	for _, c := range req.CandidateChips {
+		byID[c.Hotkey] = c
+	}
+	var chosen []engine.ActionChip
+	for _, id := range ids {
+		if c, ok := byID[id]; ok && len(chosen) < 4 {
+			chosen = append(chosen, c)
 		}
 	}
-	return orchestrator.DeterministicRoute(req).Chips
+	return chosen
 }
 
+// isLocalURL matches config's airgap host rules: localhost, loopback/private IPs, .local, .internal.
 func isLocalURL(raw string) bool {
 	if raw == "" {
 		return false
@@ -209,8 +218,18 @@ func isLocalURL(raw string) bool {
 	if err != nil {
 		return false
 	}
-	h := strings.ToLower(u.Hostname())
-	return h == "localhost" || h == "127.0.0.1" || h == "::1" || strings.HasPrefix(h, "10.") || strings.HasPrefix(h, "192.168.") || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal")
+	h := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.IsLoopback() || addr.IsPrivate()
+	}
+	return (strings.HasSuffix(h, ".local") && len(h) > len(".local")) ||
+		(strings.HasSuffix(h, ".internal") && len(h) > len(".internal"))
 }
 
 func resolveProfileAPIKey(profile engine.ModelProfile, overrides map[string]string) string {
@@ -233,12 +252,7 @@ func resolveProfileAPIKey(profile engine.ModelProfile, overrides map[string]stri
 	case engine.ProviderAnthropic:
 		return os.Getenv("ANTHROPIC_API_KEY")
 	case engine.ProviderOpenAICompat:
-		if v := os.Getenv("OPENAI_API_KEY"); v != "" {
-			return v
-		}
-		if isLocalURL(profile.BaseURL) {
-			return "ollama"
-		}
+		return os.Getenv("OPENAI_API_KEY")
 	}
 	return ""
 }

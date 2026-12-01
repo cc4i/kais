@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,7 @@ type DirectReader struct {
 	discovery   *DiscoveryRegistry
 	contextName string
 	metricsRing *MetricsRing
+	httpClient  *http.Client
 
 	canIMu    sync.RWMutex
 	canICache map[string]canICacheEntry
@@ -304,8 +306,12 @@ func (d *DirectReader) ApplyPatch(ctx context.Context, gvr engine.GVR, ns, name 
 	return &doc, nil
 }
 
-// Close releases DirectReader resources.
-func (d *DirectReader) Close() {}
+// Close releases idle HTTP connections held by the DirectReader. It is safe to call repeatedly.
+func (d *DirectReader) Close() {
+	if d != nil && d.httpClient != nil {
+		d.httpClient.CloseIdleConnections()
+	}
+}
 
 // MetricsRing returns the context-scoped MetricsRing for history inspection.
 func (d *DirectReader) MetricsRing() *MetricsRing {

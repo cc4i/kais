@@ -9,6 +9,7 @@ import (
 	"iter"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/gemini"
@@ -19,6 +20,7 @@ import (
 
 // BuildModel constructs an ADK-Go v2 model.LLM adapter for Gemini (via ADK model/gemini),
 // Anthropic Messages API, or OpenAI-compatible Chat Completions (Ollama/vLLM/OpenAI).
+// Non-local endpoints require an API key; the "ollama" placeholder key is local-only.
 func BuildModel(ctx context.Context, profile engine.ModelProfile, apiKey string, httpClient *http.Client) (model.LLM, error) {
 	if strings.TrimSpace(profile.Model) == "" {
 		return nil, fmt.Errorf("profile %q has empty model", profile.Name)
@@ -26,13 +28,15 @@ func BuildModel(ctx context.Context, profile engine.ModelProfile, apiKey string,
 	if httpClient == nil {
 		httpClient = http.DefaultClient
 	}
+	missingKey := func(endpoint string) error {
+		return fmt.Errorf("profile %q requires an API key for non-local endpoint %q (set apiKeyEnv in kais.yaml)", profile.Name, endpoint)
+	}
 	switch profile.Provider {
 	case engine.ProviderGemini:
-		cfg := &genai.ClientConfig{
-			APIKey:     apiKey,
-			Backend:    genai.BackendGeminiAPI,
-			HTTPClient: httpClient,
+		if apiKey == "" && !isLocalURL(profile.BaseURL) {
+			return nil, missingKey(resolveDefaultEndpoint(profile))
 		}
+		cfg := &genai.ClientConfig{APIKey: apiKey, Backend: genai.BackendGeminiAPI, HTTPClient: httpClient}
 		if profile.BaseURL != "" {
 			cfg.HTTPOptions = genai.HTTPOptions{BaseURL: profile.BaseURL}
 		}
@@ -43,32 +47,182 @@ func BuildModel(ctx context.Context, profile engine.ModelProfile, apiKey string,
 		if base == "" {
 			base = "https://api.anthropic.com"
 		}
-		return &anthropicHTTPModel{
-			modelName: profile.Model,
-			baseURL:   base,
-			apiKey:    apiKey,
-			client:    httpClient,
-		}, nil
+		if apiKey == "" && !isLocalURL(base) {
+			return nil, missingKey(base)
+		}
+		return &anthropicHTTPModel{modelName: profile.Model, baseURL: base, apiKey: apiKey, client: httpClient}, nil
 
 	case engine.ProviderOpenAICompat:
-		if apiKey == "" {
-			apiKey = "ollama"
-		}
 		base := strings.TrimRight(profile.BaseURL, "/")
 		if base == "" {
 			base = "http://127.0.0.1:11434/v1"
 		}
-		return &openaiCompatHTTPModel{
-			modelName: profile.Model,
-			baseURL:   base,
-			apiKey:    apiKey,
-			client:    httpClient,
-		}, nil
+		if apiKey == "" {
+			if !isLocalURL(base) {
+				return nil, missingKey(base)
+			}
+			apiKey = "ollama"
+		}
+		return &openaiCompatHTTPModel{modelName: profile.Model, baseURL: base, apiKey: apiKey, client: httpClient}, nil
 
 	default:
 		return nil, fmt.Errorf("unsupported System 2 model provider %q on profile %q", profile.Provider, profile.Name)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Shared tool-declaration and call-ID helpers
+// ---------------------------------------------------------------------------
+
+func functionDeclarations(cfg *genai.GenerateContentConfig) []*genai.FunctionDeclaration {
+	if cfg == nil {
+		return nil
+	}
+	var out []*genai.FunctionDeclaration
+	for _, t := range cfg.Tools {
+		if t == nil {
+			continue
+		}
+		for _, fd := range t.FunctionDeclarations {
+			if fd != nil && fd.Name != "" {
+				out = append(out, fd)
+			}
+		}
+	}
+	return out
+}
+
+// functionParamsSchema converts ADK/genai parameter schemas into a lowercase JSON Schema object,
+// always carrying "type":"object" and "properties" (empty for parameterless tools).
+func functionParamsSchema(fd *genai.FunctionDeclaration) map[string]any {
+	var schema map[string]any
+	var src any
+	switch {
+	case fd.ParametersJsonSchema != nil:
+		src = fd.ParametersJsonSchema
+	case fd.Parameters != nil:
+		src = fd.Parameters
+	}
+	if src != nil {
+		if b, err := json.Marshal(src); err == nil {
+			_ = json.Unmarshal(b, &schema)
+		}
+	}
+	if schema == nil {
+		schema = map[string]any{}
+	}
+	lowercaseSchemaTypes(schema)
+	if _, ok := schema["type"]; !ok {
+		schema["type"] = "object"
+	}
+	if props, ok := schema["properties"].(map[string]any); !ok || props == nil {
+		schema["properties"] = map[string]any{}
+	}
+	return schema
+}
+
+func lowercaseSchemaTypes(v any) {
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, val := range tv {
+			if k == "type" {
+				switch t := val.(type) {
+				case string:
+					tv[k] = strings.ToLower(t)
+					continue
+				case []any:
+					for i, item := range t {
+						if s, ok := item.(string); ok {
+							t[i] = strings.ToLower(s)
+						}
+					}
+					continue
+				}
+			}
+			lowercaseSchemaTypes(val)
+		}
+	case []any:
+		for _, item := range tv {
+			lowercaseSchemaTypes(item)
+		}
+	}
+}
+
+// callIDPairer synthesizes stable non-"adk-" IDs for function calls whose IDs were stripped
+// by ADK (or omitted by the provider) and pairs each function response with its call in order.
+type callIDPairer struct {
+	n       int
+	pending []pendingCall
+}
+
+type pendingCall struct{ name, id string }
+
+func (p *callIDPairer) next() string {
+	p.n++
+	return fmt.Sprintf("call_%d", p.n)
+}
+
+func (p *callIDPairer) forCall(id, name string) string {
+	if id == "" {
+		id = p.next()
+	}
+	p.pending = append(p.pending, pendingCall{name: name, id: id})
+	return id
+}
+
+func (p *callIDPairer) forResponse(id, name string) string {
+	if id != "" {
+		for i, pc := range p.pending {
+			if pc.id == id {
+				p.pending = append(p.pending[:i], p.pending[i+1:]...)
+				break
+			}
+		}
+		return id
+	}
+	for i, pc := range p.pending {
+		if pc.name == name {
+			p.pending = append(p.pending[:i], p.pending[i+1:]...)
+			return pc.id
+		}
+	}
+	if len(p.pending) > 0 {
+		pc := p.pending[0]
+		p.pending = p.pending[1:]
+		return pc.id
+	}
+	return p.next()
+}
+
+var responseCallSeq atomic.Int64
+
+func synthesizeResponseCallID() string {
+	return fmt.Sprintf("call_r%d", responseCallSeq.Add(1))
+}
+
+func nonNilArgs(args map[string]any) map[string]any {
+	if args == nil {
+		return map[string]any{}
+	}
+	return args
+}
+
+func systemText(cfg *genai.GenerateContentConfig) string {
+	if cfg == nil || cfg.SystemInstruction == nil {
+		return ""
+	}
+	var sys strings.Builder
+	for _, p := range cfg.SystemInstruction.Parts {
+		if p != nil && p.Text != "" {
+			sys.WriteString(p.Text)
+		}
+	}
+	return sys.String()
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages API
+// ---------------------------------------------------------------------------
 
 // anthropicHTTPModel implements ADK model.LLM over Anthropic's Messages API without AWS/Azure SDK bloat.
 type anthropicHTTPModel struct {
@@ -80,64 +234,67 @@ type anthropicHTTPModel struct {
 
 func (m *anthropicHTTPModel) Name() string { return m.modelName }
 
-func (m *anthropicHTTPModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
-	return func(yield func(*model.LLMResponse, error) bool) {
-		msgs := make([]map[string]any, 0, len(req.Contents))
-		for _, c := range req.Contents {
-			if c == nil {
+func (m *anthropicHTTPModel) buildPayload(req *model.LLMRequest) map[string]any {
+	pairer := &callIDPairer{}
+	msgs := make([]map[string]any, 0, len(req.Contents))
+	for _, c := range req.Contents {
+		if c == nil {
+			continue
+		}
+		role := "user"
+		if c.Role == "model" || c.Role == "assistant" {
+			role = "assistant"
+		}
+		blocks := make([]map[string]any, 0, len(c.Parts))
+		for _, p := range c.Parts {
+			if p == nil {
 				continue
 			}
-			role := "user"
-			if c.Role == "model" || c.Role == "assistant" {
-				role = "assistant"
-			}
-			blocks := make([]map[string]any, 0, len(c.Parts))
-			for _, p := range c.Parts {
-				if p == nil {
-					continue
-				}
-				switch {
-				case p.Text != "":
-					blocks = append(blocks, map[string]any{"type": "text", "text": p.Text})
-				case p.FunctionCall != nil:
-					blocks = append(blocks, map[string]any{
-						"type":  "tool_use",
-						"id":    p.FunctionCall.ID,
-						"name":  p.FunctionCall.Name,
-						"input": p.FunctionCall.Args,
-					})
-				case p.FunctionResponse != nil:
-					b, _ := json.Marshal(p.FunctionResponse.Response)
-					blocks = append(blocks, map[string]any{
-						"type":        "tool_result",
-						"tool_use_id": p.FunctionResponse.ID,
-						"content":     string(b),
-					})
-				}
-			}
-			if len(blocks) > 0 {
-				msgs = append(msgs, map[string]any{"role": role, "content": blocks})
+			switch {
+			case p.Text != "":
+				blocks = append(blocks, map[string]any{"type": "text", "text": p.Text})
+			case p.FunctionCall != nil:
+				blocks = append(blocks, map[string]any{
+					"type":  "tool_use",
+					"id":    pairer.forCall(p.FunctionCall.ID, p.FunctionCall.Name),
+					"name":  p.FunctionCall.Name,
+					"input": nonNilArgs(p.FunctionCall.Args),
+				})
+			case p.FunctionResponse != nil:
+				b, _ := json.Marshal(p.FunctionResponse.Response)
+				blocks = append(blocks, map[string]any{
+					"type":        "tool_result",
+					"tool_use_id": pairer.forResponse(p.FunctionResponse.ID, p.FunctionResponse.Name),
+					"content":     string(b),
+				})
 			}
 		}
+		if len(blocks) > 0 {
+			msgs = append(msgs, map[string]any{"role": role, "content": blocks})
+		}
+	}
 
-		payload := map[string]any{
-			"model":      m.modelName,
-			"max_tokens": 4096,
-			"messages":   msgs,
+	payload := map[string]any{"model": m.modelName, "max_tokens": 4096, "messages": msgs}
+	if sys := systemText(req.Config); sys != "" {
+		payload["system"] = sys
+	}
+	if decls := functionDeclarations(req.Config); len(decls) > 0 {
+		tools := make([]map[string]any, 0, len(decls))
+		for _, fd := range decls {
+			tools = append(tools, map[string]any{
+				"name":         fd.Name,
+				"description":  fd.Description,
+				"input_schema": functionParamsSchema(fd),
+			})
 		}
-		if req.Config != nil && req.Config.SystemInstruction != nil {
-			var sys strings.Builder
-			for _, p := range req.Config.SystemInstruction.Parts {
-				if p != nil && p.Text != "" {
-					sys.WriteString(p.Text)
-				}
-			}
-			if sys.Len() > 0 {
-				payload["system"] = sys.String()
-			}
-		}
+		payload["tools"] = tools
+	}
+	return payload
+}
 
-		body, err := json.Marshal(payload)
+func (m *anthropicHTTPModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		body, err := json.Marshal(m.buildPayload(req))
 		if err != nil {
 			yield(nil, err)
 			return
@@ -188,9 +345,11 @@ func (m *anthropicHTTPModel) GenerateContent(ctx context.Context, req *model.LLM
 			case "text":
 				parts = append(parts, genai.NewPartFromText(blk.Text))
 			case "tool_use":
-				parts = append(parts, &genai.Part{
-					FunctionCall: &genai.FunctionCall{ID: blk.ID, Name: blk.Name, Args: blk.Input},
-				})
+				id := blk.ID
+				if id == "" {
+					id = synthesizeResponseCallID()
+				}
+				parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: blk.Name, Args: nonNilArgs(blk.Input)}})
 			}
 		}
 		yield(&model.LLMResponse{
@@ -201,7 +360,11 @@ func (m *anthropicHTTPModel) GenerateContent(ctx context.Context, req *model.LLM
 	}
 }
 
-// openaiCompatHTTPModel implements ADK model.LLM over OpenAI-compatible Chat Completions (Ollama/vLLM/OpenAI).
+// ---------------------------------------------------------------------------
+// OpenAI-compatible Chat Completions (Ollama / vLLM / OpenAI)
+// ---------------------------------------------------------------------------
+
+// openaiCompatHTTPModel implements ADK model.LLM over OpenAI-compatible Chat Completions.
 type openaiCompatHTTPModel struct {
 	modelName string
 	baseURL   string
@@ -211,60 +374,88 @@ type openaiCompatHTTPModel struct {
 
 func (m *openaiCompatHTTPModel) Name() string { return m.modelName }
 
-func (m *openaiCompatHTTPModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
-	return func(yield func(*model.LLMResponse, error) bool) {
-		msgs := make([]map[string]any, 0, len(req.Contents)+1)
-		if req.Config != nil && req.Config.SystemInstruction != nil {
-			var sys strings.Builder
-			for _, p := range req.Config.SystemInstruction.Parts {
-				if p != nil && p.Text != "" {
-					sys.WriteString(p.Text)
-				}
-			}
-			if sys.Len() > 0 {
-				msgs = append(msgs, map[string]any{"role": "system", "content": sys.String()})
-			}
+func (m *openaiCompatHTTPModel) buildPayload(req *model.LLMRequest) map[string]any {
+	pairer := &callIDPairer{}
+	msgs := make([]map[string]any, 0, len(req.Contents)+1)
+	if sys := systemText(req.Config); sys != "" {
+		msgs = append(msgs, map[string]any{"role": "system", "content": sys})
+	}
+	for _, c := range req.Contents {
+		if c == nil {
+			continue
 		}
-		for _, c := range req.Contents {
-			if c == nil {
+		role := "user"
+		if c.Role == "model" || c.Role == "assistant" {
+			role = "assistant"
+		}
+		var text strings.Builder
+		var toolCalls []map[string]any
+		var toolMsgs []map[string]any
+		for _, p := range c.Parts {
+			if p == nil {
 				continue
 			}
-			role := "user"
-			if c.Role == "model" || c.Role == "assistant" {
-				role = "assistant"
+			switch {
+			case p.Text != "":
+				text.WriteString(p.Text)
+			case p.FunctionCall != nil:
+				args, _ := json.Marshal(nonNilArgs(p.FunctionCall.Args))
+				toolCalls = append(toolCalls, map[string]any{
+					"id":   pairer.forCall(p.FunctionCall.ID, p.FunctionCall.Name),
+					"type": "function",
+					"function": map[string]any{
+						"name":      p.FunctionCall.Name,
+						"arguments": string(args),
+					},
+				})
+			case p.FunctionResponse != nil:
+				b, _ := json.Marshal(p.FunctionResponse.Response)
+				toolMsgs = append(toolMsgs, map[string]any{
+					"role":         "tool",
+					"tool_call_id": pairer.forResponse(p.FunctionResponse.ID, p.FunctionResponse.Name),
+					"content":      string(b),
+				})
 			}
-			var text strings.Builder
-			for _, p := range c.Parts {
-				if p == nil {
-					continue
-				}
-				if p.Text != "" {
-					text.WriteString(p.Text)
-				} else if p.FunctionResponse != nil {
-					b, _ := json.Marshal(p.FunctionResponse.Response)
-					msgs = append(msgs, map[string]any{
-						"role":         "tool",
-						"tool_call_id": p.FunctionResponse.ID,
-						"content":      string(b),
-					})
-				}
-			}
+		}
+		switch {
+		case len(toolCalls) > 0:
+			msg := map[string]any{"role": "assistant", "tool_calls": toolCalls, "content": nil}
 			if text.Len() > 0 {
-				msgs = append(msgs, map[string]any{"role": role, "content": text.String()})
+				msg["content"] = text.String()
 			}
+			msgs = append(msgs, msg)
+		case text.Len() > 0:
+			msgs = append(msgs, map[string]any{"role": role, "content": text.String()})
 		}
+		msgs = append(msgs, toolMsgs...)
+	}
 
-		payload := map[string]any{
-			"model":    m.modelName,
-			"messages": msgs,
+	payload := map[string]any{"model": m.modelName, "messages": msgs}
+	if decls := functionDeclarations(req.Config); len(decls) > 0 {
+		tools := make([]map[string]any, 0, len(decls))
+		for _, fd := range decls {
+			tools = append(tools, map[string]any{
+				"type": "function",
+				"function": map[string]any{
+					"name":        fd.Name,
+					"description": fd.Description,
+					"parameters":  functionParamsSchema(fd),
+				},
+			})
 		}
-		body, err := json.Marshal(payload)
+		payload["tools"] = tools
+	}
+	return payload
+}
+
+func (m *openaiCompatHTTPModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		body, err := json.Marshal(m.buildPayload(req))
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		endpoint := m.baseURL + "/chat/completions"
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, m.baseURL+"/chat/completions", bytes.NewReader(body))
 		if err != nil {
 			yield(nil, err)
 			return
@@ -313,10 +504,17 @@ func (m *openaiCompatHTTPModel) GenerateContent(ctx context.Context, req *model.
 			}
 			for _, tc := range msg.ToolCalls {
 				args := map[string]any{}
-				_ = json.Unmarshal([]byte(tc.Function.Arguments), &args)
-				parts = append(parts, &genai.Part{
-					FunctionCall: &genai.FunctionCall{ID: tc.ID, Name: tc.Function.Name, Args: args},
-				})
+				if raw := strings.TrimSpace(tc.Function.Arguments); raw != "" {
+					if err := json.Unmarshal([]byte(raw), &args); err != nil {
+						yield(nil, fmt.Errorf("openai-compat tool call %q returned malformed JSON arguments: %w", tc.Function.Name, err))
+						return
+					}
+				}
+				id := tc.ID
+				if id == "" {
+					id = synthesizeResponseCallID()
+				}
+				parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: tc.Function.Name, Args: args}})
 			}
 		}
 		yield(&model.LLMResponse{
@@ -326,6 +524,10 @@ func (m *openaiCompatHTTPModel) GenerateContent(ctx context.Context, req *model.
 		}, nil)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Fallback decorator
+// ---------------------------------------------------------------------------
 
 // FallbackModel wraps a primary ADK model.LLM with automatic fallback on 404/429/529/overload errors.
 type FallbackModel struct {

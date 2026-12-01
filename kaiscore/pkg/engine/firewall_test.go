@@ -44,8 +44,26 @@ func checkImports(relPath string, imports []string) []firewallViolation {
 
 	inK8sBoundary := strings.HasPrefix(rel, "pkg/k8s/") || strings.HasPrefix(rel, "pkg/remote/")
 	inAgentBoundary := strings.HasPrefix(rel, "pkg/agent/")
+	isTestFile := strings.HasSuffix(rel, "_test.go")
+
+	// Binary budget: production pkg/k8s files stay on dynamic + rest + clientcmd + tools/cache.
+	k8sUmbrellaDenied := []string{
+		"k8s.io/client-go/kubernetes",
+		"k8s.io/client-go/discovery",
+		"k8s.io/client-go/dynamic/dynamicinformer",
+	}
 
 	for _, imp := range imports {
+		if inAgentBoundary && hasImportPrefix(imp, "github.com/cc4i/kais/kaiscore/pkg/orchestrator") {
+			violations = append(violations, firewallViolation{rule: "Layering (pkg/agent must not import pkg/orchestrator)", file: rel, importPath: imp})
+		}
+		if strings.HasPrefix(rel, "pkg/k8s/") && !isTestFile {
+			for _, denied := range k8sUmbrellaDenied {
+				if hasImportPrefix(imp, denied) {
+					violations = append(violations, firewallViolation{rule: "Binary budget (lean pkg/k8s imports)", file: rel, importPath: imp})
+				}
+			}
+		}
 		for _, denied := range rule1Denied {
 			if hasImportPrefix(imp, denied) {
 				violations = append(violations, firewallViolation{rule: "Rule 1 (kaiscore isolation)", file: rel, importPath: imp})
@@ -188,9 +206,27 @@ func TestFirewallRejectsProhibitedImports(t *testing.T) {
 			wantCount: 1,
 		},
 		{
-			name:      "Rule 2 permits k8s.io/client-go in pkg/k8s",
+			name:      "Rule 2 permits lean k8s.io/client-go/dynamic in pkg/k8s",
+			relPath:   "pkg/k8s/reader.go",
+			src:       `package k8s; import _ "k8s.io/client-go/dynamic"`,
+			wantCount: 0,
+		},
+		{
+			name:      "Binary budget rejects umbrella kubernetes clientset in non-test pkg/k8s",
 			relPath:   "pkg/k8s/reader.go",
 			src:       `package k8s; import _ "k8s.io/client-go/kubernetes"`,
+			wantCount: 1,
+		},
+		{
+			name:      "Binary budget rejects discovery and dynamicinformer in non-test pkg/k8s",
+			relPath:   "pkg/k8s/discovery.go",
+			src:       `package k8s; import (_ "k8s.io/client-go/discovery"; _ "k8s.io/client-go/dynamic/dynamicinformer")`,
+			wantCount: 2,
+		},
+		{
+			name:      "Binary budget permits fake clientsets in pkg/k8s tests",
+			relPath:   "pkg/k8s/k8s_test.go",
+			src:       `package k8s_test; import (_ "k8s.io/client-go/kubernetes/fake"; _ "k8s.io/client-go/discovery/fake")`,
 			wantCount: 0,
 		},
 		{
@@ -210,6 +246,12 @@ func TestFirewallRejectsProhibitedImports(t *testing.T) {
 			relPath:   "pkg/agent/runtime.go",
 			src:       `package agent; import (_ "google.golang.org/adk/v2/agent"; _ "google.golang.org/genai")`,
 			wantCount: 0,
+		},
+		{
+			name:      "Layering rejects pkg/orchestrator import in pkg/agent",
+			relPath:   "pkg/agent/decision.go",
+			src:       `package agent; import _ "github.com/cc4i/kais/kaiscore/pkg/orchestrator"`,
+			wantCount: 1,
 		},
 		{
 			name:      "CLI boundary rejects cobra in pkg/orchestrator",

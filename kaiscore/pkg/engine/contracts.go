@@ -541,6 +541,30 @@ type DeepAnalysisRequest struct {
 	AllowDeepContext bool                  `json:"allowDeepContext,omitempty"`
 }
 
+// ErrDecisionUnavailable signals that System 1 routing is offline, unconfigured, or
+// blocked by --airgapped, so callers must proceed directly to System 2.
+var ErrDecisionUnavailable = errors.New("system1 decision router unavailable")
+
+// ContextInfo exposes non-sensitive metadata for a pre-configured local kubeconfig context.
+// Cluster is the kubeconfig cluster alias only; server URLs and credentials are never exposed.
+type ContextInfo struct {
+	Name    string `json:"name"`
+	Cluster string `json:"cluster,omitempty"`
+	Active  bool   `json:"active"`
+}
+
+// ContextManager is the single concurrency-safe owner of the active kube context and its
+// ClusterReader. Switching is restricted to contexts already configured in local kubeconfig.
+type ContextManager interface {
+	CurrentContext() string
+	CurrentReader() (ClusterReader, error)
+	// Current atomically returns the active context name and reader under one lock.
+	Current() (string, ClusterReader, error)
+	ListContexts() ([]ContextInfo, error)
+	SwitchContext(name string) (ClusterReader, error)
+	Close()
+}
+
 // DeepAnalysisResult captures the completed System 2 SRE analysis and audit metadata.
 type DeepAnalysisResult struct {
 	Narrative       string       `json:"narrative"`
@@ -551,6 +575,9 @@ type DeepAnalysisResult struct {
 	SuggestedChips  []ActionChip `json:"suggestedChips,omitempty"`
 	OutboundPayload string       `json:"outboundPayload,omitempty"`
 	AuditID         string       `json:"auditId,omitempty"`
+	CapturedView    *ViewSpec    `json:"capturedView,omitempty"`
+	ActiveContext   string       `json:"activeContext,omitempty"`
+	ActivePolicy    PolicyMode   `json:"activePolicy,omitempty"`
 }
 
 // ModelHealth summarizes reachability and airgap policy compliance for a configured profile.

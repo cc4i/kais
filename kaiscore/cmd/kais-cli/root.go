@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,19 +15,25 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/agent"
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
+// readerFactoryFunc builds a single reader (used for in-cluster access when no local kubeconfig exists).
 type readerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.ClusterReader, string, error)
 
+// contextManagerFactoryFunc builds the single-owner local kubeconfig ContextManager.
+type contextManagerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.ContextManager, error)
+
 type cliDeps struct {
-	stdout        io.Writer
-	stderr        io.Writer
-	auditPath     string
-	sessionDir    string
-	readerFactory readerFactoryFunc
+	stdout                io.Writer
+	stderr                io.Writer
+	auditPath             string
+	sessionDir            string
+	readerFactory         readerFactoryFunc
+	contextManagerFactory contextManagerFactoryFunc
 }
 
 type globalFlags struct {
@@ -37,6 +44,13 @@ type globalFlags struct {
 	format     string
 	readOnly   bool
 	airgapped  bool
+}
+
+type buildOptions struct {
+	needDeep bool
+	// allowInClusterFallback permits falling back to readerFactory when local kubeconfig has
+	// zero contexts and no --kubeconfig/--context flag was given (never for `ctx`).
+	allowInClusterFallback bool
 }
 
 func newRootCmd(deps cliDeps) *cobra.Command {
@@ -50,21 +64,43 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	}
 
 	root.PersistentFlags().StringVarP(&flags.namespace, "namespace", "n", "", "Kubernetes namespace scope (empty for all namespaces)")
-	root.PersistentFlags().StringVar(&flags.context, "context", "", "kubeconfig context override")
+	root.PersistentFlags().StringVar(&flags.context, "context", "", "kubeconfig context to start in (must exist in local kubeconfig)")
 	root.PersistentFlags().StringVar(&flags.kubeconfig, "kubeconfig", "", "explicit kubeconfig file path")
 	root.PersistentFlags().StringVar(&flags.configDir, "config", "", "kais config directory containing kais.yaml")
 	root.PersistentFlags().StringVar(&flags.format, "format", "table", "output format: table | json | md")
 	root.PersistentFlags().BoolVar(&flags.readOnly, "readonly", false, "enforce read-only observe policy mode")
-	root.PersistentFlags().BoolVar(&flags.airgapped, "airgapped", false, "block external AI endpoints and use local/Tier-0 fallback")
+	root.PersistentFlags().BoolVar(&flags.airgapped, "airgapped", false, "block non-local AI endpoints (local Ollama remains allowed)")
 
-	buildOrch := func(ctx context.Context, needDeep bool) (*orchestrator.Orchestrator, *config.Config, func(), error) {
+	resolveCluster := func(allowFallback bool) (engine.ContextManager, engine.ClusterReader, string, func(), error) {
+		if deps.contextManagerFactory != nil {
+			mgr, err := deps.contextManagerFactory(flags.kubeconfig, flags.context)
+			if err == nil {
+				return mgr, nil, mgr.CurrentContext(), mgr.Close, nil
+			}
+			fallback := allowFallback && deps.readerFactory != nil &&
+				errors.Is(err, k8s.ErrNoLocalContexts) && flags.kubeconfig == "" && flags.context == ""
+			if !fallback {
+				return nil, nil, "", nil, err
+			}
+		}
+		if deps.readerFactory == nil {
+			return nil, nil, "", nil, errors.New("no cluster access configured")
+		}
+		reader, name, err := deps.readerFactory(flags.kubeconfig, flags.context)
+		if err != nil {
+			return nil, nil, "", nil, err
+		}
+		return nil, reader, name, reader.Close, nil
+	}
+
+	buildOrch := func(ctx context.Context, opts buildOptions) (*orchestrator.Orchestrator, func(), error) {
 		cfg, err := config.Load(config.LoadOptions{
 			ConfigDir: flags.configDir,
 			Airgapped: flags.airgapped,
 			ReadOnly:  flags.readOnly,
 		})
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		scrubber, err := redact.NewScrubber(redact.Options{
 			Mode:             cfg.Redaction.Mode,
@@ -72,12 +108,12 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			CustomPatterns:   cfg.Redaction.CustomPatterns,
 		})
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 
-		reader, ctxName, err := deps.readerFactory(flags.kubeconfig, flags.context)
+		mgr, reader, ctxName, cleanup, err := resolveCluster(opts.allowInClusterFallback)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 
 		auditPath := deps.auditPath
@@ -87,16 +123,16 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath))
 
 		var s1 engine.DecisionRouter
-		if p, ok := cfg.AI.Profiles[cfg.AI.System1Profile]; ok {
-			s1 = agent.NewDecisionRouter(agent.DecisionConfig{
-				Profile:   p,
-				Airgapped: cfg.Airgapped,
-				Scrubber:  scrubber,
-			})
+		if p, ok := cfg.AI.Profiles[cfg.AI.System1Profile]; ok && p.Provider == engine.ProviderGeminiDecision {
+			s1 = agent.NewDecisionRouter(agent.DecisionConfig{Profile: p, Airgapped: cfg.Airgapped, Scrubber: scrubber})
 		}
 
 		var s2 engine.DeepAgent
-		if needDeep && len(cfg.AI.Profiles) > 0 {
+		s2Profile := cfg.AI.System2Profile
+		if s2Profile == "" {
+			s2Profile = cfg.AI.DefaultProfile
+		}
+		if opts.needDeep && s2Profile != "" {
 			sessDir := deps.sessionDir
 			if sessDir == "" {
 				sessDir = agent.DefaultSessionDir()
@@ -105,21 +141,26 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			if cfg.SourceFile != "" {
 				userSkills = filepath.Join(filepath.Dir(cfg.SourceFile), "skills")
 			}
-			if rt, rErr := agent.NewRuntime(ctx, agent.RuntimeConfig{
+			rt, rErr := agent.NewRuntime(ctx, agent.RuntimeConfig{
 				AIConfig:       cfg.AI,
 				Airgapped:      cfg.Airgapped,
+				ContextManager: mgr,
 				Reader:         reader,
 				PolicyGate:     gate,
 				Scrubber:       scrubber,
 				ClusterContext: ctxName,
 				SessionDir:     sessDir,
 				UserSkillsDir:  userSkills,
-			}); rErr == nil {
-				s2 = rt
+			})
+			if rErr != nil {
+				cleanup()
+				return nil, nil, fmt.Errorf("initialize System 2 model profile %q: %w", s2Profile, rErr)
 			}
+			s2 = rt
 		}
 
 		orch := orchestrator.New(orchestrator.Dependencies{
+			ContextManager: mgr,
 			Reader:         reader,
 			DecisionRouter: s1,
 			DeepAgent:      s2,
@@ -128,25 +169,27 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			ClusterContext: ctxName,
 			Namespace:      flags.namespace,
 		})
-		return orch, cfg, reader.Close, nil
+		return orch, cleanup, nil
 	}
+
+	dispatch := func(cmd *cobra.Command, opts buildOptions, act engine.Action) (*engine.ViewSpec, error) {
+		orch, cleanup, err := buildOrch(cmd.Context(), opts)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+		act.Namespace = flags.namespace
+		act.Format = flags.format
+		return orch.Dispatch(cmd.Context(), act, nil)
+	}
+	tier0 := buildOptions{allowInClusterFallback: true}
 
 	// 1. health
 	healthCmd := &cobra.Command{
 		Use:   "health",
 		Short: "Run all 13 deterministic RBAC/API-isolated Tier-1 health analyzers (0 LLM tokens)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			orch, _, cleanup, err := buildOrch(cmd.Context(), false)
-			if err != nil {
-				return err
-			}
-			defer cleanup()
-			view, err := orch.Dispatch(cmd.Context(), engine.Action{
-				Kind:      engine.ActionCLI,
-				Input:     "health",
-				Namespace: flags.namespace,
-				Format:    flags.format,
-			}, nil)
+			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: "health"})
 			if err != nil {
 				return err
 			}
@@ -160,17 +203,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		Use:   "upgrade-check",
 		Short: "Audit Kubernetes upgrade readiness (kubelet skew, deprecated APIs, PDB blockers, webhooks)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			orch, _, cleanup, err := buildOrch(cmd.Context(), false)
-			if err != nil {
-				return err
-			}
-			defer cleanup()
-			view, err := orch.Dispatch(cmd.Context(), engine.Action{
-				Kind:      engine.ActionCLI,
-				Input:     "upgrade-check",
-				Namespace: flags.namespace,
-				Format:    flags.format,
-			}, nil)
+			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: "upgrade-check"})
 			if err != nil {
 				return err
 			}
@@ -188,17 +221,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		Short: "Extract K8s-native deep application performance signals beyond CPU/Mem",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			orch, _, cleanup, err := buildOrch(cmd.Context(), false)
-			if err != nil {
-				return err
-			}
-			defer cleanup()
-			view, err := orch.Dispatch(cmd.Context(), engine.Action{
-				Kind:      engine.ActionCLI,
-				Input:     "perf " + args[0],
-				Namespace: flags.namespace,
-				Format:    flags.format,
-			}, nil)
+			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: "perf " + args[0]})
 			if err != nil {
 				return err
 			}
@@ -213,18 +236,8 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		Short: "Correlate health, deep perf signals, blast-radius graph, and optional System 2 RCA",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			orch, _, cleanup, err := buildOrch(cmd.Context(), deepFlag)
-			if err != nil {
-				return err
-			}
-			defer cleanup()
-			view, err := orch.Dispatch(cmd.Context(), engine.Action{
-				Kind:      engine.ActionCLI,
-				Input:     "diagnose " + args[0],
-				Namespace: flags.namespace,
-				Format:    flags.format,
-				Deep:      deepFlag,
-			}, nil)
+			view, err := dispatch(cmd, buildOptions{needDeep: deepFlag, allowInClusterFallback: true},
+				engine.Action{Kind: engine.ActionCLI, Input: "diagnose " + args[0], Deep: deepFlag})
 			if err != nil {
 				return err
 			}
@@ -233,26 +246,18 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	}
 	diagnoseCmd.Flags().BoolVar(&deepFlag, "deep", false, "escalate to System 2 ADK-Go v2 deep reasoning")
 
-	// 5. ask
+	// 5. ask (natural language -> LLM only)
 	var sessionID string
 	askCmd := &cobra.Command{
 		Use:   "ask <query>",
-		Short: "Route a natural-language SRE query through the centralized System-1/System-2 orchestrator",
+		Short: "Answer a natural-language request with the configured System 2 model and structured cluster tools",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			query := strings.Join(args, " ")
-			orch, _, cleanup, err := buildOrch(cmd.Context(), !flags.airgapped)
-			if err != nil {
-				return err
-			}
-			defer cleanup()
-			view, err := orch.Dispatch(cmd.Context(), engine.Action{
+			view, err := dispatch(cmd, buildOptions{needDeep: true, allowInClusterFallback: true}, engine.Action{
 				Kind:      engine.ActionNaturalLanguage,
-				Input:     query,
-				Namespace: flags.namespace,
-				Format:    flags.format,
+				Input:     strings.Join(args, " "),
 				SessionID: sessionID,
-			}, nil)
+			})
 			if err != nil {
 				return err
 			}
@@ -261,7 +266,25 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	}
 	askCmd.Flags().StringVar(&sessionID, "session", "", "optional JSONL session ID to continue")
 
-	// 6. models --check
+	// 6. ctx (local kubeconfig contexts only)
+	ctxCmd := &cobra.Command{
+		Use:   "ctx [name]",
+		Short: "List contexts configured in local kubeconfig, or switch to one for this invocation",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			input := "ctx"
+			if len(args) == 1 {
+				input += " " + args[0]
+			}
+			view, err := dispatch(cmd, buildOptions{}, engine.Action{Kind: engine.ActionCLI, Input: input})
+			if err != nil {
+				return err
+			}
+			return renderViewSpec(deps.stdout, view, flags.format)
+		},
+	}
+
+	// 7. models --check
 	var checkFlag bool
 	modelsCmd := &cobra.Command{
 		Use:   "models",
@@ -287,32 +310,22 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	}
 	modelsCmd.Flags().BoolVar(&checkFlag, "check", true, "probe reachability and airgap compliance for configured profiles")
 
-	// 7. undo
+	// 8. undo
 	var undoDryRun bool
 	var undoYes bool
 	undoCmd := &cobra.Command{
 		Use:   "undo <audit-id>",
-		Short: "Preview or apply a Server-Side Dry-Run rollback from audit.jsonl",
+		Short: "Preview or apply a Server-Side Dry-Run rollback from audit.jsonl (active context must match)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !undoDryRun && !undoYes {
 				return fmt.Errorf("undo requires --dry-run to preview or --yes to apply rollback for audit %q", args[0])
 			}
-			orch, _, cleanup, err := buildOrch(cmd.Context(), false)
-			if err != nil {
-				return err
-			}
-			defer cleanup()
 			input := args[0]
 			if undoDryRun {
 				input += " --dry-run"
 			}
-			view, err := orch.Dispatch(cmd.Context(), engine.Action{
-				Kind:      engine.ActionUndo,
-				Input:     input,
-				Namespace: flags.namespace,
-				Format:    flags.format,
-			}, nil)
+			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionUndo, Input: input})
 			if err != nil {
 				return err
 			}
@@ -322,6 +335,6 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	undoCmd.Flags().BoolVar(&undoDryRun, "dry-run", false, "preview rollback diff without applying")
 	undoCmd.Flags().BoolVar(&undoYes, "yes", false, "confirm rollback execution")
 
-	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, modelsCmd, undoCmd)
+	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, undoCmd)
 	return root
 }

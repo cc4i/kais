@@ -14,13 +14,23 @@ Order entries newest first. Add new post-mortems at the top with date, root caus
 
 ---
 
+## 2026-12-01 — ADK-Go v2.8.0 Runtime Semantics That Shaped Milestone 002b
+
+**2026-12-01.** Two rounds of plan/spec validation against `google.golang.org/adk/v2@v2.8.0` source found four behaviors the first draft assumed incorrectly.
+
+- **Root cause:** (1) `functiontool` `RequireConfirmation: true` returns `tool.ErrConfirmationRequired` before the handler runs, so a confirmation-gated dry-run tool can never execute in a headless turn; (2) `BeforeToolCallback` errors are converted into `{"error": ...}` function responses fed back to the model, so `runner.Run` never yields the `*policy.DeniedError`; (3) exceeding `RunConfig.MaxLLMCalls` yields an iterator error wrapping `agent.ErrLLMCallsLimitExceeded`; (4) multiple function calls in one model response run concurrently via `platform.RunTasks`. Separately, `json.Marshal` HTML-escapes `<REDACTED>` to `\u003cREDACTED\u003e`, which made a JSON-level secret re-scan a false-positive risk.
+- **Why tests missed it:** Phase 1 mock providers emitted only single text or single tool-call turns and never exercised denial, step limits, or parallel calls.
+- **Permanent guard:** `propose_resource_patch` is a read-only dry-run with `RequireConfirmation: false` and is never registered for observe-started sessions; `AfterToolCallback` records `tool-denied`/`tool-error` with `Approved: false`; `Runtime.Analyze` traps `ErrLLMCallsLimitExceeded`; tools serialize on a per-runtime mutex with atomic `ContextManager.Current()`; `BeforeModelCallback` encodes with `SetEscapeHTML(false)` and re-scans string leaves. Regression tests: `TestContextSwitchRebindsPolicyAndBlocksPatchInObserve`, `TestMaxLLMCallsExhaustionReturnsCapturedViewOrNotice`, `TestParallelToolCallsAreSerializedAndRaceFree`, `TestToolArgsResponsesAndPayloadAreRedactedEndToEnd` in `kaiscore/pkg/agent/agent_test.go`.
+
+---
+
 ## 2026-12-01 — Premature Go Edits Without an Active SDLC Plan (Hard Pause Bypass)
 
 **2026-12-01.** After Milestone 002 shipped (`7b541a8`), 5 Go files were edited on `feat/002-phase1-kaiscore-engine-cli` directly from chat architecture approval while every plan in `docs/plans/` stood at `status: shipped` (zero `approved`/`in-progress` plans).
 
 - **Root cause:** Treated verbal chat sign-off (`"LGTM"`) as implementation permission without authoring `docs/intent/ -> docs/specs/ -> docs/plans/ (status: draft)`, while `scripts/agent_guard.py` was not invoked by the IDE PreToolUse hook runner and `.githooks/pre-commit` only counted total artifacts instead of checking active plan status.
 - **Why tests missed it:** `scripts/check_docs_chain.py` validates existing YAML artifacts and did not fail because zero new plan file existed yet; pre-commit only ran at commit time and checked `count_artifacts > 0`.
-- **Permanent guard:** Reverted all 5 premature Go edits, cut `feat/002b-llm-only-nl-local-kubectx` with the full dated YAML chain (`2026-12-01-llm-only-nl-local-kubectx-*`), and scheduled `.githooks/pre-commit` active-plan enforcement in Execution Group 5 of `docs/plans/2026-12-01-llm-only-nl-local-kubectx-phase-1.md`.
+- **Permanent guard:** Reverted all 5 premature Go edits, cut `feat/002b-llm-only-nl-local-kubectx` with the full dated YAML chain (`2026-12-01-llm-only-nl-local-kubectx-*`), and added an active-plan check to `.githooks/pre-commit` (zero `draft` plans and `>= 1` `approved`/`in-progress` plan whenever code under `kaiscore/`, `cmd/`, `internal/`, `pkg/`, `scripts/`, `README.md`, or `AGENTS.md` is staged), verified by a hermetic temporary-repo test covering draft, shipped, in-progress, and approved states.
 
 ---
 

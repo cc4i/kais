@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -212,12 +213,23 @@ func scrubEventInPlace(ev *session.Event, scrubber *redact.Scrubber) {
 	if ev == nil || scrubber == nil || ev.Content == nil {
 		return
 	}
-	for _, part := range ev.Content.Parts {
+	scrubContentInPlace(ev.Content, scrubber)
+}
+
+// scrubContentInPlace scrubs text, function-call arguments, and function responses on a Content.
+func scrubContentInPlace(c *genai.Content, scrubber *redact.Scrubber) {
+	if c == nil || scrubber == nil {
+		return
+	}
+	for _, part := range c.Parts {
 		if part == nil {
 			continue
 		}
 		if part.Text != "" {
 			part.Text = scrubber.ScrubText(part.Text)
+		}
+		if part.FunctionCall != nil && part.FunctionCall.Args != nil {
+			scrubMapInPlace(part.FunctionCall.Args, scrubber)
 		}
 		if part.FunctionResponse != nil && part.FunctionResponse.Response != nil {
 			scrubMapInPlace(part.FunctionResponse.Response, scrubber)
@@ -225,22 +237,83 @@ func scrubEventInPlace(ev *session.Event, scrubber *redact.Scrubber) {
 	}
 }
 
+const redactedValue = "<REDACTED>"
+
+// scrubMapInPlace scrubs every value in m. Non-empty string values under credential-like key
+// names are replaced outright; all other values are scrubbed recursively by scrubValue.
 func scrubMapInPlace(m map[string]any, scrubber *redact.Scrubber) {
+	if m == nil || scrubber == nil {
+		return
+	}
 	for k, v := range m {
-		switch tv := v.(type) {
-		case string:
-			m[k] = scrubber.ScrubText(tv)
-		case map[string]any:
-			scrubMapInPlace(tv, scrubber)
-		case []any:
-			for i, item := range tv {
-				if s, ok := item.(string); ok {
-					tv[i] = scrubber.ScrubText(s)
-				} else if sub, ok := item.(map[string]any); ok {
-					scrubMapInPlace(sub, scrubber)
-				}
-			}
+		if s, ok := v.(string); ok && s != "" && redact.IsSensitiveKey(k) && !strings.HasPrefix(s, "<REDACTED") {
+			m[k] = redactedValue
+			continue
 		}
+		m[k] = scrubValue(v, scrubber)
+	}
+}
+
+// scrubValue returns a scrubbed copy (or in-place scrubbed value) of v covering strings,
+// maps, typed slices ([]string, []map[string]any, [][]string, ...), and structs.
+func scrubValue(v any, scrubber *redact.Scrubber) any {
+	switch tv := v.(type) {
+	case nil:
+		return nil
+	case string:
+		return scrubber.ScrubText(tv)
+	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number:
+		return v
+	case map[string]any:
+		scrubMapInPlace(tv, scrubber)
+		return tv
+	case []any:
+		for i, item := range tv {
+			tv[i] = scrubValue(item, scrubber)
+		}
+		return tv
+	case []string:
+		out := make([]string, len(tv))
+		for i, s := range tv {
+			out[i] = scrubber.ScrubText(s)
+		}
+		return out
+	case []map[string]any:
+		for _, item := range tv {
+			scrubMapInPlace(item, scrubber)
+		}
+		return tv
+	case [][]string:
+		out := make([][]string, len(tv))
+		for i, row := range tv {
+			out[i] = scrubValue(row, scrubber).([]string)
+		}
+		return out
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array:
+		out := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			out[i] = scrubValue(rv.Index(i).Interface(), scrubber)
+		}
+		return out
+	case reflect.Map, reflect.Struct, reflect.Pointer, reflect.Interface:
+		if (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) && rv.IsNil() {
+			return nil
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			return redactedValue
+		}
+		var generic any
+		if err := json.Unmarshal(b, &generic); err != nil {
+			return redactedValue
+		}
+		return scrubValue(generic, scrubber)
+	default:
+		return v
 	}
 }
 

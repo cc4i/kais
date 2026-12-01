@@ -1,7 +1,7 @@
 ---
 slug: llm-only-nl-local-kubectx
 kind: spec
-status: draft
+status: approved
 ---
 
 # Spec: Clean LLM-Only Natural Language Pipeline & Local-Only `kubectx` Switching (v3.2)
@@ -9,7 +9,7 @@ status: draft
 **Linked Intent**: [`docs/intent/2026-12-01-llm-only-nl-local-kubectx-intent.md`](../intent/2026-12-01-llm-only-nl-local-kubectx-intent.md)  
 **Author**: Architect Agent  
 **Date**: 2026-12-01  
-**Status**: Draft
+**Status**: Approved
 
 ---
 
@@ -361,6 +361,6 @@ And scripts/validate_eval_graders.py confirms the planted mutant for must_not_co
 
 ## 5. Adversarial Review & Sign-Off
 
-- **Spec Gate Verdict**: [ ] PASSED by `spec-validator` (2-of-3 skeptic majority)
-- **Sign-off**: [ ] Tech Lead / Architect approval on 2026-12-01
+- **Spec Gate Verdict**: [x] Two rounds of `spec-validator` (R1: `docs/reviews/2026-12-01-llm-only-nl-local-kubectx-spec-validation.md`, R2: `docs/reviews/2026-12-01-llm-only-nl-local-kubectx-spec-validation-r2.md`); all confirmed findings integrated into this revision
+- **Sign-off**: [x] Approved by @cc4i on 2026-12-01 ("approved")
 - **Ready for Stage 3 (Build)**: `docs/plans/2026-12-01-llm-only-nl-local-kubectx-phase-1.md`

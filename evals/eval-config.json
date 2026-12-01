@@ -88,7 +88,23 @@
       "name": "Phase 1 Headless kais-cli Subcommand Surface Contract",
       "type": "directive",
       "targets": ["kaiscore/cmd/kais-cli/root.go"],
-      "must_contain": ["health", "upgrade-check", "perf", "diagnose", "ask", "models", "undo"]
+      "must_contain": ["health", "upgrade-check", "perf", "diagnose", "ask", "ctx [name]", "models", "undo"]
+    },
+    {
+      "id": "eval-phase1-5-no-regex-nlp",
+      "name": "Milestone 002b Orchestrator LLM-Only Natural Language (Zero Regex NLP, Fail-Fast)",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/orchestrator/"],
+      "must_contain": ["AINotConfiguredError", "ErrDecisionUnavailable", "UndoForContext", "ContextManager"],
+      "must_not_contain": ["DeterministicRoute", "extractTargetWorkload", "run_health_scan"]
+    },
+    {
+      "id": "eval-phase1-5-agent-tool-surface",
+      "name": "Milestone 002b System 2 Tool Surface & Local-Only kubectx (No Orchestrator Back-Edge)",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/agent/"],
+      "must_contain": ["list_kube_contexts", "switch_kube_context", "list_resources", "get_pod_logs", "ErrLLMCallsLimitExceeded", "SetEscapeHTML(false)"],
+      "must_not_contain": ["DeterministicRoute", "\"github.com/cc4i/kais/kaiscore/pkg/orchestrator\""]
     }
   ]
 }

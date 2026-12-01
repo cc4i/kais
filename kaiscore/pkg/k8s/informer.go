@@ -131,7 +131,8 @@ func (r *InformerReader) EvictedCount() int {
 	return r.evictedCount
 }
 
-// Close shuts down every active informer stop channel cleanly.
+// Close shuts down every active informer stop channel cleanly and releases the
+// embedded DirectReader's idle HTTP connections.
 func (r *InformerReader) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -140,6 +141,9 @@ func (r *InformerReader) Close() {
 	}
 	r.lru.Init()
 	r.entries = make(map[string]*list.Element)
+	if r.DirectReader != nil {
+		r.DirectReader.Close()
+	}
 }
 
 func (r *InformerReader) ensureInformer(ns string, gvr engine.GVR) cache.SharedIndexInformer {

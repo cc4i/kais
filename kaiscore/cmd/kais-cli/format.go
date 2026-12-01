@@ -29,10 +29,28 @@ func renderViewSpec(w io.Writer, view *engine.ViewSpec, format string) error {
 	}
 }
 
+// routingMeta renders "[tier | routerMode]" (deduplicated) for human-readable formats only.
+func routingMeta(view *engine.ViewSpec) string {
+	tier, mode := string(view.Tier), strings.TrimSpace(view.RouterMode)
+	switch {
+	case tier == "" && mode == "":
+		return ""
+	case mode == "" || mode == tier:
+		return "[" + tier + "]"
+	case tier == "":
+		return "[" + mode + "]"
+	default:
+		return "[" + tier + " | " + mode + "]"
+	}
+}
+
 func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 	fmt.Fprintf(w, "%s\n", view.Title)
 	if view.Subtitle != "" {
 		fmt.Fprintf(w, "%s\n", view.Subtitle)
+	}
+	if meta := routingMeta(view); meta != "" {
+		fmt.Fprintf(w, "%s\n", meta)
 	}
 	fmt.Fprintln(w)
 
@@ -50,6 +68,36 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		fmt.Fprintf(tw, "Probe Failures\treadiness=%d liveness=%d\n", p.ReadinessFailures, p.LivenessFailures)
 		fmt.Fprintf(tw, "Ready Endpoints\t%d/%d\n", p.ReadyEndpoints, p.TotalEndpoints)
 		fmt.Fprintf(tw, "Log Error Rate\t%.2f/min (p50=%.1fms p95=%.1fms p99=%.1fms)\n", p.LogErrorRatePerMin, p.LatencyP50Ms, p.LatencyP95Ms, p.LatencyP99Ms)
+		_ = tw.Flush()
+	}
+
+	if l := view.LogAnomalies; l != nil {
+		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "SIGNAL\tVALUE")
+		fmt.Fprintf(tw, "Target\t%s\n", l.Target.FQN())
+		fmt.Fprintf(tw, "Lines (total / error)\t%d / %d\n", l.TotalLines, l.ErrorLines)
+		fmt.Fprintf(tw, "Error Rate\t%.2f/min\n", l.ErrorRatePerMin)
+		fmt.Fprintf(tw, "Latency\tp50=%.0fms p95=%.0fms p99=%.0fms\n", l.P50Ms, l.P95Ms, l.P99Ms)
+		_ = tw.Flush()
+		if len(l.Clusters) > 0 {
+			fmt.Fprintln(w)
+			tw = tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(tw, "SIGNATURE\tCOUNT\tSAMPLE")
+			for _, c := range l.Clusters {
+				fmt.Fprintf(tw, "%s\t%d\t%s\n", c.Signature, c.Count, c.SampleLine)
+			}
+			_ = tw.Flush()
+		}
+	}
+
+	if g := view.Graph; g != nil && view.Kind == engine.ViewTopologyGraph {
+		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "GRAPH\tVALUE")
+		fmt.Fprintf(tw, "Root\t%s\n", g.Root.FQN())
+		fmt.Fprintf(tw, "Direction\t%s\n", g.Direction)
+		fmt.Fprintf(tw, "Nodes / Edges\t%d / %d\n", len(g.Nodes), len(g.Edges))
+		fmt.Fprintf(tw, "Affected\t%s\n", refList(g.Affected))
+		fmt.Fprintf(tw, "PDB Blockers\t%s\n", refList(g.PDBBlockers))
 		_ = tw.Flush()
 	}
 
@@ -75,10 +123,24 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 	return nil
 }
 
+func refList(refs []engine.ResourceRef) string {
+	if len(refs) == 0 {
+		return "-"
+	}
+	out := make([]string, 0, len(refs))
+	for _, r := range refs {
+		out = append(out, r.FQN())
+	}
+	return strings.Join(out, ", ")
+}
+
 func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 	fmt.Fprintf(w, "# %s\n\n", view.Title)
 	if view.Subtitle != "" {
 		fmt.Fprintf(w, "%s\n\n", view.Subtitle)
+	}
+	if meta := routingMeta(view); meta != "" {
+		fmt.Fprintf(w, "_%s_\n\n", meta)
 	}
 	if view.Performance != nil {
 		p := view.Performance
@@ -89,6 +151,31 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 		fmt.Fprintf(w, "| HPA Saturation | %d/%d (%.1f%%) |\n", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
 		fmt.Fprintf(w, "| Probe Failures | readiness=%d, liveness=%d |\n", p.ReadinessFailures, p.LivenessFailures)
 		fmt.Fprintf(w, "| Log Error Rate / p95 | %.2f/min / %.1fms |\n\n", p.LogErrorRatePerMin, p.LatencyP95Ms)
+	}
+	if l := view.LogAnomalies; l != nil {
+		fmt.Fprintln(w, "| Signal | Value |")
+		fmt.Fprintln(w, "| :--- | :--- |")
+		fmt.Fprintf(w, "| Target | %s |\n", l.Target.FQN())
+		fmt.Fprintf(w, "| Lines (total / error) | %d / %d |\n", l.TotalLines, l.ErrorLines)
+		fmt.Fprintf(w, "| Error Rate | %.2f/min |\n", l.ErrorRatePerMin)
+		fmt.Fprintf(w, "| Latency | p50=%.0fms p95=%.0fms p99=%.0fms |\n\n", l.P50Ms, l.P95Ms, l.P99Ms)
+		if len(l.Clusters) > 0 {
+			fmt.Fprintln(w, "| Signature | Count | Sample |")
+			fmt.Fprintln(w, "| :--- | :--- | :--- |")
+			for _, c := range l.Clusters {
+				fmt.Fprintf(w, "| %s | %d | %s |\n", c.Signature, c.Count, c.SampleLine)
+			}
+			fmt.Fprintln(w)
+		}
+	}
+	if g := view.Graph; g != nil && view.Kind == engine.ViewTopologyGraph {
+		fmt.Fprintln(w, "| Graph | Value |")
+		fmt.Fprintln(w, "| :--- | :--- |")
+		fmt.Fprintf(w, "| Root | %s |\n", g.Root.FQN())
+		fmt.Fprintf(w, "| Direction | %s |\n", g.Direction)
+		fmt.Fprintf(w, "| Nodes / Edges | %d / %d |\n", len(g.Nodes), len(g.Edges))
+		fmt.Fprintf(w, "| Affected | %s |\n", refList(g.Affected))
+		fmt.Fprintf(w, "| PDB Blockers | %s |\n\n", refList(g.PDBBlockers))
 	}
 	if len(view.Columns) > 0 {
 		headers := make([]string, len(view.Columns))
@@ -103,6 +190,9 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 			fmt.Fprintf(w, "| %s |\n", strings.Join(r.Cells, " | "))
 		}
 		fmt.Fprintln(w)
+	}
+	if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
+		fmt.Fprintf(w, "## Diff Preview\n\n```diff\n%s```\n\n", view.DiffPreview.UnifiedDiff)
 	}
 	if view.Narrative != "" {
 		fmt.Fprintf(w, "## Analysis\n\n%s\n", view.Narrative)

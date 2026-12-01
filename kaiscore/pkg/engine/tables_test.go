@@ -1,0 +1,298 @@
+package engine_test
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
+)
+
+func rowCells(t *testing.T, v *engine.ViewSpec) [][]string {
+	t.Helper()
+	if v == nil {
+		t.Fatal("nil ViewSpec")
+	}
+	if err := v.Validate(); err != nil {
+		t.Fatalf("ViewSpec.Validate: %v", err)
+	}
+	out := make([][]string, 0, len(v.Rows))
+	for _, r := range v.Rows {
+		if len(r.Cells) != len(v.Columns) {
+			t.Fatalf("row %q has %d cells, want %d columns", r.ID, len(r.Cells), len(v.Columns))
+		}
+		out = append(out, r.Cells)
+	}
+	return out
+}
+
+func columnNames(v *engine.ViewSpec) []string {
+	out := make([]string, 0, len(v.Columns))
+	for _, c := range v.Columns {
+		out = append(out, c.Name)
+	}
+	return out
+}
+
+func TestIsClusterScopedGVR(t *testing.T) {
+	t.Parallel()
+	for _, gvr := range []engine.GVR{
+		engine.GVRNodes, engine.GVRNamespaces, engine.GVRPersistentVolumes,
+		engine.GVRClusterRoleBindings, engine.GVRCustomResourceDefs,
+		engine.GVRValidatingWebhooks, engine.GVRMutatingWebhooks,
+		{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"},
+		{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"},
+		{Group: "networking.k8s.io", Version: "v1", Resource: "ingressclasses"},
+		{Group: "scheduling.k8s.io", Version: "v1", Resource: "priorityclasses"},
+	} {
+		if !engine.IsClusterScopedGVR(gvr) {
+			t.Errorf("IsClusterScopedGVR(%s) = false, want true", gvr)
+		}
+	}
+	for _, gvr := range []engine.GVR{engine.GVRPods, engine.GVRDeployments, engine.GVRServices, engine.GVRSecrets} {
+		if engine.IsClusterScopedGVR(gvr) {
+			t.Errorf("IsClusterScopedGVR(%s) = true, want false", gvr)
+		}
+	}
+}
+
+func TestFormatResourceTableNodes(t *testing.T) {
+	t.Parallel()
+	docs := []engine.ResourceDoc{
+		{
+			Kind:   "Node",
+			Ref:    engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "node-2"},
+			Labels: map[string]string{"node-role.kubernetes.io/worker": "", "node-role.kubernetes.io/edge": ""},
+			Raw: map[string]any{
+				"spec": map[string]any{"unschedulable": true},
+				"status": map[string]any{
+					"nodeInfo":   map[string]any{"kubeletVersion": "v1.34.0"},
+					"conditions": []any{map[string]any{"type": "Ready", "status": "False"}},
+				},
+			},
+		},
+		{
+			Kind:   "Node",
+			Ref:    engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "node-1"},
+			Labels: map[string]string{"node-role.kubernetes.io/control-plane": ""},
+			Raw: map[string]any{
+				"spec": map[string]any{"unschedulable": false},
+				"status": map[string]any{
+					"nodeInfo":   map[string]any{"kubeletVersion": "v1.34.0"},
+					"conditions": []any{map[string]any{"type": "MemoryPressure", "status": "False"}, map[string]any{"type": "Ready", "status": "True"}},
+				},
+			},
+		},
+		{
+			Kind: "Node",
+			Ref:  engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "node-3"},
+			Raw: map[string]any{
+				"status": map[string]any{"nodeInfo": map[string]any{"kubeletVersion": "v1.33.2"}},
+			},
+		},
+	}
+	v := engine.FormatResourceTable("NO (prod-gke)", engine.GVRNodes, docs, engine.TierLocalFast)
+	if v.Title != "NO (prod-gke)" || v.Tier != engine.TierLocalFast || v.Kind != engine.ViewDynamicTable {
+		t.Fatalf("unexpected view header: %+v", v)
+	}
+	if got, want := columnNames(v), []string{"NAME", "STATUS", "ROLES", "VERSION"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("columns = %v, want %v", got, want)
+	}
+	want := [][]string{
+		{"node-1", "Ready", "control-plane", "v1.34.0"},
+		{"node-2", "NotReady,SchedulingDisabled", "edge,worker", "v1.34.0"},
+		{"node-3", "Unknown", "<none>", "v1.33.2"},
+	}
+	if got := rowCells(t, v); !reflect.DeepEqual(got, want) {
+		t.Fatalf("rows = %v, want %v", got, want)
+	}
+	if v.Rows[0].Ref == nil || v.Rows[0].Ref.Name != "node-1" {
+		t.Errorf("expected row Ref populated, got %+v", v.Rows[0].Ref)
+	}
+}
+
+func TestFormatResourceTablePodsDeploymentsServicesGeneric(t *testing.T) {
+	t.Parallel()
+
+	pods := []engine.ResourceDoc{
+		{
+			Kind: "Pod",
+			Ref:  engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-term"},
+			Raw:  map[string]any{"metadata": map[string]any{"deletionTimestamp": "2026-12-01T00:00:00Z"}},
+		},
+		{
+			Kind: "Pod",
+			Ref:  engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-1"},
+			Raw: map[string]any{
+				"spec": map[string]any{"nodeName": "node-1", "containers": []any{map[string]any{"name": "app"}, map[string]any{"name": "sidecar"}}},
+				"status": map[string]any{
+					"phase": "Running",
+					"containerStatuses": []any{
+						map[string]any{"name": "app", "ready": false, "restartCount": float64(3), "state": map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}}},
+						map[string]any{"name": "sidecar", "ready": true, "restartCount": int64(0), "state": map[string]any{"running": map[string]any{}}},
+					},
+				},
+			},
+		},
+	}
+	pv := engine.FormatResourceTable("PO (prod)", engine.GVRPods, pods, engine.TierLocalFast)
+	if got, want := columnNames(pv), []string{"NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "NODE"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("pod columns = %v, want %v", got, want)
+	}
+	wantPods := [][]string{
+		{"prod", "api-1", "1/2", "CrashLoopBackOff", "3", "node-1"},
+		{"prod", "api-term", "0/0", "Terminating", "0", ""},
+	}
+	if got := rowCells(t, pv); !reflect.DeepEqual(got, wantPods) {
+		t.Fatalf("pod rows = %v, want %v", got, wantPods)
+	}
+
+	deploys := []engine.ResourceDoc{
+		{
+			Kind: "Deployment",
+			Ref:  engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+			Raw:  map[string]any{"spec": map[string]any{}, "status": map[string]any{"readyReplicas": int64(1), "updatedReplicas": int64(1), "availableReplicas": float64(1)}},
+		},
+		{
+			Kind: "Deployment",
+			Ref:  engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "scaled-zero"},
+			Raw:  map[string]any{"spec": map[string]any{"replicas": int64(0)}, "status": map[string]any{}},
+		},
+	}
+	dv := engine.FormatResourceTable("DEPLOY (prod)", engine.GVRDeployments, deploys, engine.TierLocalFast)
+	if got, want := columnNames(dv), []string{"NAMESPACE", "NAME", "READY", "UP-TO-DATE", "AVAILABLE"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("deployment columns = %v, want %v", got, want)
+	}
+	wantDeploys := [][]string{
+		{"prod", "checkout-api", "1/1", "1", "1"},
+		{"prod", "scaled-zero", "0/0", "0", "0"},
+	}
+	if got := rowCells(t, dv); !reflect.DeepEqual(got, wantDeploys) {
+		t.Fatalf("deployment rows = %v, want %v", got, wantDeploys)
+	}
+
+	svcs := []engine.ResourceDoc{
+		{
+			Kind: "Service",
+			Ref:  engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "prod", Name: "checkout"},
+			Raw: map[string]any{"spec": map[string]any{
+				"clusterIP": "10.96.0.10",
+				"ports": []any{
+					map[string]any{"port": int64(80), "protocol": "TCP"},
+					map[string]any{"port": float64(443), "nodePort": int64(30443)},
+				},
+			}},
+		},
+		{
+			Kind: "Service",
+			Ref:  engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "prod", Name: "headless"},
+			Raw:  map[string]any{"spec": map[string]any{"clusterIP": "None"}},
+		},
+	}
+	sv := engine.FormatResourceTable("SVC (prod)", engine.GVRServices, svcs, engine.TierLocalFast)
+	if got, want := columnNames(sv), []string{"NAMESPACE", "NAME", "TYPE", "CLUSTER-IP", "PORTS"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("service columns = %v, want %v", got, want)
+	}
+	wantSvcs := [][]string{
+		{"prod", "checkout", "ClusterIP", "10.96.0.10", "80/TCP,443:30443/TCP"},
+		{"prod", "headless", "ClusterIP", "None", "<none>"},
+	}
+	if got := rowCells(t, sv); !reflect.DeepEqual(got, wantSvcs) {
+		t.Fatalf("service rows = %v, want %v", got, wantSvcs)
+	}
+
+	widgetGVR := engine.GVR{Group: "example.io", Version: "v1", Resource: "widgets"}
+	gv := engine.FormatResourceTable("", widgetGVR, []engine.ResourceDoc{{
+		Kind: "Widget",
+		Ref:  engine.ResourceRef{Group: "example.io", Version: "v1", Resource: "widgets", Namespace: "prod", Name: "widget-1"},
+		Raw:  map[string]any{"status": map[string]any{"phase": "Ready"}},
+	}}, engine.TierSystem2Deep)
+	if gv.Title != "widgets" {
+		t.Errorf("empty title fallback = %q, want %q", gv.Title, "widgets")
+	}
+	if got, want := columnNames(gv), []string{"NAMESPACE", "NAME", "KIND", "STATUS"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("generic columns = %v, want %v", got, want)
+	}
+	if got, want := rowCells(t, gv), [][]string{{"prod", "widget-1", "Widget", "Ready"}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("generic rows = %v, want %v", got, want)
+	}
+
+	nsv := engine.FormatResourceTable("NS", engine.GVRNamespaces, []engine.ResourceDoc{{
+		Kind: "Namespace",
+		Ref:  engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "prod"},
+		Raw:  map[string]any{"status": map[string]any{"phase": "Active"}},
+	}}, engine.TierLocalFast)
+	if got, want := columnNames(nsv), []string{"NAME", "KIND", "STATUS"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("cluster-scoped generic columns = %v, want %v", got, want)
+	}
+	if !strings.Contains(nsv.Subtitle, "1 item") {
+		t.Errorf("subtitle = %q, want item count", nsv.Subtitle)
+	}
+}
+
+func TestSharedViewBuilders(t *testing.T) {
+	t.Parallel()
+
+	rep := &engine.HealthReport{
+		Score: 72,
+		Findings: []engine.Finding{{
+			ID: "f1", Analyzer: "pod_crash_oom", Severity: engine.SeverityCritical,
+			Resource: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-1"},
+			Title:    "OOMKilled", Message: "container app OOMKilled",
+		}},
+	}
+	hv := engine.FormatHealthView(rep, "Cluster Health Report", engine.TierLocalFast, "tier0-local", nil)
+	if hv.Health != rep || len(hv.Rows) != 1 || hv.RouterMode != "tier0-local" || len(hv.Chips) == 0 {
+		t.Fatalf("unexpected health view: %+v", hv)
+	}
+	if err := hv.Validate(); err != nil {
+		t.Fatalf("health view invalid: %v", err)
+	}
+
+	perf := &engine.AppPerformanceReport{Target: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "api"}, Summary: "ok"}
+	five := []engine.ActionChip{
+		{Hotkey: "1", Label: "a", Command: "health", Tier: engine.TierLocalFast},
+		{Hotkey: "2", Label: "b", Command: "health", Tier: engine.TierLocalFast},
+		{Hotkey: "3", Label: "c", Command: "health", Tier: engine.TierLocalFast},
+		{Hotkey: "4", Label: "d", Command: "health", Tier: engine.TierLocalFast},
+		{Hotkey: "5", Label: "e", Command: "health", Tier: engine.TierLocalFast},
+	}
+	pv := engine.FormatPerfView(perf, engine.TierSystem2Deep, "gemini/gemini-4-neon", five)
+	if pv.Kind != engine.ViewPerformanceCanvas || len(pv.Chips) != 4 || pv.Performance != perf {
+		t.Fatalf("unexpected perf view: %+v", pv)
+	}
+
+	bv := &engine.BlastRadiusView{Root: perf.Target, Direction: "top-down", Nodes: []engine.GraphNode{{ID: "n1"}}}
+	gv := engine.FormatGraphView(bv, engine.TierLocalFast, "tier0-local", nil)
+	if gv.Kind != engine.ViewTopologyGraph || gv.Graph != bv || !strings.Contains(gv.Subtitle, "1 node") {
+		t.Fatalf("unexpected graph view: %+v", gv)
+	}
+
+	lr := &engine.LogAnomalyReport{Target: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-1"}, ErrorLines: 3, ErrorRatePerMin: 1.5, P95Ms: 412}
+	lv := engine.FormatLogAnomalyView(lr, engine.TierSystem2Deep, "anthropic/claude-opus-5-5", nil)
+	if lv.Kind != engine.ViewLogAnomaly || lv.LogAnomalies != lr || !strings.Contains(lv.Title, "prod/api-1") {
+		t.Fatalf("unexpected log view: %+v", lv)
+	}
+	if err := lv.Validate(); err != nil {
+		t.Fatalf("log view invalid: %v", err)
+	}
+
+	ctxs := []engine.ContextInfo{{Name: "dev-gke", Cluster: "gke-dev", Active: true}, {Name: "prod-gke", Cluster: "gke-prod"}}
+	cv := engine.FormatContextsView("Kube Contexts", "local kubeconfig", ctxs, func(name string) engine.PolicyMode {
+		if name == "prod-gke" {
+			return engine.PolicyObserve
+		}
+		return engine.PolicyPropose
+	}, engine.TierLocalFast, "tier0-local")
+	if got, want := columnNames(cv), []string{"ACTIVE", "CONTEXT", "CLUSTER", "POLICY"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("contexts columns = %v, want %v", got, want)
+	}
+	wantCtx := [][]string{{"*", "dev-gke", "gke-dev", "propose"}, {"", "prod-gke", "gke-prod", "observe"}}
+	if got := rowCells(t, cv); !reflect.DeepEqual(got, wantCtx) {
+		t.Fatalf("contexts rows = %v, want %v", got, wantCtx)
+	}
+	nilPolicy := engine.FormatContextsView("Kube Contexts", "", ctxs, nil, engine.TierLocalFast, "")
+	if nilPolicy.Rows[0].Cells[3] != "" {
+		t.Errorf("nil policyLookup should render empty POLICY, got %q", nilPolicy.Rows[0].Cells[3])
+	}
+}

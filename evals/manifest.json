@@ -3,7 +3,7 @@
   "datasets": [
     {
       "path": "evals/eval-config.json",
-      "sha256": "ee6a22285175b4b2f3b7833074417673e71be412715b2d51be3250fa122f1856",
+      "sha256": "12052d2cbd3e162a10edee9dd1ef34a78197877421cd66ceda3d1f43d06b4fb3",
       "split": "core",
       "description": "Continuous kais SDLC & architectural firewall regression eval config"
     }
@@ -74,6 +74,17 @@
         ],
         "must_contain": [
           "nonexistent-firewall-token-404"
+        ]
+      },
+      {
+        "id": "mutant-forbidden-token-present",
+        "description": "Directive grader must reject a must_not_contain token that is present in a directory target",
+        "type": "directive",
+        "targets": [
+          "kaiscore/pkg/orchestrator/"
+        ],
+        "must_not_contain": [
+          "func (o *Orchestrator) Dispatch"
         ]
       }
     ]

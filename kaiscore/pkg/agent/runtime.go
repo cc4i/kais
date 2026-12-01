@@ -3,10 +3,12 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	adkagent "google.golang.org/adk/v2/agent"
@@ -24,9 +26,12 @@ import (
 
 // RuntimeConfig configures the encapsulated ADK-Go v2 System 2 SRE agent.
 type RuntimeConfig struct {
-	AIConfig       config.AIConfig
-	Airgapped      bool
-	APIKeys        map[string]string
+	AIConfig  config.AIConfig
+	Airgapped bool
+	APIKeys   map[string]string
+	// ContextManager is the single owner of the active kube context and reader. When set,
+	// Reader and ClusterContext are ignored in favour of the manager's live state.
+	ContextManager engine.ContextManager
 	Reader         engine.ClusterReader
 	PolicyGate     *policy.Gate
 	Scrubber       *redact.Scrubber
@@ -43,7 +48,31 @@ type Runtime struct {
 	llm           model.LLM
 	runner        *runner.Runner
 	guard         *CallbackGuard
+	session       *sessionContext
 	skillNames    []string
+
+	runMu sync.Mutex
+}
+
+const maxLLMCallsPerTurn = 8
+
+const agentInstruction = `You are kais, a concise Kubernetes SRE assistant operating on the user's active cluster context.
+Answer every request by calling tools; never invent cluster state, metrics, or object names.
+- To list objects (nodes, pods, deployments, services, or any kind) call list_resources. Use allNamespaces=true for "all"/cluster-wide requests.
+- To inspect one object call get_resource. For logs call get_pod_logs. For performance call get_workload_perf.
+- For overall health call get_cluster_health; for dependencies call get_blast_radius; for upgrades call run_upgrade_check.
+- Context switching is limited to contexts already configured in the user's local kubeconfig: call list_kube_contexts, then switch_kube_context with an exact name. Never accept URLs, tokens, or unknown names.
+- propose_resource_patch is a read-only dry-run preview and is refused in observe mode; report the refusal instead of retrying.
+After the tools return, reply with a short plain-text summary of what the data shows. Never echo secrets.`
+
+func airgapCheck(profile engine.ModelProfile) error {
+	if profile.Provider == engine.ProviderOpenAICompat && strings.TrimSpace(profile.BaseURL) == "" {
+		return fmt.Errorf("airgapped: profile %q must set an explicit local baseURL", profile.Name)
+	}
+	if ep := resolveDefaultEndpoint(profile); !isLocalURL(ep) {
+		return fmt.Errorf("airgapped: profile %q endpoint %q is not a local or private address", profile.Name, ep)
+	}
+	return nil
 }
 
 // NewRuntime wires ADK-Go v2 (model.LLM + fallback, functiontool, skilltoolset,
@@ -55,6 +84,9 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: 30 * time.Second}
 	}
+	if cfg.ContextManager != nil {
+		cfg.ClusterContext = cfg.ContextManager.CurrentContext()
+	}
 
 	profileName := cfg.AIConfig.System2Profile
 	if profileName == "" {
@@ -64,9 +96,13 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	if !ok {
 		return nil, fmt.Errorf("system2 profile %q not found in AI profiles", profileName)
 	}
+	if cfg.Airgapped {
+		if err := airgapCheck(profile); err != nil {
+			return nil, err
+		}
+	}
 
-	primaryKey := resolveProfileAPIKey(profile, cfg.APIKeys)
-	primaryLLM, err := BuildModel(ctx, profile, primaryKey, cfg.HTTPClient)
+	primaryLLM, err := BuildModel(ctx, profile, resolveProfileAPIKey(profile, cfg.APIKeys), cfg.HTTPClient)
 	if err != nil {
 		return nil, fmt.Errorf("build primary model %q: %w", profile.Name, err)
 	}
@@ -74,16 +110,22 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	var fallbackLLM model.LLM
 	if profile.FallbackProfile != "" {
 		if fbProf, exists := cfg.AIConfig.Profiles[profile.FallbackProfile]; exists {
-			fbKey := resolveProfileAPIKey(fbProf, cfg.APIKeys)
-			if fb, fbErr := BuildModel(ctx, fbProf, fbKey, cfg.HTTPClient); fbErr == nil {
+			if cfg.Airgapped {
+				if err := airgapCheck(fbProf); err != nil {
+					return nil, fmt.Errorf("fallback: %w", err)
+				}
+			}
+			if fb, fbErr := BuildModel(ctx, fbProf, resolveProfileAPIKey(fbProf, cfg.APIKeys), cfg.HTTPClient); fbErr == nil {
 				fallbackLLM = fb
 			}
 		}
 	}
 	combinedLLM := NewFallbackModel(primaryLLM, fallbackLLM)
 
-	guard := NewCallbackGuard(cfg.Scrubber, cfg.PolicyGate, cfg.ClusterContext)
-	tools, err := BuildTools(cfg.Reader, cfg.Scrubber, cfg.PolicyGate, cfg.ClusterContext)
+	sc := &sessionContext{ctxMgr: cfg.ContextManager, reader: cfg.Reader, clusterCtx: cfg.ClusterContext}
+	guard := newCallbackGuard(cfg.Scrubber, cfg.PolicyGate, sc)
+	registerPatch := cfg.PolicyGate != nil && cfg.PolicyGate.EffectiveMode(cfg.ClusterContext) != engine.PolicyObserve
+	tools, err := buildTools(toolDeps{sc: sc, scrubber: cfg.Scrubber, gate: cfg.PolicyGate}, registerPatch)
 	if err != nil {
 		return nil, err
 	}
@@ -95,9 +137,9 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 
 	ag, err := llmagent.New(llmagent.Config{
 		Name:        "kais_sre_agent",
-		Description: "Kubernetes SRE deep root-cause analyst using scrubbed Turn-0 evidence and embedded SKILL.md runbooks.",
+		Description: "Kubernetes SRE assistant that answers through structured, policy-gated cluster tools and embedded SKILL.md runbooks.",
 		Model:       combinedLLM,
-		Instruction: "You are kais, a concise Kubernetes SRE diagnostic agent. Ground every finding in Turn-0 cluster health, deep signals, blast-radius graph, and SRE runbooks. Never invent metrics or leak secrets.",
+		Instruction: agentInstruction,
 		Tools:       tools,
 		Toolsets:    []tool.Toolset{skillTS},
 		BeforeModelCallbacks: []llmagent.BeforeModelCallback{
@@ -135,27 +177,37 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		llm:           combinedLLM,
 		runner:        r,
 		guard:         guard,
+		session:       sc,
 		skillNames:    skillNames,
 	}, nil
 }
 
-// Analyze runs System 2 ADK reasoning seeded with redacted Turn-0 evidence and streams text deltas.
+// Analyze runs one System 2 turn. Turns are serialized; per-turn captured views, tool calls,
+// and default namespace are reset at the start. Exhausting the LLM-call budget is not an error:
+// any captured view (or a step-limit notice) is returned.
 func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, onDelta func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
+	r.runMu.Lock()
+	defer r.runMu.Unlock()
+
 	r.guard.ResetToolCalls()
+	r.session.resetTurn(req.Workspace.Namespace)
 
 	sessionID := req.Workspace.SessionID
 	if sessionID == "" {
 		sessionID = fmt.Sprintf("sess-%d", time.Now().UTC().UnixNano())
 	}
 
-	prompt := buildGroundedPrompt(req, r.cfg.Scrubber)
+	prompt := buildGroundedPrompt(req, r.session.ClusterContext(), r.cfg.Scrubber)
 	msg := genai.NewContentFromText(prompt, genai.RoleUser)
 
 	var narrative strings.Builder
-	for ev, err := range r.runner.Run(ctx, "sre", sessionID, msg, adkagent.RunConfig{
-		MaxLLMCalls: 8,
-	}) {
+	limitHit := false
+	for ev, err := range r.runner.Run(ctx, "sre", sessionID, msg, adkagent.RunConfig{MaxLLMCalls: maxLLMCallsPerTurn}) {
 		if err != nil {
+			if errors.Is(err, adkagent.ErrLLMCallsLimitExceeded) {
+				limitHit = true
+				break
+			}
 			return nil, err
 		}
 		if ev == nil || ev.Content == nil {
@@ -181,13 +233,27 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 		onDelta(engine.StreamDelta{Done: true})
 	}
 
+	captured := r.session.takeCaptured()
+	text := strings.TrimSpace(narrative.String())
+	if limitHit && text == "" && captured == nil {
+		text = fmt.Sprintf("Stopped after reaching the maximum of %d model calls for this turn without a final answer. Narrow the request or run a Tier-0 command (for example `:po` or `health`).", maxLLMCallsPerTurn)
+	}
+	activeCtx := r.session.ClusterContext()
+	activePolicy := engine.PolicyObserve
+	if r.cfg.PolicyGate != nil {
+		activePolicy = r.cfg.PolicyGate.EffectiveMode(activeCtx)
+	}
+
 	return &engine.DeepAnalysisResult{
-		Narrative:       strings.TrimSpace(narrative.String()),
+		Narrative:       text,
 		Provider:        r.activeProfile.Provider,
 		Model:           r.activeProfile.Model,
 		UsedSkills:      append([]string(nil), r.skillNames...),
 		ToolCalls:       r.guard.ToolCalls(),
 		OutboundPayload: r.guard.LastOutboundPayload(),
+		CapturedView:    captured,
+		ActiveContext:   activeCtx,
+		ActivePolicy:    activePolicy,
 	}, nil
 }
 
@@ -287,12 +353,12 @@ func CheckConfiguredModels(ctx context.Context, aiCfg config.AIConfig, airgapped
 	return results
 }
 
-func buildGroundedPrompt(req engine.DeepAnalysisRequest, scrubber *redact.Scrubber) string {
+func buildGroundedPrompt(req engine.DeepAnalysisRequest, activeContext string, scrubber *redact.Scrubber) string {
 	var b strings.Builder
 	b.WriteString("User Query: ")
 	b.WriteString(scrubber.ScrubText(req.Query))
 	b.WriteString("\nWorkspace: context=")
-	b.WriteString(req.Workspace.ClusterContext)
+	b.WriteString(activeContext)
 	b.WriteString(" namespace=")
 	b.WriteString(req.Workspace.Namespace)
 	b.WriteString(" policy=")
