@@ -115,10 +115,10 @@ Isolate `kaiscore` as its **own Go module** inside the repository joined via `go
 
 ### 2.3 Three-Rule Architectural Firewall (Enforced by `.golangci.yml` `depguard`)
 
-Add three strict `depguard` rules to `.golangci.yml#L79-L91`:
+Configure three strict `depguard` rules in root `.golangci.yml` and `kaiscore/.golangci.yml` (modeled on `reference/k9s/.golangci.yml#L79-L91`):
 1. **Rule 1 (`kaiscore` isolation)**: No file under `kaiscore/**` may import `github.com/derailed/k9s/...`, `github.com/derailed/tview`, `github.com/derailed/tcell`, or `github.com/charmbracelet/...`.
 2. **Rule 2 (`k8s.io/*` boundary)**: Inside `kaiscore/pkg/**`, only `pkg/k8s` and `pkg/remote` may import `k8s.io/api/...` or `k8s.io/client-go/...`. All other packages consume version-neutral domain structs (`engine.PodSnapshot`, `engine.NodeSnapshot`, `engine.ResourceDoc`, `engine.EventGroup`).
-3. **Rule 3 (`adk/v2` & `genai` boundary)**: Inside the entire repository, **only `kaiscore/pkg/agent/**`** may import `google.golang.org/adk/...` or `google.golang.org/genai/...`. Zero ADK or Gemini wire types may leak into `pkg/engine`, `pkg/health`, `pkg/graph`, `pkg/redact`, `pkg/policy`, CLI, or TUI shells. Swapping or upgrading ADK stays a 1-package blast radius.
+3. **Rule 3 (`adk/v2` & `genai` boundary)**: Inside the entire repository, **only `kaiscore/pkg/agent/**`** may import `google.golang.org/adk/...` or `google.golang.org/genai/...`. Zero ADK or Gemini wire types may leak into `pkg/engine`, `pkg/orchestrator`, `pkg/signals`, `pkg/health`, `pkg/graph`, `pkg/redact`, `pkg/policy`, CLI, or TUI shells. Swapping or upgrading ADK stays a 1-package blast radius.
 
 ---
 
@@ -144,9 +144,9 @@ type ClusterReader interface {
 ```
 
 - **`DirectReader` (Headless CLI & Cold Queries)**: Direct `dynamic.Interface` / typed `Clientset` calls with server-side `FieldSelector` (`involvedObject.name=...`, `spec.nodeName=...`) and pagination (`Limit: 500`). Eliminates full-namespace informer sync penalty (`<300ms` cold start on large clusters).
-- **`InformerReader` (Live TUI & Dashboards)**: Context-scoped **LRU-bounded** `DynamicSharedInformerFactory` pool (`maxNamespaces: 8`, closing idle namespace stopChans to fix upstream `internal/watch/factory.go#L285-L307`'s unbounded namespace accumulation) with an informer `SetTransform` stripping `managedFields` pre-cache (cutting RAM 40–60%). Always checks `HasSynced()` with 500ms wait + `DirectReader` fallback (fixing `dao.Resource.List`'s `wait=false` bug in `internal/dao/resource.go#L30-L39`).
+- **`InformerReader` (Live TUI & Dashboards)**: Context-scoped **LRU-bounded** `DynamicSharedInformerFactory` pool (`maxNamespaces: 8`, closing idle namespace stopChans to avoid upstream `reference/k9s/internal/watch/factory.go#L285-L307`'s unbounded namespace accumulation) with an informer `SetTransform` stripping `managedFields` pre-cache (cutting RAM 40–60%). Always checks `HasSynced()` with 500ms wait + `DirectReader` fallback (avoiding `dao.Resource.List`'s `wait=false` behavior in `reference/k9s/internal/dao/resource.go#L30-L39`).
 - **`DiscoveryRegistry` & `ServerCapabilities`**: Uses `CachedDiscoveryInterface` + `DeferredDiscoveryRESTMapper`, exposes `PreferredGVR(candidates...)` for multi-version APIs, and caches `ServerVersion` + feature probes (`EphemeralContainers`, `EndpointSlices`, `SPDYOverWebSocket`, `ServerSideDryRun`, `MetricsServer`, `GatewayAPI`, `ArgoCD`, `Flux`, `CertManager`).
-- **Context-Scoped Metrics Ring Buffer**: Replaces `internal/dao/recorder.go#L60` (`#L230-L263`) with a 60-sample/1h ring buffer auto-reset on context switch, batched `FetchPodsMetricsMap` (zero N+1 calls), and true Node/Quota allocatable denominators (fixing the 100% namespace sparkline bug).
+- **Context-Scoped Metrics Ring Buffer**: Replaces the `reference/k9s/internal/dao/recorder.go#L60` (`#L230-L263`) pattern with a 60-sample/1h ring buffer auto-reset on context switch, batched `FetchPodsMetricsMap` (zero N+1 calls), and true Node/Quota allocatable denominators (avoiding the 100% namespace sparkline bug).
 
 ### 3.2 `pkg/health` & `pkg/graph`: 13 Deterministic Analyzers + Blast-Radius DAG (Phase 1!)
 
@@ -201,14 +201,14 @@ All AI decision routing, deep agent orchestration, model adapters, skills, MCP, 
 | **Local Sessions & Future Memory (`session_jsonl.go`)** | `session.Service` (+ future `memory.Service`) | ~120-LOC `JSONLSessionService` persisting strictly redacted ADK events per `(cluster, context, sessionID)` under `XDG_STATE_HOME/kais/sessions/` (zero external DB). Leaves `memory.Service` cleanly pluggable for post-v1 cross-incident episodic memory. |
 
 ### 3.5 `pkg/remote`: Private Cluster Tunneling, Native Exec/Debug & Auto-Reconnect PF (Phase 5)
-- **SSH `ProxyJump` / SOCKS5 Dialer**: Injects a custom `DialContext` into `rest.Config.Dial` via `golang.org/x/crypto/ssh` (`go.mod#L389`), reading `~/.ssh/config` jump hosts and SSH agent per context in `kais.yaml`.
+- **SSH `ProxyJump` / SOCKS5 Dialer**: Injects a custom `DialContext` into `rest.Config.Dial` via `golang.org/x/crypto/ssh` (added to `kaiscore/go.mod` in Phase 5), reading `~/.ssh/config` jump hosts and SSH agent per context in `kais.yaml`.
 - **Cloud Tunnel Hooks**: Declarative per-context tunnel commands (GCP IAP, AWS SSM, Azure Bastion, Tailscale) with readiness probes and clean teardown.
 - **Native In-Process Exec & Ephemeral Debug**: Uses `k8s.io/client-go/tools/remotecommand` (`SPDYOverWebSocket` >=1.31 with SPDY fallback) over the tunneled `rest.Config` — zero local `kubectl` binary required — plus native `v1.EphemeralContainer` debugging (`Shift-B` / `kais debug`) with configurable private registry `debugPodImage`.
-- **Auto-Reconnecting Workload Port-Forwards**: Resolves Deployment/StatefulSet/Service selectors to Ready pods and auto-reconnects after pod restarts/rollouts (replacing delete-on-failure in `internal/watch/factory.go#L346-L372`).
+- **Auto-Reconnecting Workload Port-Forwards**: Resolves Deployment/StatefulSet/Service selectors to Ready pods and auto-reconnects after pod restarts/rollouts (replacing delete-on-failure seen in `reference/k9s/internal/watch/factory.go#L346-L372`).
 
 ### 3.6 `pkg/config`: `kais.yaml` & Coexistence
 - `KAIS_CONFIG_DIR/kais.yaml` (default `XDG_CONFIG_HOME/kais/kais.yaml`), `apiVersion: kais.io/v1alpha1`, Draft-07 JSON schema validated, hot-reloaded via `fsnotify`.
-- Leaves vanilla `k9s` `config.yaml` untouched (`internal/config/json/schemas/k9s.json#L5-L8` `additionalProperties: false`) and reads `~/.config/k9s/{skins,plugins,aliases,views,jumps}` as read-only fallback.
+- Leaves vanilla `k9s` `config.yaml` untouched (`reference/k9s/internal/config/json/schemas/k9s.json#L5-L8` `additionalProperties: false`) and reads `~/.config/k9s/{skins,plugins,aliases,views,jumps}` as read-only fallback.
 
 ---
 
