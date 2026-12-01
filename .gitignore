@@ -5,6 +5,7 @@ reference/k9s/
 execs/
 bin/
 dist/
+go.work.sum
 *.out
 cov.out
 coverage.html

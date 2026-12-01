@@ -422,11 +422,11 @@ func Load(opts LoadOptions) (*Config, error)
 
 ## 4. Policy, Security & Quality Constraints
 
-- [ ] **3-Rule `depguard` Firewall**: Enforced via `.golangci.yml` AND a Go AST unit test (`kaiscore/pkg/engine/firewall_test.go`) that runs under `go test -race ./...` even when `golangci-lint` is not installed locally.
-- [ ] **Strict Schema Validation**: `additionalProperties: false` on every object; rejects plaintext `apiKey` fields, unknown keys, and dangling `system1Profile`/`system2Profile`/`defaultProfile` references.
-- [ ] **Read-Only Safety Default**: `--readonly` forces `PolicyObserve` across all contexts regardless of `contextOverrides`.
-- [ ] **Zero Network I/O in Tests**: All unit tests run deterministically offline in `<2s`.
-- [ ] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or unimplemented stubs.
+- [x] **3-Rule `depguard` Firewall**: Enforced via `.golangci.yml` AND a Go AST unit test (`kaiscore/pkg/engine/firewall_test.go`) that runs under `go test -race ./...` even when `golangci-lint` is not installed locally.
+- [x] **Strict Schema Validation**: `additionalProperties: false` on every object; rejects plaintext `apiKey` fields, unknown keys, and dangling `system1Profile`/`system2Profile`/`defaultProfile` references.
+- [x] **Read-Only Safety Default**: `--readonly` forces `PolicyObserve` across all contexts regardless of `contextOverrides`.
+- [x] **Zero Network I/O in Tests**: All unit tests run deterministically offline in `<2s`.
+- [x] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or unimplemented stubs.
 
 ---
 

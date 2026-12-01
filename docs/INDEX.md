@@ -13,4 +13,4 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 |---|---|---|---|
 | [2026-11-30-phase0-kaiscore-foundation-intent.md](intent/2026-11-30-phase0-kaiscore-foundation-intent.md) | intent | accepted | - |
 | [2026-11-30-phase0-kaiscore-foundation-design.md](specs/2026-11-30-phase0-kaiscore-foundation-design.md) | spec | approved | - |
-| [2026-11-30-phase0-kaiscore-foundation-phase-1.md](plans/2026-11-30-phase0-kaiscore-foundation-phase-1.md) | plan | in-progress | - |
+| [2026-11-30-phase0-kaiscore-foundation-phase-1.md](plans/2026-11-30-phase0-kaiscore-foundation-phase-1.md) | plan | shipped | 78657f2 |
