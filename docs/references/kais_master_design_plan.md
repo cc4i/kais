@@ -12,17 +12,17 @@
 
 ## 1. Defect Resolution & Decision Traceability Matrix
 
-| Source | Issue / Locked Decision | Resolution in This Design (v2.1) |
+| Source | Issue / Locked Decision | Resolution in This Design (v3.0) |
 |---|---|---|
 | **Audit Defect #1** | v1 report retained cut features (`kaisd`, `:dash fleet`, `kais mcp` server, `kais share`, SQLite) | Explicitly removed from v1 scope; local JSONL persistence under `XDG_STATE_HOME/kais/` via `JSONLSessionService` + `audit.jsonl` (§3.4, §3.6, §6) |
-| **Audit Defect #2** | Phase-ordering bug: Phase 1 promised `kais health`, `get_health_findings`, and `get_blast_radius` while `health`/`graph` sat in Phase 3 | Tier-1 `health` (13 analyzers) + `graph` (`BlastRadiusGraph`) sit in **Phase 1** ahead of the ADK agent & CLI (§3.2, §6) |
+| **Audit Defect #2** | Phase-ordering bug: Phase 1 promised `kais health`, `get_health_findings`, and `get_blast_radius` while `health`/`graph` sat in Phase 3 | Tier-1 `health` (13 analyzers) + `graph` (`BlastRadiusGraph`) + `pkg/signals` sit in **Phase 1** ahead of the CLI & TUI (§3.2, §6) |
 | **Audit Defect #3** | Cold-start CLI trap: `watch.Factory` downloads full namespaces on one-shot CLI; `dao.Resource.List` uses `wait=false` | Dual **`ClusterReader`** (`DirectReader` for fast CLI + bounded LRU `InformerReader` for live TUI) (§3.1) |
-| **Audit Defect #4** | `derailed/tview v0.8.5` traps: out-of-order `QueueUpdateDraw`, focus stealing, dropped `EventPaste` over SSH, byte-slice UTF-8 wrap | `FocusCoordinator`, single-actor full-frame drawer renderer, ~15-line `go.mod replace` patch on `derailed/tview` (Path C), and swappable Bubble Tea option (Path D) (§4) |
-| **Audit Defect #5** | Hand-rolling 4 SSE streaming/tool wire protocols in Phase 1 risks schedule slip | Delegated to **`google.golang.org/adk/v2` `model.LLM`** (`model/gemini`, `model/anthropicmodel`, `model/openaimodel` covering OpenAI/OpenRouter/Azure/LiteLLM/vLLM/LM Studio/Ollama `/v1`) with multi-provider CI contract tests (§3.4) |
+| **Audit Defect #4** | `derailed/tview v0.8.5` traps: out-of-order `QueueUpdateDraw`, focus stealing, dropped `EventPaste` over SSH, rigid `ResourceTable` | Path C `k9s`/`tview` fork retired; locked clean-sheet **Bubble Tea (Path D)** with `k9s`-compatible keybindings and typed `ViewSpec` generative canvas (§4, §5.3) |
+| **Audit Defect #5** | Hand-rolling 4 SSE streaming/tool wire protocols in Phase 1 risks schedule slip | Delegated to **`google.golang.org/adk/v2` `model.LLM`** (`model/gemini`, `model/anthropicmodel`, `model/openaimodel`) plus `gemini-decision-1` Decisions API adapter with multi-provider CI contract tests (§3.4) |
 | **Audit Defect #6** | Adding `dao.NewAccessor` alone leaves `k9s` globals (`MetaAccess`, `MetricsDial`, `ImgScanner`, `MxRecorder`) coupled | **Zero imports** from `github.com/derailed/k9s/internal/**` inside `kaiscore`; enforced by `.golangci.yml` `depguard` (§2.3) |
 | **Audit Defect #7** | Regex + key-name scrubbing leaves gaps in arbitrary `ConfigMap` YAML, base64 args, and CRDs | Default **`SafeProjection` allowlist** (`metadata`, `status`, `conditions`, `events`, non-secret `spec` skeleton) enforced in ADK `BeforeModelCallbacks` / `AfterToolCallbacks` + `Ctrl-V` payload inspector (§3.3, §3.4) |
-| **AI Harness Decision** | Adopt `google.golang.org/adk/v2` for rapid expansion (tools, `SKILL.md` skills, MCP, sessions, memory, multi-agent) without framework lock-in | Strictly encapsulated inside `kaiscore/pkg/agent/` behind `kaiscore/pkg/engine.Engine` with `depguard` firewall + ~120-LOC `JSONLSessionService` + ~80-LOC TUI `RequireConfirmation` bridge (§2.3, §3.4, §5.7) |
-| **`/grill-me` #1–#9** | Overlay config coexistence, multi-provider Phase 1, `observe` default, Phase 1→5 order, 4 core dashboards, SSH/native-debug remote scope, MCP Client + Skills, JSONL store, `tview` keymap | Fully embedded across §2–§6 |
+| **AI Harness Decision** | Adopt `google.golang.org/adk/v2` for rapid expansion (tools, `SKILL.md` skills, MCP, sessions, memory, multi-agent) without framework lock-in | Strictly encapsulated inside `kaiscore/pkg/agent/` behind `kaiscore/pkg/orchestrator` & `kaiscore/pkg/engine` with `depguard` firewall + ~120-LOC `JSONLSessionService` + ~80-LOC `RequireConfirmation` bridge (§2.3, §3.4, §5.7) |
+| **`/grill-me` #1–#9 + 2026-12-01 v3.0 Grill** | Overlay config coexistence, multi-provider Phase 1, `observe` default, Phase 1→5 order, 4 core views, SSH/native-debug remote scope, MCP Client + Skills, JSONL store, `k9s`-compatible keymap on Bubble Tea Path D, Centralized `pkg/orchestrator`, `gemini-decision-1` System 1 + `gemini-4-neon`/`gemini-4-hydrogen`/`claude-opus-5-5` System 2, K8s-native `pkg/signals` | Fully embedded across §2–§6 |
 
 ---
 
@@ -257,8 +257,8 @@ Every `ViewSpec` carries `[1..4]` next-step guidance chips (`ActionChip`) genera
 - Per-analyzer & per-tool `CanI` (5m cache) degrades cleanly on `403` without breaking adjacent panels.
 
 ### 5.5 LLM Deprecation, Cost Caps & Air-Gapped Mode (`--airgapped`)
-- Zero hardcoded model slugs; `kais.yaml` profiles (`fast`/`deep`/`local`) support `fallbackProfile` on 404/429/529 and `kais models --check`.
-- `--airgapped` (or `airgapped: true`) blocks non-localhost/non-VPC LLM endpoints, sets `SkipLatestRevCheck = true`, disables Grype DB auto-update, uses private `debugPodImage` mirrors, and runs 100% locally via Ollama/vLLM + embedded `SKILL.md` runbooks.
+- Zero hardcoded model slugs; `kais.yaml` maps `system1Profile` (`gemini-decision-1` via `gemini-decision`), `system2Profile` (`gemini-4-neon`, `gemini-4-hydrogen`, `claude-opus-5-5`), and local profiles (Ollama `gemma-4-26b-a4b-it`) with `fallbackProfile` on 404/429/529 and `kais models --check`.
+- `--airgapped` (or `airgapped: true`) blocks non-localhost/non-VPC endpoints across both System 1 and System 2 profiles, falls back to local Ollama/vLLM or deterministic Tier-0 rule routing, uses private `debugPodImage` mirrors, and runs 100% locally with embedded `SKILL.md` runbooks.
 
 ### 5.6 Config & Audit Schema Evolution + Rollback (`kais undo`)
 - `apiVersion: kais.io/v1alpha1` on `kais.yaml`, `SKILL.md` frontmatter, and `audit.jsonl` with deterministic `.bak` migrators.
