@@ -1,7 +1,7 @@
 # Adversarial Review: Milestone 002 / Phase 1 — `kaiscore` Engine, Deep Signals, S1/S2 Orchestrator & Headless `kais-cli`
 
 **Branch**: `feat/002-phase1-kaiscore-engine-cli`  
-**Implementation Commit**: `6999b74`  
+**Implementation Commit**: `7b541a8` (base `6999b74` + CLI flag wiring & cleanup `7b541a8`)  
 **Linked Spec**: [`docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md`](../specs/2026-12-01-phase1-kaiscore-engine-cli-design.md)  
 **Linked Plan**: [`docs/plans/2026-12-01-phase1-kaiscore-engine-cli-phase-1.md`](../plans/2026-12-01-phase1-kaiscore-engine-cli-phase-1.md)  
 **Date**: 2026-12-01  
@@ -13,7 +13,7 @@
 
 | Gate / Check | Observed Result | Status |
 | :--- | :--- | :--- |
-| `cd kaiscore && go test -race -cover ./...` | 11/11 testable packages pass with zero races; pure-Go packages strictly `>= 80%` (`engine` 95.8%, `redact` 93.4%, `graph` 87.9%, `health` 87.6%, `config` 84.7%, `signals` 84.6%, `orchestrator` 80.9%, `cmd/kais-cli` 80.8%, `policy` 80.7%) | PASS |
+| `cd kaiscore && go test -race -cover ./...` | 11/11 testable packages pass with zero races; pure-Go packages strictly `>= 80%` (`engine` 95.8%, `redact` 93.4%, `graph` 87.9%, `health` 87.6%, `config` 84.7%, `signals` 84.2%, `cmd/kais-cli` 83.4%, `policy` 80.7%, `orchestrator` 80.1%) | PASS |
 | 3-Rule Firewall + CLI Boundary (`firewall_test.go`) | Zero `k9s`/`tview`/`tcell`/`charmbracelet` imports in `kaiscore/**`; `k8s.io/*` confined to `pkg/k8s`; `google.golang.org/adk/v2` & `google.golang.org/genai` confined to `pkg/agent`; `cobra` confined to `cmd/kais-cli` | PASS |
 | 50-Vector Adversarial Redaction Suite (`pkg/redact`) | 50/50 credential vectors scrubbed with 0 raw secret leaks; `SafeProjection` strips `managedFields`, `last-applied-configuration`, Secret values, ConfigMap bodies, and literal Pod env values by default | PASS |
 | 13 Tier-1 Analyzers & `BlastRadiusGraph` (`pkg/health`, `pkg/graph`) | All 13 analyzers execute in bounded worker pool (`concurrency: 4`, 0 LLM tokens); `security_posture` RBAC skip and `quota_limits` API skip verified; `tls_cert_expiry` never reads `tls.key`; stdlib `helm_gitops` never leaks Helm values; `IncidentCorrelator` computes `0-100` score | PASS |

@@ -2,7 +2,7 @@
 slug: phase1-kaiscore-engine-cli
 kind: plan
 status: shipped
-shipped: 6999b74
+shipped: 7b541a8
 parent: docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md
 ---
 
@@ -11,7 +11,7 @@ parent: docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md
 **Linked Spec**: [`docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md`](../specs/2026-12-01-phase1-kaiscore-engine-cli-design.md)  
 **Author**: Architect Agent  
 **Date**: 2026-12-01  
-**Status**: Shipped (`6999b74`)
+**Status**: Shipped (`7b541a8`)
 
 ---
 
