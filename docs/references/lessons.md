@@ -14,6 +14,16 @@ Order entries newest first. Add new post-mortems at the top with date, root caus
 
 ---
 
+## 2026-12-01 — Premature Go Edits Without an Active SDLC Plan (Hard Pause Bypass)
+
+**2026-12-01.** After Milestone 002 shipped (`7b541a8`), 5 Go files were edited on `feat/002-phase1-kaiscore-engine-cli` directly from chat architecture approval while every plan in `docs/plans/` stood at `status: shipped` (zero `approved`/`in-progress` plans).
+
+- **Root cause:** Treated verbal chat sign-off (`"LGTM"`) as implementation permission without authoring `docs/intent/ -> docs/specs/ -> docs/plans/ (status: draft)`, while `scripts/agent_guard.py` was not invoked by the IDE PreToolUse hook runner and `.githooks/pre-commit` only counted total artifacts instead of checking active plan status.
+- **Why tests missed it:** `scripts/check_docs_chain.py` validates existing YAML artifacts and did not fail because zero new plan file existed yet; pre-commit only ran at commit time and checked `count_artifacts > 0`.
+- **Permanent guard:** Reverted all 5 premature Go edits, cut `feat/002b-llm-only-nl-local-kubectx` with the full dated YAML chain (`2026-12-01-llm-only-nl-local-kubectx-*`), and scheduled `.githooks/pre-commit` active-plan enforcement in Execution Group 5 of `docs/plans/2026-12-01-llm-only-nl-local-kubectx-phase-1.md`.
+
+---
+
 ## 2026-12-01 — Eliminating 79 MB of Go Binary Bloat in `kais-cli` (105 MB -> 25.7 MB)
 
 **2026-12-01.** First `make build-cli` compile of `kaiscore/cmd/kais-cli` produced a 105.3 MB binary, tripping the `<35 MB` budget by 3x.
