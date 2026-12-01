@@ -20,5 +20,5 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | Artifact | Kind | Status | Shipped |
 |---|---|---|---|
 | [2026-12-01-phase1-kaiscore-engine-cli-intent.md](intent/2026-12-01-phase1-kaiscore-engine-cli-intent.md) | intent | accepted | - |
-| [2026-12-01-phase1-kaiscore-engine-cli-design.md](specs/2026-12-01-phase1-kaiscore-engine-cli-design.md) | spec | draft | - |
-| [2026-12-01-phase1-kaiscore-engine-cli-phase-1.md](plans/2026-12-01-phase1-kaiscore-engine-cli-phase-1.md) | plan | draft | - |
+| [2026-12-01-phase1-kaiscore-engine-cli-design.md](specs/2026-12-01-phase1-kaiscore-engine-cli-design.md) | spec | approved | - |
+| [2026-12-01-phase1-kaiscore-engine-cli-phase-1.md](plans/2026-12-01-phase1-kaiscore-engine-cli-phase-1.md) | plan | in-progress | - |

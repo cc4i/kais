@@ -58,6 +58,9 @@ func checkImports(relPath string, imports []string) []firewallViolation {
 				}
 			}
 		}
+		if strings.HasPrefix(rel, "pkg/") && hasImportPrefix(imp, "github.com/spf13/cobra") {
+			violations = append(violations, firewallViolation{rule: "CLI boundary (zero cobra in pkg/)", file: rel, importPath: imp})
+		}
 		if !inAgentBoundary {
 			for _, denied := range rule3Denied {
 				if hasImportPrefix(imp, denied) {
@@ -206,6 +209,18 @@ func TestFirewallRejectsProhibitedImports(t *testing.T) {
 			name:      "Rule 3 permits adk/v2 and genai in pkg/agent",
 			relPath:   "pkg/agent/runtime.go",
 			src:       `package agent; import (_ "google.golang.org/adk/v2/agent"; _ "google.golang.org/genai")`,
+			wantCount: 0,
+		},
+		{
+			name:      "CLI boundary rejects cobra in pkg/orchestrator",
+			relPath:   "pkg/orchestrator/bad.go",
+			src:       `package orchestrator; import _ "github.com/spf13/cobra"`,
+			wantCount: 1,
+		},
+		{
+			name:      "CLI boundary permits cobra in cmd/kais-cli",
+			relPath:   "cmd/kais-cli/root.go",
+			src:       `package main; import _ "github.com/spf13/cobra"`,
 			wantCount: 0,
 		},
 	}

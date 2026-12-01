@@ -1,7 +1,7 @@
 ---
 slug: phase1-kaiscore-engine-cli
 kind: spec
-status: draft
+status: approved
 ---
 
 # Spec: Phase 1 — `kaiscore` Engine, Deep Signals, Centralized S1/S2 Orchestrator & Headless `kais-cli`
@@ -9,7 +9,7 @@ status: draft
 **Linked Intent**: [`docs/intent/2026-12-01-phase1-kaiscore-engine-cli-intent.md`](../intent/2026-12-01-phase1-kaiscore-engine-cli-intent.md)  
 **Author**: Architect Agent  
 **Date**: 2026-12-01  
-**Status**: Draft
+**Status**: Approved
 
 ---
 
@@ -373,6 +373,6 @@ Embedded via `//go:embed` and loaded alongside user runbooks from `KAIS_CONFIG_D
 
 ## 5. Adversarial Review & Sign-Off
 
-- **Spec Gate Verdict**: [ ] PASSED review against `kais_master_design_plan.md` v3.0 & `docs/adr/001-kaiscore-architecture.md`
-- **Sign-off**: [ ] Human approval on 2026-12-01 (Hard Pause before Phase 1 code)
+- **Spec Gate Verdict**: [x] PASSED review against `kais_master_design_plan.md` v3.0 & `docs/adr/001-kaiscore-architecture.md`
+- **Sign-off**: [x] Human approval by @cc4i on 2026-12-01 ("approve")
 - **Ready for Stage 3 (Build)**: `docs/plans/2026-12-01-phase1-kaiscore-engine-cli-phase-1.md`

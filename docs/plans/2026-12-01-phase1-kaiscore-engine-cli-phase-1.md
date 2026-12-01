@@ -1,7 +1,7 @@
 ---
 slug: phase1-kaiscore-engine-cli
 kind: plan
-status: draft
+status: in-progress
 parent: docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md
 ---
 
@@ -10,7 +10,7 @@ parent: docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md
 **Linked Spec**: [`docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md`](../specs/2026-12-01-phase1-kaiscore-engine-cli-design.md)  
 **Author**: Architect Agent  
 **Date**: 2026-12-01  
-**Status**: Draft
+**Status**: In Progress
 
 ---
 

@@ -4,8 +4,9 @@ NAME            ?= kais
 VERSION         ?= v0.1.0-dev
 MODULE          ?= github.com/cc4i/kais
 CORE_MODULE     ?= $(MODULE)/kaiscore
-OUTPUT_BIN      ?= execs/$(NAME)
-CLI_BIN         ?= execs/$(NAME)-cli
+OUTPUT_BIN      ?= bin/$(NAME)
+CLI_BIN         ?= bin/$(NAME)-cli
+CLI_MAX_MB      ?= 35
 GO_FLAGS        ?=
 GO_TAGS         ?= netgo
 CGO_ENABLED     ?= 0
@@ -94,7 +95,14 @@ build-cli:
 	fi
 	@mkdir -p "$(dir $(CLI_BIN))"
 	@(cd kaiscore && CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -tags=$(GO_TAGS) -ldflags "-w -s" -o "../$(CLI_BIN)" ./cmd/kais-cli)
-	@echo "✓ Built $(CLI_BIN)"
+	@bytes=$$(wc -c < "$(CLI_BIN)" | tr -d ' '); \
+	mb=$$(( bytes / 1048576 )); \
+	max_bytes=$$(( $(CLI_MAX_MB) * 1048576 )); \
+	echo "✓ Built $(CLI_BIN) ($${bytes} bytes / ~$${mb} MB; limit $(CLI_MAX_MB) MB)"; \
+	if [ "$$bytes" -ge "$$max_bytes" ]; then \
+		echo "❌ $(CLI_BIN) exceeds $(CLI_MAX_MB) MB binary budget"; \
+		exit 1; \
+	fi
 
 build:
 	@if [ ! -f "main.go" ]; then \
@@ -150,4 +158,4 @@ release-push:
 
 clean:
 	@echo "🧹 Cleaning build outputs and caches..."
-	@rm -rf execs dist cov.out coverage.html .pytest_cache .uv_cache __pycache__ *.pyc
+	@rm -rf bin execs dist cov.out coverage.html .pytest_cache .uv_cache __pycache__ *.pyc

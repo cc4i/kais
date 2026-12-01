@@ -69,6 +69,26 @@
       "type": "directive",
       "targets": ["docs/adr/001-kaiscore-architecture.md", ".golangci.yml", "kaiscore/.golangci.yml"],
       "must_contain": ["depguard", "kaiscore", "k8s.io", "google.golang.org/adk"]
+    },
+    {
+      "id": "eval-phase1-embedded-skills",
+      "name": "Phase 1 Embedded SRE SKILL.md Runbooks Front Matter Integrity",
+      "type": "directive",
+      "targets": [
+        "kaiscore/skills/oomkill-triage/SKILL.md",
+        "kaiscore/skills/crashloop-backoff/SKILL.md",
+        "kaiscore/skills/pending-pvc-scheduling/SKILL.md",
+        "kaiscore/skills/k8s-upgrade-preflight/SKILL.md",
+        "kaiscore/skills/network-policy-blackhole/SKILL.md"
+      ],
+      "must_contain": ["name:", "description:"]
+    },
+    {
+      "id": "eval-phase1-cli-commands",
+      "name": "Phase 1 Headless kais-cli Subcommand Surface Contract",
+      "type": "directive",
+      "targets": ["kaiscore/cmd/kais-cli/root.go"],
+      "must_contain": ["health", "upgrade-check", "perf", "diagnose", "ask", "models", "undo"]
     }
   ]
 }

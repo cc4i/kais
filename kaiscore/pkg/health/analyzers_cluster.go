@@ -1,0 +1,249 @@
+package health
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
+)
+
+// 9. event_storm
+type eventStormAnalyzer struct{}
+
+func (eventStormAnalyzer) Name() string { return "event_storm" }
+func (eventStormAnalyzer) RequiredGVRs() []engine.GVR {
+	return []engine.GVR{engine.GVREvents}
+}
+func (eventStormAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, ns string) ([]engine.Finding, error) {
+	events, err := r.List(ctx, engine.GVREvents, engine.ListOptions{Namespace: ns})
+	if err != nil {
+		return nil, err
+	}
+	type stormKey struct {
+		obj    string
+		reason string
+	}
+	counts := make(map[stormKey]int)
+	refs := make(map[stormKey]engine.ResourceRef)
+	for _, ev := range events {
+		if fmt.Sprint(ev.Raw["type"]) != "Warning" {
+			continue
+		}
+		inv := asMap(ev.Raw, "involvedObject")
+		invName := fmt.Sprint(inv["name"])
+		invKind := strings.ToLower(fmt.Sprint(inv["kind"])) + "s"
+		invNS := fmt.Sprint(inv["namespace"])
+		if invNS == "" || invNS == "<nil>" {
+			invNS = ev.Ref.Namespace
+		}
+		reason := fmt.Sprint(ev.Raw["reason"])
+		c := toInt(ev.Raw["count"])
+		if c <= 0 {
+			c = 1
+		}
+		k := stormKey{obj: invNS + "/" + invName, reason: reason}
+		counts[k] += c
+		refs[k] = engine.ResourceRef{Version: "v1", Resource: invKind, Namespace: invNS, Name: invName}
+	}
+	var out []engine.Finding
+	for k, total := range counts {
+		if total >= 5 {
+			sev := engine.SeverityWarning
+			if total >= 15 {
+				sev = engine.SeverityCritical
+			}
+			out = append(out, newFinding("event_storm", sev, refs[k],
+				"Warning Event Storm",
+				fmt.Sprintf("Object %s emitted %d Warning events with reason %s", k.obj, total, k.reason),
+				fmt.Sprintf("reason=%s count=%d", k.reason, total),
+				"Investigate underlying workload crashloop, probe failure, or scheduling error."))
+		}
+	}
+	return out, nil
+}
+
+// helmReleaseMetadata extracts ONLY safe release status and manifest headers; config/values are never read.
+type helmReleaseMetadata struct {
+	Name    string `json:"name"`
+	Version int    `json:"version"`
+	Info    struct {
+		Status string `json:"status"`
+	} `json:"info"`
+	Manifest string `json:"manifest"`
+}
+
+func decodeHelmReleaseMetadata(secret engine.ResourceDoc) (*helmReleaseMetadata, bool) {
+	if fmt.Sprint(secret.Raw["type"]) != "helm.sh/release.v1" {
+		return nil, false
+	}
+	rawStr, ok := asMap(secret.Raw, "data")["release"].(string)
+	if !ok || rawStr == "" {
+		return nil, false
+	}
+	step1, err := base64.StdEncoding.DecodeString(rawStr)
+	if err != nil {
+		return nil, false
+	}
+	// Helm v3 double-encodes Secret.data["release"]; handle both double and single base64.
+	payload := step1
+	if step2, err2 := base64.StdEncoding.DecodeString(string(step1)); err2 == nil {
+		payload = step2
+	}
+	if len(payload) >= 2 && payload[0] == 0x1f && payload[1] == 0x8b {
+		gz, err := gzip.NewReader(bytes.NewReader(payload))
+		if err != nil {
+			return nil, false
+		}
+		defer func() { _ = gz.Close() }()
+		unpacked, err := io.ReadAll(io.LimitReader(gz, 8*1024*1024))
+		if err != nil {
+			return nil, false
+		}
+		payload = unpacked
+	}
+	var meta helmReleaseMetadata
+	if err := json.Unmarshal(payload, &meta); err != nil {
+		return nil, false
+	}
+	return &meta, true
+}
+
+// 10. helm_gitops (stdlib Helm v3 release metadata + optional ArgoCD/Flux checks)
+type helmGitOpsAnalyzer struct{}
+
+func (helmGitOpsAnalyzer) Name() string { return "helm_gitops" }
+func (helmGitOpsAnalyzer) RequiredGVRs() []engine.GVR {
+	return []engine.GVR{engine.GVRSecrets}
+}
+func (helmGitOpsAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, ns string) ([]engine.Finding, error) {
+	var out []engine.Finding
+	secrets, err := r.List(ctx, engine.GVRSecrets, engine.ListOptions{Namespace: ns})
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range secrets {
+		meta, ok := decodeHelmReleaseMetadata(s)
+		if !ok {
+			continue
+		}
+		st := strings.ToLower(meta.Info.Status)
+		if st == "failed" || strings.HasPrefix(st, "pending-") {
+			out = append(out, newFinding("helm_gitops", engine.SeverityCritical, s.Ref,
+				"Helm Release "+st,
+				fmt.Sprintf("Helm release %s (rev %d) in status %q", meta.Name, meta.Version, meta.Info.Status),
+				fmt.Sprintf("release=%s status=%s", meta.Name, meta.Info.Status),
+				"Inspect Helm release history and rollback or re-apply cleanly."))
+		}
+	}
+
+	if apps, aErr := r.List(ctx, engine.GVRArgoApplications, engine.ListOptions{Namespace: ns}); aErr == nil {
+		for _, app := range apps {
+			status := asMap(app.Raw, "status")
+			syncStatus := fmt.Sprint(asMap(status, "sync")["status"])
+			healthStatus := fmt.Sprint(asMap(status, "health")["status"])
+			if syncStatus == "OutOfSync" || healthStatus == "Degraded" {
+				out = append(out, newFinding("helm_gitops", engine.SeverityWarning, app.Ref,
+					"ArgoCD Drift/Degraded",
+					fmt.Sprintf("ArgoCD Application %s sync=%s health=%s", app.Ref.FQN(), syncStatus, healthStatus),
+					fmt.Sprintf("sync=%s health=%s", syncStatus, healthStatus),
+					"Review GitOps diff and reconcile ArgoCD Application."))
+			}
+		}
+	}
+	return out, nil
+}
+
+// 11. security_posture
+type securityPostureAnalyzer struct{}
+
+func (securityPostureAnalyzer) Name() string { return "security_posture" }
+func (securityPostureAnalyzer) RequiredGVRs() []engine.GVR {
+	return []engine.GVR{engine.GVRPods, engine.GVRClusterRoleBindings}
+}
+func (securityPostureAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, ns string) ([]engine.Finding, error) {
+	var out []engine.Finding
+	pods, err := r.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: ns})
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range pods {
+		spec := asMap(p.Raw, "spec")
+		if hn, _ := spec["hostNetwork"].(bool); hn {
+			out = append(out, newFinding("security_posture", engine.SeverityWarning, p.Ref,
+				"Pod HostNetwork Enabled",
+				fmt.Sprintf("Pod %s runs with hostNetwork=true", p.Ref.FQN()),
+				"hostNetwork=true",
+				"Disable hostNetwork unless strictly required by CNI/node daemon."))
+		}
+		for _, c := range asSlice(spec, "containers") {
+			cm, ok := c.(map[string]any)
+			if !ok {
+				continue
+			}
+			if priv, _ := asMap(cm, "securityContext")["privileged"].(bool); priv {
+				out = append(out, newFinding("security_posture", engine.SeverityCritical, p.Ref,
+					"Privileged Container",
+					fmt.Sprintf("Pod %s container %s runs privileged=true", p.Ref.FQN(), fmt.Sprint(cm["name"])),
+					"privileged=true",
+					"Drop privileged mode and grant minimal Linux capabilities."))
+			}
+		}
+	}
+
+	crbs, err := r.List(ctx, engine.GVRClusterRoleBindings, engine.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	for _, crb := range crbs {
+		roleName := fmt.Sprint(asMap(crb.Raw, "roleRef")["name"])
+		if roleName != "cluster-admin" {
+			continue
+		}
+		for _, sub := range asSlice(crb.Raw, "subjects") {
+			sm, ok := sub.(map[string]any)
+			if !ok {
+				continue
+			}
+			subName := fmt.Sprint(sm["name"])
+			if !strings.HasPrefix(subName, "system:") {
+				out = append(out, newFinding("security_posture", engine.SeverityWarning, crb.Ref,
+					"Broad cluster-admin Binding",
+					fmt.Sprintf("ClusterRoleBinding %s grants cluster-admin to %s", crb.Ref.Name, subName),
+					"subject="+subName,
+					"Replace cluster-admin with least-privilege namespace Roles."))
+			}
+		}
+	}
+	return out, nil
+}
+
+// 12. control_plane_ns
+type controlPlaneNSAnalyzer struct{}
+
+func (controlPlaneNSAnalyzer) Name() string { return "control_plane_ns" }
+func (controlPlaneNSAnalyzer) RequiredGVRs() []engine.GVR {
+	return []engine.GVR{engine.GVRNamespaces}
+}
+func (controlPlaneNSAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, _ string) ([]engine.Finding, error) {
+	namespaces, err := r.List(ctx, engine.GVRNamespaces, engine.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var out []engine.Finding
+	for _, n := range namespaces {
+		if fmt.Sprint(asMap(n.Raw, "status")["phase"]) == "Terminating" {
+			out = append(out, newFinding("control_plane_ns", engine.SeverityCritical, n.Ref,
+				"Namespace Stuck Terminating",
+				fmt.Sprintf("Namespace %s is stuck Terminating with finalizers: %v", n.Ref.Name, n.Finalizers),
+				fmt.Sprintf("finalizers=%v", n.Finalizers),
+				"Inspect blocking finalizers and stale APIServices preventing namespace deletion."))
+		}
+	}
+	return out, nil
+}

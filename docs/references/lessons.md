@@ -14,6 +14,16 @@ Order entries newest first. Add new post-mortems at the top with date, root caus
 
 ---
 
+## 2026-12-01 — Eliminating 79 MB of Go Binary Bloat in `kais-cli` (105 MB -> 25.7 MB)
+
+**2026-12-01.** First `make build-cli` compile of `kaiscore/cmd/kais-cli` produced a 105.3 MB binary, tripping the `<35 MB` budget by 3x.
+
+- **Root cause:** Four transitive imports linked massive unused init trees: `k8s.io/client-go/kubernetes` + `discovery` + `dynamicinformer` pulled `kubernetes/scheme` and `kube-openapi`/`gnostic-models` (~35–40 MB), while ADK's `anthropicmodel` and `openaimodel` wrappers pulled `anthropic-sdk-go` + `aws-sdk-go-v2` + `azure-sdk-go` (+19 MB) and `openai-go` (+27 MB).
+- **Why tests missed it:** Unit tests ran per-package without measuring final linked executable size.
+- **Permanent guard:** Replaced umbrella `kubernetes`/`discovery`/`dynamicinformer` imports in `kaiscore/pkg/k8s` with `dynamic` + `tools/cache` + `rest.HTTPClientFor` JSON calls, implemented slim pure-Go `model.LLM` adapters for Anthropic and OpenAI-compat alongside ADK `model/gemini`, and enforced `CLI_MAX_MB ?= 35` directly inside `Makefile`'s `build-cli` target (`26,929,858` bytes / `25.7 MB`).
+
+---
+
 ## Template Entry
 
 **YYYY-MM-DD.** One-sentence summary of what failed and why it escaped earlier checks.

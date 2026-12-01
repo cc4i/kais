@@ -1,0 +1,572 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+)
+
+// GVR identifies a Kubernetes GroupVersionResource without importing k8s.io/apimachinery.
+type GVR struct {
+	Group    string `json:"group,omitempty" yaml:"group,omitempty"`
+	Version  string `json:"version" yaml:"version"`
+	Resource string `json:"resource" yaml:"resource"`
+}
+
+// Valid reports whether Version and Resource are populated.
+func (g GVR) Valid() bool {
+	return strings.TrimSpace(g.Version) != "" && strings.TrimSpace(g.Resource) != ""
+}
+
+// String formats GVR as "group/version/resource" or "version/resource" for core APIs.
+func (g GVR) String() string {
+	if g.Group == "" {
+		return g.Version + "/" + g.Resource
+	}
+	return g.Group + "/" + g.Version + "/" + g.Resource
+}
+
+// Canonical core and standard Kubernetes GVRs used across pure-Go analyzers and signals.
+var (
+	GVRPods                     = GVR{Version: "v1", Resource: "pods"}
+	GVRNodes                    = GVR{Version: "v1", Resource: "nodes"}
+	GVRServices                 = GVR{Version: "v1", Resource: "services"}
+	GVREvents                   = GVR{Version: "v1", Resource: "events"}
+	GVRConfigMaps               = GVR{Version: "v1", Resource: "configmaps"}
+	GVRSecrets                  = GVR{Version: "v1", Resource: "secrets"}
+	GVRNamespaces               = GVR{Version: "v1", Resource: "namespaces"}
+	GVRPersistentVolumeClaims   = GVR{Version: "v1", Resource: "persistentvolumeclaims"}
+	GVRPersistentVolumes        = GVR{Version: "v1", Resource: "persistentvolumes"}
+	GVRResourceQuotas           = GVR{Version: "v1", Resource: "resourcequotas"}
+	GVRLimitRanges              = GVR{Version: "v1", Resource: "limitranges"}
+	GVRServiceAccounts          = GVR{Version: "v1", Resource: "serviceaccounts"}
+	GVRDeployments              = GVR{Group: "apps", Version: "v1", Resource: "deployments"}
+	GVRStatefulSets             = GVR{Group: "apps", Version: "v1", Resource: "statefulsets"}
+	GVRDaemonSets               = GVR{Group: "apps", Version: "v1", Resource: "daemonsets"}
+	GVRReplicaSets              = GVR{Group: "apps", Version: "v1", Resource: "replicasets"}
+	GVRJobs                     = GVR{Group: "batch", Version: "v1", Resource: "jobs"}
+	GVRCronJobs                 = GVR{Group: "batch", Version: "v1", Resource: "cronjobs"}
+	GVREndpointSlices           = GVR{Group: "discovery.k8s.io", Version: "v1", Resource: "endpointslices"}
+	GVREndpoints                = GVR{Version: "v1", Resource: "endpoints"}
+	GVRIngresses                = GVR{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"}
+	GVRNetworkPolicies          = GVR{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
+	GVRHTTPRoutes               = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
+	GVRHorizontalPodAutoscalers = GVR{Group: "autoscaling", Version: "v2", Resource: "horizontalpodautoscalers"}
+	GVRPodDisruptionBudgets     = GVR{Group: "policy", Version: "v1", Resource: "poddisruptionbudgets"}
+	GVRClusterRoleBindings      = GVR{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}
+	GVRValidatingWebhooks       = GVR{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingwebhookconfigurations"}
+	GVRMutatingWebhooks         = GVR{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "mutatingwebhookconfigurations"}
+	GVRCustomResourceDefs       = GVR{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
+	GVRCertManagerCerts         = GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
+	GVRArgoApplications         = GVR{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"}
+	GVRFluxKustomizations       = GVR{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
+)
+
+// OwnerRef mirrors Kubernetes metadata.ownerReferences without k8s.io imports.
+type OwnerRef struct {
+	APIVersion string `json:"apiVersion" yaml:"apiVersion"`
+	Kind       string `json:"kind" yaml:"kind"`
+	Name       string `json:"name" yaml:"name"`
+	UID        string `json:"uid,omitempty" yaml:"uid,omitempty"`
+	Controller bool   `json:"controller,omitempty" yaml:"controller,omitempty"`
+}
+
+// ResourceDoc is a version-neutral Kubernetes object representation.
+type ResourceDoc struct {
+	Ref         ResourceRef       `json:"ref" yaml:"ref"`
+	APIVersion  string            `json:"apiVersion" yaml:"apiVersion"`
+	Kind        string            `json:"kind" yaml:"kind"`
+	UID         string            `json:"uid,omitempty" yaml:"uid,omitempty"`
+	Version     string            `json:"resourceVersion,omitempty" yaml:"resourceVersion,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty" yaml:"annotations,omitempty"`
+	OwnerRefs   []OwnerRef        `json:"ownerRefs,omitempty" yaml:"ownerRefs,omitempty"`
+	Finalizers  []string          `json:"finalizers,omitempty" yaml:"finalizers,omitempty"`
+	CreatedAt   time.Time         `json:"createdAt,omitempty" yaml:"createdAt,omitempty"`
+	Raw         map[string]any    `json:"raw,omitempty" yaml:"raw,omitempty"`
+}
+
+// ListOptions controls server-side filtering and pagination on ClusterReader.List.
+type ListOptions struct {
+	Namespace     string `json:"namespace,omitempty"`
+	LabelSelector string `json:"labelSelector,omitempty"`
+	FieldSelector string `json:"fieldSelector,omitempty"`
+	Limit         int64  `json:"limit,omitempty"`
+}
+
+// LogOptions configures container log retrieval.
+type LogOptions struct {
+	Container    string `json:"container,omitempty"`
+	TailLines    int64  `json:"tailLines,omitempty"`
+	SinceSeconds int64  `json:"sinceSeconds,omitempty"`
+	Previous     bool   `json:"previous,omitempty"`
+}
+
+// PatchType selects Kubernetes patch semantics.
+type PatchType string
+
+const (
+	PatchStrategicMerge PatchType = "application/strategic-merge-patch+json"
+	PatchMerge          PatchType = "application/merge-patch+json"
+	PatchJSON           PatchType = "application/json-patch+json"
+	PatchApply          PatchType = "application/apply-patch+yaml"
+)
+
+// PatchPreview carries Server-Side DryRunAll diff output and PDB warnings before mutation.
+type PatchPreview struct {
+	Target          ResourceRef `json:"target" yaml:"target"`
+	PatchType       PatchType   `json:"patchType" yaml:"patchType"`
+	PreApplyYAML    string      `json:"preApplyYAML" yaml:"preApplyYAML"`
+	PostApplyYAML   string      `json:"postApplyYAML" yaml:"postApplyYAML"`
+	UnifiedDiff     string      `json:"unifiedDiff" yaml:"unifiedDiff"`
+	AppliedPatch    string      `json:"appliedPatch" yaml:"appliedPatch"`
+	ResourceVersion string      `json:"resourceVersion,omitempty" yaml:"resourceVersion,omitempty"`
+	PDBWarnings     []string    `json:"pdbWarnings,omitempty" yaml:"pdbWarnings,omitempty"`
+	DryRunPassed    bool        `json:"dryRunPassed" yaml:"dryRunPassed"`
+}
+
+// ServerCapabilities caches cluster version and discovered API feature availability.
+type ServerCapabilities struct {
+	ServerVersion       string `json:"serverVersion"`
+	Major               int    `json:"major"`
+	Minor               int    `json:"minor"`
+	EphemeralContainers bool   `json:"ephemeralContainers"`
+	EndpointSlices      bool   `json:"endpointSlices"`
+	SPDYOverWebSocket   bool   `json:"spdyOverWebSocket"`
+	ServerSideDryRun    bool   `json:"serverSideDryRun"`
+	MetricsServer       bool   `json:"metricsServer"`
+	GatewayAPI          bool   `json:"gatewayAPI"`
+	ArgoCD              bool   `json:"argoCD"`
+	Flux                bool   `json:"flux"`
+	CertManager         bool   `json:"certManager"`
+}
+
+// ContainerMetrics holds per-container runtime CPU, memory, and cAdvisor/CFS counters.
+type ContainerMetrics struct {
+	Name             string  `json:"name"`
+	CPUMilli         int64   `json:"cpuMilli"`
+	MemoryBytes      int64   `json:"memoryBytes"`
+	CFSPeriods       uint64  `json:"cfsPeriods,omitempty"`
+	CFSThrottled     uint64  `json:"cfsThrottled,omitempty"`
+	CFSThrottlePct   float64 `json:"cfsThrottlePct,omitempty"`
+	WorkingSetBytes  int64   `json:"workingSetBytes,omitempty"`
+	MemoryLimitBytes int64   `json:"memoryLimitBytes,omitempty"`
+	OOMKills24h      int     `json:"oomKills24h,omitempty"`
+	LastExitCode     int32   `json:"lastExitCode,omitempty"`
+}
+
+// PodMetrics aggregates resource usage for one Pod.
+type PodMetrics struct {
+	Namespace   string             `json:"namespace"`
+	Name        string             `json:"name"`
+	CPUMilli    int64              `json:"cpuMilli"`
+	MemoryBytes int64              `json:"memoryBytes"`
+	Containers  []ContainerMetrics `json:"containers,omitempty"`
+}
+
+// NodeMetrics aggregates usage against true node allocatable capacity.
+type NodeMetrics struct {
+	Name                   string `json:"name"`
+	CPUMilli               int64  `json:"cpuMilli"`
+	MemoryBytes            int64  `json:"memoryBytes"`
+	CPUAllocatableMilli    int64  `json:"cpuAllocatableMilli"`
+	MemoryAllocatableBytes int64  `json:"memoryAllocatableBytes"`
+}
+
+// MetricsSnapshot captures a timestamped context-scoped metrics sample.
+type MetricsSnapshot struct {
+	Timestamp      time.Time     `json:"timestamp"`
+	Context        string        `json:"context"`
+	Pods           []PodMetrics  `json:"pods,omitempty"`
+	Nodes          []NodeMetrics `json:"nodes,omitempty"`
+	Available      bool          `json:"available"`
+	DegradedReason string        `json:"degradedReason,omitempty"`
+}
+
+// ClusterReader isolates all k8s.io/* access strictly inside kaiscore/pkg/k8s.
+type ClusterReader interface {
+	Capabilities(ctx context.Context) (*ServerCapabilities, error)
+	ResolveGVR(ctx context.Context, kindOrShort string) (GVR, error)
+	PreferredGVR(ctx context.Context, candidates ...GVR) (GVR, bool, error)
+	Get(ctx context.Context, gvr GVR, ns, name string) (*ResourceDoc, error)
+	List(ctx context.Context, gvr GVR, opts ListOptions) ([]ResourceDoc, error)
+	Describe(ctx context.Context, gvr GVR, ns, name string) (string, error)
+	PodLogs(ctx context.Context, ns, pod, container string, opts LogOptions) (io.ReadCloser, error)
+	Metrics(ctx context.Context, ns string) (*MetricsSnapshot, error)
+	CanI(ctx context.Context, ns string, gvr GVR, name, verb string) (bool, error)
+	DryRunPatch(ctx context.Context, gvr GVR, ns, name string, patch []byte, patchType PatchType) (*PatchPreview, error)
+	ApplyPatch(ctx context.Context, gvr GVR, ns, name string, patch []byte, patchType PatchType) (*ResourceDoc, error)
+	Close()
+}
+
+// Severity ranks findings, incidents, and table highlights.
+type Severity string
+
+const (
+	SeverityCritical Severity = "critical"
+	SeverityWarning  Severity = "warning"
+	SeverityInfo     Severity = "info"
+)
+
+// Valid reports whether s is a recognized Severity.
+func (s Severity) Valid() bool {
+	switch s {
+	case SeverityCritical, SeverityWarning, SeverityInfo:
+		return true
+	default:
+		return false
+	}
+}
+
+// AnalyzerStatus records the outcome of an individual deterministic analyzer.
+type AnalyzerStatus string
+
+const (
+	AnalyzerPassed      AnalyzerStatus = "passed"
+	AnalyzerFindings    AnalyzerStatus = "findings"
+	AnalyzerSkippedRBAC AnalyzerStatus = "skipped-rbac"
+	AnalyzerSkippedAPI  AnalyzerStatus = "skipped-api"
+	AnalyzerError       AnalyzerStatus = "error"
+)
+
+// Finding is a deterministic Turn-0 diagnostic emitted with zero LLM tokens.
+type Finding struct {
+	ID          string      `json:"id"`
+	Analyzer    string      `json:"analyzer"`
+	Severity    Severity    `json:"severity"`
+	Resource    ResourceRef `json:"resource"`
+	Title       string      `json:"title"`
+	Message     string      `json:"message"`
+	Evidence    string      `json:"evidence,omitempty"`
+	Remediation string      `json:"remediation,omitempty"`
+	Timestamp   time.Time   `json:"timestamp"`
+}
+
+// AnalyzerSummary summarizes one analyzer execution in a HealthReport.
+type AnalyzerSummary struct {
+	Name         string         `json:"name"`
+	Status       AnalyzerStatus `json:"status"`
+	Reason       string         `json:"reason,omitempty"`
+	FindingCount int            `json:"findingCount"`
+	DurationMs   int64          `json:"durationMs"`
+}
+
+// Incident groups cascading findings correlated through BlastRadiusGraph.
+type Incident struct {
+	ID        string        `json:"id"`
+	RootCause ResourceRef   `json:"rootCause"`
+	Severity  Severity      `json:"severity"`
+	Summary   string        `json:"summary"`
+	Affected  []ResourceRef `json:"affected,omitempty"`
+	Findings  []Finding     `json:"findings,omitempty"`
+}
+
+// HealthReport is the aggregated output of all deterministic Tier-1 analyzers.
+type HealthReport struct {
+	ClusterContext string            `json:"clusterContext"`
+	Namespace      string            `json:"namespace,omitempty"`
+	Score          int               `json:"score"`
+	GeneratedAt    time.Time         `json:"generatedAt"`
+	Analyzers      []AnalyzerSummary `json:"analyzers,omitempty"`
+	Findings       []Finding         `json:"findings,omitempty"`
+	Incidents      []Incident        `json:"incidents,omitempty"`
+}
+
+// Validate checks HealthReport score and finding invariants.
+func (h HealthReport) Validate() error {
+	if h.Score < 0 || h.Score > 100 {
+		return fmt.Errorf("health report score %d out of range [0, 100]", h.Score)
+	}
+	for i, f := range h.Findings {
+		if !f.Severity.Valid() {
+			return fmt.Errorf("finding[%d] invalid severity %q", i, f.Severity)
+		}
+	}
+	return nil
+}
+
+// GraphNode represents a Kubernetes resource vertex in BlastRadiusGraph.
+type GraphNode struct {
+	ID            string      `json:"id"`
+	Ref           ResourceRef `json:"ref"`
+	Status        string      `json:"status,omitempty"`
+	Missing       bool        `json:"missing,omitempty"`
+	ZeroEndpoints bool        `json:"zeroEndpoints,omitempty"`
+}
+
+// GraphEdge connects two resources in BlastRadiusGraph.
+type GraphEdge struct {
+	From     string `json:"from"`
+	To       string `json:"to"`
+	Relation string `json:"relation"`
+	Broken   bool   `json:"broken,omitempty"`
+}
+
+// BlastRadiusView represents a top-down or bottom-up dependency traversal.
+type BlastRadiusView struct {
+	Root        ResourceRef   `json:"root"`
+	Direction   string        `json:"direction"` // top-down | bottom-up
+	Nodes       []GraphNode   `json:"nodes,omitempty"`
+	Edges       []GraphEdge   `json:"edges,omitempty"`
+	Affected    []ResourceRef `json:"affected,omitempty"`
+	PDBBlockers []ResourceRef `json:"pdbBlockers,omitempty"`
+}
+
+// LogAnomalyCluster groups recurring scrubbed error log signatures.
+type LogAnomalyCluster struct {
+	Signature  string    `json:"signature"`
+	Count      int       `json:"count"`
+	Level      string    `json:"level"`
+	SampleLine string    `json:"sampleLine"`
+	FirstSeen  time.Time `json:"firstSeen,omitempty"`
+	LastSeen   time.Time `json:"lastSeen,omitempty"`
+}
+
+// LogAnomalyReport aggregates scrubbed streaming log error rates and latency percentiles.
+type LogAnomalyReport struct {
+	Target          ResourceRef         `json:"target"`
+	TotalLines      int                 `json:"totalLines"`
+	ErrorLines      int                 `json:"errorLines"`
+	ErrorRatePerMin float64             `json:"errorRatePerMin"`
+	P50Ms           float64             `json:"p50Ms"`
+	P95Ms           float64             `json:"p95Ms"`
+	P99Ms           float64             `json:"p99Ms"`
+	Clusters        []LogAnomalyCluster `json:"clusters,omitempty"`
+}
+
+// AppPerformanceReport captures K8s-native deep application performance beyond CPU/Mem.
+type AppPerformanceReport struct {
+	Target                 ResourceRef   `json:"target"`
+	GeneratedAt            time.Time     `json:"generatedAt"`
+	CFSThrottlePct         float64       `json:"cfsThrottlePct"`
+	MemoryHeadroomPct      float64       `json:"memoryHeadroomPct"`
+	OOMCount24h            int           `json:"oomCount24h"`
+	RestartVelocityPerHr   float64       `json:"restartVelocityPerHr"`
+	ExitCodes              map[int32]int `json:"exitCodes,omitempty"`
+	HPACurrentReplicas     int32         `json:"hpaCurrentReplicas"`
+	HPAMaxReplicas         int32         `json:"hpaMaxReplicas"`
+	HPASaturationPct       float64       `json:"hpaSaturationPct"`
+	PDBDisruptionsAllowed  int32         `json:"pdbDisruptionsAllowed"`
+	HasPDB                 bool          `json:"hasPDB"`
+	ReadinessFailures      int           `json:"readinessFailures"`
+	LivenessFailures       int           `json:"livenessFailures"`
+	ReadyEndpoints         int           `json:"readyEndpoints"`
+	TotalEndpoints         int           `json:"totalEndpoints"`
+	IngressBackendsHealthy bool          `json:"ingressBackendsHealthy"`
+	LogErrorRatePerMin     float64       `json:"logErrorRatePerMin"`
+	LatencyP50Ms           float64       `json:"latencyP50Ms"`
+	LatencyP95Ms           float64       `json:"latencyP95Ms"`
+	LatencyP99Ms           float64       `json:"latencyP99Ms"`
+	LogSamples             []string      `json:"logSamples,omitempty"`
+	DegradedSources        []string      `json:"degradedSources,omitempty"`
+	Summary                string        `json:"summary"`
+}
+
+// ActionKind categorizes unified inputs dispatched into the centralized Orchestrator.
+type ActionKind string
+
+const (
+	ActionShortcut        ActionKind = "shortcut"
+	ActionChipClick       ActionKind = "chip"
+	ActionCLI             ActionKind = "cli"
+	ActionNaturalLanguage ActionKind = "natural-language"
+	ActionUndo            ActionKind = "undo"
+)
+
+// Valid reports whether k is a recognized ActionKind.
+func (k ActionKind) Valid() bool {
+	switch k {
+	case ActionShortcut, ActionChipClick, ActionCLI, ActionNaturalLanguage, ActionUndo:
+		return true
+	default:
+		return false
+	}
+}
+
+// Action is the single typed input event shared by shortcuts, chips, CLI, and chat.
+type Action struct {
+	Kind      ActionKind   `json:"kind"`
+	Input     string       `json:"input"`
+	Namespace string       `json:"namespace,omitempty"`
+	Target    *ResourceRef `json:"target,omitempty"`
+	Format    string       `json:"format,omitempty"`
+	Deep      bool         `json:"deep,omitempty"`
+}
+
+// Validate checks that Kind is valid and Input is non-empty.
+func (a Action) Validate() error {
+	if !a.Kind.Valid() {
+		return fmt.Errorf("invalid action kind %q", a.Kind)
+	}
+	if strings.TrimSpace(a.Input) == "" {
+		return errors.New("action input must not be empty")
+	}
+	return nil
+}
+
+// TableColumn defines a column header on DynamicTableView.
+type TableColumn struct {
+	Name string `json:"name"`
+	Key  string `json:"key"`
+}
+
+// TableRow defines a row rendered in DynamicTableView.
+type TableRow struct {
+	ID       string       `json:"id"`
+	Cells    []string     `json:"cells"`
+	Ref      *ResourceRef `json:"ref,omitempty"`
+	Severity Severity     `json:"severity,omitempty"`
+}
+
+// ViewSpec is the typed generative view emitted by pkg/orchestrator to CLI and TUI shells.
+type ViewSpec struct {
+	Kind         ViewKind              `json:"kind"`
+	Title        string                `json:"title"`
+	Subtitle     string                `json:"subtitle,omitempty"`
+	Tier         RoutingTier           `json:"tier"`
+	RouterMode   string                `json:"routerMode,omitempty"`
+	Columns      []TableColumn         `json:"columns,omitempty"`
+	Rows         []TableRow            `json:"rows,omitempty"`
+	Performance  *AppPerformanceReport `json:"performance,omitempty"`
+	Health       *HealthReport         `json:"health,omitempty"`
+	Graph        *BlastRadiusView      `json:"graph,omitempty"`
+	LogAnomalies *LogAnomalyReport     `json:"logAnomalies,omitempty"`
+	DiffPreview  *PatchPreview         `json:"diffPreview,omitempty"`
+	Narrative    string                `json:"narrative,omitempty"`
+	Chips        []ActionChip          `json:"chips,omitempty"`
+}
+
+// Validate checks ViewSpec invariants, including bounded [1..4] ActionChips.
+func (v ViewSpec) Validate() error {
+	if !v.Kind.Valid() {
+		return fmt.Errorf("invalid view kind %q", v.Kind)
+	}
+	if strings.TrimSpace(v.Title) == "" {
+		return errors.New("view spec title must not be empty")
+	}
+	if !v.Tier.Valid() {
+		return fmt.Errorf("invalid routing tier %q", v.Tier)
+	}
+	if len(v.Chips) > 4 {
+		return fmt.Errorf("view spec has %d action chips, maximum is 4", len(v.Chips))
+	}
+	for i, c := range v.Chips {
+		if err := c.Validate(); err != nil {
+			return fmt.Errorf("chip[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// WorkspaceState is the single shared state synchronized across Tier 0, Tier 1, and Tier 2.
+type WorkspaceState struct {
+	ClusterContext string       `json:"clusterContext"`
+	Namespace      string       `json:"namespace"`
+	PolicyMode     PolicyMode   `json:"policyMode"`
+	ActiveResource *ResourceRef `json:"activeResource,omitempty"`
+	ActiveView     ViewKind     `json:"activeView"`
+	ViewStack      []ViewKind   `json:"viewStack,omitempty"`
+	LastPayload    string       `json:"lastPayload,omitempty"`
+	SessionID      string       `json:"sessionId,omitempty"`
+}
+
+// PushView transitions ActiveView to next and records the previous view on ViewStack.
+func (w *WorkspaceState) PushView(next ViewKind) {
+	if !next.Valid() {
+		return
+	}
+	if w.ActiveView.Valid() && w.ActiveView != next {
+		w.ViewStack = append(w.ViewStack, w.ActiveView)
+	}
+	w.ActiveView = next
+}
+
+// PopView restores the most recent view from ViewStack.
+func (w *WorkspaceState) PopView() (ViewKind, bool) {
+	if len(w.ViewStack) == 0 {
+		return "", false
+	}
+	last := w.ViewStack[len(w.ViewStack)-1]
+	w.ViewStack = w.ViewStack[:len(w.ViewStack)-1]
+	w.ActiveView = last
+	return last, true
+}
+
+// DecisionRequest is sent to System 1 (gemini-decision-1 or fallback) over redacted WorkspaceState.
+type DecisionRequest struct {
+	Query             string         `json:"query"`
+	Workspace         WorkspaceState `json:"workspace"`
+	AvailableTools    []string       `json:"availableTools,omitempty"`
+	CandidateChips    []ActionChip   `json:"candidateChips,omitempty"`
+	EscalateThreshold float64        `json:"escalateThreshold,omitempty"`
+}
+
+// DecisionResult carries calibrated Binary/Choice/Score routing decisions from System 1.
+type DecisionResult struct {
+	ViewKind        ViewKind     `json:"viewKind"`
+	ViewConfidence  float64      `json:"viewConfidence"`
+	Tools           []string     `json:"tools,omitempty"`
+	EscalateSystem2 bool         `json:"escalateSystem2"`
+	EscalateScore   float64      `json:"escalateScore"`
+	MutationIntent  bool         `json:"mutationIntent"`
+	Chips           []ActionChip `json:"chips,omitempty"`
+	RouterMode      string       `json:"routerMode"`
+	LatencyMs       int64        `json:"latencyMs"`
+}
+
+// DecisionRouter abstracts System 1 (gemini-decision-1 Decisions API + local/deterministic fallback).
+type DecisionRouter interface {
+	Route(ctx context.Context, req DecisionRequest) (*DecisionResult, error)
+	Mode() string
+}
+
+// StreamDelta streams incremental System 2 reasoning chunks to CLI or TUI consumers.
+type StreamDelta struct {
+	Text     string `json:"text,omitempty"`
+	ToolName string `json:"toolName,omitempty"`
+	Done     bool   `json:"done,omitempty"`
+}
+
+// DeepAnalysisRequest seeds System 2 with redacted Turn-0 deterministic evidence.
+type DeepAnalysisRequest struct {
+	Query            string                `json:"query"`
+	Workspace        WorkspaceState        `json:"workspace"`
+	Turn0Health      *HealthReport         `json:"turn0Health,omitempty"`
+	Turn0Perf        *AppPerformanceReport `json:"turn0Perf,omitempty"`
+	Turn0Graph       *BlastRadiusView      `json:"turn0Graph,omitempty"`
+	AllowDeepContext bool                  `json:"allowDeepContext,omitempty"`
+}
+
+// DeepAnalysisResult captures the completed System 2 SRE analysis and audit metadata.
+type DeepAnalysisResult struct {
+	Narrative       string       `json:"narrative"`
+	Provider        string       `json:"provider"`
+	Model           string       `json:"model"`
+	UsedSkills      []string     `json:"usedSkills,omitempty"`
+	ToolCalls       []string     `json:"toolCalls,omitempty"`
+	SuggestedChips  []ActionChip `json:"suggestedChips,omitempty"`
+	OutboundPayload string       `json:"outboundPayload,omitempty"`
+	AuditID         string       `json:"auditId,omitempty"`
+}
+
+// ModelHealth summarizes reachability and airgap policy compliance for a configured profile.
+type ModelHealth struct {
+	Profile          string `json:"profile"`
+	Provider         string `json:"provider"`
+	Model            string `json:"model"`
+	Endpoint         string `json:"endpoint"`
+	Healthy          bool   `json:"healthy"`
+	AirgappedAllowed bool   `json:"airgappedAllowed"`
+	LatencyMs        int64  `json:"latencyMs"`
+	Message          string `json:"message,omitempty"`
+}
+
+// DeepAgent abstracts System 2 deep reasoning (implemented inside kaiscore/pkg/agent via ADK-Go v2).
+type DeepAgent interface {
+	Analyze(ctx context.Context, req DeepAnalysisRequest, onDelta func(StreamDelta)) (*DeepAnalysisResult, error)
+	CheckModels(ctx context.Context) ([]ModelHealth, error)
+	LastOutboundPayload() string
+}

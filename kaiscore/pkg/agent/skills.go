@@ -1,0 +1,74 @@
+package agent
+
+import (
+	"context"
+	"io/fs"
+	"os"
+	"sort"
+
+	"google.golang.org/adk/v2/tool/skilltoolset"
+	"google.golang.org/adk/v2/tool/skilltoolset/skill"
+
+	"github.com/cc4i/kais/kaiscore/skills"
+)
+
+// NewSkillsToolset builds an ADK-Go v2 SkillToolset combining the 5 embedded
+// built-in SRE SKILL.md runbooks with optional user/org skills under userSkillsDir.
+func NewSkillsToolset(ctx context.Context, userSkillsDir string) (*skilltoolset.SkillToolset, []string, error) {
+	sources := []skill.Source{skill.NewFileSystemSource(skills.BuiltinFS)}
+
+	if userSkillsDir != "" {
+		if info, err := os.Stat(userSkillsDir); err == nil && info.IsDir() {
+			sources = append(sources, skill.NewFileSystemSource(os.DirFS(userSkillsDir)))
+		}
+	}
+
+	var source skill.Source
+	if len(sources) == 1 {
+		source = sources[0]
+	} else {
+		source = skill.NewMergedSource(sources...)
+	}
+
+	ts, err := skilltoolset.New(ctx, skilltoolset.Config{
+		Source: source,
+		Name:   "kais-sre-skills",
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Collect validated skill names deterministically from embedded & optional user FS.
+	nameSet := make(map[string]bool)
+	collectSkillNames(skills.BuiltinFS, nameSet)
+	if userSkillsDir != "" {
+		if info, err := os.Stat(userSkillsDir); err == nil && info.IsDir() {
+			collectSkillNames(os.DirFS(userSkillsDir), nameSet)
+		}
+	}
+	names := make([]string, 0, len(nameSet))
+	for n := range nameSet {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return ts, names, nil
+}
+
+func collectSkillNames(fsys fs.FS, out map[string]bool) {
+	_ = fs.WalkDir(fsys, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() != "SKILL.md" {
+			return nil
+		}
+		data, rErr := fs.ReadFile(fsys, path)
+		if rErr != nil {
+			return nil
+		}
+		fm, _, pErr := skill.ParseBytes(data)
+		if pErr == nil && fm != nil && fm.Name != "" {
+			if skill.Validate(fm) == nil {
+				out[fm.Name] = true
+			}
+		}
+		return nil
+	})
+}
