@@ -121,64 +121,90 @@ Then validation fails because `additionalProperties: false` rejects `apiKey`
 
 ## 3. Architecture & Interface Contracts
 
-### 3.1 System Layered Architecture & 3-Rule Dependency Firewall
+### 3.1 System Dual-Path Architecture, End-to-End Flow & 3-Rule Firewall
 
-`kais` separates presentation shells, pure-Go SRE/config logic, encapsulated `google.golang.org/adk/v2` agent orchestration, and isolated `k8s.io/*` cluster I/O behind three compile-time/lint-time import firewalls. Phase 0 builds the foundational workspace, firewall, `pkg/engine` pure-domain types, and `pkg/config` loader; Phases 1–5 plug into these exact boundaries without cross-layer leakage.
+`kais` uses a **Dual-Path Architecture**: the AI agent (`kaiscore/pkg/agent`, encapsulating `google.golang.org/adk/v2`) is an **on-demand copilot path, never a mandatory inline proxy**. Everyday K8s browsing, live `:dash` views, deterministic health/upgrade scans, and `kais undo` **bypass `pkg/agent` completely** (zero LLM latency, zero tokens, 100% offline-capable). When the user explicitly invokes AI (`Shift-I`, `Shift-E`, `:ai`, `Ctrl-T`, `kais diagnose`, `kais ask`), `pkg/agent` reuses the exact same `pkg/health`, `pkg/graph`, `pkg/redact` (`SafeProjection`), `pkg/policy`, and `pkg/k8s` layers.
+
+#### Compact Dual-Path Topology (Bypass vs. On-Demand AI)
 
 ```mermaid
-flowchart TB
-    subgraph SHELLS["Layer 1: Pluggable Presentation Shells (Zero Business Logic, Zero ADK/k8s.io Imports)"]
-        CLI["kais-cli (Phase 1 Headless CLI: health, upgrade-check, diagnose, ask, undo)"]
-        PATHC["Path C: Thin k9s Overlay Shell (100% k9s Parity + AI Drawer + :dash)"]
-        PATHD["Path D: Clean-Sheet Bubble Tea TUI (~35 MB Binary, Zero Legacy Debt)"]
+flowchart TD
+    SH["Layer 1: Presentation Shells (kais-cli | Path C k9s | Path D Bubble Tea)"]
+    ENG["Layer 2: Engine Facade (kaiscore/pkg/engine — Phase 0 Pure Domain Types)"]
+
+    subgraph DIRECT["Fast Direct Path — BYPASSES Agent (0 LLM Tokens)"]
+        CORE["Pure-Go Core: pkg/health (13 Analyzers) + pkg/graph (DAG)"]
+        POL["pkg/policy (observe, DryRun, Undo) + pkg/config (Phase 0)"]
     end
 
-    subgraph CONTRACT["Layer 2: Engine Boundary (kaiscore/pkg/engine — Phase 0 Pure Domain Types)"]
-        ENG["Engine Facade & Value Types (PolicyMode, RedactionMode, ResourceRef, ModelProfile)"]
+    subgraph AI["On-Demand AI Copilot Path (Explicit Trigger Only)"]
+        AGT["pkg/agent (ADK-Go v2: llmagent, SKILL.md, MCP, HITL)"]
+        RED["pkg/redact (SafeProjection Allowlist + Scrubbers)"]
+        LLM["External or Local model.LLM (Gemini, Claude, Ollama)"]
     end
 
-    subgraph AGENTBOX["Layer 3A: Encapsulated ADK-Go v2 Runtime (ONLY package importing adk/v2 & genai — Phase 1+)"]
-        ADK["pkg/agent (llmagent + runner.Runner + AgentTool/ParallelAgent)"]
-        MODELS["model.LLM (gemini, anthropicmodel, openaimodel: OpenAI/vLLM/Ollama/OpenRouter)"]
-        SKILLS["tool/skilltoolset (SKILL.md SRE Runbooks) + tool/mcptoolset (Phase 4 MCP)"]
-        HOOKS["Callbacks + HITL Bridge (BeforeModel/BeforeTool/AfterTool + RequireConfirmation)"]
-        SESS["JSONLSessionService (XDG_STATE_HOME/kais/sessions/)"]
+    K8S["Layer 4: pkg/k8s ClusterReader (Direct / Informer) + pkg/remote"]
+    API["Kubernetes API Server"]
+
+    SH -- "Browse, :dash, health, undo" --> ENG
+    SH -- "Shift-I, :ai, diagnose" --> ENG
+    ENG -- "Direct (Bypass Agent)" --> CORE
+    ENG -- "Direct (Bypass Agent)" --> POL
+    ENG -- "On-Demand AI" --> AGT
+    AGT -- "Turn-0 Grounding & Tools" --> CORE
+    AGT -- "BeforeTool Policy Gate" --> POL
+    AGT -- "BeforeModel / AfterTool Scrub" --> RED
+    RED -- "Redacted Payload Only" --> LLM
+    CORE --> K8S
+    POL --> K8S
+    K8S --> API
+```
+
+#### End-to-End Runtime Interaction Flows
+
+```mermaid
+sequenceDiagram
+    actor User as SRE User
+    participant Shell as TUI / CLI Shell
+    participant Engine as pkg/engine
+    participant Core as Pure-Go Core (health/graph/policy/redact)
+    participant Agent as pkg/agent (ADK-Go v2)
+    participant LLM as model.LLM (Gemini/Claude/Ollama)
+    participant K8s as pkg/k8s ClusterReader and K8s API
+
+    rect rgba(52, 168, 83, 0.12)
+        Note over User,K8s: Path 1 — Direct Deterministic Path (BYPASSES Agent: 0 ms LLM, 0 tokens)
+        User->>Shell: Browse :po, open :dash, run kais health / upgrade-check / undo
+        Shell->>Engine: RunHealth() / BuildGraph() / SnapshotDash() / Undo()
+        Engine->>Core: Execute local analyzers, DAG, or audit rollback
+        Core->>K8s: Read via LRU InformerReader (TUI) or DirectReader (CLI)
+        K8s-->>Shell: Immediate cluster state, scores, blast radius, or rollback
     end
 
-    subgraph PURE["Layer 3B: Pure-Go Config, SRE & Safety Core (Zero k9s, Zero k8s.io, Zero ADK)"]
-        CFG["pkg/config (Phase 0: kais.yaml v1alpha1, Draft-07 Schema, --airgapped, k9s Fallback)"]
-        REDACT["pkg/redact (Phase 1: SafeProjection Allowlist + Structural/Log Scrubbing)"]
-        POLICY["pkg/policy (Phase 1/4: observe Default, propose DryRunAll, CanI, audit.jsonl)"]
-        HEALTH["pkg/health (Phase 1: 13 RBAC-Isolated Analyzers + Upgrade-Check + Correlator)"]
-        GRAPH["pkg/graph (Phase 1: Top-Down & Bottom-Up Blast-Radius DAG)"]
+    rect rgba(66, 133, 244, 0.12)
+        Note over User,K8s: Path 2 — On-Demand AI Diagnose (Turn-0 Grounding + Redaction)
+        User->>Shell: Press Shift-I / :ai / kais diagnose
+        Shell->>Engine: StreamChat(ref, prompt)
+        Engine->>Agent: Start ADK Runner turn
+        Agent->>Core: Turn-0 local health + BlastRadiusGraph + SafeProjection scrub
+        Core->>K8s: Fetch targeted manifests, events, logs
+        K8s-->>Core: Raw objects (scrubbed in-process before leaving Core)
+        Core-->>Agent: Redacted context bundle (inspectable via Ctrl-V)
+        Agent->>LLM: Stream sanitized prompt + SKILL.md metadata + tool schemas
+        LLM-->>Shell: Stream grounded root cause & action chips
     end
 
-    subgraph K8S["Layer 4: Isolated Kubernetes & Remote Adapter (ONLY packages importing k8s.io/* — Phase 1/5)"]
-        READER["pkg/k8s ClusterReader (DirectReader CLI + LRU InformerReader TUI + DiscoveryRegistry)"]
-        REM["pkg/remote (SSH ProxyJump/SOCKS5, IAP/SSM/Tailscale, remotecommand, EphemeralDebug)"]
+    rect rgba(251, 188, 4, 0.12)
+        Note over User,K8s: Path 3 — HITL Remediation (Blocked in observe; DryRun + Confirm in propose)
+        Agent->>Core: BeforeTool PolicyGate + CanI + DryRunPatch + PDB blast check
+        Core->>K8s: Server-Side DryRunAll patch
+        K8s-->>Agent: Exact unified diff preview
+        Agent-->>Shell: Pause on ADK RequireConfirmation (show diff modal)
+        User->>Shell: Explicit Approve (or Reject)
+        Shell->>Engine: ResumeApproval(sessionID, approved=true)
+        Engine->>Core: ApplyPatch + 60s readiness watch + write audit.jsonl
+        Core->>K8s: Live patch (reversible via Path 1 kais undo)
     end
-
-    CLI --> ENG
-    PATHC --> ENG
-    PATHD --> ENG
-    ENG --> ADK
-    ENG --> CFG
-    ENG --> HEALTH
-    ENG --> GRAPH
-    ENG --> POLICY
-    ADK --> MODELS
-    ADK --> SKILLS
-    ADK --> HOOKS
-    ADK --> SESS
-    HOOKS --> REDACT
-    HOOKS --> POLICY
-    ADK --> HEALTH
-    ADK --> GRAPH
-    HEALTH --> READER
-    GRAPH --> READER
-    POLICY --> READER
-    REDACT --> READER
-    READER --> REM
 ```
 
 #### 3-Rule Architectural Firewall Matrix
