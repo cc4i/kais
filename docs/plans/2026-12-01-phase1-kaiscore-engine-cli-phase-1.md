@@ -1,7 +1,8 @@
 ---
 slug: phase1-kaiscore-engine-cli
 kind: plan
-status: in-progress
+status: shipped
+shipped: 6999b74
 parent: docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md
 **Linked Spec**: [`docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md`](../specs/2026-12-01-phase1-kaiscore-engine-cli-design.md)  
 **Author**: Architect Agent  
 **Date**: 2026-12-01  
-**Status**: In Progress
+**Status**: Shipped (`6999b74`)
 
 ---
 
@@ -48,45 +49,45 @@ parent: docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md
 ## 3. Micro-Stepped Execution Groups
 
 ### Execution Group 1: Extended `pkg/engine` Domain Contracts & Interfaces (TDD)
-- [ ] **Step 1.1 (Red)**: Write unit tests in `kaiscore/pkg/engine/contracts_test.go` covering `ResourceDoc`, `GVR`, `ViewSpec` validation, `WorkspaceState` view stack push/pop, `Action` validation, and `AppPerformanceReport`/`HealthReport` invariants. Verify tests fail.
-- [ ] **Step 1.2 (Green)**: Implement `kaiscore/pkg/engine/contracts.go` with pure-domain structs and interfaces (`ClusterReader`, `DecisionRouter`, `DeepAgent`) using zero external SDK imports. Verify `cd kaiscore && go test -race ./pkg/engine/...` passes.
-- [ ] **Step 1.3 (Refactor)**: Ensure `firewall_test.go` stays green with `0` forbidden imports and run `make verify`.
+- [x] **Step 1.1 (Red)**: Write unit tests in `kaiscore/pkg/engine/contracts_test.go` covering `ResourceDoc`, `GVR`, `ViewSpec` validation, `WorkspaceState` view stack push/pop, `Action` validation, and `AppPerformanceReport`/`HealthReport` invariants. Verify tests fail.
+- [x] **Step 1.2 (Green)**: Implement `kaiscore/pkg/engine/contracts.go` with pure-domain structs and interfaces (`ClusterReader`, `DecisionRouter`, `DeepAgent`) using zero external SDK imports. Verify `cd kaiscore && go test -race ./pkg/engine/...` passes.
+- [x] **Step 1.3 (Refactor)**: Ensure `firewall_test.go` stays green with `0` forbidden imports and run `make verify`.
 
 ### Execution Group 2: `pkg/redact` (`SafeProjection` + 50-Vector Suite) & `pkg/policy` (`PolicyGate` + `Undo`) (TDD)
-- [ ] **Step 2.1 (Red)**: Write table-driven tests in `kaiscore/pkg/redact/redact_test.go` covering `SafeProjection` (Secret/Pod/ConfigMap/managedFields/last-applied stripping) and all 50 adversarial leak vectors (JWT, PEM, AWS/GCP/GitHub/Slack, Basic-Auth URLs, base64 Secrets, DSNs, bearer headers, custom regexes, high-entropy strings, Helm secrets). Write tests in `kaiscore/pkg/policy/policy_test.go` covering `observe` hard-block, `--readonly` override, `propose` `DryRunAll`, `audit.jsonl` persistence, and `Undo` rollback. Verify tests fail.
-- [ ] **Step 2.2 (Green)**: Implement `kaiscore/pkg/redact/{project.go,scrub.go}` and `kaiscore/pkg/policy/{gate.go,audit.go}`. Verify all 50 vectors leak zero raw secrets and all policy tests pass with `-race`.
-- [ ] **Step 2.3 (Refactor)**: Benchmark regex compilation (compile once at init/constructor), confirm zero allocations on clean fast-paths, and run `make verify`.
+- [x] **Step 2.1 (Red)**: Write table-driven tests in `kaiscore/pkg/redact/redact_test.go` covering `SafeProjection` (Secret/Pod/ConfigMap/managedFields/last-applied stripping) and all 50 adversarial leak vectors (JWT, PEM, AWS/GCP/GitHub/Slack, Basic-Auth URLs, base64 Secrets, DSNs, bearer headers, custom regexes, high-entropy strings, Helm secrets). Write tests in `kaiscore/pkg/policy/policy_test.go` covering `observe` hard-block, `--readonly` override, `propose` `DryRunAll`, `audit.jsonl` persistence, and `Undo` rollback. Verify tests fail.
+- [x] **Step 2.2 (Green)**: Implement `kaiscore/pkg/redact/{project.go,scrub.go}` and `kaiscore/pkg/policy/{gate.go,audit.go}`. Verify all 50 vectors leak zero raw secrets and all policy tests pass with `-race`.
+- [x] **Step 2.3 (Refactor)**: Benchmark regex compilation (compile once at init/constructor), confirm zero allocations on clean fast-paths, and run `make verify`.
 
 ### Execution Group 3: Isolated `pkg/k8s` (`DirectReader`, LRU `InformerReader`, `DiscoveryRegistry`, `MetricsRing`) (TDD)
-- [ ] **Step 3.1 (Deps & OSV)**: Validate `k8s.io/client-go v0.37.3`, `k8s.io/api v0.37.3`, and `k8s.io/apimachinery v0.37.3` via OSV vulnerability scan before adding to `kaiscore/go.mod`.
-- [ ] **Step 3.2 (Red)**: Write offline tests in `kaiscore/pkg/k8s/k8s_test.go` using `kubernetes/fake` and `dynamic/fake` for `DirectReader` pagination (`Limit: 500`) + `FieldSelector`, `InformerReader` LRU namespace eviction (`maxNamespaces: 2` test fixture) + `managedFields` strip + 500ms `HasSynced` fallback, `DiscoveryRegistry.PreferredGVR` fallback chains, `CanI` 5m TTL cache, and context-scoped `MetricsRing` reset. Verify tests fail.
-- [ ] **Step 3.3 (Green)**: Implement `kaiscore/pkg/k8s/{client.go,direct.go,informer.go,discovery.go,metrics.go}` implementing `engine.ClusterReader`. Verify tests pass with `-race`.
-- [ ] **Step 3.4 (Refactor)**: Run `firewall_test.go` verifying Rule 2 (`k8s.io/*` strictly confined to `pkg/k8s`) and run `make verify`.
+- [x] **Step 3.1 (Deps & OSV)**: Validate `k8s.io/client-go v0.37.3`, `k8s.io/api v0.37.3`, and `k8s.io/apimachinery v0.37.3` via OSV vulnerability scan before adding to `kaiscore/go.mod`.
+- [x] **Step 3.2 (Red)**: Write offline tests in `kaiscore/pkg/k8s/k8s_test.go` using `kubernetes/fake` and `dynamic/fake` for `DirectReader` pagination (`Limit: 500`) + `FieldSelector`, `InformerReader` LRU namespace eviction (`maxNamespaces: 2` test fixture) + `managedFields` strip + 500ms `HasSynced` fallback, `DiscoveryRegistry.PreferredGVR` fallback chains, `CanI` 5m TTL cache, and context-scoped `MetricsRing` reset. Verify tests fail.
+- [x] **Step 3.3 (Green)**: Implement `kaiscore/pkg/k8s/{client.go,direct.go,informer.go,discovery.go,metrics.go}` implementing `engine.ClusterReader`. Verify tests pass with `-race`.
+- [x] **Step 3.4 (Refactor)**: Run `firewall_test.go` verifying Rule 2 (`k8s.io/*` strictly confined to `pkg/k8s`) and run `make verify`.
 
 ### Execution Group 4: `pkg/signals` (K8s-Native Deep Perf) & `pkg/graph` (`BlastRadiusGraph`) (TDD)
-- [ ] **Step 4.1 (Red)**: Write tests in `kaiscore/pkg/signals/signals_test.go` verifying CFS throttling percentage computation, 24h OOM/exit-code velocity, HPA/PDB headroom and saturation, readiness/liveness probe and Ingress/EndpointSlice health, streaming log 5xx error rate and `p50`/`p95`/`p99` latency extraction with mandatory `redact.ScrubText`, and graceful partial-source degradation. Write tests in `kaiscore/pkg/graph/graph_test.go` verifying Top-Down and Bottom-Up traversal preserving 0-endpoint Services, 0-pod workloads, and missing Secret edges. Verify tests fail.
-- [ ] **Step 4.2 (Green)**: Implement `kaiscore/pkg/signals/{collector.go,cfs.go,logs.go}` and `kaiscore/pkg/graph/builder.go` consuming only `engine.ClusterReader` and `pkg/redact`. Verify tests pass with `-race`.
-- [ ] **Step 4.3 (Refactor)**: Ensure deterministic sorting of graph nodes/edges and log anomaly clusters for stable JSON/table output; run `make verify`.
+- [x] **Step 4.1 (Red)**: Write tests in `kaiscore/pkg/signals/signals_test.go` verifying CFS throttling percentage computation, 24h OOM/exit-code velocity, HPA/PDB headroom and saturation, readiness/liveness probe and Ingress/EndpointSlice health, streaming log 5xx error rate and `p50`/`p95`/`p99` latency extraction with mandatory `redact.ScrubText`, and graceful partial-source degradation. Write tests in `kaiscore/pkg/graph/graph_test.go` verifying Top-Down and Bottom-Up traversal preserving 0-endpoint Services, 0-pod workloads, and missing Secret edges. Verify tests fail.
+- [x] **Step 4.2 (Green)**: Implement `kaiscore/pkg/signals/{collector.go,cfs.go,logs.go}` and `kaiscore/pkg/graph/builder.go` consuming only `engine.ClusterReader` and `pkg/redact`. Verify tests pass with `-race`.
+- [x] **Step 4.3 (Refactor)**: Ensure deterministic sorting of graph nodes/edges and log anomaly clusters for stable JSON/table output; run `make verify`.
 
 ### Execution Group 5: `pkg/health` (13 RBAC/API-Isolated Analyzers + `IncidentCorrelator`) (TDD)
-- [ ] **Step 5.1 (Red)**: Write comprehensive table-driven tests in `kaiscore/pkg/health/health_test.go` covering all 13 analyzers (`pod_crash_oom`, `scheduling_storage`, `node_conditions`, `workload_rollout`, `networking_policy` incl. static default-deny `NetworkPolicy` check, `autoscaling_pdb`, `quota_limits`, `tls_cert_expiry` without reading `tls.key`, `event_storm`, stdlib `helm_gitops` without leaking values, `security_posture`, `control_plane_ns`, `k8s_upgrade_readiness`), RBAC `403`/missing-API `skipped` isolation, bounded concurrency (`4`), and `IncidentCorrelator` `0-100` scoring. Verify tests fail.
-- [ ] **Step 5.2 (Green)**: Implement `kaiscore/pkg/health/{runner.go,analyzers_workload.go,analyzers_network.go,analyzers_cluster.go,upgrade.go,correlator.go}`. Verify tests pass with `-race`.
-- [ ] **Step 5.3 (Refactor)**: Verify zero `k8s.io/*` imports in `pkg/health` via `firewall_test.go` and run `make verify`.
+- [x] **Step 5.1 (Red)**: Write comprehensive table-driven tests in `kaiscore/pkg/health/health_test.go` covering all 13 analyzers (`pod_crash_oom`, `scheduling_storage`, `node_conditions`, `workload_rollout`, `networking_policy` incl. static default-deny `NetworkPolicy` check, `autoscaling_pdb`, `quota_limits`, `tls_cert_expiry` without reading `tls.key`, `event_storm`, stdlib `helm_gitops` without leaking values, `security_posture`, `control_plane_ns`, `k8s_upgrade_readiness`), RBAC `403`/missing-API `skipped` isolation, bounded concurrency (`4`), and `IncidentCorrelator` `0-100` scoring. Verify tests fail.
+- [x] **Step 5.2 (Green)**: Implement `kaiscore/pkg/health/{runner.go,analyzers_workload.go,analyzers_network.go,analyzers_cluster.go,upgrade.go,correlator.go}`. Verify tests pass with `-race`.
+- [x] **Step 5.3 (Refactor)**: Verify zero `k8s.io/*` imports in `pkg/health` via `firewall_test.go` and run `make verify`.
 
 ### Execution Group 6: Centralized `pkg/orchestrator` & Encapsulated `pkg/agent` (`gemini-decision-1` S1 + `ADK-Go v2` S2 + 5 `SKILL.md`) (TDD)
-- [ ] **Step 6.1 (Deps & OSV)**: Validate `google.golang.org/adk/v2 v2.8.0` and `google.golang.org/genai v1.79.1` via OSV vulnerability scan before adding to `kaiscore/go.mod`.
-- [ ] **Step 6.2 (Red)**:
+- [x] **Step 6.1 (Deps & OSV)**: Validate `google.golang.org/adk/v2 v2.8.0` and `google.golang.org/genai v1.79.1` via OSV vulnerability scan before adding to `kaiscore/go.mod`.
+- [x] **Step 6.2 (Red)**:
   - Write tests in `kaiscore/pkg/orchestrator/orchestrator_test.go` covering Tier-0 local fast-path (`<5ms`, 0 AI calls), Tier-1 System-1 view/tool/chip routing (`ViewPerformanceCanvas` on `"analyze checkout-api performance"`), Tier-2 escalation threshold, `WorkspaceState` view stack, and `observe` write blocking.
   - Write tests in `kaiscore/pkg/agent/agent_test.go` covering: (a) `gemini-decision-1` Decisions API mock HTTP request/response (zero output tokens, Binary/Choice/Score parsing) + offline/airgapped fallback to local Ollama (`gemma-4-26b-a4b-it`) or Tier-0; (b) 5 embedded `SKILL.md` discovery via `skilltoolset`; (c) `BeforeModel` `Ctrl-V` payload capture & unredacted secret block, `BeforeTool` `observe` block, `AfterTool` `redact.ScrubText` + audit append; (d) `JSONLSessionService` redacted round-trip; (e) 3-provider mock-HTTP contract suite (`gemini` with `gemini-4-neon`/`gemini-4-hydrogen`, `anthropic` with `claude-opus-5-5`, and `openai-compat` with `gemma-4-26b-a4b-it`) covering streaming deltas, tool calls, tool errors, and `fallbackProfile` switching on HTTP 429/529.
-- [ ] **Step 6.3 (Green)**: Implement `kaiscore/skills/{embed.go,*/SKILL.md}`, `kaiscore/pkg/orchestrator/{orchestrator.go,router_tier0.go,views.go}`, and `kaiscore/pkg/agent/{decision.go,models.go,tools.go,skills.go,callbacks.go,session_jsonl.go,runtime.go}`. Verify all tests pass with `-race`.
-- [ ] **Step 6.4 (Refactor)**: Verify Rule 3 (`google.golang.org/adk` & `google.golang.org/genai` strictly confined to `kaiscore/pkg/agent/**`) via `firewall_test.go` and run `make verify`.
+- [x] **Step 6.3 (Green)**: Implement `kaiscore/skills/{embed.go,*/SKILL.md}`, `kaiscore/pkg/orchestrator/{orchestrator.go,router_tier0.go,views.go}`, and `kaiscore/pkg/agent/{decision.go,models.go,tools.go,skills.go,callbacks.go,session_jsonl.go,runtime.go}`. Verify all tests pass with `-race`.
+- [x] **Step 6.4 (Refactor)**: Verify Rule 3 (`google.golang.org/adk` & `google.golang.org/genai` strictly confined to `kaiscore/pkg/agent/**`) via `firewall_test.go` and run `make verify`.
 
 ### Execution Group 7: Standalone Headless `kais-cli`, Binary Size Check, Docs & Evals (TDD)
-- [ ] **Step 7.1 (Deps & OSV)**: Validate `github.com/spf13/cobra v1.10.2` via OSV vulnerability scan before adding to `kaiscore/go.mod`.
-- [ ] **Step 7.2 (Red)**: Write CLI behavioral tests in `kaiscore/cmd/kais-cli/cli_test.go` exercising `health`, `upgrade-check`, `perf`, `diagnose`, `ask`, `models --check`, and `undo` across `table`, `json`, and `md` formats, plus `--readonly` and `--airgapped` flag propagation. Verify tests fail.
-- [ ] **Step 7.3 (Green)**: Implement `kaiscore/cmd/kais-cli/{main.go,root.go,format.go}` wired cleanly to `pkg/config`, `pkg/k8s`, `pkg/orchestrator`, and `pkg/agent`. Update `Makefile` `build-cli` target to build `bin/kais-cli` and verify binary size `< 35 MB`.
-- [ ] **Step 7.4 (Refactor)**: Clean up CLI flag binding and table/markdown formatters, confirm zero `cobra` imports inside `kaiscore/pkg/**` via `firewall_test.go`, and run `make verify`.
-- [ ] **Step 7.5 (Docs, Evals & Audit)**:
+- [x] **Step 7.1 (Deps & OSV)**: Validate `github.com/spf13/cobra v1.10.2` via OSV vulnerability scan before adding to `kaiscore/go.mod`.
+- [x] **Step 7.2 (Red)**: Write CLI behavioral tests in `kaiscore/cmd/kais-cli/cli_test.go` exercising `health`, `upgrade-check`, `perf`, `diagnose`, `ask`, `models --check`, and `undo` across `table`, `json`, and `md` formats, plus `--readonly` and `--airgapped` flag propagation. Verify tests fail.
+- [x] **Step 7.3 (Green)**: Implement `kaiscore/cmd/kais-cli/{main.go,root.go,format.go}` wired cleanly to `pkg/config`, `pkg/k8s`, `pkg/orchestrator`, and `pkg/agent`. Update `Makefile` `build-cli` target to build `bin/kais-cli` and verify binary size `< 35 MB`.
+- [x] **Step 7.4 (Refactor)**: Clean up CLI flag binding and table/markdown formatters, confirm zero `cobra` imports inside `kaiscore/pkg/**` via `firewall_test.go`, and run `make verify`.
+- [x] **Step 7.5 (Docs, Evals & Audit)**:
   - Update `docs/FEATURE-MAP.md` (Section 3: shipped Milestone 002 packages and `kais-cli` subcommands).
   - Add Phase 1 eval checks to `evals/eval-config.json` and refresh `evals/manifest.json` SHA-256 lock.
   - Write adversarial review artifact `docs/reviews/2026-12-01-phase1-kaiscore-engine-cli-review.md`.
@@ -109,10 +110,10 @@ parent: docs/specs/2026-12-01-phase1-kaiscore-engine-cli-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `make verify && make eval && make audit && make check-bands` all exit code `0`.
-- [ ] **Firewall**: `cd kaiscore && go test -race -v ./pkg/engine -run TestArchitecturalFirewall` passes Rules 1, 2, and 3 across all Phase 1 packages.
-- [ ] **Redaction**: 50-vector adversarial leak test suite passes with `0` leaked secret substrings.
-- [ ] **Analyzers & Signals**: All 13 analyzers (incl. `k8s_upgrade_readiness`), `BlastRadiusGraph`, `IncidentCorrelator`, and `pkg/signals` deep perf tests pass with `-race`.
-- [ ] **Orchestrator & ADK Multi-Provider**: Tier 0/1/2 routing tests, `gemini-decision-1` Decisions mock tests, offline fallback tests, `SKILL.md` loader tests, and 3-provider ADK mock-HTTP tests pass with `-race`.
-- [ ] **Binary Budget**: `make build-cli` succeeds and `bin/kais-cli` is `< 35 MB` with zero `k9s`/`tview`/`tcell`/`charmbracelet` imports.
-- [ ] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, skipped tests, or unapproved placeholder stubs in `kaiscore/`.
+- [x] **Command**: `make verify && make eval && make audit && make check-bands` all exit code `0`.
+- [x] **Firewall**: `cd kaiscore && go test -race -v ./pkg/engine -run TestArchitecturalFirewall` passes Rules 1, 2, and 3 across all Phase 1 packages.
+- [x] **Redaction**: 50-vector adversarial leak test suite passes with `0` leaked secret substrings.
+- [x] **Analyzers & Signals**: All 13 analyzers (incl. `k8s_upgrade_readiness`), `BlastRadiusGraph`, `IncidentCorrelator`, and `pkg/signals` deep perf tests pass with `-race`.
+- [x] **Orchestrator & ADK Multi-Provider**: Tier 0/1/2 routing tests, `gemini-decision-1` Decisions mock tests, offline fallback tests, `SKILL.md` loader tests, and 3-provider ADK mock-HTTP tests pass with `-race`.
+- [x] **Binary Budget**: `make build-cli` succeeds and `bin/kais-cli` is `< 35 MB` with zero `k9s`/`tview`/`tcell`/`charmbracelet` imports.
+- [x] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, skipped tests, or unapproved placeholder stubs in `kaiscore/`.

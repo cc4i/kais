@@ -361,13 +361,13 @@ Embedded via `//go:embed` and loaded alongside user runbooks from `KAIS_CONFIG_D
 
 ## 4. Policy, Security & Quality Constraints
 
-- [ ] **3-Rule Firewall**: `kaiscore/pkg/engine/firewall_test.go` and `.golangci.yml` verify Rules 1, 2, and 3 across every Phase 1 package.
-- [ ] **Zero Secret Leaks**: All 50 adversarial leak vectors pass with 0 raw secret leaks; `tls_cert_expiry` never reads `tls.key`; `helm_gitops` never reads or emits release values; `BeforeModel` rejects unredacted outbound payloads.
-- [ ] **Mandatory `observe` Default & Auditability**: Mutations are blocked by default and under `--readonly`; `audit.jsonl` records every proposed/applied action and supports `kais-cli undo` rollback.
-- [ ] **Dependency Vulnerability Hygiene**: OSV Scanner verifies newly added Go modules before commit with zero unmitigated high/critical vulnerabilities.
-- [ ] **Race-Free Hermetic Testing**: `cd kaiscore && go test -race ./...` passes 100% offline with `>= 80%` statement coverage on pure-Go packages (`redact`, `policy`, `signals`, `graph`, `health`, `orchestrator`).
-- [ ] **Binary Size Budget**: Compiled `kais-cli` binary is `< 35 MB` with zero `k9s`, `tview`, `tcell`, or `charmbracelet` imports.
-- [ ] **Model Hygiene**: Active defaults use `gemini-decision-1` (System 1) and `gemini-4-neon` / `gemini-4-hydrogen` / `claude-opus-5-5` / `gemma-4-26b-a4b-it` (System 2); zero deprecated model slugs exist anywhere in source, tests, or docs.
+- [x] **3-Rule Firewall**: `kaiscore/pkg/engine/firewall_test.go` and `.golangci.yml` verify Rules 1, 2, and 3 across every Phase 1 package.
+- [x] **Zero Secret Leaks**: All 50 adversarial leak vectors pass with 0 raw secret leaks; `tls_cert_expiry` never reads `tls.key`; `helm_gitops` never reads or emits release values; `BeforeModel` rejects unredacted outbound payloads.
+- [x] **Mandatory `observe` Default & Auditability**: Mutations are blocked by default and under `--readonly`; `audit.jsonl` records every proposed/applied action and supports `kais-cli undo` rollback.
+- [x] **Dependency Vulnerability Hygiene**: OSV Scanner verifies newly added Go modules before commit with zero unmitigated high/critical vulnerabilities.
+- [x] **Race-Free Hermetic Testing**: `cd kaiscore && go test -race ./...` passes 100% offline with `>= 80%` statement coverage on pure-Go packages (`redact`, `policy`, `signals`, `graph`, `health`, `orchestrator`).
+- [x] **Binary Size Budget**: Compiled `kais-cli` binary is `< 35 MB` with zero `k9s`, `tview`, `tcell`, or `charmbracelet` imports.
+- [x] **Model Hygiene**: Active defaults use `gemini-decision-1` (System 1) and `gemini-4-neon` / `gemini-4-hydrogen` / `claude-opus-5-5` / `gemma-4-26b-a4b-it` (System 2); zero deprecated model slugs exist anywhere in source, tests, or docs.
 
 ---
 
