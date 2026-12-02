@@ -292,7 +292,8 @@ flowchart TB
 
     ORCH --> ENG
     ORCH --> DOMAIN
-    ORCH --> AGT
+    ORCH -.->|"Runtime call via engine.DecisionRouter / DeepAgent (zero pkg/agent import)"| AGT
+    ORCH -.->|"Runtime call via engine.ContextManager / ClusterReader (zero pkg/k8s import)"| K8S
     AGT --> ENG
     AGT --> DOMAIN
     K8S --> ENG
@@ -302,7 +303,8 @@ flowchart TB
   CLI -->|"Wires ContextManager, PolicyGate, S1/S2, SkinsDir"| ORCH
   CLI -->|"Creates ContextManager / Reader"| K8S
   CLI -->|"Builds S1 / S2"| AGT
-  TUI -->|"Calls Narrow Dispatcher Interface Only (Bans pkg/k8s, pkg/agent, k8s.io/*, adk, genai)"| ORCH
+  TUI -->|"Calls Dispatcher interface + *orchestrator.AINotConfiguredError (Bans pkg/k8s, pkg/agent, k8s.io/*, adk, genai)"| ORCH
+  TUI -->|"Renders typed ViewSpec & ActionChip contracts"| ENG
 ```
 
 ### 3.2 Sequence Diagrams (Complex Flows)
@@ -328,6 +330,9 @@ sequenceDiagram
       T0-->>TUI: tier0DoneMsg (direct return, never blocks)
       TUI->>TUI: Clear tier0Loading=false (ignore if reqID stale)
     end
+  else Any Tier-0 / :ctx / :ns / Chip while aiStreaming is true
+    Op->>TUI: :ctx, Enter on :ctx, :ns, Tier-0 key, or chip
+    TUI-->>Op: Footer hint: AI stream active, press Ctrl-C first
   else Natural-Language or Non-TierLocalFast Chip
     Op->>TUI: FocusChat Enter or [1..4] Deep Chip
     alt aiStreaming is already true
@@ -355,6 +360,12 @@ sequenceDiagram
     else Both lanes idle
       TUI-->>Op: tea.Quit -> defer cleanup() closes ContextManager
     end
+  end
+
+  opt q Pressed in FocusCanvas
+    Op->>TUI: q (idle or active)
+    TUI->>TUI: aiCancel() + tier0Cancel()
+    TUI-->>Op: tea.Quit -> defer cleanup() closes ContextManager
   end
 ```
 
