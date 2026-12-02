@@ -32,6 +32,32 @@ type Theme struct {
 	TableHeaderBg   string
 }
 
+// Palette defines extended mockup surface, card, muted, and semantic accent colors derived from a Theme.
+type Palette struct {
+	MutedFg    string
+	SubtleFg   string
+	SurfaceBg  string
+	CardBg     string
+	SelectedBg string
+	AccentCyan string
+	BadgeBg    string
+	PrimaryBg  string
+}
+
+// Palette returns the semantic surface, card, muted, and accent colors derived from the active Theme.
+func (t Theme) Palette() Palette {
+	return Palette{
+		MutedFg:    nonEmpty(t.TableHeaderFg, "#94a3b8"),
+		SubtleFg:   "#64748b",
+		SurfaceBg:  "#0b1220",
+		CardBg:     "#162032",
+		SelectedBg: "#1e3a5f",
+		AccentCyan: "#22d3ee",
+		BadgeBg:    nonEmpty(t.TitleBg, "#1e293b"),
+		PrimaryBg:  "#2563eb",
+	}
+}
+
 // DefaultTheme returns the built-in high-contrast dark theme.
 func DefaultTheme() Theme {
 	return Theme{

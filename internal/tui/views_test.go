@@ -763,3 +763,94 @@ func TestRenderEscapeNeutralizationBoundsAndPerf(t *testing.T) {
 		assertRenderBoundsAndClean(t, fmt.Sprintf("1000-row-cur-%d", cur), res.Content, 120, 36)
 	}
 }
+
+func TestMockupPriorityTableWidthsSemanticColorsAndVisuals(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	podsView := &engine.ViewSpec{
+		Kind:     engine.ViewDynamicTable,
+		Title:    "PO (all namespaces)",
+		Subtitle: "v1/pods (4 item(s))",
+		Tier:     engine.TierLocalFast,
+		Columns: []engine.TableColumn{
+			{Name: "NAMESPACE", Key: "namespace"},
+			{Name: "NAME", Key: "name"},
+			{Name: "READY", Key: "ready"},
+			{Name: "STATUS", Key: "status"},
+			{Name: "RESTARTS", Key: "restarts"},
+			{Name: "NODE", Key: "node"},
+		},
+		Rows: []engine.TableRow{
+			{ID: "p0", Cells: []string{"cert-manager", "cert-manager-69dcd4674-sskrc", "1/1", "Running", "0", "gk3-coda-omni-pool-1-3ba96abc-xyz9"}, Ref: samplePodRef("cert-manager", "cert-manager-69dcd4674-sskrc")},
+			{ID: "p1", Cells: []string{"chaos-lab", "payment-api-d54489fb9-ftmk8", "0/1", "CrashLoopBackOff", "14", "gk3-coda-omni-pool-1-3ba96abc-xyz9"}, Severity: engine.SeverityCritical, Ref: samplePodRef("chaos-lab", "payment-api-d54489fb9-ftmk8")},
+			{ID: "p2", Cells: []string{"coda-omni", "usability-janitor-29936941-rztb9", "0/1", "Completed", "0", "gk3-coda-omni-pool-1-7080a999-klmn"}, Ref: samplePodRef("coda-omni", "usability-janitor-29936941-rztb9")},
+			{ID: "p3", Cells: []string{"orders", "orders-worker-0", "0/1", "Pending", "1", "gk3-coda-omni-pool-1-72d56111-abcd"}, Severity: engine.SeverityWarning, Ref: samplePodRef("orders", "orders-worker-0")},
+		},
+	}
+
+	// Simulate typical 74-col split pane inner width with long GKE pod & node names.
+	res := tui.RenderCanvas(podsView, tui.CanvasState{Cursor: 0}, theme, 74, 18)
+	plain := tui.SanitizeMultiline(res.Content)
+	for _, want := range []string{"READY", "STATUS", "RESTARTS", "Running", "Completed", "Pending", "▌"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("expected untruncated %q and selection bar in 74-col pod table:\n%s", want, plain)
+		}
+	}
+	for _, forbidden := range []string{"REA..", "RESTA.."} {
+		if strings.Contains(plain, forbidden) {
+			t.Errorf("header truncated into %q:\n%s", forbidden, plain)
+		}
+	}
+	assertRenderBoundsAndClean(t, "priority-pods-74", res.Content, 74, 18)
+
+	// Verify PerformanceCanvasView renders bordered KPI cards + block bars.
+	perfView := &engine.ViewSpec{
+		Kind:  engine.ViewPerformanceCanvas,
+		Title: "Performance · payments-api",
+		Tier:  engine.TierSystem2Deep,
+		Performance: &engine.AppPerformanceReport{
+			Target:             *samplePodRef("payments", "payments-api"),
+			CFSThrottlePct:     42.8,
+			MemoryHeadroomPct:  98.0,
+			OOMCount24h:        14,
+			HPACurrentReplicas: 10,
+			HPAMaxReplicas:     10,
+			HPASaturationPct:   100,
+			LogErrorRatePerMin: 18.4,
+			LatencyP95Ms:       1420,
+		},
+	}
+	perfRes := tui.RenderCanvas(perfView, tui.CanvasState{}, theme, 100, 26)
+	perfPlain := tui.SanitizeMultiline(perfRes.Content)
+	for _, want := range []string{"╭", "CFS", "MEM", "HPA", "LOG", "█"} {
+		if !strings.Contains(perfPlain, want) {
+			t.Errorf("expected mockup KPI card/bar token %q in PerformanceCanvasView:\n%s", want, perfPlain)
+		}
+	}
+	assertRenderBoundsAndClean(t, "mockup-perf-100", perfRes.Content, 100, 26)
+
+	// Verify TopologyGraphView renders tree DAG connectors.
+	topoView := &engine.ViewSpec{
+		Kind:  engine.ViewTopologyGraph,
+		Title: "Topology",
+		Tier:  engine.TierLocalFast,
+		Graph: &engine.BlastRadiusView{
+			Root:      *samplePodRef("payments", "payments-api"),
+			Direction: "top-down",
+			Nodes: []engine.GraphNode{
+				{ID: "svc/payments", Ref: engine.ResourceRef{Resource: "services", Namespace: "payments", Name: "payments"}},
+				{ID: "pod/pay-0", Ref: *samplePodRef("payments", "pay-0")},
+			},
+			Edges: []engine.GraphEdge{
+				{From: "svc/payments", To: "pod/pay-0", Relation: "selects"},
+			},
+		},
+	}
+	topoRes := tui.RenderCanvas(topoView, tui.CanvasState{}, theme, 100, 24)
+	topoPlain := tui.SanitizeMultiline(topoRes.Content)
+	if !strings.Contains(topoPlain, "●") || (!strings.Contains(topoPlain, "├──") && !strings.Contains(topoPlain, "└──")) {
+		t.Errorf("expected tree connectors (● and ├──/└──) in TopologyGraphView:\n%s", topoPlain)
+	}
+	assertRenderBoundsAndClean(t, "mockup-topo-100", topoRes.Content, 100, 24)
+}

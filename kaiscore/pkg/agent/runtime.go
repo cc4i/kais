@@ -135,13 +135,21 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		return nil, fmt.Errorf("initialize skilltoolset: %w", err)
 	}
 
+	var genCfg *genai.GenerateContentConfig
+	if profile.Provider == engine.ProviderGemini {
+		genCfg = &genai.GenerateContentConfig{
+			ThinkingConfig: &genai.ThinkingConfig{IncludeThoughts: true},
+		}
+	}
+
 	ag, err := llmagent.New(llmagent.Config{
-		Name:        "kais_sre_agent",
-		Description: "Kubernetes SRE assistant that answers through structured, policy-gated cluster tools and embedded SKILL.md runbooks.",
-		Model:       combinedLLM,
-		Instruction: agentInstruction,
-		Tools:       tools,
-		Toolsets:    []tool.Toolset{skillTS},
+		Name:                  "kais_sre_agent",
+		Description:           "Kubernetes SRE assistant that answers through structured, policy-gated cluster tools and embedded SKILL.md runbooks.",
+		Model:                 combinedLLM,
+		GenerateContentConfig: genCfg,
+		Instruction:           agentInstruction,
+		Tools:                 tools,
+		Toolsets:              []tool.Toolset{skillTS},
 		BeforeModelCallbacks: []llmagent.BeforeModelCallback{
 			guard.BeforeModelCallback(),
 		},
@@ -200,9 +208,14 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 	prompt := buildGroundedPrompt(req, r.session.ClusterContext(), r.cfg.Scrubber)
 	msg := genai.NewContentFromText(prompt, genai.RoleUser)
 
-	var narrative strings.Builder
+	var thoughts, narrative strings.Builder
+	var stepThoughtStreamed, stepTextStreamed strings.Builder
 	limitHit := false
-	for ev, err := range r.runner.Run(ctx, "sre", sessionID, msg, adkagent.RunConfig{MaxLLMCalls: maxLLMCallsPerTurn}) {
+	runCfg := adkagent.RunConfig{
+		MaxLLMCalls:   maxLLMCallsPerTurn,
+		StreamingMode: adkagent.StreamingModeSSE,
+	}
+	for ev, err := range r.runner.Run(ctx, "sre", sessionID, msg, runCfg) {
 		if err != nil {
 			if errors.Is(err, adkagent.ErrLLMCallsLimitExceeded) {
 				limitHit = true
@@ -213,21 +226,87 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 		if ev == nil || ev.Content == nil {
 			continue
 		}
+		if ev.Partial {
+			for _, part := range ev.Content.Parts {
+				if part == nil || part.Text == "" {
+					continue
+				}
+				if part.Thought {
+					clean := r.cfg.Scrubber.ScrubText(part.Text)
+					stepThoughtStreamed.WriteString(clean)
+					if onDelta != nil {
+						onDelta(engine.StreamDelta{Thought: clean})
+					}
+					continue
+				}
+				if ev.Author != "user" {
+					clean := r.cfg.Scrubber.ScrubText(part.Text)
+					stepTextStreamed.WriteString(clean)
+					if onDelta != nil {
+						onDelta(engine.StreamDelta{Text: clean})
+					}
+				}
+			}
+			continue
+		}
+
+		var evThought, evText strings.Builder
 		for _, part := range ev.Content.Parts {
 			if part == nil {
 				continue
 			}
 			if part.FunctionCall != nil && onDelta != nil {
-				onDelta(engine.StreamDelta{ToolName: part.FunctionCall.Name})
+				onDelta(engine.StreamDelta{
+					ToolName: part.FunctionCall.Name,
+					ToolArgs: formatCompactToolArgs(part.FunctionCall.Args, r.cfg.Scrubber),
+				})
 			}
-			if part.Text != "" && ev.Author != "user" {
-				clean := r.cfg.Scrubber.ScrubText(part.Text)
-				narrative.WriteString(clean)
-				if onDelta != nil {
-					onDelta(engine.StreamDelta{Text: clean})
-				}
+			if part.FunctionResponse != nil && onDelta != nil {
+				onDelta(engine.StreamDelta{
+					ToolName: part.FunctionResponse.Name,
+					ToolDone: true,
+				})
+			}
+			if part.Text == "" {
+				continue
+			}
+			if part.Thought {
+				evThought.WriteString(r.cfg.Scrubber.ScrubText(part.Text))
+			} else if ev.Author != "user" {
+				evText.WriteString(r.cfg.Scrubber.ScrubText(part.Text))
 			}
 		}
+
+		thoughtStep := evThought.String()
+		if thoughtStep == "" {
+			thoughtStep = stepThoughtStreamed.String()
+		}
+		if thoughtStep != "" {
+			if thoughts.Len() > 0 && !strings.HasSuffix(thoughts.String(), "\n") {
+				thoughts.WriteByte('\n')
+			}
+			thoughts.WriteString(thoughtStep)
+		}
+		if onDelta != nil && evThought.Len() > 0 {
+			emitUnstreamedDelta(evThought.String(), stepThoughtStreamed.String(), func(s string) {
+				onDelta(engine.StreamDelta{Thought: s})
+			})
+		}
+		stepThoughtStreamed.Reset()
+
+		textStep := evText.String()
+		if textStep == "" {
+			textStep = stepTextStreamed.String()
+		}
+		if textStep != "" {
+			narrative.WriteString(textStep)
+		}
+		if onDelta != nil && evText.Len() > 0 {
+			emitUnstreamedDelta(evText.String(), stepTextStreamed.String(), func(s string) {
+				onDelta(engine.StreamDelta{Text: s})
+			})
+		}
+		stepTextStreamed.Reset()
 	}
 	if onDelta != nil {
 		onDelta(engine.StreamDelta{Done: true})
@@ -245,6 +324,7 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 	}
 
 	return &engine.DeepAnalysisResult{
+		Thoughts:        strings.TrimSpace(thoughts.String()),
 		Narrative:       text,
 		Provider:        r.activeProfile.Provider,
 		Model:           r.activeProfile.Model,
@@ -388,6 +468,60 @@ func buildGroundedPrompt(req engine.DeepAnalysisRequest, activeContext string, s
 		}
 	}
 	return b.String()
+}
+
+func emitUnstreamedDelta(full, streamed string, emit func(string)) {
+	if full == "" || emit == nil {
+		return
+	}
+	if streamed == "" {
+		emit(full)
+		return
+	}
+	if strings.HasPrefix(full, streamed) {
+		if rem := full[len(streamed):]; rem != "" {
+			emit(rem)
+		}
+		return
+	}
+	if len(full) > len(streamed) && full != streamed {
+		emit(full)
+	}
+}
+
+func formatCompactToolArgs(args map[string]any, scrubber *redact.Scrubber) string {
+	if len(args) == 0 {
+		return ""
+	}
+	scrubbed := make(map[string]any, len(args))
+	for k, v := range args {
+		if k == "" {
+			continue
+		}
+		scrubbed[k] = v
+	}
+	if scrubber != nil {
+		scrubMapInPlace(scrubbed, scrubber)
+	}
+	keys := make([]string, 0, len(scrubbed))
+	for k := range scrubbed {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		val := strings.ReplaceAll(fmt.Sprintf("%v", scrubbed[k]), "\n", " ")
+		parts = append(parts, fmt.Sprintf("%s=%s", k, val))
+	}
+	out := strings.Join(parts, ", ")
+	if scrubber != nil {
+		out = scrubber.ScrubText(out)
+	}
+	const maxLen = 120
+	if len(out) > maxLen {
+		out = out[:maxLen-3] + "..."
+	}
+	return out
 }
 
 var _ engine.DeepAgent = (*Runtime)(nil)

@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -144,10 +145,11 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 		return renderDetailYAML(view, state, theme, width, height)
 	}
 
+	pal := theme.Palette()
 	// DynamicTableView in resource-list and context-list modes never renders System 2 Narrative on the canvas.
 	headerLines := renderViewHeader(view, theme, width)
 	if filterText := strings.TrimSpace(state.Filter); filterText != "" {
-		headerLines = append(headerLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render(
+		headerLines = append(headerLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
 			fitPlainCell("Filter (/): "+filterText+"  [Esc clears filter]", width),
 		))
 	}
@@ -161,8 +163,12 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 	}
 
 	colHeaderCount := 0
+	dividerCount := 0
 	if len(cols) > 0 {
 		colHeaderCount = 1
+		if height >= len(headerLines)+4 && width >= 12 {
+			dividerCount = 1
+		}
 	}
 
 	if len(headerLines)+colHeaderCount >= height && height > 0 {
@@ -172,13 +178,13 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 		}
 	}
 
-	bodyH := max(height-len(headerLines)-colHeaderCount, 1)
+	bodyH := max(height-len(headerLines)-colHeaderCount-dividerCount, 1)
 	cursor := clampIndex(state.Cursor, len(filtered))
 	start := tableWindowStart(cursor, len(filtered), bodyH)
 	end := min(start+bodyH, len(filtered))
 
-	colWidths := computeTableColumnWidths(cols, filtered, start, end, width)
-	allLines := make([]string, 0, len(headerLines)+colHeaderCount+max(end-start, 1))
+	colWidths, gapStr, hasAccent := computeTableLayout(cols, filtered, start, end, width)
+	allLines := make([]string, 0, len(headerLines)+colHeaderCount+dividerCount+max(end-start, 1))
 	allLines = append(allLines, headerLines...)
 
 	if len(cols) > 0 {
@@ -186,12 +192,21 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 		for i, col := range cols {
 			headCells[i] = fitPlainCell(col.Name, colWidths[i])
 		}
-		headerRow := strings.Join(headCells, "  ")
+		prefix := ""
+		if hasAccent {
+			prefix = "  "
+		}
+		headerRow := prefix + strings.Join(headCells, gapStr)
 		allLines = append(allLines, lipgloss.NewStyle().
-			Foreground(lipgloss.Color(theme.TableHeaderFg)).
+			Foreground(lipgloss.Color(pal.MutedFg)).
 			Background(lipgloss.Color(theme.TableHeaderBg)).
 			Bold(true).
-			Render(headerRow))
+			Render(clipToWidth(headerRow, width)))
+		if dividerCount > 0 {
+			allLines = append(allLines, lipgloss.NewStyle().
+				Foreground(lipgloss.Color(pal.SubtleFg)).
+				Render(strings.Repeat("─", width)))
+		}
 	}
 
 	if len(filtered) == 0 {
@@ -208,11 +223,10 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 		}
 	}
 
+	styles := newTableStyles(theme, pal)
 	for idx := start; idx < end; idx++ {
-		row := filtered[idx]
-		line := formatTableRowLine(row, cols, colWidths)
-		style := styleForTableRow(row, idx == cursor, theme)
-		allLines = append(allLines, style.Render(line))
+		line := formatStyledTableRow(filtered[idx], cols, colWidths, gapStr, hasAccent, idx == cursor, width, styles)
+		allLines = append(allLines, line)
 	}
 
 	return RenderResult{
@@ -221,43 +235,203 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 	}
 }
 
-func computeTableColumnWidths(cols []engine.TableColumn, rows []engine.TableRow, start, end, totalWidth int) []int {
-	n := len(cols)
-	if n == 0 {
-		return nil
+type tableColRole int
+
+const (
+	roleFlex tableColRole = iota
+	roleMuted
+	roleName
+	roleActive
+	roleReady
+	roleStatus
+	roleRestarts
+	roleSeverity
+	rolePolicy
+)
+
+func classifyColRole(name string) tableColRole {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "NAMESPACE", "NS", "NODE", "AGE", "VERSION":
+		return roleMuted
+	case "NAME", "CONTEXT":
+		return roleName
+	case "ACTIVE":
+		return roleActive
+	case "READY":
+		return roleReady
+	case "STATUS", "PHASE":
+		return roleStatus
+	case "RESTARTS":
+		return roleRestarts
+	case "SEV", "SEVERITY":
+		return roleSeverity
+	case "POLICY":
+		return rolePolicy
+	default:
+		return roleFlex
 	}
-	widths := make([]int, n)
+}
+
+func computeTableLayout(cols []engine.TableColumn, rows []engine.TableRow, start, end, totalWidth int) ([]int, string, bool) {
+	n := len(cols)
+	if n == 0 || totalWidth <= 0 {
+		return nil, "", false
+	}
+
+	hasAccent := totalWidth >= 12 && totalWidth-2 >= n
+	contentW := totalWidth
+	if hasAccent {
+		contentW -= 2
+	}
+
+	natural := make([]int, n)
+	floors := make([]int, n)
+	weights := make([]int, n)
+	roles := make([]tableColRole, n)
+
 	for i, c := range cols {
-		w := lipgloss.Width(SanitizeInline(c.Name))
-		if w < 4 {
-			w = 4
-		}
-		widths[i] = w
+		hw := lipgloss.Width(SanitizeInline(c.Name))
+		w := max(hw, 3)
+		natural[i] = w
+		roles[i] = classifyColRole(c.Name)
 	}
 
 	// Sample header + visible window rows (O(height) work) so 1,000+ row tables render in sub-millisecond time.
 	for i := start; i < end && i < len(rows); i++ {
 		for c := 0; c < n && c < len(rows[i].Cells); c++ {
 			cw := lipgloss.Width(SanitizeInline(rows[i].Cells[c]))
-			if cw > widths[c] {
-				widths[c] = cw
+			if cw > natural[c] {
+				natural[c] = cw
 			}
 		}
 	}
 
-	gap := (n - 1) * 2
-	avail := max(totalWidth-gap, n)
-	sum := 0
-	for _, w := range widths {
-		sum += w
+	gap := 2
+	sumNat := 0
+	for _, w := range natural {
+		sumNat += w
 	}
-	if sum <= avail {
-		return widths
+	if n > 1 && sumNat+(n-1)*2 > contentW {
+		gap = 1
+	}
+	if n > 1 && contentW < n+(n-1) {
+		gap = 0
+	}
+	gapStr := strings.Repeat(" ", gap)
+	avail := max(contentW-(n-1)*gap, n)
+
+	if sumNat <= avail {
+		return natural, gapStr, hasAccent
 	}
 
+	for i, col := range cols {
+		hw := max(lipgloss.Width(SanitizeInline(col.Name)), 1)
+		upper := strings.ToUpper(strings.TrimSpace(col.Name))
+		switch {
+		case upper == "READY":
+			floors[i] = min(natural[i], max(hw, 5))
+			weights[i] = 1
+		case upper == "RESTARTS":
+			floors[i] = min(natural[i], max(hw, 8))
+			weights[i] = 1
+		case upper == "STATUS" || upper == "PHASE":
+			floors[i] = min(natural[i], max(hw, 11))
+			weights[i] = 2
+		case upper == "ACTIVE":
+			floors[i] = min(natural[i], max(hw, 6))
+			weights[i] = 1
+		case upper == "AGE" || upper == "SEV" || upper == "SEVERITY" || upper == "POLICY" ||
+			upper == "TYPE" || upper == "COUNT" || upper == "QOS" || upper == "PCT" ||
+			upper == "P95" || upper == "NS" || upper == "FIELD" || upper == "%MEM/L":
+			floors[i] = min(natural[i], max(hw, 4))
+			weights[i] = 1
+		case roles[i] == roleName:
+			floors[i] = min(natural[i], max(hw, 10))
+			weights[i] = 4
+		case upper == "NAMESPACE" || upper == "CLUSTER" || upper == "CONTEXT":
+			floors[i] = min(natural[i], max(hw, 8))
+			weights[i] = 2
+		default:
+			floors[i] = min(natural[i], max(hw, 6))
+			weights[i] = 2
+		}
+	}
+
+	floorSum := 0
+	for _, f := range floors {
+		floorSum += f
+	}
+
+	if floorSum > avail {
+		return proportionalFitWidths(floors, avail), gapStr, hasAccent
+	}
+
+	widths := slices.Clone(floors)
+	rem := avail - floorSum
+	for rem > 0 {
+		progressed := false
+		totalWeight := 0
+		for i := range widths {
+			if widths[i] < natural[i] {
+				totalWeight += weights[i]
+			}
+		}
+		if totalWeight == 0 {
+			break
+		}
+		allocated := 0
+		for i := range widths {
+			if widths[i] >= natural[i] {
+				continue
+			}
+			share := (rem * weights[i]) / totalWeight
+			if share == 0 {
+				continue
+			}
+			add := min(share, natural[i]-widths[i])
+			if add > 0 {
+				widths[i] += add
+				allocated += add
+				progressed = true
+			}
+		}
+		if allocated == 0 {
+			// Distribute residual single columns by highest weight first.
+			for pass := 4; pass >= 1 && rem > 0; pass-- {
+				for i := range widths {
+					if rem == 0 {
+						break
+					}
+					if weights[i] >= pass && widths[i] < natural[i] {
+						widths[i]++
+						rem--
+						progressed = true
+					}
+				}
+			}
+		} else {
+			rem -= allocated
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	return widths, gapStr, hasAccent
+}
+
+func proportionalFitWidths(bases []int, avail int) []int {
+	n := len(bases)
+	sum := 0
+	for _, b := range bases {
+		sum += b
+	}
+	if sum <= 0 {
+		sum = n
+	}
 	scaled := make([]int, n)
 	used := 0
-	for i, w := range widths {
+	for i, w := range bases {
 		sw := max((w*avail)/sum, 1)
 		scaled[i] = sw
 		used += sw
@@ -278,35 +452,191 @@ func computeTableColumnWidths(cols []engine.TableColumn, rows []engine.TableRow,
 	return scaled
 }
 
-func formatTableRowLine(row engine.TableRow, cols []engine.TableColumn, widths []int) string {
-	cells := make([]string, len(cols))
-	for i := range cols {
-		val := ""
-		if i < len(row.Cells) {
-			val = row.Cells[i]
-		}
-		cells[i] = fitPlainCell(val, widths[i])
-	}
-	return strings.Join(cells, "  ")
+type tableStyles struct {
+	fg           lipgloss.Style
+	muted        lipgloss.Style
+	name         lipgloss.Style
+	nameCrit     lipgloss.Style
+	ok           lipgloss.Style
+	cyan         lipgloss.Style
+	warn         lipgloss.Style
+	modify       lipgloss.Style
+	crit         lipgloss.Style
+	accentCursor lipgloss.Style
+	selGap       lipgloss.Style
+	selFg        lipgloss.Style
+	selMuted     lipgloss.Style
+	selOK        lipgloss.Style
+	selCyan      lipgloss.Style
+	selWarn      lipgloss.Style
+	selCrit      lipgloss.Style
 }
 
-func styleForTableRow(row engine.TableRow, selected bool, theme Theme) lipgloss.Style {
+func newTableStyles(theme Theme, pal Palette) tableStyles {
+	selBg := lipgloss.Color(pal.SelectedBg)
+	return tableStyles{
+		fg:           lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TableFg)),
+		muted:        lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)),
+		name:         lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true),
+		nameCrit:     lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true),
+		ok:           lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusAdd)).Bold(true),
+		cyan:         lipgloss.NewStyle().Foreground(lipgloss.Color(pal.AccentCyan)).Bold(true),
+		warn:         lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true),
+		modify:       lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusModify)).Bold(true),
+		crit:         lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true),
+		accentCursor: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Background(selBg).Bold(true),
+		selGap:       lipgloss.NewStyle().Background(selBg),
+		selFg:        lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Background(selBg).Bold(true),
+		selMuted:     lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Background(selBg),
+		selOK:        lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusAdd)).Background(selBg).Bold(true),
+		selCyan:      lipgloss.NewStyle().Foreground(lipgloss.Color(pal.AccentCyan)).Background(selBg).Bold(true),
+		selWarn:      lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Background(selBg).Bold(true),
+		selCrit:      lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Background(selBg).Bold(true),
+	}
+}
+
+func formatStyledTableRow(row engine.TableRow, cols []engine.TableColumn, widths []int, gapStr string, hasAccent, selected bool, totalWidth int, st tableStyles) string {
+	var b strings.Builder
+	b.Grow(totalWidth + 64)
+	if hasAccent {
+		if selected {
+			b.WriteString(st.accentCursor.Render("▌ "))
+		} else {
+			b.WriteString("  ")
+		}
+	}
+
+	gapRendered := gapStr
+	if selected && gapStr != "" {
+		gapRendered = st.selGap.Render(gapStr)
+	}
+
+	for i, col := range cols {
+		if i > 0 {
+			b.WriteString(gapRendered)
+		}
+		raw := ""
+		if i < len(row.Cells) {
+			raw = row.Cells[i]
+		}
+		cellText := fitPlainCell(raw, widths[i])
+		style := styleForCell(classifyColRole(col.Name), raw, row.Severity, selected, st)
+		b.WriteString(style.Render(cellText))
+	}
+
 	if selected {
-		return lipgloss.NewStyle().
-			Foreground(lipgloss.Color(theme.TableCursorFg)).
-			Background(lipgloss.Color(theme.TableCursorBg)).
-			Bold(true)
+		out := b.String()
+		if w := lipgloss.Width(out); w < totalWidth {
+			out += st.selGap.Render(strings.Repeat(" ", totalWidth-w))
+		}
+		return out
 	}
-	switch row.Severity {
+	return b.String()
+}
+
+func styleForCell(role tableColRole, val string, sev engine.Severity, selected bool, st tableStyles) lipgloss.Style {
+	trim := strings.TrimSpace(val)
+	lower := strings.ToLower(trim)
+
+	pick := func(normal, sel lipgloss.Style) lipgloss.Style {
+		if selected {
+			return sel
+		}
+		return normal
+	}
+
+	switch role {
+	case roleMuted:
+		return pick(st.muted, st.selMuted)
+	case roleName:
+		if sev == engine.SeverityCritical {
+			return pick(st.nameCrit, st.selCrit)
+		}
+		return pick(st.name, st.selFg)
+	case roleActive:
+		if trim == "*" || lower == "true" || lower == "yes" {
+			return pick(st.ok, st.selOK)
+		}
+		return pick(st.muted, st.selMuted)
+	case roleReady:
+		if a, b, ok := parseReadyPair(trim); ok && b > 0 {
+			switch {
+			case a == b:
+				return pick(st.ok, st.selOK)
+			case a == 0:
+				return pick(st.crit, st.selCrit)
+			default:
+				return pick(st.warn, st.selWarn)
+			}
+		}
+	case roleRestarts:
+		if n, err := strconv.Atoi(trim); err == nil {
+			switch {
+			case n >= 5:
+				return pick(st.crit, st.selCrit)
+			case n > 0:
+				return pick(st.warn, st.selWarn)
+			default:
+				return pick(st.muted, st.selMuted)
+			}
+		}
+	case roleStatus:
+		switch lower {
+		case "running", "active", "ready", "bound", "succeeded", "healthy", "ok":
+			return pick(st.ok, st.selOK)
+		case "completed":
+			return pick(st.cyan, st.selCyan)
+		case "pending", "terminating", "containercreating", "podinitializing", "unknown", "init:0/1":
+			return pick(st.warn, st.selWarn)
+		case "crashloopbackoff", "oomkilled", "imagepullbackoff", "errimagepull", "error", "failed", "evicted", "notready", "createcontainerconfigerror", "backoff":
+			return pick(st.crit, st.selCrit)
+		}
+	case roleSeverity:
+		switch lower {
+		case "critical", "high", "error":
+			return pick(st.crit, st.selCrit)
+		case "warning", "warn", "medium":
+			return pick(st.warn, st.selWarn)
+		case "info", "low", "ok":
+			return pick(st.ok, st.selOK)
+		}
+	case rolePolicy:
+		switch lower {
+		case "propose":
+			return pick(st.warn, st.selWarn)
+		case "auto-safe":
+			if selected {
+				return st.selWarn
+			}
+			return st.modify
+		default:
+			return pick(st.ok, st.selOK)
+		}
+	}
+
+	switch sev {
 	case engine.SeverityCritical:
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError))
+		return pick(st.crit, st.selCrit)
 	case engine.SeverityWarning:
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight))
+		return pick(st.warn, st.selWarn)
 	case engine.SeverityInfo:
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusAdd))
+		return pick(st.ok, st.selOK)
 	default:
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TableFg))
+		return pick(st.fg, st.selFg)
 	}
+}
+
+func parseReadyPair(s string) (int, int, bool) {
+	aStr, bStr, ok := strings.Cut(s, "/")
+	if !ok {
+		return 0, 0, false
+	}
+	a, errA := strconv.Atoi(strings.TrimSpace(aStr))
+	b, errB := strconv.Atoi(strings.TrimSpace(bStr))
+	if errA != nil || errB != nil {
+		return 0, 0, false
+	}
+	return a, b, true
 }
 
 func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
@@ -345,24 +675,23 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
 	}
 
-	body := make([]string, 0, 24+len(p.LogSamples))
+	pal := theme.Palette()
+	body := make([]string, 0, 28+len(p.LogSamples))
 	if len(p.DegradedSources) > 0 {
 		degraded := make([]string, len(p.DegradedSources))
 		for i, src := range p.DegradedSources {
 			degraded[i] = SanitizeInline(src)
 		}
 		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(
-			"DEGRADED SOURCES: "+strings.Join(degraded, ", "),
+			"! DEGRADED SOURCES: "+strings.Join(degraded, ", "),
 		))
 	}
 
-	body = append(body,
-		lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Compute & Memory:"),
-		fmt.Sprintf("  CFS Throttle:    %s %.1f%%", renderBar(p.CFSThrottlePct, 14), p.CFSThrottlePct),
-		fmt.Sprintf("  Memory Headroom: %s %.1f%%", renderBar(p.MemoryHeadroomPct, 14), p.MemoryHeadroomPct),
-		fmt.Sprintf("  OOMKills (24h):  %d   Restart Velocity: %.1f/hr", p.OOMCount24h, p.RestartVelocityPerHr),
-	)
+	cfsColor := thresholdHighColor(p.CFSThrottlePct, 25, 50, theme)
+	memColor := thresholdHighColor(p.MemoryHeadroomPct, 75, 90, theme)
+	hpaColor := thresholdHighColor(p.HPASaturationPct, 80, 95, theme)
 
+	exitLine := "Exit Codes: none"
 	if len(p.ExitCodes) > 0 {
 		codes := make([]int32, 0, len(p.ExitCodes))
 		for code := range p.ExitCodes {
@@ -373,30 +702,80 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 		for _, c := range codes {
 			parts = append(parts, fmt.Sprintf("%d=%d", c, p.ExitCodes[c]))
 		}
-		body = append(body, "  Exit Codes:      "+strings.Join(parts, "  "))
+		exitLine = "Exit Codes: " + strings.Join(parts, "  ")
 	}
 
-	hpaLine := "  HPA:             No HPA"
+	hpaLine := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("No HPA")
 	if p.HPAMaxReplicas > 0 {
-		hpaLine = fmt.Sprintf("  HPA:             %d/%d replicas %s %.1f%%",
-			p.HPACurrentReplicas, p.HPAMaxReplicas, renderBar(p.HPASaturationPct, 12), p.HPASaturationPct)
+		hpaLine = fmt.Sprintf("%d/%d %s %.1f%%",
+			p.HPACurrentReplicas, p.HPAMaxReplicas, renderColoredBar(p.HPASaturationPct, 10, hpaColor, theme), p.HPASaturationPct)
 	}
-	pdbLine := "  PDB:             No PDB"
+	pdbLine := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("No PDB")
 	if p.HasPDB {
-		pdbLine = fmt.Sprintf("  PDB:             disruptions allowed: %d", p.PDBDisruptionsAllowed)
+		pdbColor := theme.StatusAdd
+		if p.PDBDisruptionsAllowed <= 0 {
+			pdbColor = theme.StatusError
+		}
+		pdbLine = lipgloss.NewStyle().Foreground(lipgloss.Color(pdbColor)).Render(
+			fmt.Sprintf("PDB: disruptions allowed: %d", p.PDBDisruptionsAllowed),
+		)
 	}
-	body = append(body,
-		"",
-		lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Autoscaling & Availability:"),
+
+	oomColor := theme.Fg
+	if p.OOMCount24h > 0 {
+		oomColor = theme.StatusError
+	}
+	errRateColor := theme.StatusAdd
+	if p.LogErrorRatePerMin >= 10 {
+		errRateColor = theme.StatusError
+	} else if p.LogErrorRatePerMin > 0 {
+		errRateColor = theme.StatusHighlight
+	}
+
+	cfsBody := []string{
+		fmt.Sprintf("%s %.1f%%", renderColoredBar(p.CFSThrottlePct, 12, cfsColor, theme), p.CFSThrottlePct),
+		fmt.Sprintf("RestartVel: %.1f/hr", p.RestartVelocityPerHr),
+		exitLine,
+	}
+	memBody := []string{
+		fmt.Sprintf("%s %.1f%%", renderColoredBar(p.MemoryHeadroomPct, 12, memColor, theme), p.MemoryHeadroomPct),
+		lipgloss.NewStyle().Foreground(lipgloss.Color(oomColor)).Bold(p.OOMCount24h > 0).Render(
+			fmt.Sprintf("OOMKills (24h): %d", p.OOMCount24h),
+		),
+		fmt.Sprintf("Endpoints: %d/%d ready", p.ReadyEndpoints, p.TotalEndpoints),
+	}
+	hpaBody := []string{
 		hpaLine,
 		pdbLine,
-		fmt.Sprintf("  Probes:          readiness failures=%d | liveness failures=%d", p.ReadinessFailures, p.LivenessFailures),
-		fmt.Sprintf("  Endpoints:       %d/%d ready | Ingress healthy=%t", p.ReadyEndpoints, p.TotalEndpoints, p.IngressBackendsHealthy),
-		"",
-		lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Logs & Latency:"),
-		fmt.Sprintf("  Log Error Rate:  %.1f/min | p50=%.1fms p95=%.1fms p99=%.1fms",
-			p.LogErrorRatePerMin, p.LatencyP50Ms, p.LatencyP95Ms, p.LatencyP99Ms),
-	)
+		fmt.Sprintf("Ingress healthy: %t", p.IngressBackendsHealthy),
+	}
+	logBody := []string{
+		lipgloss.NewStyle().Foreground(lipgloss.Color(errRateColor)).Bold(p.LogErrorRatePerMin > 0).Render(
+			fmt.Sprintf("Error Rate: %.1f/min", p.LogErrorRatePerMin),
+		),
+		fmt.Sprintf("p50=%.1fms p95=%.1fms", p.LatencyP50Ms, p.LatencyP95Ms),
+		fmt.Sprintf("p99=%.1fms probes=%d/%d", p.LatencyP99Ms, p.ReadinessFailures, p.LivenessFailures),
+	}
+
+	if width >= 68 {
+		const cardGap = 2
+		leftCardW := (width - cardGap) / 2
+		rightCardW := width - cardGap - leftCardW
+		body = append(body, joinCardsSideBySide(
+			renderBoxCard("CFS THROTTLING", cfsBody, cfsColor, theme, leftCardW),
+			renderBoxCard("MEM HEADROOM / OOM", memBody, memColor, theme, rightCardW),
+		)...)
+		body = append(body, joinCardsSideBySide(
+			renderBoxCard("HPA & PDB", hpaBody, theme.BorderFocus, theme, leftCardW),
+			renderBoxCard("LOG 5XX & P95", logBody, errRateColor, theme, rightCardW),
+		)...)
+	} else {
+		cardW := max(width, 10)
+		body = append(body, renderBoxCard("CFS THROTTLING", cfsBody, cfsColor, theme, cardW)...)
+		body = append(body, renderBoxCard("MEM HEADROOM / OOM", memBody, memColor, theme, cardW)...)
+		body = append(body, renderBoxCard("HPA & PDB", hpaBody, theme.BorderFocus, theme, cardW)...)
+		body = append(body, renderBoxCard("LOG 5XX & P95", logBody, errRateColor, theme, cardW)...)
+	}
 
 	if summary := strings.TrimSpace(SanitizeMultiline(p.Summary)); summary != "" {
 		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Summary:"))
@@ -414,6 +793,17 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
 }
 
+func thresholdHighColor(val, warnAt, critAt float64, theme Theme) string {
+	switch {
+	case val >= critAt:
+		return theme.StatusError
+	case val >= warnAt:
+		return theme.StatusHighlight
+	default:
+		return theme.StatusAdd
+	}
+}
+
 func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
 	headerLines := renderViewHeader(view, theme, width)
 	g := view.Graph
@@ -422,59 +812,77 @@ func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, 
 		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
 	}
 
+	pal := theme.Palette()
 	body := make([]string, 0, 16+len(g.Nodes)+len(g.Edges)+len(g.PDBBlockers))
-	body = append(body, fmt.Sprintf("Direction: %s | Root: %s | Nodes: %d | Edges: %d | Affected: %d | PDB Blockers: %d",
-		nonEmpty(SanitizeInline(g.Direction), "top-down"),
-		nonEmpty(SanitizeInline(g.Root.FQN()), "unknown"),
-		len(g.Nodes), len(g.Edges), len(g.Affected), len(g.PDBBlockers)))
+	rootFQN := nonEmpty(SanitizeInline(g.Root.FQN()), "unknown")
+	body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(
+		fmt.Sprintf("Direction: %s | Root: %s | Nodes: %d | Edges: %d | Affected: %d | PDB Blockers: %d",
+			nonEmpty(SanitizeInline(g.Direction), "top-down"),
+			rootFQN,
+			len(g.Nodes), len(g.Edges), len(g.Affected), len(g.PDBBlockers)),
+	))
 
 	if len(g.PDBBlockers) > 0 {
-		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render("PDB Blockers:"))
+		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render("PDB Blockers:"))
 		for _, b := range g.PDBBlockers {
-			body = append(body, "  [PDB BLOCKER] "+SanitizeInline(b.FQN()))
+			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render("  ! [PDB BLOCKER] "+SanitizeInline(b.FQN())))
 		}
 	}
 
-	if len(g.Nodes) > 0 {
-		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Nodes:"))
-		for _, n := range g.Nodes {
-			var badges []string
-			if n.Missing {
-				badges = append(badges, "[MISSING]")
-			}
-			if n.ZeroEndpoints {
-				badges = append(badges, "[0 ENDPOINTS]")
-			}
-			status := SanitizeInline(n.Status)
-			if status != "" {
-				badges = append(badges, "("+status+")")
-			}
-			line := fmt.Sprintf("  • %s  %s", SanitizeInline(n.ID), SanitizeInline(n.Ref.FQN()))
-			if len(badges) > 0 {
-				line += " " + strings.Join(badges, " ")
-			}
-			if n.Missing || n.ZeroEndpoints {
-				line = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render(line)
-			}
-			body = append(body, line)
+	body = append(body, "")
+	body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("● "+rootFQN))
+
+	totalItems := len(g.Nodes) + len(g.Edges) + len(g.Affected)
+	seen := 0
+	branchFor := func(isLast bool) string {
+		if isLast {
+			return "└── "
 		}
+		return "├── "
 	}
 
-	if len(g.Edges) > 0 {
-		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Edges:"))
-		for _, e := range g.Edges {
-			line := fmt.Sprintf("  %s --[%s]--> %s", SanitizeInline(e.From), SanitizeInline(e.Relation), SanitizeInline(e.To))
-			if e.Broken {
-				line = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render(line + " [BROKEN]")
-			}
-			body = append(body, line)
+	for _, n := range g.Nodes {
+		seen++
+		var badges []string
+		if n.Missing {
+			badges = append(badges, "[MISSING]")
+		}
+		if n.ZeroEndpoints {
+			badges = append(badges, "[0 ENDPOINTS]")
+		}
+		status := SanitizeInline(n.Status)
+		if status != "" {
+			badges = append(badges, "("+status+")")
+		}
+		text := fmt.Sprintf("%s  %s", SanitizeInline(n.ID), SanitizeInline(n.Ref.FQN()))
+		if len(badges) > 0 {
+			text += " " + strings.Join(badges, " ")
+		}
+		conn := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branchFor(seen == totalItems))
+		textStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg))
+		if n.Missing || n.ZeroEndpoints {
+			textStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true)
+		}
+		body = append(body, conn+textStyle.Render(text))
+	}
+
+	for _, e := range g.Edges {
+		seen++
+		conn := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branchFor(seen == totalItems))
+		edgeText := fmt.Sprintf("%s ──[%s]──▶ %s", SanitizeInline(e.From), SanitizeInline(e.Relation), SanitizeInline(e.To))
+		if e.Broken {
+			body = append(body, conn+lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(edgeText+" [BROKEN]"))
+		} else {
+			body = append(body, conn+edgeText)
 		}
 	}
 
 	if len(g.Affected) > 0 {
-		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Affected Resources:"))
+		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Affected Resources:"))
 		for _, ref := range g.Affected {
-			body = append(body, "  - "+SanitizeInline(ref.FQN()))
+			seen++
+			conn := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branchFor(seen == totalItems))
+			body = append(body, conn+SanitizeInline(ref.FQN()))
 		}
 	}
 
@@ -484,21 +892,35 @@ func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, 
 func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
 	headerLines := renderViewHeader(view, theme, width)
 	body := make([]string, 0, 24)
+	pal := theme.Palette()
 
 	if rep := view.LogAnomalies; rep != nil {
+		rateColor := theme.StatusAdd
+		if rep.ErrorRatePerMin >= 10 {
+			rateColor = theme.StatusError
+		} else if rep.ErrorRatePerMin > 0 {
+			rateColor = theme.StatusHighlight
+		}
 		body = append(body,
-			fmt.Sprintf("Target: %s | Total: %d | Errors: %d (%.1f/min) | p50=%.1fms p95=%.1fms p99=%.1fms",
-				SanitizeInline(rep.Target.FQN()), rep.TotalLines, rep.ErrorLines, rep.ErrorRatePerMin,
-				rep.P50Ms, rep.P95Ms, rep.P99Ms),
+			lipgloss.NewStyle().Foreground(lipgloss.Color(rateColor)).Bold(true).Render(
+				fmt.Sprintf("Target: %s | Total: %d | Errors: %d (%.1f/min) | p50=%.1fms p95=%.1fms p99=%.1fms",
+					SanitizeInline(rep.Target.FQN()), rep.TotalLines, rep.ErrorLines, rep.ErrorRatePerMin,
+					rep.P50Ms, rep.P95Ms, rep.P99Ms),
+			),
 		)
 		if len(rep.Clusters) > 0 {
-			body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Error Clusters:"))
+			clusterLines := make([]string, 0, len(rep.Clusters)*2)
 			for _, cl := range rep.Clusters {
-				line := fmt.Sprintf("  [%s x%d] %s", SanitizeInline(cl.Level), cl.Count, SanitizeInline(cl.Signature))
-				body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render(line))
+				line := fmt.Sprintf("[%s x%d] %s", SanitizeInline(cl.Level), cl.Count, SanitizeInline(cl.Signature))
+				clusterLines = append(clusterLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(line))
 				if sample := strings.TrimSpace(SanitizeInline(cl.SampleLine)); sample != "" {
-					body = append(body, "      sample: "+sample)
+					clusterLines = append(clusterLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("  sample: "+sample))
 				}
+			}
+			if width >= 24 {
+				body = append(body, renderBoxCard("ERROR CLUSTERS", clusterLines, theme.StatusHighlight, theme, width)...)
+			} else {
+				body = append(body, clusterLines...)
 			}
 		}
 	} else {
@@ -518,6 +940,7 @@ func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
 	headerLines := renderViewHeader(view, theme, width)
 	body := make([]string, 0, 24)
+	pal := theme.Palette()
 
 	banner, bannerColor := diffPolicyBanner(state.PolicyMode, theme)
 	body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(bannerColor)).Bold(true).Render(banner))
@@ -528,17 +951,35 @@ func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Them
 		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
 	}
 
-	body = append(body,
-		fmt.Sprintf("Target: %s | ResourceVersion: %s",
-			SanitizeInline(dp.Target.FQN()), nonEmpty(SanitizeInline(dp.ResourceVersion), "unset")),
-		fmt.Sprintf("PatchType: %s | DryRunPassed: %t",
-			SanitizeInline(string(dp.PatchType)), dp.DryRunPassed),
-	)
-
+	targetLines := []string{
+		fmt.Sprintf("Target: %s", SanitizeInline(dp.Target.FQN())),
+		fmt.Sprintf("ResourceVersion: %s", nonEmpty(SanitizeInline(dp.ResourceVersion), "unset")),
+		fmt.Sprintf("PatchType: %s | DryRunPassed: %t", SanitizeInline(string(dp.PatchType)), dp.DryRunPassed),
+	}
+	pdbLines := make([]string, 0, max(len(dp.PDBWarnings), 1))
+	pdbBorder := theme.StatusAdd
 	if len(dp.PDBWarnings) > 0 {
-		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render("PDB Warnings:"))
+		pdbBorder = theme.StatusError
 		for _, w := range dp.PDBWarnings {
-			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render("  ! "+SanitizeInline(w)))
+			pdbLines = append(pdbLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render("! "+SanitizeInline(w)))
+		}
+	} else {
+		pdbLines = append(pdbLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusAdd)).Render("No active PDB blockers detected"))
+	}
+
+	if width >= 68 {
+		const cardGap = 2
+		leftW := (width - cardGap) / 2
+		rightW := width - cardGap - leftW
+		body = append(body, joinCardsSideBySide(
+			renderBoxCard("TARGET & DRY-RUN", targetLines, bannerColor, theme, leftW),
+			renderBoxCard("PDB & BLAST GUARD", pdbLines, pdbBorder, theme, rightW),
+		)...)
+	} else {
+		body = append(body, targetLines...)
+		if len(dp.PDBWarnings) > 0 {
+			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render("PDB Warnings:"))
+			body = append(body, pdbLines...)
 		}
 	}
 
@@ -548,9 +989,93 @@ func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Them
 			body = append(body, styleDiffLine(line, theme))
 		}
 	}
-	body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TableHeaderFg)).Render("Phase 2 read-only preview (zero cluster mutations executed) | Press Esc to dismiss"))
+	body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("Phase 2 read-only preview (zero cluster mutations executed) | Press Esc to dismiss"))
 
 	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+}
+
+func renderBoxCard(title string, bodyLines []string, borderColor string, theme Theme, width int) []string {
+	if width < 8 {
+		out := make([]string, 0, 1+len(bodyLines))
+		if title != "" {
+			out = append(out, clipToWidth(title, width))
+		}
+		for _, l := range bodyLines {
+			out = append(out, clipToWidth(l, width))
+		}
+		return out
+	}
+
+	pal := theme.Palette()
+	innerW := width - 2
+	bStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(borderColor))
+	titleStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(borderColor)).Bold(true)
+	fgStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg))
+	bgStyle := lipgloss.NewStyle().Background(lipgloss.Color(pal.CardBg))
+
+	cleanTitle := SanitizeInline(title)
+	top := ""
+	if cleanTitle == "" || innerW < 4 {
+		top = bStyle.Render("╭" + strings.Repeat("─", innerW) + "╮")
+	} else {
+		maxTitle := max(innerW-4, 1)
+		tClip := clipToWidth(cleanTitle, maxTitle)
+		tw := lipgloss.Width(tClip)
+		rem := max(innerW-1-tw-2, 1)
+		top = bStyle.Render("╭─ ") + titleStyle.Render(tClip) + bStyle.Render(" "+strings.Repeat("─", rem)+"╮")
+	}
+
+	out := make([]string, 0, len(bodyLines)+2)
+	out = append(out, clipToWidth(top, width))
+	for _, raw := range bodyLines {
+		cell := fitANSICell(raw, max(innerW-2, 1))
+		if !strings.ContainsRune(raw, '\x1b') {
+			cell = fgStyle.Render(cell)
+		}
+		line := bStyle.Render("│") + bgStyle.Render(" ") + cell + bgStyle.Render(" ") + bStyle.Render("│")
+		out = append(out, clipToWidth(line, width))
+	}
+	bottom := bStyle.Render("╰" + strings.Repeat("─", innerW) + "╯")
+	out = append(out, clipToWidth(bottom, width))
+	return out
+}
+
+func joinCardsSideBySide(left, right []string) []string {
+	n := max(len(left), len(right))
+	leftW := 0
+	for _, l := range left {
+		if lw := lipgloss.Width(l); lw > leftW {
+			leftW = lw
+		}
+	}
+	const gapStr = "  "
+	out := make([]string, n)
+	for i := range n {
+		l := ""
+		if i < len(left) {
+			l = left[i]
+		}
+		if lw := lipgloss.Width(l); lw < leftW {
+			l += strings.Repeat(" ", leftW-lw)
+		}
+		r := ""
+		if i < len(right) {
+			r = right[i]
+		}
+		out[i] = l + gapStr + r
+	}
+	return out
+}
+
+func fitANSICell(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	c := clipToWidth(s, width)
+	if w := lipgloss.Width(c); w < width {
+		return c + strings.Repeat(" ", width-w)
+	}
+	return c
 }
 
 func diffPolicyBanner(mode engine.PolicyMode, theme Theme) (string, string) {
@@ -584,7 +1109,7 @@ func renderViewHeader(view *engine.ViewSpec, theme Theme, width int) []string {
 	}
 	lines := []string{styleTitle(theme).Render(fitPlainCell(title, width))}
 	if sub := strings.TrimSpace(SanitizeInline(view.Subtitle)); sub != "" {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TableHeaderFg)).Render(fitPlainCell(sub, width)))
+		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().MutedFg)).Render(fitPlainCell(sub, width)))
 	}
 	return lines
 }
@@ -697,14 +1222,16 @@ func tableWindowStart(cursor, total, height int) int {
 	return min(start, maxStart)
 }
 
-func renderBar(pct float64, barWidth int) string {
+func renderColoredBar(pct float64, barWidth int, fillColor string, theme Theme) string {
 	if barWidth <= 0 {
 		return ""
 	}
 	clamped := min(max(pct, 0), 100)
 	filled := int((clamped / 100.0) * float64(barWidth))
 	filled = min(max(filled, 0), barWidth)
-	return "[" + strings.Repeat("#", filled) + strings.Repeat(".", barWidth-filled) + "]"
+	fill := lipgloss.NewStyle().Foreground(lipgloss.Color(fillColor)).Render(strings.Repeat("█", filled))
+	empty := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().SubtleFg)).Render(strings.Repeat("░", barWidth-filled))
+	return fill + empty
 }
 
 func nonEmpty(val, fallback string) string {

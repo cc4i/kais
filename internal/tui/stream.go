@@ -85,7 +85,7 @@ func startAIStreamCmd(
 		defer close(ch)
 
 		view, err := disp.Dispatch(reqCtx, act, func(d engine.StreamDelta) {
-			if d.Text == "" && d.ToolName == "" {
+			if d.Text == "" && d.Thought == "" && d.ToolName == "" && !d.ToolDone {
 				return
 			}
 			select {

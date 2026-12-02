@@ -1244,3 +1244,125 @@ func TestModelFullFrameViewBoundsAndPerf(t *testing.T) {
 		t.Errorf("1,000-row full-frame Model.View() took %v >= 100ms", elapsed)
 	}
 }
+
+func TestModelUniqueSessionPerLaunchLiveThinkingAndMockupChrome(t *testing.T) {
+	t.Parallel()
+
+	disp1 := newFakeDispatcher("dev-gke", "default")
+	disp2 := newFakeDispatcher("dev-gke", "default")
+	m1 := tui.NewModel(tui.Options{Dispatcher: disp1, InitialView: ":po"})
+	m2 := tui.NewModel(tui.Options{Dispatcher: disp2, InitialView: ":po"})
+	if m1.SessionID() == "" || m2.SessionID() == "" || m1.SessionID() == m2.SessionID() {
+		t.Fatalf("expected unique per-launch SessionIDs, got %q and %q", m1.SessionID(), m2.SessionID())
+	}
+
+	disp := newFakeDispatcher("dev-gke", "default")
+	thoughtGate := make(chan struct{})
+	finishTurn := make(chan struct{})
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Input == ":po" {
+			return samplePodsTable(engine.TableRow{ID: "pay-0", Cells: []string{"payments", "pay-0", "Running"}, Ref: samplePodRef("payments", "pay-0")}), nil
+		}
+		if act.Kind == engine.ActionNaturalLanguage && onDelta != nil {
+			onDelta(engine.StreamDelta{Thought: "Checking chaos-lab pods via list_resources."})
+			onDelta(engine.StreamDelta{ToolName: "list_resources", ToolArgs: "ns=chaos-lab"})
+			close(thoughtGate)
+			<-finishTurn
+			onDelta(engine.StreamDelta{ToolName: "list_resources", ToolDone: true})
+			onDelta(engine.StreamDelta{Text: "All 6 chaos-lab pods are healthy."})
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "kais AI Response",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "All 6 chaos-lab pods are healthy.",
+			}, nil
+		}
+		return samplePodsTable(), nil
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", S1Label: "gemini-decision-1", S2Label: "gemini-3.8-flash"})
+	initAndResize(t, m, 120, 36)
+
+	// Verify 2-row header, rounded frames, ViewStack breadcrumb, and framed composer before submitting.
+	prePlain := tui.SanitizeMultiline(m.View().Content)
+	for _, want := range []string{"KAIS", "ctx:dev-gke", "S2:gemini-3.8-flash", "ViewStack:", "╭", "╰", "Dispatch"} {
+		if !strings.Contains(prePlain, want) {
+			t.Errorf("mockup chrome missing %q at 120x36:\n%s", want, prePlain)
+		}
+	}
+
+	sendAndDrain(t, m, keyMsg("i"))
+	for _, r := range "show chaos-lab pods" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, aiCmd := m.Update(keyMsg("enter"))
+	<-thoughtGate
+
+	// Pump the waiting AI channel until both Thought and ToolStart appear live in streaming view.
+	deadline := time.Now().Add(2 * time.Second)
+	curCmd := aiCmd
+	for time.Now().Before(deadline) {
+		msgs := execCmd(t, curCmd)
+		if len(msgs) == 0 {
+			break
+		}
+		var nextBatch []tea.Cmd
+		for _, msg := range msgs {
+			_, nc := m.Update(msg)
+			if nc != nil {
+				nextBatch = append(nextBatch, nc)
+			}
+		}
+		livePlain := tui.SanitizeMultiline(m.View().Content)
+		if strings.Contains(livePlain, "Checking chaos-lab") && strings.Contains(livePlain, "▸") && strings.Contains(livePlain, "ns=chaos-lab") {
+			curCmd = tea.Batch(nextBatch...)
+			break
+		}
+		curCmd = tea.Batch(nextBatch...)
+	}
+	livePlain := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(livePlain, "Checking chaos-lab") || !strings.Contains(livePlain, "▸") || !strings.Contains(livePlain, "ns=chaos-lab") {
+		close(finishTurn)
+		t.Fatalf("live streaming view missing Thinking or active tool indicator:\n%s", livePlain)
+	}
+
+	close(finishTurn)
+	for curCmd != nil {
+		msgs := execCmd(t, curCmd)
+		if len(msgs) == 0 {
+			break
+		}
+		var nextBatch []tea.Cmd
+		for _, msg := range msgs {
+			_, nc := m.Update(msg)
+			if nc != nil {
+				nextBatch = append(nextBatch, nc)
+			}
+		}
+		curCmd = tea.Batch(nextBatch...)
+	}
+
+	if m.AIStreaming() {
+		t.Fatalf("expected AIStreaming=false after completion")
+	}
+	doneView := m.View()
+	donePlain := tui.SanitizeMultiline(doneView.Content)
+	for _, want := range []string{"Thinking", "Checking chaos-lab", "✓", "list_resources", "All 6 chaos-lab pods are healthy."} {
+		if !strings.Contains(donePlain, want) {
+			t.Errorf("completed Copilot view missing %q:\n%s", want, donePlain)
+		}
+	}
+	if tui.StripNonSGR(doneView.Content) != doneView.Content {
+		t.Errorf("completed view contains non-SGR escapes")
+	}
+	assertNoUnsafeTerminalBytes(t, doneView.Content, true, true)
+	lines := strings.Split(doneView.Content, "\n")
+	if len(lines) > 36 {
+		t.Errorf("view exceeded height 36: got %d", len(lines))
+	}
+	for i, line := range lines {
+		if lw := lipgloss.Width(line); lw > 120 {
+			t.Errorf("line %d exceeded width 120: got %d", i, lw)
+		}
+	}
+}

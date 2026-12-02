@@ -2,10 +2,13 @@ package tui
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"charm.land/bubbles/v2/key"
@@ -49,12 +52,20 @@ type Options struct {
 	BaseCtx       context.Context
 }
 
+type toolTraceStep struct {
+	name string
+	args string
+	done bool
+}
+
 type chatEntry struct {
-	id      string
-	role    string
-	content string
-	tools   []string
-	chips   []engine.ActionChip
+	id        string
+	role      string
+	content   string
+	thoughts  string
+	tools     []string
+	toolSteps []toolTraceStep
+	chips     []engine.ActionChip
 }
 
 // Model owns the Bubble Tea v2 application state, dual-lane async coordination,
@@ -95,11 +106,14 @@ type Model struct {
 	filterInput textinput.Model
 	chatInput   textarea.Model
 
-	chatEntries    []chatEntry
-	chatScrollBack int
-	streamingText  string
-	streamTools    []string
+	chatEntries       []chatEntry
+	chatScrollBack    int
+	streamingThoughts string
+	streamingText     string
+	streamTools       []string
+	streamToolSteps   []toolTraceStep
 
+	runID      string
 	sessionSeq uint64
 	sessionID  string
 
@@ -150,12 +164,27 @@ func NewModel(opts Options) *Model {
 	fltIn.CharLimit = MaxInputPasteBytes
 	fltIn.SetStyles(tiDark)
 
+	pal := DefaultTheme().Palette()
 	taDark := textarea.DefaultDarkStyles()
 	taDark.Cursor.Blink = false
+	cardBg := lipgloss.Color(pal.CardBg)
+	surfBg := lipgloss.Color(pal.SurfaceBg)
+	taDark.Focused.Base = lipgloss.NewStyle().Background(cardBg)
+	taDark.Focused.Text = lipgloss.NewStyle().Foreground(lipgloss.Color("#f8fafc")).Background(cardBg)
+	taDark.Focused.CursorLine = lipgloss.NewStyle().Foreground(lipgloss.Color("#f8fafc")).Background(cardBg)
+	taDark.Focused.Placeholder = lipgloss.NewStyle().Foreground(lipgloss.Color("#94a3b8")).Background(cardBg)
+	taDark.Focused.EndOfBuffer = lipgloss.NewStyle().Background(cardBg)
+	taDark.Focused.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("#38bdf8")).Background(cardBg)
+	taDark.Blurred.Base = lipgloss.NewStyle().Background(surfBg)
+	taDark.Blurred.Text = lipgloss.NewStyle().Foreground(lipgloss.Color("#cbd5e1")).Background(surfBg)
+	taDark.Blurred.CursorLine = lipgloss.NewStyle().Foreground(lipgloss.Color("#cbd5e1")).Background(surfBg)
+	taDark.Blurred.Placeholder = lipgloss.NewStyle().Foreground(lipgloss.Color("#94a3b8")).Background(surfBg)
+	taDark.Blurred.EndOfBuffer = lipgloss.NewStyle().Background(surfBg)
+	taDark.Blurred.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("#64748b")).Background(surfBg)
 
 	ta := textarea.New()
-	ta.Placeholder = "Ask Copilot (Enter send, Shift+Enter newline, Esc canvas)..."
-	ta.Prompt = ""
+	ta.Placeholder = "Ask Copilot about pods, errors, diffs..."
+	ta.Prompt = "› "
 	ta.ShowLineNumbers = false
 	ta.CharLimit = MaxChatPasteBytes
 	ta.MaxHeight = 0
@@ -166,6 +195,7 @@ func NewModel(opts Options) *Model {
 	ta.KeyMap.Paste.SetEnabled(false)
 	ta.SetStyles(taDark)
 
+	runID := newSessionRunID()
 	m := &Model{
 		disp:          opts.Dispatcher,
 		baseCtx:       baseCtx,
@@ -183,25 +213,40 @@ func NewModel(opts Options) *Model {
 		cmdInput:      cmdIn,
 		filterInput:   fltIn,
 		chatInput:     ta,
+		runID:         runID,
 		sessionSeq:    1,
-		sessionID:     formatSessionID(opts.Dispatcher, 1),
+		sessionID:     formatSessionID(opts.Dispatcher, runID, 1),
 	}
 	return m
 }
 
-func formatSessionID(disp Dispatcher, seq uint64) string {
+var sessionRunCounter atomic.Uint64
+
+func newSessionRunID() string {
+	seq := sessionRunCounter.Add(1)
+	var rnd [3]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fmt.Sprintf("r%x-%d", time.Now().UnixNano(), seq)
+	}
+	return fmt.Sprintf("%s-%d", hex.EncodeToString(rnd[:]), seq)
+}
+
+func formatSessionID(disp Dispatcher, runID string, seq uint64) string {
 	ctxName := "default"
 	if disp != nil {
 		if c := strings.TrimSpace(disp.Workspace().ClusterContext); c != "" {
 			ctxName = SanitizeInline(c)
 		}
 	}
-	return fmt.Sprintf("tui-%s-%d", ctxName, seq)
+	if runID == "" {
+		return fmt.Sprintf("tui-%s-%d", ctxName, seq)
+	}
+	return fmt.Sprintf("tui-%s-%s-%d", ctxName, runID, seq)
 }
 
 func (m *Model) rotateSessionID() {
 	m.sessionSeq++
-	m.sessionID = formatSessionID(m.disp, m.sessionSeq)
+	m.sessionID = formatSessionID(m.disp, m.runID, m.sessionSeq)
 }
 
 // Focus returns the current FocusMode.
@@ -319,15 +364,55 @@ func (m *Model) handleAIDelta(msg aiDeltaMsg) (tea.Model, tea.Cmd) {
 	if msg.reqID != m.aiReqID {
 		return m, nil
 	}
+	if msg.delta.Thought != "" {
+		m.streamingThoughts += msg.delta.Thought
+	}
 	if tool := SanitizeInline(msg.delta.ToolName); tool != "" {
 		if !slices.Contains(m.streamTools, tool) {
 			m.streamTools = append(m.streamTools, tool)
 		}
+		m.recordStreamToolDelta(tool, SanitizeInline(msg.delta.ToolArgs), msg.delta.ToolDone)
+	} else if msg.delta.ToolDone {
+		m.markLatestToolDone()
 	}
 	if msg.delta.Text != "" {
 		m.streamingText += msg.delta.Text
 	}
 	return m, waitAIMsg(msg.reqID, m.aiCh)
+}
+
+func (m *Model) recordStreamToolDelta(tool, args string, done bool) {
+	if done {
+		for i := len(m.streamToolSteps) - 1; i >= 0; i-- {
+			if m.streamToolSteps[i].name == tool {
+				m.streamToolSteps[i].done = true
+				if args != "" && m.streamToolSteps[i].args == "" {
+					m.streamToolSteps[i].args = args
+				}
+				return
+			}
+		}
+		m.streamToolSteps = append(m.streamToolSteps, toolTraceStep{name: tool, args: args, done: true})
+		return
+	}
+	for i := len(m.streamToolSteps) - 1; i >= 0; i-- {
+		if m.streamToolSteps[i].name == tool && !m.streamToolSteps[i].done {
+			if args != "" && m.streamToolSteps[i].args == "" {
+				m.streamToolSteps[i].args = args
+			}
+			return
+		}
+	}
+	m.streamToolSteps = append(m.streamToolSteps, toolTraceStep{name: tool, args: args, done: false})
+}
+
+func (m *Model) markLatestToolDone() {
+	for i := len(m.streamToolSteps) - 1; i >= 0; i-- {
+		if !m.streamToolSteps[i].done {
+			m.streamToolSteps[i].done = true
+			return
+		}
+	}
 }
 
 func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
@@ -344,9 +429,13 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 	}
 
 	tools := append([]string(nil), m.streamTools...)
+	steps := append([]toolTraceStep(nil), m.streamToolSteps...)
+	thoughts := strings.TrimSpace(m.streamingThoughts)
 	partial := m.streamingText
+	m.streamingThoughts = ""
 	m.streamingText = ""
 	m.streamTools = nil
+	m.streamToolSteps = nil
 
 	if msg.err != nil {
 		var notCfg *orchestrator.AINotConfiguredError
@@ -366,10 +455,12 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 				errMsg = partial + "\n\nError: " + errMsg
 			}
 			m.appendChatEntry(chatEntry{
-				id:      fmt.Sprintf("turn-%d-err", msg.reqID),
-				role:    "system",
-				content: errMsg,
-				tools:   tools,
+				id:        fmt.Sprintf("turn-%d-err", msg.reqID),
+				role:      "system",
+				content:   errMsg,
+				thoughts:  thoughts,
+				tools:     tools,
+				toolSteps: steps,
 			})
 			m.statusMsg = "AI Error: " + SanitizeInline(msg.err.Error())
 		}
@@ -377,6 +468,10 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 			m.clearStaleCanvas()
 		}
 		return m, nil
+	}
+
+	for i := range steps {
+		steps[i].done = true
 	}
 
 	narrative := partial
@@ -387,13 +482,15 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 		}
 		chips = append([]engine.ActionChip(nil), msg.view.Chips...)
 	}
-	if narrative != "" || len(tools) > 0 || len(chips) > 0 {
+	if narrative != "" || thoughts != "" || len(tools) > 0 || len(steps) > 0 || len(chips) > 0 {
 		m.appendChatEntry(chatEntry{
-			id:      fmt.Sprintf("turn-%d", msg.reqID),
-			role:    "assistant",
-			content: narrative,
-			tools:   tools,
-			chips:   chips,
+			id:        fmt.Sprintf("turn-%d", msg.reqID),
+			role:      "assistant",
+			content:   narrative,
+			thoughts:  thoughts,
+			tools:     tools,
+			toolSteps: steps,
+			chips:     chips,
 		})
 	}
 
@@ -418,15 +515,19 @@ func (m *Model) handleAIClosed(msg aiClosedMsg) (tea.Model, tea.Cmd) {
 		m.aiStreaming = false
 		m.aiCancel = nil
 		m.aiCh = nil
-		if m.streamingText != "" {
+		if m.streamingText != "" || m.streamingThoughts != "" || len(m.streamToolSteps) > 0 {
 			m.appendChatEntry(chatEntry{
-				id:      fmt.Sprintf("turn-%d-closed", msg.reqID),
-				role:    "assistant",
-				content: m.streamingText,
-				tools:   append([]string(nil), m.streamTools...),
+				id:        fmt.Sprintf("turn-%d-closed", msg.reqID),
+				role:      "assistant",
+				content:   m.streamingText,
+				thoughts:  strings.TrimSpace(m.streamingThoughts),
+				tools:     append([]string(nil), m.streamTools...),
+				toolSteps: append([]toolTraceStep(nil), m.streamToolSteps...),
 			})
+			m.streamingThoughts = ""
 			m.streamingText = ""
 			m.streamTools = nil
+			m.streamToolSteps = nil
 		}
 		m.statusMsg = "AI stream closed"
 	}
@@ -681,14 +782,18 @@ func (m *Model) cancelAI(appendChatNote bool) {
 			content = m.streamingText + "\n\n" + content
 		}
 		m.appendChatEntry(chatEntry{
-			id:      fmt.Sprintf("turn-%d-cancelled", m.aiReqID),
-			role:    "assistant",
-			content: content,
-			tools:   append([]string(nil), m.streamTools...),
+			id:        fmt.Sprintf("turn-%d-cancelled", m.aiReqID),
+			role:      "assistant",
+			content:   content,
+			thoughts:  strings.TrimSpace(m.streamingThoughts),
+			tools:     append([]string(nil), m.streamTools...),
+			toolSteps: append([]toolTraceStep(nil), m.streamToolSteps...),
 		})
 	}
+	m.streamingThoughts = ""
 	m.streamingText = ""
 	m.streamTools = nil
+	m.streamToolSteps = nil
 }
 
 func (m *Model) cancelTier0() {
@@ -1207,8 +1312,10 @@ func (m *Model) dispatchAI(act engine.Action) (tea.Model, tea.Cmd) {
 	m.aiReqID++
 	reqID := m.aiReqID
 	m.aiStreaming = true
+	m.streamingThoughts = ""
 	m.streamingText = ""
 	m.streamTools = nil
+	m.streamToolSteps = nil
 	reqCtx, cancel := context.WithCancel(m.baseCtx)
 	m.aiCancel = cancel
 	prevCluster := m.disp.Workspace().ClusterContext
@@ -1236,6 +1343,9 @@ func (m *Model) View() tea.View {
 
 	var topLines []string
 	topLines = append(topLines, m.renderTopHeader(ws))
+	if m.height >= 12 {
+		topLines = append(topLines, m.renderViewStackBar(ws))
+	}
 	if m.focus == FocusCommand {
 		topLines = append(topLines, clipToWidth(SanitizeMultiline(m.cmdInput.View()), m.width))
 	} else if m.focus == FocusFilter {
@@ -1288,51 +1398,150 @@ func (m *Model) View() tea.View {
 }
 
 func (m *Model) renderTopHeader(ws engine.WorkspaceState) string {
+	pal := m.theme.Palette()
 	ctxName := nonEmpty(SanitizeInline(ws.ClusterContext), "none")
 	ns := nonEmpty(SanitizeInline(ws.Namespace), "all")
 	mode := nonEmpty(SanitizeInline(string(ws.PolicyMode)), string(engine.PolicyObserve))
+	red := nonEmpty(SanitizeInline(string(m.redactionMode)), string(engine.RedactionSafeProjection))
 	sel := "none"
 	if ws.ActiveResource != nil && ws.ActiveResource.Name != "" {
 		sel = SanitizeInline(ws.ActiveResource.FQN())
 	}
-	drawerHint := "Copilot:hidden(Ctrl-T)"
-	if m.drawerOpen {
-		drawerHint = "Copilot:open(Ctrl-T)"
+
+	brand := styleTitle(m.theme).Render(" KAIS ")
+	barBg := lipgloss.Color(pal.BadgeBg)
+	sep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render("│")
+	mutedChip := func(s string) string {
+		return lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(barBg).Render(s)
 	}
-	text := fmt.Sprintf("kais | ctx:%s | ns:%s | mode:%s | red:%s | S1:%s | S2:%s | sel:%s | %s",
-		ctxName, ns, mode, SanitizeInline(string(m.redactionMode)), m.s1Label, m.s2Label, sel, drawerHint)
-	return styleTitle(m.theme).Render(fitPlainCell(text, m.width))
+	modeColor := m.theme.StatusAdd
+	switch ws.PolicyMode {
+	case engine.PolicyPropose:
+		modeColor = m.theme.StatusHighlight
+	case engine.PolicyAutoSafe:
+		modeColor = m.theme.StatusModify
+	}
+	s2Color := pal.AccentCyan
+	if strings.Contains(m.s2Label, "missing") || m.s2Label == "unconfigured" {
+		s2Color = m.theme.StatusHighlight
+	}
+
+	// Place ctx/ns/mode/S1/S2 before long sel/red tokens so 100-col terminals keep S2 status visible.
+	parts := []string{
+		brand,
+		lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.BorderFocus)).Background(barBg).Bold(true).Render(" ctx:" + ctxName + " "),
+		mutedChip(" ns:" + ns + " "),
+		lipgloss.NewStyle().Foreground(lipgloss.Color(modeColor)).Background(barBg).Bold(true).Render(" mode:" + mode + " "),
+		mutedChip(" S1:" + m.s1Label + " "),
+		lipgloss.NewStyle().Foreground(lipgloss.Color(s2Color)).Background(barBg).Bold(true).Render(" S2:" + m.s2Label + " "),
+		lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render(" sel:" + sel + " "),
+		lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render(" red:" + red + " "),
+	}
+	line := parts[0] + strings.Join(parts[1:], sep)
+	if lw := lipgloss.Width(line); lw < m.width {
+		line += lipgloss.NewStyle().Background(barBg).Render(strings.Repeat(" ", m.width-lw))
+	}
+	return clipToWidth(line, m.width)
+}
+
+func (m *Model) renderViewStackBar(ws engine.WorkspaceState) string {
+	pal := m.theme.Palette()
+	bg := lipgloss.Color(pal.SurfaceBg)
+	tierBadge := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Background(bg).Bold(true).Render(" ● Tier-0 Local")
+	switch {
+	case m.aiStreaming:
+		tierBadge = lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Background(bg).Bold(true).Render(" ◉ System-2 Thinking")
+	case m.tier0Loading:
+		tierBadge = lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.BorderFocus)).Background(bg).Bold(true).Render(" ◌ Tier-0 Loading")
+	case m.currentView != nil && m.currentView.Tier == engine.TierSystem2Deep:
+		tierBadge = lipgloss.NewStyle().Foreground(lipgloss.Color(pal.AccentCyan)).Background(bg).Bold(true).Render(" ◉ System-2 Active")
+	}
+
+	stackNames := make([]string, 0, len(m.viewHistory)+1)
+	for _, h := range m.viewHistory {
+		if h.View != nil {
+			stackNames = append(stackNames, formatViewBreadcrumb(h.View))
+		}
+	}
+	if m.currentView != nil {
+		stackNames = append(stackNames, formatViewBreadcrumb(m.currentView))
+	} else {
+		stackNames = append(stackNames, nonEmpty(SanitizeInline(m.initialView), ":po"))
+	}
+	if len(stackNames) > 4 {
+		stackNames = append([]string{"…"}, stackNames[len(stackNames)-3:]...)
+	}
+
+	stackText := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(bg).Render("  ViewStack: ") +
+		lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(bg).Render(strings.Join(stackNames, " › "))
+
+	drawerLabel := "Ctrl-T:Copilot"
+	if m.drawerOpen {
+		drawerLabel = "Tab/Esc:Pane"
+	}
+	hintText := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(bg).Render(
+		fmt.Sprintf("   %s  Ctrl-V:Payload  ?:Help  ns:%s", drawerLabel, nonEmpty(SanitizeInline(ws.Namespace), "all")),
+	)
+	line := tierBadge + stackText + hintText
+	if lw := lipgloss.Width(line); lw < m.width {
+		line += lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", m.width-lw))
+	}
+	return clipToWidth(line, m.width)
+}
+
+func formatViewBreadcrumb(v *engine.ViewSpec) string {
+	if v == nil {
+		return "view"
+	}
+	if t := strings.TrimSpace(SanitizeInline(v.Title)); t != "" {
+		return t
+	}
+	return string(v.Kind)
 }
 
 func (m *Model) renderChipsBar(chips []engine.ActionChip) string {
-	parts := make([]string, 0, len(chips))
+	pal := m.theme.Palette()
+	parts := make([]string, 0, min(len(chips), 4))
+	keyStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.TableCursorFg)).Background(lipgloss.Color(m.theme.BorderFocus)).Bold(true)
+	lblStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(lipgloss.Color(pal.BadgeBg))
 	for i, c := range chips {
 		if i >= 4 {
 			break
 		}
-		parts = append(parts, fmt.Sprintf("[%d] %s", i+1, SanitizeInline(c.Label)))
+		parts = append(parts, keyStyle.Render(fmt.Sprintf("[%d]", i+1))+lblStyle.Render(" "+SanitizeInline(c.Label)+" "))
 	}
-	line := "Chips: " + strings.Join(parts, "  ")
-	return lipgloss.NewStyle().
-		Foreground(lipgloss.Color(m.theme.BorderFocus)).
-		Render(fitPlainCell(line, m.width))
+	prefix := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render("Chips: ")
+	return clipToWidth(prefix+strings.Join(parts, " "), m.width)
 }
 
 func (m *Model) renderFooterBar() string {
+	pal := m.theme.Palette()
+	bg := lipgloss.Color(pal.SurfaceBg)
 	lane := ""
+	laneColor := m.theme.BorderFocus
 	switch {
 	case m.aiStreaming:
 		lane = "[AI STREAMING] "
+		laneColor = m.theme.StatusHighlight
 	case m.tier0Loading:
 		lane = "[T0 LOADING] "
+		laneColor = m.theme.BorderFocus
 	}
 	msg := SanitizeInline(m.statusMsg)
 	if msg == "" {
-		msg = "?:help  ::cmd  /:filter  i:chat  Ctrl-V:payload  Ctrl-C:cancel/quit  q:quit"
+		msg = "?:help  ::cmd  /:filter  i:chat  Ctrl-T:drawer  Ctrl-V:payload  Ctrl-C:cancel/quit  q:quit"
 	}
-	return lipgloss.NewStyle().
-		Foreground(lipgloss.Color(m.theme.TableHeaderFg)).
-		Render(fitPlainCell(lane+msg, m.width))
+	lanePart := lipgloss.NewStyle().Foreground(lipgloss.Color(laneColor)).Background(bg).Bold(true).Render(lane)
+	msgColor := pal.MutedFg
+	if strings.HasPrefix(msg, "AI Error:") || strings.Contains(msg, "failed") || strings.Contains(msg, "timed out") {
+		msgColor = m.theme.StatusError
+	}
+	msgPart := lipgloss.NewStyle().Foreground(lipgloss.Color(msgColor)).Background(bg).Render(msg)
+	line := lanePart + msgPart
+	if lw := lipgloss.Width(line); lw < m.width {
+		line += lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", m.width-lw))
+	}
+	return clipToWidth(line, m.width)
 }
 
 func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []string {
@@ -1343,17 +1552,38 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 		PolicyMode:   ws.PolicyMode,
 	}
 
+	renderCanvasPane := func(w, h int) []string {
+		useFrame := w >= 12 && h >= 5
+		iw, ih := w, h
+		if useFrame {
+			iw = w - 2
+			ih = h - 2
+		}
+		res := RenderCanvas(m.currentView, state, m.theme, iw, ih)
+		inner := strings.Split(res.Content, "\n")
+		if !useFrame {
+			return padLineSlice(inner, w, h)
+		}
+		title := "Workspace"
+		badge := ""
+		if m.currentView != nil {
+			title = string(m.currentView.Kind)
+			if m.currentView.Kind == engine.ViewDynamicTable && len(m.currentView.Rows) > 0 {
+				badge = fmt.Sprintf("%d rows", len(FilterTableRows(m.currentView.Rows, m.activeFilter)))
+			}
+		}
+		return renderFramedPanel(title, badge, inner, m.focus != FocusChat, m.theme, w, h)
+	}
+
 	if !m.drawerOpen {
-		res := RenderCanvas(m.currentView, state, m.theme, m.width, bodyH)
-		return padLineSlice(strings.Split(res.Content, "\n"), m.width, bodyH)
+		return renderCanvasPane(m.width, bodyH)
 	}
 
 	if m.width < splitMinWidth {
 		if m.focus == FocusChat {
 			return m.renderCopilotPane(m.width, bodyH)
 		}
-		res := RenderCanvas(m.currentView, state, m.theme, m.width, bodyH)
-		return padLineSlice(strings.Split(res.Content, "\n"), m.width, bodyH)
+		return renderCanvasPane(m.width, bodyH)
 	}
 
 	leftW := (m.width * 60) / 100
@@ -1361,13 +1591,8 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 		leftW = (m.width * 62) / 100
 	}
 	rightW := m.width - leftW - 1
-	leftLines := padLineSlice(strings.Split(RenderCanvas(m.currentView, state, m.theme, leftW, bodyH).Content, "\n"), leftW, bodyH)
+	leftLines := padLineSlice(renderCanvasPane(leftW, bodyH), leftW, bodyH)
 	rightLines := padLineSlice(m.renderCopilotPane(rightW, bodyH), rightW, bodyH)
-	sepColor := m.theme.BorderFg
-	if m.focus == FocusChat {
-		sepColor = m.theme.BorderFocus
-	}
-	sep := lipgloss.NewStyle().Foreground(lipgloss.Color(sepColor)).Render("│")
 
 	joined := make([]string, bodyH)
 	for i := range bodyH {
@@ -1375,7 +1600,7 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 		if lw := lipgloss.Width(left); lw < leftW {
 			left += strings.Repeat(" ", leftW-lw)
 		}
-		joined[i] = left + sep + rightLines[i]
+		joined[i] = left + " " + rightLines[i]
 	}
 	return joined
 }
@@ -1384,70 +1609,209 @@ func (m *Model) renderCopilotPane(width, height int) []string {
 	if width <= 0 || height <= 0 {
 		return nil
 	}
+	useFrame := width >= 12 && height >= 5
+	innerW, innerH := width, height
+	if useFrame {
+		innerW = width - 2
+		innerH = height - 2
+	}
+
+	pal := m.theme.Palette()
+	badge := "● Ready"
+	switch {
+	case m.aiStreaming && len(m.streamToolSteps) > 0:
+		last := m.streamToolSteps[len(m.streamToolSteps)-1]
+		if !last.done {
+			badge = "▸ " + last.name
+		} else {
+			badge = "◉ Streaming"
+		}
+	case m.aiStreaming:
+		badge = "◉ Thinking"
+	case m.s2Label == "unconfigured" || strings.Contains(m.s2Label, "missing"):
+		badge = "○ Tier-0 Only"
+	}
+
+	innerLines := m.renderCopilotInner(innerW, innerH, pal)
+	if useFrame {
+		return renderFramedPanel("ORCHESTRATOR CHAT", badge, innerLines, m.focus == FocusChat, m.theme, width, height)
+	}
 	titlePrefix := "Copilot [" + SanitizeInline(m.sessionID) + "]"
-	if m.focus == FocusChat {
-		titlePrefix = "* " + titlePrefix + " (focused)"
-	}
-	header := styleTitle(m.theme).Render(fitPlainCell(titlePrefix, width))
-	if m.focus == FocusChat {
-		header = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(m.theme.TableCursorFg)).
-			Background(lipgloss.Color(m.theme.BorderFocus)).
-			Bold(true).
-			Render(fitPlainCell(titlePrefix, width))
+	hdr := styleTitle(m.theme).Render(fitPlainCell(titlePrefix, width))
+	out := append([]string{hdr}, innerLines...)
+	return padLineSlice(out, width, height)
+}
+
+func (m *Model) renderCopilotInner(innerW, innerH int, pal Palette) []string {
+	if innerW <= 0 || innerH <= 0 {
+		return nil
 	}
 
-	composerH := min(max(height/4, 2), 4)
-	if height <= 4 {
-		composerH = 1
+	framedComposer := innerW >= 20 && innerH >= 8
+	composerTotalH := 1
+	taH := 1
+	switch {
+	case framedComposer:
+		taH = min(max(innerH/5, 1), 2)
+		composerTotalH = taH + 3 // top border + taH input lines + bottom border + action bar
+	case innerH >= 5:
+		taH = 2
+		composerTotalH = 3 // 2 input lines + 1 action bar
 	}
-	transH := max(height-1-composerH, 1)
 
-	transLines := m.renderTranscriptLines(width)
+	sessHeaderH := 0
+	if innerH >= 6 {
+		sessHeaderH = 1
+	}
+	transH := max(innerH-sessHeaderH-composerTotalH, 1)
+
+	transLines := m.renderTranscriptLines(innerW)
 	totalTrans := len(transLines)
 	maxBack := max(totalTrans-transH, 0)
 	back := min(max(m.chatScrollBack, 0), maxBack)
 	off := max(totalTrans-transH-back, 0)
 	visibleTrans, _ := viewportSlice(transLines, off, transH)
 
-	out := make([]string, 0, height)
-	out = append(out, header)
-	out = append(out, padLineSlice(visibleTrans, width, transH)...)
+	out := make([]string, 0, innerH)
+	if sessHeaderH > 0 {
+		sessLine := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(
+			fitPlainCell("Session: "+SanitizeInline(m.sessionID), innerW),
+		)
+		out = append(out, sessLine)
+	}
+	out = append(out, padLineSlice(visibleTrans, innerW, transH)...)
 
-	m.chatInput.SetWidth(max(width-1, 4))
-	m.chatInput.SetHeight(composerH)
+	taW := max(innerW-1, 4)
+	if framedComposer {
+		taW = max(innerW-4, 4)
+	}
+	m.chatInput.SetWidth(taW)
+	m.chatInput.SetHeight(taH)
 	compRaw := strings.Split(StripNonSGR(strings.ReplaceAll(m.chatInput.View(), "\r", "")), "\n")
-	out = append(out, padLineSlice(compRaw, width, composerH)...)
-	return padLineSlice(out, width, height)
+	compPadded := padLineSlice(compRaw, taW, taH)
+
+	compBorderColor := m.theme.BorderFg
+	if m.focus == FocusChat {
+		compBorderColor = m.theme.BorderFocus
+	}
+
+	if framedComposer {
+		out = append(out, renderBoxCard("Ask Copilot (i:focus · Esc:canvas)", compPadded, compBorderColor, m.theme, innerW)...)
+	} else {
+		out = append(out, compPadded...)
+	}
+
+	if innerH >= 5 {
+		btnStyle := lipgloss.NewStyle().
+			Foreground(lipgloss.Color(m.theme.TitleFg)).
+			Background(lipgloss.Color(pal.PrimaryBg)).
+			Bold(true)
+		btn := btnStyle.Render(" Dispatch ↵ ")
+		hints := "Enter:Send · ⇧Enter:Newline"
+		if innerW < 40 {
+			hints = "Enter:Send"
+		}
+		hintW := max(innerW-lipgloss.Width(btn)-1, 0)
+		hintStr := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell(hints, hintW))
+		if hintW > 0 {
+			out = append(out, clipToWidth(hintStr+" "+btn, innerW))
+		} else {
+			out = append(out, clipToWidth(btn, innerW))
+		}
+	}
+
+	return padLineSlice(out, innerW, innerH)
 }
 
 func (m *Model) renderTranscriptLines(width int) []string {
-	if len(m.chatEntries) == 0 && !m.aiStreaming && m.streamingText == "" && len(m.streamTools) == 0 {
+	pal := m.theme.Palette()
+	if len(m.chatEntries) == 0 && !m.aiStreaming && m.streamingText == "" && m.streamingThoughts == "" && len(m.streamTools) == 0 && len(m.streamToolSteps) == 0 {
 		return []string{
-			"Copilot ready. Press 'i' to ask questions, ':' for Tier-0 commands, or 'Ctrl-V' to inspect redacted egress.",
+			lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("Copilot ready. Press 'i' to ask a cluster question,", width)),
+			lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("':' for Tier-0 commands, or 'Ctrl-V' to inspect egress.", width)),
 		}
 	}
-	lines := make([]string, 0, len(m.chatEntries)*4)
+
+	wrapW := max(width-3, 10)
+	thoughtStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.AccentCyan)).Bold(true)
+	thoughtBodyStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg))
+	toolActiveStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Bold(true)
+	toolDoneStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd))
+
+	renderThoughtBlock := func(raw string, label string) []string {
+		clean := strings.TrimSpace(SanitizeMultiline(raw))
+		if clean == "" {
+			return nil
+		}
+		block := []string{thoughtStyle.Render("  " + label)}
+		wrapped := wrapPlainLines(clean, max(wrapW-2, 8))
+		const maxThoughtLines = 6
+		if len(wrapped) > maxThoughtLines {
+			wrapped = append([]string{"… (earlier reasoning omitted) …"}, wrapped[len(wrapped)-maxThoughtLines+1:]...)
+		}
+		for _, wl := range wrapped {
+			block = append(block, thoughtBodyStyle.Render("  ┆ "+wl))
+		}
+		return block
+	}
+
+	renderToolStepLines := func(steps []toolTraceStep, fallbackTools []string, allDone bool) []string {
+		var out []string
+		if len(steps) > 0 {
+			for _, st := range steps {
+				mark := "▸"
+				style := toolActiveStyle
+				if st.done || allDone {
+					mark = "✓"
+					style = toolDoneStyle
+				}
+				label := st.name
+				if st.args != "" {
+					label += "(" + st.args + ")"
+				}
+				out = append(out, style.Render(clipToWidth("  "+mark+" "+label, width)))
+			}
+			return out
+		}
+		if len(fallbackTools) > 0 {
+			mark := "▸"
+			style := toolActiveStyle
+			if allDone {
+				mark = "✓"
+				style = toolDoneStyle
+			}
+			out = append(out, style.Render(clipToWidth("  "+mark+" "+strings.Join(fallbackTools, ", "), width)))
+		}
+		return out
+	}
+
+	lines := make([]string, 0, len(m.chatEntries)*5)
 	for _, entry := range m.chatEntries {
-		wrapW := max(width-1, 12)
 		switch entry.role {
 		case "user", "system":
-			label, color := "You:", m.theme.BorderFocus
+			label, color := "▌ You", m.theme.BorderFocus
 			if entry.role == "system" {
-				label, color = "System:", m.theme.StatusError
+				label, color = "▌ System", m.theme.StatusError
 			}
 			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Bold(true).Render(label))
-			lines = append(lines, wrapPlainLines(SanitizeMultiline(entry.content), wrapW)...)
-		default:
-			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Bold(true).Render("Copilot:"))
-			if len(entry.tools) > 0 {
-				lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Render(
-					"  tools: "+strings.Join(entry.tools, ", "),
-				))
+			lines = append(lines, renderThoughtBlock(entry.thoughts, "Thinking")...)
+			lines = append(lines, renderToolStepLines(entry.toolSteps, entry.tools, true)...)
+			for _, wl := range wrapPlainLines(SanitizeMultiline(entry.content), wrapW) {
+				if entry.role == "system" {
+					lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusError)).Render("  "+wl))
+				} else {
+					lines = append(lines, "  "+wl)
+				}
 			}
+		default:
+			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Bold(true).Render("▌ Copilot"))
+			lines = append(lines, renderThoughtBlock(entry.thoughts, "Thinking")...)
+			lines = append(lines, renderToolStepLines(entry.toolSteps, entry.tools, true)...)
 			if strings.TrimSpace(entry.content) != "" {
 				rendered := m.mdCache.Render(entry.id, entry.content, max(width-1, 20))
-				lines = append(lines, strings.Split(rendered, "\n")...)
+				for _, rl := range strings.Split(strings.TrimRight(rendered, "\n "), "\n") {
+					lines = append(lines, rl)
+				}
 			}
 			if len(entry.chips) > 0 {
 				var chipLabels []string
@@ -1457,22 +1821,79 @@ func (m *Model) renderTranscriptLines(width int) []string {
 					}
 					chipLabels = append(chipLabels, fmt.Sprintf("[%d] %s", i+1, SanitizeInline(c.Label)))
 				}
-				lines = append(lines, wrapPlainLines("next: "+strings.Join(chipLabels, "  "), wrapW)...)
+				lines = append(lines, wrapPlainLines("  next: "+strings.Join(chipLabels, "  "), wrapW)...)
 			}
 		}
 		lines = append(lines, "")
 	}
 
 	if m.aiStreaming {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Bold(true).Render("Copilot (streaming):"))
-		if len(m.streamTools) > 0 {
-			lines = append(lines, "  tools: "+strings.Join(m.streamTools, ", "))
-		}
+		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Bold(true).Render("▌ Copilot · streaming"))
+		lines = append(lines, renderThoughtBlock(m.streamingThoughts, "Thinking...")...)
+		lines = append(lines, renderToolStepLines(m.streamToolSteps, m.streamTools, false)...)
 		if m.streamingText != "" {
-			lines = append(lines, strings.Split(SanitizeMultiline(m.streamingText), "\n")...)
+			for _, wl := range wrapPlainLines(SanitizeMultiline(m.streamingText), wrapW) {
+				lines = append(lines, "  "+wl)
+			}
 		}
 	}
 	return lines
+}
+
+func renderFramedPanel(title, rightBadge string, bodyLines []string, focused bool, theme Theme, width, height int) []string {
+	if width < 12 || height < 5 {
+		return padLineSlice(bodyLines, width, height)
+	}
+	pal := theme.Palette()
+	borderColor := theme.BorderFg
+	titleColor := pal.MutedFg
+	if focused {
+		borderColor = theme.BorderFocus
+		titleColor = theme.TitleFg
+	}
+	bStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(borderColor))
+	tStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(titleColor)).Bold(focused)
+	rStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.AccentCyan)).Bold(true)
+
+	innerW := width - 2
+	innerH := height - 2
+	cleanTitle := SanitizeInline(title)
+	cleanRight := SanitizeInline(rightBadge)
+
+	// Build top border cleanly without overflowing width: ╭─ <title> ─...─ <badge> ─╮
+	maxTitleW := max(innerW-4, 1)
+	if cleanRight != "" && innerW >= 20 {
+		maxTitleW = max(innerW-lipgloss.Width(cleanRight)-7, 4)
+	} else {
+		cleanRight = ""
+	}
+	tClip := clipToWidth(cleanTitle, maxTitleW)
+	tw := lipgloss.Width(tClip)
+
+	var top strings.Builder
+	top.WriteString(bStyle.Render("╭─ "))
+	top.WriteString(tStyle.Render(tClip))
+	used := 2 + tw // inside innerW: "─ "(2) + tClip(tw)
+	if cleanRight != "" {
+		rw := lipgloss.Width(cleanRight)
+		fill := max(innerW-used-rw-4, 1) // " "(1) + fill + " "(1) + cleanRight(rw) + " ─"(2)
+		top.WriteString(bStyle.Render(" " + strings.Repeat("─", fill) + " "))
+		top.WriteString(rStyle.Render(cleanRight))
+		top.WriteString(bStyle.Render(" ─╮"))
+	} else {
+		fill := max(innerW-used-1, 1)
+		top.WriteString(bStyle.Render(" " + strings.Repeat("─", fill) + "╮"))
+	}
+
+	out := make([]string, 0, height)
+	out = append(out, clipToWidth(top.String(), width))
+	paddedBody := padLineSlice(bodyLines, innerW, innerH)
+	for _, line := range paddedBody {
+		cell := fitANSICell(line, innerW)
+		out = append(out, bStyle.Render("│")+cell+bStyle.Render("│"))
+	}
+	out = append(out, bStyle.Render("╰"+strings.Repeat("─", innerW)+"╯"))
+	return out
 }
 
 func wrapPlainLines(text string, width int) []string {

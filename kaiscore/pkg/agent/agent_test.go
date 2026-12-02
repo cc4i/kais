@@ -255,22 +255,30 @@ func TestThreeProviderADKContractSuiteCallbacksAndFallback(t *testing.T) {
 	t.Parallel()
 
 	var geminiCalls atomic.Int32
-	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := geminiCalls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
+		var resp map[string]any
 		if n == 1 {
-			_ = json.NewEncoder(w).Encode(map[string]any{"candidates": []any{map[string]any{
+			resp = map[string]any{"candidates": []any{map[string]any{
 				"finishReason": "STOP",
 				"content": map[string]any{"role": "model", "parts": []any{map[string]any{
 					"functionCall": map[string]any{"name": "get_cluster_health", "args": map[string]any{"namespace": "prod"}},
 				}}},
-			}}})
+			}}}
+		} else {
+			resp = map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content":      map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Gemini 4 Neon RCA: prod cluster healthy after tool check."}}},
+			}}}
+		}
+		if strings.Contains(r.URL.Path, "streamGenerateContent") || r.URL.Query().Get("alt") == "sse" {
+			b, _ := json.Marshal(resp)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"candidates": []any{map[string]any{
-			"finishReason": "STOP",
-			"content":      map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Gemini 4 Neon RCA: prod cluster healthy after tool check."}}},
-		}}})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
 	}))
 	defer geminiSrv.Close()
 
@@ -1330,5 +1338,209 @@ func TestDecisionRouterOutboundPayloadCaptureAndEarlyClear(t *testing.T) {
 	})
 	if _, err := rAirgap.Route(context.Background(), req); !errors.Is(err, engine.ErrDecisionUnavailable) || rAirgap.LastOutboundPayload() != "" {
 		t.Fatalf("airgap non-local Route err=%v payload=%q", err, rAirgap.LastOutboundPayload())
+	}
+}
+
+func TestBeforeModelCallbackAllowsThoughtSignatureButBlocksSecretsInThoughts(t *testing.T) {
+	t.Parallel()
+
+	// Synthesize realistic 256-byte high-entropy opaque Gemini 3 ThoughtSignature bytes.
+	sig := make([]byte, 256)
+	for i := range sig {
+		sig[i] = byte((i*73 + 19) & 0xff)
+	}
+	sigCopy := append([]byte(nil), sig...)
+
+	var guard agent.CallbackGuard
+	guard.ResetTurn()
+	cb := guard.BeforeModelCallback()
+
+	reqWithSig := &adkmodel.LLMRequest{
+		Contents: []*genai.Content{
+			genai.NewContentFromText("show me all pods under chaos-lab", genai.RoleUser),
+			{
+				Role: genai.RoleModel,
+				Parts: []*genai.Part{
+					{
+						FunctionCall:     &genai.FunctionCall{ID: "call_1", Name: "list_kube_contexts"},
+						ThoughtSignature: sigCopy,
+					},
+				},
+			},
+			{
+				Role: genai.RoleUser,
+				Parts: []*genai.Part{
+					{
+						FunctionResponse: &genai.FunctionResponse{
+							ID:       "call_1",
+							Name:     "list_kube_contexts",
+							Response: map[string]any{"activeContext": "dev-gke"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	if _, err := cb(stubAgentCtx{}, reqWithSig); err != nil {
+		t.Fatalf("BeforeModelCallback rejected opaque ThoughtSignature: %v", err)
+	}
+	gotSig := reqWithSig.Contents[1].Parts[0].ThoughtSignature
+	if len(gotSig) != len(sig) || string(gotSig) != string(sig) {
+		t.Fatalf("BeforeModelCallback mutated Part.ThoughtSignature (%d vs %d bytes)", len(gotSig), len(sig))
+	}
+	payload := guard.LastOutboundPayload()
+	if !strings.Contains(payload, "<GEMINI_THOUGHT_SIGNATURE:256 bytes>") {
+		t.Fatalf("expected masked thoughtSignature summary in LastOutboundPayload, got:\n%s", payload)
+	}
+	if strings.Contains(payload, "<REDACTED") {
+		t.Fatalf("masked thoughtSignature must not inflate <REDACTED marker count, got:\n%s", payload)
+	}
+
+	// Verify real secrets inside Thought text are still scrubbed (and caught by HasUnredactedSecret if present).
+	reqWithSecretThought := &adkmodel.LLMRequest{
+		Contents: []*genai.Content{
+			{
+				Role: genai.RoleModel,
+				Parts: []*genai.Part{
+					{Thought: true, Text: "Using sk_live_secret_token_9876543210abcdef to query API"},
+				},
+			},
+		},
+	}
+	if _, err := cb(stubAgentCtx{}, reqWithSecretThought); err != nil {
+		t.Fatalf("scrubbable secret in Thought should be scrubbed cleanly, got err: %v", err)
+	}
+	if gotThought := reqWithSecretThought.Contents[0].Parts[0].Text; strings.Contains(gotThought, "sk_live_secret_token") {
+		t.Fatalf("unredacted secret remained in Part.Thought text: %q", gotThought)
+	}
+}
+
+func TestGeminiSSEStreamingThoughtsToolStepsAndZeroDuplication(t *testing.T) {
+	t.Parallel()
+
+	// 192-byte high-entropy ThoughtSignature returned by Gemini on tool call Turn 1 and echoed back on Turn 2.
+	sig := make([]byte, 192)
+	for i := range sig {
+		sig[i] = byte((i*131 + 7) & 0xff)
+	}
+
+	var calls atomic.Int32
+	var seenTurn2ThoughtSig atomic.Bool
+	var seenIncludeThoughts atomic.Bool
+
+	writeSSE := func(w http.ResponseWriter, payload map[string]any) {
+		b, _ := json.Marshal(payload)
+		_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+	}
+
+	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		bodyText := string(bodyBytes)
+		if strings.Contains(bodyText, `"includeThoughts":true`) {
+			seenIncludeThoughts.Store(true)
+		}
+		if strings.Contains(bodyText, `"thoughtSignature"`) {
+			seenTurn2ThoughtSig.Store(true)
+		}
+
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			writeSSE(w, map[string]any{"candidates": []any{map[string]any{
+				"content": map[string]any{"role": "model", "parts": []any{map[string]any{"thought": true, "text": "Checking "}}},
+			}}})
+			writeSSE(w, map[string]any{"candidates": []any{map[string]any{
+				"content": map[string]any{"role": "model", "parts": []any{map[string]any{"thought": true, "text": "prod pods."}}},
+			}}})
+			writeSSE(w, map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content": map[string]any{"role": "model", "parts": []any{map[string]any{
+					"thoughtSignature": sig,
+					"functionCall":     map[string]any{"name": "list_resources", "args": map[string]any{"resource": "pods", "namespace": "prod"}},
+				}}},
+			}}})
+			return
+		}
+
+		writeSSE(w, map[string]any{"candidates": []any{map[string]any{
+			"content": map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Found 1 pod "}}},
+		}}})
+		writeSSE(w, map[string]any{"candidates": []any{map[string]any{
+			"finishReason": "STOP",
+			"content":      map[string]any{"role": "model", "parts": []any{map[string]any{"text": "in prod."}}},
+		}}})
+	}))
+	defer geminiSrv.Close()
+
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl")))
+	rt, err := agent.NewRuntime(context.Background(), agent.RuntimeConfig{
+		AIConfig: config.AIConfig{
+			System2Profile: "gem",
+			Profiles: map[string]engine.ModelProfile{
+				"gem": {Name: "gem", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", BaseURL: geminiSrv.URL},
+			},
+		},
+		APIKeys:        map[string]string{"gem": "fake-gemini-key"},
+		Reader:         newAgentReader("prod"),
+		ClusterContext: "dev-gke",
+		PolicyGate:     gate,
+		Scrubber:       redact.DefaultScrubber(),
+		SessionDir:     filepath.Join(t.TempDir(), "sessions"),
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+
+	var mu sync.Mutex
+	var deltas []engine.StreamDelta
+	res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "show me pods in prod",
+		Workspace: engine.WorkspaceState{ClusterContext: "dev-gke", SessionID: "sse-1"},
+	}, func(d engine.StreamDelta) {
+		mu.Lock()
+		deltas = append(deltas, d)
+		mu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("Analyze with Gemini 3 ThoughtSignature + SSE failed: %v", err)
+	}
+	if !seenIncludeThoughts.Load() {
+		t.Errorf("expected Gemini request to carry thinkingConfig.includeThoughts=true")
+	}
+	if !seenTurn2ThoughtSig.Load() {
+		t.Errorf("expected Turn 2 request to carry Turn 1 thoughtSignature intact")
+	}
+
+	var streamedThoughts, streamedText strings.Builder
+	var sawToolStart, sawToolDone, sawToolArgs bool
+	for _, d := range deltas {
+		streamedThoughts.WriteString(d.Thought)
+		streamedText.WriteString(d.Text)
+		if d.ToolName == "list_resources" && !d.ToolDone {
+			sawToolStart = true
+			if strings.Contains(d.ToolArgs, "pods") {
+				sawToolArgs = true
+			}
+		}
+		if d.ToolName == "list_resources" && d.ToolDone {
+			sawToolDone = true
+		}
+	}
+
+	if got, want := streamedThoughts.String(), "Checking prod pods."; got != want {
+		t.Errorf("streamed thoughts = %q, want %q", got, want)
+	}
+	if got, want := res.Thoughts, "Checking prod pods."; got != want {
+		t.Errorf("res.Thoughts = %q, want %q", got, want)
+	}
+	if got, want := streamedText.String(), "Found 1 pod in prod."; got != want {
+		t.Errorf("streamed text (must not duplicate partial+final) = %q, want %q", got, want)
+	}
+	if got, want := res.Narrative, "Found 1 pod in prod."; got != want {
+		t.Errorf("res.Narrative = %q, want %q", got, want)
+	}
+	if !sawToolStart || !sawToolArgs || !sawToolDone {
+		t.Errorf("tool lifecycle deltas missing: start=%v args=%v done=%v (deltas=%+v)", sawToolStart, sawToolArgs, sawToolDone, deltas)
 	}
 }

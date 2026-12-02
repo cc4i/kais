@@ -13,6 +13,7 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
+	"google.golang.org/genai"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
@@ -88,9 +89,9 @@ func (g *CallbackGuard) liveContext() string {
 	return g.session.ClusterContext()
 }
 
-// BeforeModelCallback scrubs every text part, function-call argument, and function response
-// in place, captures the exact outbound payload (HTML-unescaped) for Ctrl-V, and blocks egress
-// if any string still changes under a second scrub pass.
+// BeforeModelCallback scrubs every text, thought, function-call argument, and function response
+// in place, captures a clean sanitized payload (masking opaque ThoughtSignature bytes) for Ctrl-V,
+// and blocks egress if any inspectable field still contains an unredacted secret.
 func (g *CallbackGuard) BeforeModelCallback() llmagent.BeforeModelCallback {
 	return func(agentCtx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 		if agentCtx != nil && agentCtx.Err() != nil {
@@ -106,14 +107,12 @@ func (g *CallbackGuard) BeforeModelCallback() llmagent.BeforeModelCallback {
 		for _, content := range req.Contents {
 			scrubContentInPlace(content, scrubber)
 		}
-		var buf bytes.Buffer
-		enc := json.NewEncoder(&buf)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(req.Contents); err != nil {
+		serialized, err := serializeContentsForInspector(req.Contents)
+		if err != nil {
 			return nil, fmt.Errorf("serialize outbound LLM payload: %w", err)
 		}
 		var leaves []string
-		collectStrings(req.Contents, &leaves)
+		collectInspectableStrings(req.Contents, &leaves)
 		for _, s := range leaves {
 			if scrubber.HasUnredactedSecret(s) {
 				return nil, errors.New("before-model safety gate blocked outbound request containing unredacted secret")
@@ -124,14 +123,114 @@ func (g *CallbackGuard) BeforeModelCallback() llmagent.BeforeModelCallback {
 		}
 		g.mu.Lock()
 		if g.activeTurnGen == g.turnGen {
-			g.lastOutboundPayload = strings.TrimSpace(buf.String())
+			g.lastOutboundPayload = serialized
 		}
 		g.mu.Unlock()
 		return nil, nil
 	}
 }
 
-func collectStrings(v any, out *[]string) {
+type inspectorPart struct {
+	Text                string                     `json:"text,omitempty"`
+	Thought             bool                       `json:"thought,omitempty"`
+	ThoughtSignature    string                     `json:"thoughtSignature,omitempty"`
+	FunctionCall        *genai.FunctionCall        `json:"functionCall,omitempty"`
+	FunctionResponse    *genai.FunctionResponse    `json:"functionResponse,omitempty"`
+	ExecutableCode      *genai.ExecutableCode      `json:"executableCode,omitempty"`
+	CodeExecutionResult *genai.CodeExecutionResult `json:"codeExecutionResult,omitempty"`
+	FileData            *genai.FileData            `json:"fileData,omitempty"`
+}
+
+type inspectorContent struct {
+	Role  string          `json:"role,omitempty"`
+	Parts []inspectorPart `json:"parts,omitempty"`
+}
+
+func serializeContentsForInspector(contents []*genai.Content) (string, error) {
+	view := make([]inspectorContent, 0, len(contents))
+	for _, c := range contents {
+		if c == nil {
+			continue
+		}
+		ic := inspectorContent{Role: c.Role, Parts: make([]inspectorPart, 0, len(c.Parts))}
+		for _, p := range c.Parts {
+			if p == nil {
+				continue
+			}
+			ip := inspectorPart{
+				Text:                p.Text,
+				Thought:             p.Thought,
+				FunctionCall:        p.FunctionCall,
+				FunctionResponse:    p.FunctionResponse,
+				ExecutableCode:      p.ExecutableCode,
+				CodeExecutionResult: p.CodeExecutionResult,
+				FileData:            p.FileData,
+			}
+			if len(p.ThoughtSignature) > 0 {
+				ip.ThoughtSignature = fmt.Sprintf("<GEMINI_THOUGHT_SIGNATURE:%d bytes>", len(p.ThoughtSignature))
+			}
+			ic.Parts = append(ic.Parts, ip)
+		}
+		view = append(view, ic)
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(view); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(buf.String()), nil
+}
+
+// collectInspectableStrings walks user/model text (including Thought text), function calls/responses,
+// and code/file metadata while excluding opaque cryptographic Part.ThoughtSignature bytes.
+func collectInspectableStrings(contents []*genai.Content, out *[]string) {
+	for _, c := range contents {
+		if c == nil {
+			continue
+		}
+		for _, p := range c.Parts {
+			if p == nil {
+				continue
+			}
+			if p.Text != "" {
+				*out = append(*out, p.Text)
+			}
+			if p.FunctionCall != nil {
+				if p.FunctionCall.Name != "" {
+					*out = append(*out, p.FunctionCall.Name)
+				}
+				if p.FunctionCall.Args != nil {
+					collectJSONStrings(p.FunctionCall.Args, out)
+				}
+			}
+			if p.FunctionResponse != nil {
+				if p.FunctionResponse.Name != "" {
+					*out = append(*out, p.FunctionResponse.Name)
+				}
+				if p.FunctionResponse.Response != nil {
+					collectJSONStrings(p.FunctionResponse.Response, out)
+				}
+			}
+			if p.ExecutableCode != nil && p.ExecutableCode.Code != "" {
+				*out = append(*out, p.ExecutableCode.Code)
+			}
+			if p.CodeExecutionResult != nil && p.CodeExecutionResult.Output != "" {
+				*out = append(*out, p.CodeExecutionResult.Output)
+			}
+			if p.FileData != nil {
+				if p.FileData.FileURI != "" {
+					*out = append(*out, p.FileData.FileURI)
+				}
+				if p.FileData.DisplayName != "" {
+					*out = append(*out, p.FileData.DisplayName)
+				}
+			}
+		}
+	}
+}
+
+func collectJSONStrings(v any, out *[]string) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return

@@ -128,12 +128,16 @@ func renderOverlayBox(title, subtitle string, bodyLines []string, footer string,
 	}
 
 	headerCount := 2
+	dividerCount := 0
 	footerCount := 1
 	if innerH == 3 {
 		headerCount = 1
 	}
+	if innerH >= 6 && innerW >= 8 {
+		dividerCount = 1
+	}
 
-	bodyH := max(innerH-headerCount-footerCount, 1)
+	bodyH := max(innerH-headerCount-dividerCount-footerCount, 1)
 	visible, total := viewportSlice(bodyLines, scrollOffset, bodyH)
 
 	innerLines := make([]string, 0, innerH)
@@ -141,11 +145,18 @@ func renderOverlayBox(title, subtitle string, bodyLines []string, footer string,
 	if headerCount > 1 {
 		innerLines = append(innerLines, subLine)
 	}
+	if dividerCount > 0 {
+		innerLines = append(innerLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().SubtleFg)).Render(strings.Repeat("─", innerW)))
+	}
 	fgStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg))
+	redactedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true)
 	for _, line := range visible {
-		if strings.ContainsRune(line, '\x1b') {
+		switch {
+		case strings.ContainsRune(line, '\x1b'):
 			innerLines = append(innerLines, clipToWidth(line, innerW))
-		} else {
+		case strings.Contains(line, "<REDACTED") || strings.Contains(line, "<GEMINI_THOUGHT_SIGNATURE:"):
+			innerLines = append(innerLines, redactedStyle.Render(clipToWidth(line, innerW)))
+		default:
 			innerLines = append(innerLines, fgStyle.Render(clipToWidth(line, innerW)))
 		}
 	}

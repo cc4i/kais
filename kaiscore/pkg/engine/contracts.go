@@ -531,10 +531,13 @@ type DecisionRouter interface {
 	Mode() string
 }
 
-// StreamDelta streams incremental System 2 reasoning chunks to CLI or TUI consumers.
+// StreamDelta streams incremental System 2 reasoning, tool execution, and answer chunks.
 type StreamDelta struct {
+	Thought  string `json:"thought,omitempty"`
 	Text     string `json:"text,omitempty"`
 	ToolName string `json:"toolName,omitempty"`
+	ToolArgs string `json:"toolArgs,omitempty"`
+	ToolDone bool   `json:"toolDone,omitempty"`
 	Done     bool   `json:"done,omitempty"`
 }
 
@@ -574,6 +577,7 @@ type ContextManager interface {
 
 // DeepAnalysisResult captures the completed System 2 SRE analysis and audit metadata.
 type DeepAnalysisResult struct {
+	Thoughts        string       `json:"thoughts,omitempty"`
 	Narrative       string       `json:"narrative"`
 	Provider        string       `json:"provider"`
 	Model           string       `json:"model"`

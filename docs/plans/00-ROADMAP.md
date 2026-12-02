@@ -23,6 +23,7 @@ Active Release: **v0.2-generative-tui-and-sre (Phase 2–5 Generative Bubble Tea
 | Milestone | Phase Mapping | Linked Intent | Linked Spec | Linked Plan | Status | Shipped Commit | Owner |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **003: Generative Bubble Tea v2 TUI (`cmd/kais-tui`, Path D Locked) + `k9s` Keymap** | Phase 2 (Wk 7–9) | [`2026-12-02-phase2-generative-bubbletea-tui-intent.md`](../intent/2026-12-02-phase2-generative-bubbletea-tui-intent.md) | [`2026-12-02-phase2-generative-bubbletea-tui-design.md`](../specs/2026-12-02-phase2-generative-bubbletea-tui-design.md) | [`2026-12-02-phase2-generative-bubbletea-tui-phase-1.md`](../plans/2026-12-02-phase2-generative-bubbletea-tui-phase-1.md) | COMPLETED | `bee4425` | @cc4i |
+| **003b: Live Thinking Trace, Gemini 3 `ThoughtSignature` Unblocking & Mockup-Grade UI** | Phase 2b (Polish) | [`2026-12-02-phase2b-tui-thinking-redaction-ui-intent.md`](../intent/2026-12-02-phase2b-tui-thinking-redaction-ui-intent.md) | [`2026-12-02-phase2b-tui-thinking-redaction-ui-design.md`](../specs/2026-12-02-phase2b-tui-thinking-redaction-ui-design.md) | [`2026-12-02-phase2b-tui-thinking-redaction-ui-phase-1.md`](../plans/2026-12-02-phase2b-tui-thinking-redaction-ui-phase-1.md) | IN_CONSTRUCTION | `-` | @cc4i |
 
 ### Upcoming Milestones in v0.2
 
