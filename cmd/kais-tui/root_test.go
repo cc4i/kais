@@ -913,13 +913,13 @@ ai:
 		t.Fatalf("expected AsyncEnrichmentEnabled=false when kais.yaml sets asyncEnrichment: false")
 	}
 	plain := tui.SanitizeMultiline(mOut.View().Content)
-	for _, want := range []string{"⎈ KAIS", "▄▀", "v0.2.0-dev", "by CC", "Kopilot"} {
+	for _, want := range []string{"▄▀", "v0.2.0-dev", "by CC", "Kopilot"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("missing %q in root view:\n%s", want, plain)
 		}
 	}
-	if strings.Contains(strings.ToLower(plain), "copilot") {
-		t.Fatalf("unexpected copilot string in root view:\n%s", plain)
+	if strings.Contains(plain, "⎈ KAIS") || strings.Contains(strings.ToLower(plain), "copilot") {
+		t.Fatalf("unexpected ⎈ KAIS pill or copilot string in root view:\n%s", plain)
 	}
 
 	var verBuf strings.Builder

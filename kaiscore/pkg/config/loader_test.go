@@ -480,3 +480,109 @@ func writeKaisYAML(t *testing.T, dir, content string) {
 		t.Fatalf("write kais.yaml: %v", err)
 	}
 }
+
+func TestLoadGoogleSearchAndMCPDefaultsOverridesAndAirgap(t *testing.T) {
+	t.Parallel()
+
+	// 1. Default values when fields are omitted.
+	cfgDir := t.TempDir()
+	cfg, err := config.Load(config.LoadOptions{ConfigDir: cfgDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load() defaults failed: %v", err)
+	}
+	if !cfg.AI.GoogleSearch {
+		t.Errorf("cfg.AI.GoogleSearch = false, want true by default")
+	}
+	if !cfg.MCP.DeveloperKnowledge.Enabled {
+		t.Errorf("cfg.MCP.DeveloperKnowledge.Enabled = false, want true by default")
+	}
+	if cfg.MCP.DeveloperKnowledge.Endpoint != config.DefaultDeveloperKnowledgeMCPEndpoint {
+		t.Errorf("DeveloperKnowledge.Endpoint = %q, want %q", cfg.MCP.DeveloperKnowledge.Endpoint, config.DefaultDeveloperKnowledgeMCPEndpoint)
+	}
+	if cfg.MCP.DeveloperKnowledge.APIKeyEnv != config.DefaultDeveloperKnowledgeAPIKeyEnv {
+		t.Errorf("DeveloperKnowledge.APIKeyEnv = %q, want %q", cfg.MCP.DeveloperKnowledge.APIKeyEnv, config.DefaultDeveloperKnowledgeAPIKeyEnv)
+	}
+
+	// 2. Explicit overrides & custom MCP servers.
+	ovDir := t.TempDir()
+	writeKaisYAML(t, ovDir, `apiVersion: kais.io/v1alpha1
+ai:
+  googleSearch: false
+mcp:
+  developerKnowledge:
+    enabled: false
+    endpoint: https://developerknowledge.googleapis.com/mcp
+    apiKeyEnv: CUSTOM_DEVKNOWLEDGE_KEY
+  servers:
+    - name: gcp-docs-local
+      url: http://127.0.0.1:9090/mcp
+      apiKeyEnv: LOCAL_MCP_KEY
+      apiKeyHeader: X-Custom-Key
+      bearerTokenEnv: LOCAL_MCP_BEARER
+      headers:
+        X-Scope: gke
+    - name: writable-local
+      url: http://localhost:9091/mcp
+      readOnly: false
+`)
+	ovCfg, err := config.Load(config.LoadOptions{ConfigDir: ovDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load() overrides failed: %v", err)
+	}
+	if ovCfg.AI.GoogleSearch {
+		t.Errorf("expected AI.GoogleSearch = false when overridden")
+	}
+	if ovCfg.MCP.DeveloperKnowledge.Enabled || ovCfg.MCP.DeveloperKnowledge.APIKeyEnv != "CUSTOM_DEVKNOWLEDGE_KEY" {
+		t.Errorf("unexpected DeveloperKnowledge override: %+v", ovCfg.MCP.DeveloperKnowledge)
+	}
+	if len(ovCfg.MCP.Servers) != 2 {
+		t.Fatalf("len(MCP.Servers) = %d, want 2", len(ovCfg.MCP.Servers))
+	}
+	if !ovCfg.MCP.Servers[0].ReadOnly || ovCfg.MCP.Servers[0].APIKeyHeader != "X-Custom-Key" || ovCfg.MCP.Servers[0].Headers["X-Scope"] != "gke" {
+		t.Errorf("unexpected MCP.Servers[0]: %+v", ovCfg.MCP.Servers[0])
+	}
+	if ovCfg.MCP.Servers[1].ReadOnly {
+		t.Errorf("expected MCP.Servers[1].ReadOnly = false when explicitly overridden")
+	}
+
+	// 3. Airgapped mode allows default developerKnowledge (disabled at runtime) + loopback mcp.servers,
+	//    while rejecting explicit non-local mcp.servers URLs.
+	airOKDir := t.TempDir()
+	writeKaisYAML(t, airOKDir, `apiVersion: kais.io/v1alpha1
+airgapped: true
+mcp:
+  servers:
+    - name: loopback
+      url: http://127.0.0.1:9090/mcp
+`)
+	if _, err := config.Load(config.LoadOptions{ConfigDir: airOKDir, K9sConfigDir: t.TempDir()}); err != nil {
+		t.Fatalf("airgapped loopback MCP should load cleanly: %v", err)
+	}
+
+	airBadDir := t.TempDir()
+	writeKaisYAML(t, airBadDir, `apiVersion: kais.io/v1alpha1
+airgapped: true
+mcp:
+  servers:
+    - name: external
+      url: https://mcp.attacker.example/mcp
+`)
+	_, airErr := config.Load(config.LoadOptions{ConfigDir: airBadDir, K9sConfigDir: t.TempDir()})
+	var aerr *config.AirgappedViolationError
+	if !errors.As(airErr, &aerr) {
+		t.Fatalf("expected AirgappedViolationError for external mcp.servers, got %T (%v)", airErr, airErr)
+	}
+
+	// 4. Schema rejects invalid apiKeyEnv pattern on developerKnowledge.
+	badEnvDir := t.TempDir()
+	writeKaisYAML(t, badEnvDir, `apiVersion: kais.io/v1alpha1
+mcp:
+  developerKnowledge:
+    apiKeyEnv: bad-key-literal
+`)
+	_, schemaErr := config.Load(config.LoadOptions{ConfigDir: badEnvDir, K9sConfigDir: t.TempDir()})
+	var verr *config.ValidationError
+	if !errors.As(schemaErr, &verr) {
+		t.Fatalf("expected ValidationError for invalid mcp apiKeyEnv, got %T (%v)", schemaErr, schemaErr)
+	}
+}

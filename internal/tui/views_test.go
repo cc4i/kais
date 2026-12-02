@@ -632,10 +632,13 @@ func TestRenderHelpOverlay(t *testing.T) {
 
 	res := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
 	plain := tui.SanitizeMultiline(res.Content)
-	for _, want := range []string{"Navigation", "Inspection", "Kopilot", "Overlays", "ctrl+v", "shift+enter", "Esc", "KAIS"} {
+	for _, want := range []string{"Navigation", "Inspection", "Kopilot", "Overlays", "ctrl+v", "shift+enter", "Esc", "▄▀", "v0.2.0-dev", "by CC"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("HelpOverlay missing %q in:\n%s", want, plain)
 		}
+	}
+	if strings.Contains(plain, "⎈ KAIS") {
+		t.Errorf("HelpOverlay must not display ⎈ KAIS label:\n%s", plain)
 	}
 	if strings.Contains(strings.ToLower(plain), "copilot") {
 		t.Errorf("HelpOverlay leaked legacy copilot branding:\n%s", plain)
@@ -862,16 +865,11 @@ func TestCockpitKPIStripLive2DGraphAndKaisLogo(t *testing.T) {
 	t.Parallel()
 	theme := tui.DefaultTheme()
 
-	// 1. Empty canvas renders geometric KAIS wordmark + version + by CC + Kopilot branding (zero Copilot).
+	// 1. Empty canvas stays clean (no left logo / no ⎈ KAIS pill) and uses Kopilot branding.
 	emptyRes := tui.RenderCanvas(nil, tui.CanvasState{}, theme, 80, 24)
 	emptyPlain := tui.SanitizeMultiline(emptyRes.Content)
-	for _, want := range []string{"▄▀", "v0.2.0-dev", "by CC", "Kopilot"} {
-		if !strings.Contains(emptyPlain, want) {
-			t.Fatalf("empty canvas missing %q:\n%s", want, emptyPlain)
-		}
-	}
-	if strings.Contains(strings.ToLower(emptyPlain), "copilot") {
-		t.Fatalf("empty canvas leaked copilot branding:\n%s", emptyPlain)
+	if !strings.Contains(emptyPlain, "Kopilot") || strings.Contains(emptyPlain, "▄▀") || strings.Contains(emptyPlain, "⎈ KAIS") || strings.Contains(strings.ToLower(emptyPlain), "copilot") {
+		t.Fatalf("empty canvas unexpected logo or legacy branding:\n%s", emptyPlain)
 	}
 	assertRenderBoundsAndClean(t, "empty-logo-80", emptyRes.Content, 80, 24)
 

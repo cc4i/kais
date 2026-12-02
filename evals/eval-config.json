@@ -157,22 +157,42 @@
     },
     {
       "id": "eval-phase3-kopilot-branding-and-live-graph",
-      "name": "Milestone 004 KAIS Emblem, Kopilot Branding & Live 2D Network/Topo Graph",
+      "name": "Milestone 004 Right-Only Clean KAIS Logo, Kopilot Branding & Live 2D Network/Topo Graph",
       "type": "directive",
       "targets": [
         "internal/tui/"
       ],
       "must_contain": [
         "AsyncEnrichment",
-        "renderKaisLogo",
+        "renderKaisHeaderLogo",
+        "by CC",
         "renderLayeredGraphDiagram",
         "ActionToggleLive",
-        "Kopilot",
-        "⎈ KAIS"
+        "Kopilot"
       ],
       "must_not_contain": [
         "Copilot",
-        "copilot"
+        "copilot",
+        "⎈ KAIS"
+      ]
+    },
+    {
+      "id": "eval-phase3-search-and-devknowledge-mcp",
+      "name": "Milestone 004 Natural Kopilot, ADK Google Search & Developer Knowledge MCP",
+      "type": "directive",
+      "targets": [
+        "kaiscore/pkg/agent/"
+      ],
+      "must_contain": [
+        "geminitool.GoogleSearch",
+        "agenttool.New",
+        "developerknowledge.googleapis.com/mcp",
+        "X-Goog-Api-Key",
+        "MCP-Session-Id"
+      ],
+      "must_not_contain": [
+        "DeterministicRoute",
+        "\"github.com/cc4i/kais/kaiscore/pkg/orchestrator\""
       ]
     }
   ]

@@ -89,6 +89,40 @@ func (g *CallbackGuard) liveContext() string {
 	return g.session.ClusterContext()
 }
 
+func scrubAndInspectContents(contents []*genai.Content, scrubber *redact.Scrubber) (string, error) {
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
+	for _, content := range contents {
+		scrubContentInPlace(content, scrubber)
+	}
+	serialized, err := serializeContentsForInspector(contents)
+	if err != nil {
+		return "", fmt.Errorf("serialize outbound LLM payload: %w", err)
+	}
+	var leaves []string
+	collectInspectableStrings(contents, &leaves)
+	for _, s := range leaves {
+		if scrubber.HasUnredactedSecret(s) {
+			return "", errors.New("before-model safety gate blocked outbound request containing unredacted secret")
+		}
+	}
+	return serialized, nil
+}
+
+func secretOnlyBeforeModelCallback(scrubber *redact.Scrubber) llmagent.BeforeModelCallback {
+	return func(agentCtx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+		if agentCtx != nil && agentCtx.Err() != nil {
+			return nil, agentCtx.Err()
+		}
+		if req == nil {
+			return nil, nil
+		}
+		_, err := scrubAndInspectContents(req.Contents, scrubber)
+		return nil, err
+	}
+}
+
 // BeforeModelCallback scrubs every text, thought, function-call argument, and function response
 // in place, captures a clean sanitized payload (masking opaque ThoughtSignature bytes) for Ctrl-V,
 // and blocks egress if any inspectable field still contains an unredacted secret.
@@ -100,23 +134,9 @@ func (g *CallbackGuard) BeforeModelCallback() llmagent.BeforeModelCallback {
 		if req == nil {
 			return nil, nil
 		}
-		scrubber := g.scrubber
-		if scrubber == nil {
-			scrubber = redact.DefaultScrubber()
-		}
-		for _, content := range req.Contents {
-			scrubContentInPlace(content, scrubber)
-		}
-		serialized, err := serializeContentsForInspector(req.Contents)
+		serialized, err := scrubAndInspectContents(req.Contents, g.scrubber)
 		if err != nil {
-			return nil, fmt.Errorf("serialize outbound LLM payload: %w", err)
-		}
-		var leaves []string
-		collectInspectableStrings(req.Contents, &leaves)
-		for _, s := range leaves {
-			if scrubber.HasUnredactedSecret(s) {
-				return nil, errors.New("before-model safety gate blocked outbound request containing unredacted secret")
-			}
+			return nil, err
 		}
 		if agentCtx != nil && agentCtx.Err() != nil {
 			return nil, agentCtx.Err()

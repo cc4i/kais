@@ -9,7 +9,13 @@ import (
 )
 
 // APIVersionV1Alpha1 is the canonical schema apiVersion for kais.yaml.
-const APIVersionV1Alpha1 = "kais.io/v1alpha1"
+const (
+	APIVersionV1Alpha1 = "kais.io/v1alpha1"
+	// DefaultDeveloperKnowledgeMCPEndpoint is the official Google Developer Knowledge Streamable HTTP MCP URL.
+	DefaultDeveloperKnowledgeMCPEndpoint = "https://developerknowledge.googleapis.com/mcp"
+	// DefaultDeveloperKnowledgeAPIKeyEnv is the default env var holding the Developer Knowledge API key.
+	DefaultDeveloperKnowledgeAPIKeyEnv = "GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY"
+)
 
 // LoadOptions controls configuration paths and CLI security overrides.
 type LoadOptions struct {
@@ -46,7 +52,32 @@ type AIConfig struct {
 	System1Profile  string                         `json:"system1Profile,omitempty" yaml:"system1Profile,omitempty"`
 	System2Profile  string                         `json:"system2Profile,omitempty" yaml:"system2Profile,omitempty"`
 	AsyncEnrichment bool                           `json:"asyncEnrichment" yaml:"asyncEnrichment"`
+	GoogleSearch    bool                           `json:"googleSearch" yaml:"googleSearch"`
 	Profiles        map[string]engine.ModelProfile `json:"profiles,omitempty" yaml:"profiles,omitempty"`
+}
+
+// DeveloperKnowledgeConfig configures the managed Google Developer Knowledge MCP connection.
+type DeveloperKnowledgeConfig struct {
+	Enabled   bool   `json:"enabled" yaml:"enabled"`
+	Endpoint  string `json:"endpoint,omitempty" yaml:"endpoint,omitempty"`
+	APIKeyEnv string `json:"apiKeyEnv,omitempty" yaml:"apiKeyEnv,omitempty"`
+}
+
+// MCPServerConfig configures an additional Streamable HTTP MCP server for System 2.
+type MCPServerConfig struct {
+	Name           string            `json:"name" yaml:"name"`
+	URL            string            `json:"url" yaml:"url"`
+	APIKeyEnv      string            `json:"apiKeyEnv,omitempty" yaml:"apiKeyEnv,omitempty"`
+	APIKeyHeader   string            `json:"apiKeyHeader,omitempty" yaml:"apiKeyHeader,omitempty"`
+	BearerTokenEnv string            `json:"bearerTokenEnv,omitempty" yaml:"bearerTokenEnv,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
+	ReadOnly       bool              `json:"readOnly" yaml:"readOnly"`
+}
+
+// MCPConfig configures external MCP documentation and diagnostic toolsets.
+type MCPConfig struct {
+	DeveloperKnowledge DeveloperKnowledgeConfig `json:"developerKnowledge" yaml:"developerKnowledge"`
+	Servers            []MCPServerConfig        `json:"servers,omitempty" yaml:"servers,omitempty"`
 }
 
 // K9sFallbackConfig controls read-only discovery of legacy ~/.config/k9s assets.
@@ -72,6 +103,7 @@ type Config struct {
 	Policy      PolicyConfig
 	Redaction   RedactionConfig
 	AI          AIConfig
+	MCP         MCPConfig
 	K9sFallback K9sFallbackConfig
 	Fallback    FallbackPaths
 	SourceFile  string

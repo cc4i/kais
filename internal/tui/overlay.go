@@ -120,7 +120,7 @@ func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height i
 	}
 
 	return renderOverlayBox(
-		"⎈ KAIS — Keyboard Shortcuts (?)",
+		"Keyboard Shortcuts (?)",
 		"Mode-aware zero-collision k9s + Kopilot keybindings",
 		bodyLines,
 		"j/k PgUp/PgDn g/G scroll | ? / Esc / q close",

@@ -142,6 +142,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		}
 		rt, rErr := agent.NewRuntime(cmd.Context(), agent.RuntimeConfig{
 			AIConfig:       cfg.AI,
+			MCPConfig:      cfg.MCP,
 			Airgapped:      cfg.Airgapped,
 			ContextManager: mgr,
 			Reader:         reader,

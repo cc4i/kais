@@ -1725,11 +1725,6 @@ func (m *Model) renderTopHeader(ws engine.WorkspaceState) string {
 		sel = SanitizeInline(ws.ActiveResource.FQN())
 	}
 
-	brandLabel := " ⎈ KAIS " + m.version + " · " + BrandCredit + " "
-	if m.width < 60 {
-		brandLabel = " ⎈ KAIS "
-	}
-	brand := styleTitle(m.theme).Render(brandLabel)
 	barBg := lipgloss.Color(pal.BadgeBg)
 	sep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render("│")
 	mutedChip := func(s string) string {
@@ -1737,9 +1732,7 @@ func (m *Model) renderTopHeader(ws engine.WorkspaceState) string {
 	}
 	modeColor, s2Color := m.headerStatusColors(ws.PolicyMode, pal)
 
-	// Place ctx/ns/mode/S1/S2 before long sel/red tokens so compact terminals keep S2 status visible.
 	parts := []string{
-		brand,
 		lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.BorderFocus)).Background(barBg).Bold(true).Render(" ctx:" + ctxName + " "),
 		mutedChip(" ns:" + ns + " "),
 		lipgloss.NewStyle().Foreground(lipgloss.Color(modeColor)).Background(barBg).Bold(true).Render(" mode:" + mode + " "),
@@ -1748,11 +1741,21 @@ func (m *Model) renderTopHeader(ws engine.WorkspaceState) string {
 		lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render(" sel:" + sel + " "),
 		lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render(" red:" + red + " "),
 	}
-	line := parts[0] + strings.Join(parts[1:], sep)
-	if lw := lipgloss.Width(line); lw < m.width {
-		line += lipgloss.NewStyle().Background(barBg).Render(strings.Repeat(" ", m.width-lw))
+	leftLine := strings.Join(parts, sep)
+	if m.width >= 48 {
+		rightBadge := styleTitle(m.theme).Render(" " + m.version + " · " + BrandCredit + " ")
+		rw := lipgloss.Width(rightBadge)
+		leftW := max(m.width-rw, 8)
+		leftClipped := clipToWidth(leftLine, leftW)
+		if lw := lipgloss.Width(leftClipped); lw < leftW {
+			leftClipped += lipgloss.NewStyle().Background(barBg).Render(strings.Repeat(" ", leftW-lw))
+		}
+		return clipToWidth(leftClipped+rightBadge, m.width)
 	}
-	return clipToWidth(line, m.width)
+	if lw := lipgloss.Width(leftLine); lw < m.width {
+		leftLine += lipgloss.NewStyle().Background(barBg).Render(strings.Repeat(" ", m.width-lw))
+	}
+	return clipToWidth(leftLine, m.width)
 }
 
 func (m *Model) renderViewStackBar(ws engine.WorkspaceState) string {

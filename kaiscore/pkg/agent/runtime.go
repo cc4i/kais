@@ -27,6 +27,7 @@ import (
 // RuntimeConfig configures the encapsulated ADK-Go v2 System 2 SRE agent.
 type RuntimeConfig struct {
 	AIConfig  config.AIConfig
+	MCPConfig config.MCPConfig
 	Airgapped bool
 	APIKeys   map[string]string
 	// ContextManager is the single owner of the active kube context and reader. When set,
@@ -56,14 +57,27 @@ type Runtime struct {
 
 const maxLLMCallsPerTurn = 8
 
-const agentInstruction = `You are kais, a concise Kubernetes SRE assistant operating on the user's active cluster context.
-Answer every request by calling tools; never invent cluster state, metrics, or object names.
-- To list objects (nodes, pods, deployments, services, or any kind) call list_resources. Use allNamespaces=true for "all"/cluster-wide requests.
-- To inspect one object call get_resource. For logs call get_pod_logs. For performance call get_workload_perf.
-- For overall health call get_cluster_health; for dependencies call get_blast_radius; for upgrades call run_upgrade_check.
-- Context switching is limited to contexts already configured in the user's local kubeconfig: call list_kube_contexts, then switch_kube_context with an exact name. Never accept URLs, tokens, or unknown names.
-- propose_resource_patch is a read-only dry-run preview and is refused in observe mode; report the refusal instead of retrying.
-After the tools return, reply with a short plain-text summary of what the data shows. Never echo secrets.`
+const baseAgentInstruction = `You are Kopilot, kais's AI Kubernetes SRE and Google Cloud assistant operating alongside the user's active cluster context.
+- For conceptual, general technical, or how-to questions, answer directly and naturally without inventing or forcing cluster calls.
+- For live cluster state, always call cluster tools; never invent cluster metrics or object names.
+  - To list objects (nodes, pods, deployments, services, or any kind) call list_resources. Use allNamespaces=true for "all"/cluster-wide requests.
+  - To inspect one object call get_resource. For logs call get_pod_logs. For performance call get_workload_perf.
+  - For overall health call get_cluster_health; for dependencies call get_blast_radius; for upgrades call run_upgrade_check.
+  - Context switching is limited to contexts already configured in the user's local kubeconfig: call list_kube_contexts, then switch_kube_context with an exact name. Never accept URLs, tokens, or unknown names.
+  - propose_resource_patch is a read-only dry-run preview and is refused in observe mode; report the refusal instead of retrying.`
+
+func buildAgentInstruction(hasMCP, hasGoogleSearch bool) string {
+	var b strings.Builder
+	b.WriteString(baseAgentInstruction)
+	if hasMCP {
+		b.WriteString("\n- For Google Cloud / GKE official docs, APIs, quotas, release notes, and best-practice questions, prefer Developer Knowledge MCP tools (`devknowledge_*`) when available.")
+	}
+	if hasGoogleSearch {
+		b.WriteString("\n- For current public web facts, unfamiliar errors, or general non-cluster questions when docs tools are insufficient, call `google_search`.")
+	}
+	b.WriteString("\nAfter tools return, synthesize a concise, accurate summary. Never echo secrets.")
+	return b.String()
+}
 
 func airgapCheck(profile engine.ModelProfile) error {
 	if profile.Provider == engine.ProviderOpenAICompat && strings.TrimSpace(profile.BaseURL) == "" {
@@ -135,6 +149,15 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		return nil, fmt.Errorf("initialize skilltoolset: %w", err)
 	}
 
+	hasSearch := false
+	if searchTool, sErr := buildGoogleSearchTool(ctx, cfg, profile, combinedLLM, cfg.Scrubber); sErr == nil && searchTool != nil {
+		tools = append(tools, searchTool)
+		hasSearch = true
+	}
+	mcpSets := buildMCPToolsets(cfg, profile)
+	toolsets := []tool.Toolset{skillTS}
+	toolsets = append(toolsets, mcpSets...)
+
 	var genCfg *genai.GenerateContentConfig
 	if profile.Provider == engine.ProviderGemini {
 		genCfg = &genai.GenerateContentConfig{
@@ -144,12 +167,12 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 
 	ag, err := llmagent.New(llmagent.Config{
 		Name:                  "kais_sre_agent",
-		Description:           "Kubernetes SRE assistant that answers through structured, policy-gated cluster tools and embedded SKILL.md runbooks.",
+		Description:           "Kopilot Kubernetes SRE & Cloud assistant backed by structured cluster tools, Google Search, Developer Knowledge MCP, and SKILL.md runbooks.",
 		Model:                 combinedLLM,
 		GenerateContentConfig: genCfg,
-		Instruction:           agentInstruction,
+		Instruction:           buildAgentInstruction(len(mcpSets) > 0, hasSearch),
 		Tools:                 tools,
-		Toolsets:              []tool.Toolset{skillTS},
+		Toolsets:              toolsets,
 		BeforeModelCallbacks: []llmagent.BeforeModelCallback{
 			guard.BeforeModelCallback(),
 		},

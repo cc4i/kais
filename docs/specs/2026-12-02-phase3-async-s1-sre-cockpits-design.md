@@ -270,3 +270,11 @@ sequenceDiagram
 - **Spec Gate Verdict**: [x] Reviewed & approved with live 2D box-and-wire graph by @cc4i on 2026-12-02
 - **Sign-off**: [x] Approved by @cc4i on 2026-12-02
 - **Next Stage (After Approval)**: Promoted to `status: approved`; build proceeds per `docs/plans/2026-12-02-phase3-async-s1-sre-cockpits-phase-1.md`
+
+---
+
+## 6. Post-Approval Addendum (Phase 3 Follow-Up Refinements)
+
+- **Clean Top-Right Logo (`renderKaisHeaderLogo` / `renderKaisLogo`)**: Remove the `"⎈ KAIS"` pill/title text (`*kais`) from the geometric logo and remove logo display from the left side (empty canvas and left side of compact header). Keep only the geometric wordmark, build version (`v0.2.0-dev`), and `by CC` anchored on the top right of the persistent header (and right column of `?` Help overlay).
+- **Natural Kopilot + ADK `google_search` Tool (`ai.googleSearch`)**: Allow Kopilot to answer general/conceptual Kubernetes and SRE questions naturally in plain text without requiring cluster tool calls on every query, and wire an ADK `agenttool`-wrapped `geminitool.GoogleSearch{}` sub-agent (`google_search`, enabled by default when `!Airgapped` and `ai.googleSearch: true`) with secret-scrubbing `BeforeModelCallback` isolation.
+- **Google Cloud Developer Knowledge MCP (`mcp.developerKnowledge` & `mcp.servers`)**: Connect System 2 to `https://developerknowledge.googleapis.com/mcp` via a pure-Go Streamable HTTP ADK `tool.Toolset` (zero new `go.mod` dependencies), passing `X-Goog-Api-Key` (default env `GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY` -> `GOOGLE_API_KEY` -> active Gemini key), enforcing read-only tool exposure by default, scrubbing outputs via `AfterToolCallback`, and degrading gracefully when unauthenticated or airgapped.

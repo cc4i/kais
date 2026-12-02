@@ -53,7 +53,29 @@ type rawConfig struct {
 	Policy      rawPolicyConfig      `yaml:"policy"`
 	Redaction   rawRedactionConfig   `yaml:"redaction"`
 	AI          rawAIConfig          `yaml:"ai"`
+	MCP         rawMCPConfig         `yaml:"mcp"`
 	K9sFallback rawK9sFallbackConfig `yaml:"k9sFallback"`
+}
+
+type rawMCPConfig struct {
+	DeveloperKnowledge rawDevKnowledgeConfig `yaml:"developerKnowledge"`
+	Servers            []rawMCPServerConfig  `yaml:"servers"`
+}
+
+type rawDevKnowledgeConfig struct {
+	Enabled   *bool  `yaml:"enabled"`
+	Endpoint  string `yaml:"endpoint"`
+	APIKeyEnv string `yaml:"apiKeyEnv"`
+}
+
+type rawMCPServerConfig struct {
+	Name           string            `yaml:"name"`
+	URL            string            `yaml:"url"`
+	APIKeyEnv      string            `yaml:"apiKeyEnv"`
+	APIKeyHeader   string            `yaml:"apiKeyHeader"`
+	BearerTokenEnv string            `yaml:"bearerTokenEnv"`
+	Headers        map[string]string `yaml:"headers"`
+	ReadOnly       *bool             `yaml:"readOnly"`
 }
 
 type rawPolicyConfig struct {
@@ -72,6 +94,7 @@ type rawAIConfig struct {
 	System1Profile  string                         `yaml:"system1Profile"`
 	System2Profile  string                         `yaml:"system2Profile"`
 	AsyncEnrichment *bool                          `yaml:"asyncEnrichment"`
+	GoogleSearch    *bool                          `yaml:"googleSearch"`
 	Profiles        map[string]engine.ModelProfile `yaml:"profiles"`
 }
 
@@ -113,6 +136,9 @@ func Load(opts LoadOptions) (*Config, error) {
 		if err := validateAirgappedProfiles(cfg.AI.Profiles); err != nil {
 			return nil, err
 		}
+		if err := validateAirgappedMCPServers(cfg.MCP.Servers); err != nil {
+			return nil, err
+		}
 	}
 
 	if cfg.K9sFallback.Enabled {
@@ -135,7 +161,15 @@ func defaultConfig() *Config {
 		},
 		AI: AIConfig{
 			AsyncEnrichment: true,
+			GoogleSearch:    true,
 			Profiles:        map[string]engine.ModelProfile{},
+		},
+		MCP: MCPConfig{
+			DeveloperKnowledge: DeveloperKnowledgeConfig{
+				Enabled:   true,
+				Endpoint:  DefaultDeveloperKnowledgeMCPEndpoint,
+				APIKeyEnv: DefaultDeveloperKnowledgeAPIKeyEnv,
+			},
 		},
 		K9sFallback: K9sFallbackConfig{
 			Enabled: true,
@@ -198,6 +232,9 @@ func parseAndValidateYAML(data []byte, cfg *Config) error {
 	if raw.AI.AsyncEnrichment != nil {
 		cfg.AI.AsyncEnrichment = *raw.AI.AsyncEnrichment
 	}
+	if raw.AI.GoogleSearch != nil {
+		cfg.AI.GoogleSearch = *raw.AI.GoogleSearch
+	}
 	if len(raw.AI.Profiles) > 0 {
 		cfg.AI.Profiles = make(map[string]engine.ModelProfile, len(raw.AI.Profiles))
 		for name, prof := range raw.AI.Profiles {
@@ -210,11 +247,74 @@ func parseAndValidateYAML(data []byte, cfg *Config) error {
 		return err
 	}
 
+	if raw.MCP.DeveloperKnowledge.Enabled != nil {
+		cfg.MCP.DeveloperKnowledge.Enabled = *raw.MCP.DeveloperKnowledge.Enabled
+	}
+	if strings.TrimSpace(raw.MCP.DeveloperKnowledge.Endpoint) != "" {
+		cfg.MCP.DeveloperKnowledge.Endpoint = strings.TrimSpace(raw.MCP.DeveloperKnowledge.Endpoint)
+	}
+	if strings.TrimSpace(raw.MCP.DeveloperKnowledge.APIKeyEnv) != "" {
+		cfg.MCP.DeveloperKnowledge.APIKeyEnv = strings.TrimSpace(raw.MCP.DeveloperKnowledge.APIKeyEnv)
+	}
+	if len(raw.MCP.Servers) > 0 {
+		cfg.MCP.Servers = make([]MCPServerConfig, len(raw.MCP.Servers))
+		for i, rs := range raw.MCP.Servers {
+			readOnly := true
+			if rs.ReadOnly != nil {
+				readOnly = *rs.ReadOnly
+			}
+			var hdrs map[string]string
+			if len(rs.Headers) > 0 {
+				hdrs = make(map[string]string, len(rs.Headers))
+				for k, v := range rs.Headers {
+					hdrs[k] = v
+				}
+			}
+			cfg.MCP.Servers[i] = MCPServerConfig{
+				Name:           strings.TrimSpace(rs.Name),
+				URL:            strings.TrimSpace(rs.URL),
+				APIKeyEnv:      strings.TrimSpace(rs.APIKeyEnv),
+				APIKeyHeader:   strings.TrimSpace(rs.APIKeyHeader),
+				BearerTokenEnv: strings.TrimSpace(rs.BearerTokenEnv),
+				Headers:        hdrs,
+				ReadOnly:       readOnly,
+			}
+		}
+	}
+
 	if raw.K9sFallback.Enabled != nil {
 		cfg.K9sFallback.Enabled = *raw.K9sFallback.Enabled
 	}
 	cfg.K9sFallback.ConfigDir = raw.K9sFallback.ConfigDir
 
+	return nil
+}
+
+func validateAirgappedMCPServers(servers []MCPServerConfig) error {
+	for _, srv := range servers {
+		if strings.TrimSpace(srv.URL) == "" {
+			return &AirgappedViolationError{
+				Profile:  "mcp:" + srv.Name,
+				Endpoint: "",
+				Reason:   "missing URL on MCP server in airgapped mode",
+			}
+		}
+		u, err := url.Parse(srv.URL)
+		if err != nil || u.Hostname() == "" {
+			return &AirgappedViolationError{
+				Profile:  "mcp:" + srv.Name,
+				Endpoint: srv.URL,
+				Reason:   "invalid MCP server URL or missing hostname",
+			}
+		}
+		if !isAllowedAirgappedHost(u.Hostname()) {
+			return &AirgappedViolationError{
+				Profile:  "mcp:" + srv.Name,
+				Endpoint: srv.URL,
+				Reason:   fmt.Sprintf("host %q is not localhost, loopback, RFC1918/ULA private IP, or .local/.internal", u.Hostname()),
+			}
+		}
+	}
 	return nil
 }
 

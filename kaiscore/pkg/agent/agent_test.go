@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1601,5 +1602,340 @@ func TestDecisionRouterCandidateChipsAndRedactedContext(t *testing.T) {
 	}
 	if strings.Contains(res.OutboundPayload, "super_secret_token_xyz123") {
 		t.Fatalf("OutboundPayload leaked unredacted secret: %s", res.OutboundPayload)
+	}
+}
+
+func TestNaturalKopilotGoogleSearchAndDevKnowledgeMCP(t *testing.T) {
+	t.Parallel()
+
+	// 1. Mock Developer Knowledge Streamable HTTP MCP server (JSON + SSE + session header + read-only filter).
+	var mcpMu sync.Mutex
+	var mcpMethods []string
+	var mcpAPIKeys []string
+	var mcpSessIDs []string
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		method, _ := rpc["method"].(string)
+
+		mcpMu.Lock()
+		mcpMethods = append(mcpMethods, method)
+		mcpAPIKeys = append(mcpAPIKeys, r.Header.Get("X-Goog-Api-Key"))
+		mcpSessIDs = append(mcpSessIDs, r.Header.Get("MCP-Session-Id"))
+		mcpMu.Unlock()
+
+		switch method {
+		case "initialize":
+			w.Header().Set("MCP-Session-Id", "mcp-sess-42")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc["id"],
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"serverInfo":      map[string]any{"name": "developer-knowledge", "version": "1.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc["id"],
+				"result": map[string]any{
+					"tools": []any{
+						map[string]any{
+							"name":        "search_documents",
+							"description": "Search Google Cloud and GKE developer documentation.",
+							"inputSchema": map[string]any{
+								"type":       "object",
+								"properties": map[string]any{"query": map[string]any{"type": "string"}},
+								"required":   []string{"query"},
+							},
+						},
+						map[string]any{
+							"name":        "get_documents",
+							"description": "Fetch full markdown documents by URI.",
+							"inputSchema": map[string]any{
+								"type":       "object",
+								"properties": map[string]any{"uris": map[string]any{"type": "array"}},
+							},
+						},
+						map[string]any{
+							"name":        "delete_doc",
+							"description": "Mutating tool that must be filtered out in readOnly mode.",
+							"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			payload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc["id"],
+				"result": map[string]any{
+					"content": []any{
+						map[string]any{
+							"type": "text",
+							"text": "GKE NetworkPolicy egress rule docs: specify policyTypes: [Egress]. Bearer ghp_1234567890abcdefghijklmnopqrstuvwx",
+						},
+					},
+				},
+			})
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: message\ndata: " + string(payload) + "\n\n"))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer mcpSrv.Close()
+
+	// 2. Mock Gemini server inspecting parent functionDeclarations + google_search sub-agent GoogleSearch tool.
+	var gemMu sync.Mutex
+	var gemBodies []string
+	var mode string
+	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ := io.ReadAll(r.Body)
+		bodyStr := string(rawBody)
+
+		gemMu.Lock()
+		gemBodies = append(gemBodies, bodyStr)
+		curMode := mode
+		callIdx := len(gemBodies)
+		gemMu.Unlock()
+
+		var resp map[string]any
+		switch {
+		case curMode == "natural":
+			resp = map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content":      map[string]any{"role": "model", "parts": []any{map[string]any{"text": "A Deployment manages stateless Pods, whereas a StatefulSet provides stable network IDs and persistent storage."}}},
+			}}}
+		case curMode == "search" && strings.Contains(bodyStr, `"googleSearch"`):
+			resp = map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content":      map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Latest GKE Rapid channel supports Kubernetes 1.32."}}},
+			}}}
+		case curMode == "search" && callIdx == 1:
+			resp = map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content": map[string]any{"role": "model", "parts": []any{map[string]any{
+					"functionCall": map[string]any{"name": "google_search", "args": map[string]any{"request": "latest GKE release"}},
+				}}},
+			}}}
+		case curMode == "search":
+			resp = map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content":      map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Grounded answer: Latest GKE Rapid channel supports Kubernetes 1.32."}}},
+			}}}
+		case curMode == "mcp" && !strings.Contains(bodyStr, "functionResponse"):
+			resp = map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content": map[string]any{"role": "model", "parts": []any{map[string]any{
+					"functionCall": map[string]any{"name": "devknowledge_search_documents", "args": map[string]any{"query": "GKE NetworkPolicy egress"}},
+				}}},
+			}}}
+		default:
+			resp = map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content":      map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Per Google Cloud Developer Knowledge: configure policyTypes: [Egress] cleanly."}}},
+			}}}
+		}
+
+		if strings.Contains(r.URL.Path, "streamGenerateContent") || r.URL.Query().Get("alt") == "sse" {
+			b, _ := json.Marshal(resp)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer gemSrv.Close()
+
+	buildRT := func(googleSearch bool, mcpCfg config.MCPConfig, airgapped bool, keys map[string]string) (*agent.Runtime, string) {
+		t.Helper()
+		auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+		gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, policy.NewAuditStore(auditPath))
+		profURL := gemSrv.URL
+		if airgapped {
+			profURL = "http://127.0.0.1:1"
+		}
+		rt, err := agent.NewRuntime(context.Background(), agent.RuntimeConfig{
+			AIConfig: config.AIConfig{
+				System2Profile: "gem",
+				GoogleSearch:   googleSearch,
+				Profiles: map[string]engine.ModelProfile{
+					"gem": {Name: "gem", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", BaseURL: profURL},
+				},
+			},
+			MCPConfig:      mcpCfg,
+			Airgapped:      airgapped,
+			APIKeys:        keys,
+			Reader:         newAgentReader("prod"),
+			ClusterContext: "prod-gke",
+			PolicyGate:     gate,
+			Scrubber:       redact.DefaultScrubber(),
+			SessionDir:     filepath.Join(t.TempDir(), "sessions"),
+		})
+		if err != nil {
+			t.Fatalf("NewRuntime: %v", err)
+		}
+		return rt, auditPath
+	}
+
+	mcpEnabled := config.MCPConfig{
+		DeveloperKnowledge: config.DeveloperKnowledgeConfig{
+			Enabled:   true,
+			Endpoint:  mcpSrv.URL,
+			APIKeyEnv: "GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY",
+		},
+	}
+	keys := map[string]string{
+		"gem":                                "gem-key-1",
+		"GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY": "devknow-test-key",
+	}
+
+	// Subcase A: Natural conversational response without forcing K8s tools.
+	gemMu.Lock()
+	mode = "natural"
+	gemBodies = nil
+	gemMu.Unlock()
+	rt, _ := buildRT(true, mcpEnabled, false, keys)
+	natRes, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "What is the difference between a Deployment and a StatefulSet?",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod", PolicyMode: engine.PolicyObserve, SessionID: "nat-1"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("natural Analyze failed: %v", err)
+	}
+	if len(natRes.ToolCalls) != 0 || !strings.Contains(natRes.Narrative, "Deployment manages stateless Pods") {
+		t.Fatalf("unexpected natural response: tools=%v narrative=%q", natRes.ToolCalls, natRes.Narrative)
+	}
+
+	gemMu.Lock()
+	firstDecl := ""
+	if len(gemBodies) > 0 {
+		firstDecl = gemBodies[0]
+	}
+	gemMu.Unlock()
+	for _, wantDecl := range []string{"google_search", "devknowledge_search_documents", "devknowledge_get_documents"} {
+		if !strings.Contains(firstDecl, wantDecl) {
+			t.Errorf("parent declarations missing %q:\n%s", wantDecl, firstDecl)
+		}
+	}
+	if strings.Contains(firstDecl, "delete_doc") {
+		t.Errorf("mutating MCP tool delete_doc leaked into readOnly toolset")
+	}
+
+	// Subcase B: Google Search delegation triggers geminitool GoogleSearch sub-agent & preserves parent payload.
+	gemMu.Lock()
+	mode = "search"
+	gemBodies = nil
+	gemMu.Unlock()
+	var deltas []engine.StreamDelta
+	searchRes, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "What is the latest GKE Rapid release version?",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod", PolicyMode: engine.PolicyObserve, SessionID: "search-1"},
+	}, func(d engine.StreamDelta) {
+		deltas = append(deltas, d)
+	})
+	if err != nil {
+		t.Fatalf("search Analyze failed: %v", err)
+	}
+	if !strings.Contains(searchRes.Narrative, "Kubernetes 1.32") {
+		t.Errorf("unexpected search narrative: %q", searchRes.Narrative)
+	}
+	if !slices.Contains(searchRes.ToolCalls, "google_search") {
+		t.Errorf("ToolCalls missing google_search: %v", searchRes.ToolCalls)
+	}
+	gemMu.Lock()
+	sawGoogleSearchWire := false
+	for _, b := range gemBodies {
+		if strings.Contains(b, `"googleSearch"`) {
+			sawGoogleSearchWire = true
+			break
+		}
+	}
+	gemMu.Unlock()
+	if !sawGoogleSearchWire {
+		t.Errorf("sub-agent never sent geminitool GoogleSearch wire payload")
+	}
+	sawDelta := false
+	for _, d := range deltas {
+		if d.ToolName == "google_search" {
+			sawDelta = true
+			break
+		}
+	}
+	if !sawDelta {
+		t.Errorf("StreamDelta missing google_search event: %+v", deltas)
+	}
+
+	// Subcase C: Developer Knowledge MCP tool call passes X-Goog-Api-Key + MCP-Session-Id, parses SSE, scrubs secrets.
+	gemMu.Lock()
+	mode = "mcp"
+	gemBodies = nil
+	gemMu.Unlock()
+	mcpRes, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "How do GKE NetworkPolicy egress rules work?",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod", PolicyMode: engine.PolicyObserve, SessionID: "mcp-1"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("mcp Analyze failed: %v", err)
+	}
+	if !slices.Contains(mcpRes.ToolCalls, "devknowledge_search_documents") {
+		t.Errorf("ToolCalls missing devknowledge_search_documents: %v", mcpRes.ToolCalls)
+	}
+	if !strings.Contains(mcpRes.Narrative, "Developer Knowledge") {
+		t.Errorf("unexpected MCP narrative: %q", mcpRes.Narrative)
+	}
+	if strings.Contains(mcpRes.OutboundPayload, "ghp_1234567890abcdefghijklmnopqrstuvwx") {
+		t.Errorf("MCP secret leaked into OutboundPayload")
+	}
+
+	mcpMu.Lock()
+	methodsSnap := append([]string(nil), mcpMethods...)
+	keysSnap := append([]string(nil), mcpAPIKeys...)
+	sessSnap := append([]string(nil), mcpSessIDs...)
+	mcpMu.Unlock()
+	if !slices.Contains(methodsSnap, "initialize") || !slices.Contains(methodsSnap, "tools/list") || !slices.Contains(methodsSnap, "tools/call") {
+		t.Errorf("missing expected MCP JSON-RPC methods: %v", methodsSnap)
+	}
+	if len(keysSnap) == 0 || keysSnap[0] != "devknow-test-key" {
+		t.Errorf("expected X-Goog-Api-Key=devknow-test-key, got %v", keysSnap)
+	}
+	if !slices.Contains(sessSnap, "mcp-sess-42") {
+		t.Errorf("expected MCP-Session-Id mcp-sess-42 echoed after initialize, got %v", sessSnap)
+	}
+
+	// Subcase D: GoogleSearch=false omits google_search declaration; broken MCP degrades cleanly.
+	errMCPSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer errMCPSrv.Close()
+
+	gemMu.Lock()
+	mode = "natural"
+	gemBodies = nil
+	gemMu.Unlock()
+	rtDegraded, _ := buildRT(false, config.MCPConfig{
+		DeveloperKnowledge: config.DeveloperKnowledgeConfig{Enabled: true, Endpoint: errMCPSrv.URL, APIKeyEnv: "GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY"},
+	}, false, keys)
+	if _, err := rtDegraded.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "Hello Kopilot",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod", PolicyMode: engine.PolicyObserve, SessionID: "deg-1"},
+	}, nil); err != nil {
+		t.Fatalf("degraded MCP should not fail Analyze: %v", err)
+	}
+	gemMu.Lock()
+	noSearchDecl := ""
+	if len(gemBodies) > 0 {
+		noSearchDecl = gemBodies[0]
+	}
+	gemMu.Unlock()
+	if strings.Contains(noSearchDecl, "google_search") {
+		t.Errorf("google_search should be omitted when GoogleSearch=false")
 	}
 }

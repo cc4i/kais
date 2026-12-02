@@ -1306,9 +1306,9 @@ func TestModelUniqueSessionPerLaunchLiveThinkingAndMockupChrome(t *testing.T) {
 	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", S1Label: "gemini-decision-1", S2Label: "gemini-3.8-flash"})
 	initAndResize(t, m, 120, 36)
 
-	// Verify 2-row header, rounded frames, ViewStack breadcrumb, and framed composer before submitting.
+	// Verify 3-row persistent header, geometric logo, rounded frames, ViewStack breadcrumb, and framed composer before submitting.
 	prePlain := tui.SanitizeMultiline(m.View().Content)
-	for _, want := range []string{"KAIS", "ctx:dev-gke", "S2:gemini-3.8-flash", "ViewStack:", "╭", "╰", "Dispatch"} {
+	for _, want := range []string{"▄▀", "v0.2.0-dev", "by CC", "ctx:dev-gke", "S2:gemini-3.8-flash", "ViewStack:", "╭", "╰", "Dispatch"} {
 		if !strings.Contains(prePlain, want) {
 			t.Errorf("mockup chrome missing %q at 120x36:\n%s", want, prePlain)
 		}
@@ -1478,10 +1478,13 @@ func TestModelAsyncEnrichmentLiveRefreshAndKopilotBranding(t *testing.T) {
 	initAndResize(t, m, 120, 36)
 
 	plain := tui.SanitizeMultiline(m.View().Content)
-	for _, want := range []string{"⎈ KAIS", "Kopilot", "S1 Triage", "1 critical netpol blocker detected"} {
+	for _, want := range []string{"▄▀", "v0.2.0-dev", "by CC", "Kopilot", "S1 Triage", "1 critical netpol blocker detected"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("async-enriched view missing %q:\n%s", want, plain)
 		}
+	}
+	if strings.Contains(plain, "⎈ KAIS") {
+		t.Errorf("rendered view must not display ⎈ KAIS pill:\n%s", plain)
 	}
 	if strings.Contains(strings.ToLower(plain), "copilot") {
 		t.Errorf("rendered view leaked legacy copilot string:\n%s", plain)
@@ -1616,13 +1619,17 @@ func TestPersistentKaisHeaderLogoVersionAndCredit(t *testing.T) {
 		t.Helper()
 		assertRenderBoundsAndClean(t, tag, raw, w, h)
 		plain := tui.SanitizeMultiline(raw)
-		for _, want := range []string{"▄▀", "██▄", "⎈ KAIS", ver, "by CC", "ctx:", "ns:", "mode:", "S1:", "S2:", "ViewStack:"} {
+		for _, want := range []string{"▄▀", "██▄", ver, "by CC", "ctx:", "ns:", "mode:", "S1:", "S2:", "ViewStack:"} {
 			if !strings.Contains(plain, want) {
 				t.Errorf("%s (%dx%d) missing %q:\n%s", tag, w, h, want, plain)
 			}
 		}
-		if strings.Contains(strings.ToLower(plain), "copilot") {
-			t.Errorf("%s leaked copilot string:\n%s", tag, plain)
+		if strings.Contains(plain, "⎈ KAIS") || strings.Contains(strings.ToLower(plain), "copilot") {
+			t.Errorf("%s leaked ⎈ KAIS pill or copilot string:\n%s", tag, plain)
+		}
+		firstLine := strings.Split(plain, "\n")[0]
+		if ctxIdx, logoIdx := strings.Index(firstLine, "ctx:"), strings.Index(firstLine, "▄▀"); logoIdx >= 0 && logoIdx < ctxIdx {
+			t.Errorf("%s top-right logo appeared at left of ctx: %q", tag, firstLine)
 		}
 	}
 
@@ -1657,8 +1664,9 @@ func TestPersistentKaisHeaderLogoVersionAndCredit(t *testing.T) {
 	raw80 := m.View().Content
 	assertRenderBoundsAndClean(t, "compact-80", raw80, 80, 24)
 	plain80 := tui.SanitizeMultiline(raw80)
-	if !strings.Contains(plain80, "⎈ KAIS") || !strings.Contains(plain80, "by CC") {
-		t.Errorf("80x24 compact header missing ⎈ KAIS or by CC:\n%s", plain80)
+	first80 := strings.Split(plain80, "\n")[0]
+	if !strings.Contains(plain80, "v0.2.0-rc1 · by CC") || strings.Contains(plain80, "⎈ KAIS") || !strings.HasPrefix(strings.TrimSpace(first80), "ctx:") {
+		t.Errorf("80x24 compact header must start with ctx: on left and show right badge without ⎈ KAIS:\n%s", plain80)
 	}
 
 	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 40, Height: 10})

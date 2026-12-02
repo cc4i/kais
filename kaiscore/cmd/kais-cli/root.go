@@ -143,6 +143,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			}
 			rt, rErr := agent.NewRuntime(ctx, agent.RuntimeConfig{
 				AIConfig:       cfg.AI,
+				MCPConfig:      cfg.MCP,
 				Airgapped:      cfg.Airgapped,
 				ContextManager: mgr,
 				Reader:         reader,
