@@ -54,4 +54,4 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-02-phase3-async-s1-sre-cockpits-intent.md](intent/2026-12-02-phase3-async-s1-sre-cockpits-intent.md) | intent | accepted | - |
 | [2026-12-02-phase3-async-s1-sre-cockpits-design.md](specs/2026-12-02-phase3-async-s1-sre-cockpits-design.md) | spec | approved | - |
 | [2026-12-02-phase3-async-s1-sre-cockpits-phase-1.md](plans/2026-12-02-phase3-async-s1-sre-cockpits-phase-1.md) | plan | shipped | 557e3a5 |
-| [2026-12-02-phase3-async-s1-sre-cockpits-phase-2.md](plans/2026-12-02-phase3-async-s1-sre-cockpits-phase-2.md) | plan | in-progress | - |
+| [2026-12-02-phase3-async-s1-sre-cockpits-phase-2.md](plans/2026-12-02-phase3-async-s1-sre-cockpits-phase-2.md) | plan | shipped | 0f24e75 |
