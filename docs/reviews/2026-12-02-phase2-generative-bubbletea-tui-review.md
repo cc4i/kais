@@ -1,7 +1,7 @@
 # Adversarial Review: Milestone 003 / Phase 2 — Generative Bubble Tea v2 TUI Shell (`cmd/kais-tui`, Path D) + `k9s` Keymap
 
 **Branch**: `feat/003-phase2-generative-bubbletea-tui`  
-**Implementation Commit**: `pending Commit 1`  
+**Implementation Commit**: `bee4425`  
 **Linked Spec**: [`docs/specs/2026-12-02-phase2-generative-bubbletea-tui-design.md`](../specs/2026-12-02-phase2-generative-bubbletea-tui-design.md)  
 **Linked Plan**: [`docs/plans/2026-12-02-phase2-generative-bubbletea-tui-phase-1.md`](../plans/2026-12-02-phase2-generative-bubbletea-tui-phase-1.md)  
 **Pre-Build Validation**: [`spec R1`](2026-12-02-phase2-generative-bubbletea-tui-spec-validation.md), [`spec R2`](2026-12-02-phase2-generative-bubbletea-tui-spec-validation-r2.md), [`spec R3`](2026-12-02-phase2-generative-bubbletea-tui-spec-validation-r3.md), [`plan R1`](2026-12-02-phase2-generative-bubbletea-tui-plan-validation.md), [`plan R2`](2026-12-02-phase2-generative-bubbletea-tui-plan-validation-r2.md), [`plan R3`](2026-12-02-phase2-generative-bubbletea-tui-plan-validation-r3.md)  

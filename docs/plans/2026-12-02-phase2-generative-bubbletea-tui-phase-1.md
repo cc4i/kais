@@ -1,7 +1,8 @@
 ---
 slug: phase2-generative-bubbletea-tui
 kind: plan
-status: in-progress
+status: shipped
+shipped: bee4425
 parent: docs/specs/2026-12-02-phase2-generative-bubbletea-tui-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-02-phase2-generative-bubbletea-tui-design.md
 **Linked Spec**: [`docs/specs/2026-12-02-phase2-generative-bubbletea-tui-design.md`](../specs/2026-12-02-phase2-generative-bubbletea-tui-design.md)  
 **Author**: Architect Agent  
 **Date**: 2026-12-02  
-**Status**: In Progress (v4 — Revised from Round-1, Round-2 & Round-3 reviews; Step 1.0 activated via Option A)
+**Status**: Shipped (`bee4425`)
 
 ---
 
@@ -105,7 +106,7 @@ parent: docs/specs/2026-12-02-phase2-generative-bubbletea-tui-design.md
   - Run standalone `kaiscore` verification `(cd kaiscore && GOWORK=off go test -count=1 -race -cover ./... && GOWORK=off CGO_ENABLED=0 go build -tags=netgo -ldflags "-w -s" -o ../bin/kais-cli ./cmd/kais-cli)` AND full repo verification `make docs-index && make format && make verify && make eval && make audit && make check-bands && make build && make build-cli && make cover`.
   - Confirm `bin/kais` compiles cleanly, `bin/kais-cli` stays `< 35 MB`, `kaiscore/pkg/orchestrator` and `internal/tui` hit `>= 80.0%` coverage, and `reference/k9s/` has zero modifications.
   - Keep Step 5.4 and Section 5 checkboxes unticked while plan remains `status: in-progress`; explicitly stage Step 1.0 activated docs (`spec` `approved`, `plan` `in-progress`, `docs/plans/00-ROADMAP.md`, `docs/INDEX.md`) plus all implementation files, `go.mod`, `go.sum`, `go.work`, `Makefile`, `scripts/verify.sh`, `docs/FEATURE-MAP.md`, `evals/`, and the review artifact -> Commit 1 (`<commit1-sha>`).
-- [ ] **Step 5.4 (Commit 2 — Docs-Only Ship Stamp)**:
+- [x] **Step 5.4 (Commit 2 — Docs-Only Ship Stamp)**:
   - Tick Step 5.4 and all Section 5 checkboxes, stamp `status: shipped` and `shipped: <commit1-sha>` in this plan, stamp `COMPLETED` and `<commit1-sha>` in `docs/plans/00-ROADMAP.md`, update `Verified against <commit1-sha>` in `docs/FEATURE-MAP.md` header and the review artifact, run `make docs-index && make verify && make eval && make audit`, and create docs-only Commit 2.
 
 ---
@@ -127,9 +128,9 @@ parent: docs/specs/2026-12-02-phase2-generative-bubbletea-tui-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `make verify && make eval && make audit && make check-bands && make build && make build-cli && make cover` exits code `0` (with `scripts/verify.sh` hard-failing on `TODO:`/`FIXME:`).
-- [ ] **Standalone Modules**: `(cd kaiscore && GOWORK=off go test -count=1 -race ./... && GOWORK=off CGO_ENABLED=0 go build -tags=netgo -ldflags "-w -s" -o ../bin/kais-cli ./cmd/kais-cli)` and `GOWORK=off go list ./...` exit `0` with `bin/kais-cli < 35 MB`.
-- [ ] **Coverage & Performance**: `>= 80.0%` statement coverage on `kaiscore/pkg/orchestrator` and `internal/tui` under `-race`; `< 100 ms` full-frame `Model.View()` redraw verified on 1,000-row table.
-- [ ] **Firewalls, Lint & OSV**: Both `kaiscore/pkg/engine/firewall_test.go` (incl. `charm.land`) and `internal/tui/firewall_test.go` (`scannedInternal > 0` & `scannedCmd > 0`, full module prefixes) pass; 14-linter audit clean; `go.mod`-scoped OSV scan reports 0 high/critical vulnerabilities.
-- [ ] **SSH Paste, Keymap & Concurrency**: Zero keybinding collisions, multi-line `tea.PasteMsg` (with OSC 52 + `\r\n` + `CharLimit = 64*1024` + UTF-8 caps), `> 64`-delta `Ctrl-C` cancel, `Tier0Timeout` delivery, and `Ctrl-C` -> `:ctx` switch `LastPayload` isolation tests pass under `-race`.
-- [ ] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or edits under `reference/k9s/`.
+- [x] **Command**: `make verify && make eval && make audit && make check-bands && make build && make build-cli && make cover` exits code `0` (with `scripts/verify.sh` hard-failing on `TODO:`/`FIXME:`).
+- [x] **Standalone Modules**: `(cd kaiscore && GOWORK=off go test -count=1 -race ./... && GOWORK=off CGO_ENABLED=0 go build -tags=netgo -ldflags "-w -s" -o ../bin/kais-cli ./cmd/kais-cli)` and `GOWORK=off go list ./...` exit `0` with `bin/kais-cli < 35 MB`.
+- [x] **Coverage & Performance**: `>= 80.0%` statement coverage on `kaiscore/pkg/orchestrator` and `internal/tui` under `-race`; `< 100 ms` full-frame `Model.View()` redraw verified on 1,000-row table.
+- [x] **Firewalls, Lint & OSV**: Both `kaiscore/pkg/engine/firewall_test.go` (incl. `charm.land`) and `internal/tui/firewall_test.go` (`scannedInternal > 0` & `scannedCmd > 0`, full module prefixes) pass; 14-linter audit clean; `go.mod`-scoped OSV scan reports 0 high/critical vulnerabilities.
+- [x] **SSH Paste, Keymap & Concurrency**: Zero keybinding collisions, multi-line `tea.PasteMsg` (with OSC 52 + `\r\n` + `CharLimit = 64*1024` + UTF-8 caps), `> 64`-delta `Ctrl-C` cancel, `Tier0Timeout` delivery, and `Ctrl-C` -> `:ctx` switch `LastPayload` isolation tests pass under `-race`.
+- [x] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or edits under `reference/k9s/`.
