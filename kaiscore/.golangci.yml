@@ -38,6 +38,8 @@ linters:
               desc: "Rule 1: kaiscore must not import tcell terminal packages."
             - pkg: "github.com/charmbracelet"
               desc: "Rule 1: kaiscore must not import Bubble Tea / Charmbracelet TUI packages."
+            - pkg: "charm.land"
+              desc: "Rule 1: kaiscore must not import Bubble Tea v2 / Charm packages."
 
         k8s_boundary:
           files:

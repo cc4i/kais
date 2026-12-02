@@ -189,7 +189,7 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 	r.runMu.Lock()
 	defer r.runMu.Unlock()
 
-	r.guard.ResetToolCalls()
+	r.guard.ResetTurn()
 	r.session.resetTurn(req.Workspace.Namespace)
 
 	sessionID := req.Workspace.SessionID
@@ -260,6 +260,11 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 // LastOutboundPayload returns the exact sanitized outbound payload captured by BeforeModelCallback.
 func (r *Runtime) LastOutboundPayload() string {
 	return r.guard.LastOutboundPayload()
+}
+
+// ResetOutboundPayload clears any cached outbound payload without acquiring the turn mutex.
+func (r *Runtime) ResetOutboundPayload() {
+	r.guard.ResetOutboundPayload()
 }
 
 // CheckModels probes every configured model profile in AIConfig for reachability and airgap compliance.

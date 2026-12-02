@@ -474,13 +474,19 @@ type WorkspaceState struct {
 	SessionID      string       `json:"sessionId,omitempty"`
 }
 
+const maxViewStackDepth = 50
+
 // PushView transitions ActiveView to next and records the previous view on ViewStack.
+// ViewStack retains at most 50 entries using FIFO oldest-entry eviction.
 func (w *WorkspaceState) PushView(next ViewKind) {
 	if !next.Valid() {
 		return
 	}
 	if w.ActiveView.Valid() && w.ActiveView != next {
 		w.ViewStack = append(w.ViewStack, w.ActiveView)
+		if len(w.ViewStack) > maxViewStackDepth {
+			w.ViewStack = append([]ViewKind(nil), w.ViewStack[len(w.ViewStack)-maxViewStackDepth:]...)
+		}
 	}
 	w.ActiveView = next
 }
@@ -516,6 +522,7 @@ type DecisionResult struct {
 	Chips           []ActionChip `json:"chips,omitempty"`
 	RouterMode      string       `json:"routerMode"`
 	LatencyMs       int64        `json:"latencyMs"`
+	OutboundPayload string       `json:"outboundPayload,omitempty"`
 }
 
 // DecisionRouter abstracts System 1 (gemini-decision-1 Decisions API + local/deterministic fallback).

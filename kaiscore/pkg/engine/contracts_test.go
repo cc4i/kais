@@ -97,6 +97,38 @@ func TestWorkspaceStateViewStack(t *testing.T) {
 	}
 }
 
+func TestWorkspaceStateViewStackFIFOCap50(t *testing.T) {
+	t.Parallel()
+
+	ws := engine.WorkspaceState{ActiveView: engine.ViewDynamicTable}
+	views := []engine.ViewKind{
+		engine.ViewDynamicTable,
+		engine.ViewPerformanceCanvas,
+		engine.ViewTopologyGraph,
+		engine.ViewLogAnomaly,
+		engine.ViewDiffConfirmation,
+	}
+	// Push 60 distinct transitions; each PushView pushes the prior ActiveView onto ViewStack.
+	expectedPushed := make([]engine.ViewKind, 0, 60)
+	for i := range 60 {
+		expectedPushed = append(expectedPushed, ws.ActiveView)
+		next := views[(i+1)%len(views)]
+		if next == ws.ActiveView {
+			next = views[(i+2)%len(views)]
+		}
+		ws.PushView(next)
+	}
+	if len(ws.ViewStack) != 50 {
+		t.Fatalf("len(ViewStack) = %d, want 50", len(ws.ViewStack))
+	}
+	wantTail := expectedPushed[10:]
+	for i := range 50 {
+		if ws.ViewStack[i] != wantTail[i] {
+			t.Fatalf("ViewStack[%d] = %q, want FIFO oldest-evicted %q", i, ws.ViewStack[i], wantTail[i])
+		}
+	}
+}
+
 func TestViewSpecValidate(t *testing.T) {
 	t.Parallel()
 

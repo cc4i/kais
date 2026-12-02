@@ -1,6 +1,9 @@
 package engine
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 const maxViewChips = 4
 
@@ -48,6 +51,18 @@ func FormatHealthView(rep *HealthReport, title string, tier RoutingTier, routerM
 	}
 }
 
+func formatTargetChipCmd(verb string, ref ResourceRef) string {
+	target := ref.Name
+	if ref.Resource != "" && ref.Resource != "deployments" && target != "" {
+		target = ref.Resource + "/" + target
+	}
+	cmd := strings.TrimSpace(verb + " " + target)
+	if ref.Namespace != "" {
+		cmd += " -n " + ref.Namespace
+	}
+	return cmd
+}
+
 // FormatPerfView renders an AppPerformanceReport as a PerformanceCanvasView.
 func FormatPerfView(rep *AppPerformanceReport, tier RoutingTier, routerMode string, chips []ActionChip) *ViewSpec {
 	if rep == nil {
@@ -55,7 +70,7 @@ func FormatPerfView(rep *AppPerformanceReport, tier RoutingTier, routerMode stri
 	}
 	if len(chips) == 0 {
 		chips = []ActionChip{
-			{Hotkey: "1", Label: "Inspect Topology", Command: "topo " + rep.Target.Name, Tier: TierLocalFast},
+			{Hotkey: "1", Label: "Inspect Topology", Command: formatTargetChipCmd("topo", rep.Target), Tier: TierLocalFast},
 			{Hotkey: "2", Label: "Cluster Health", Command: "health", Tier: TierLocalFast},
 		}
 	}
@@ -77,7 +92,7 @@ func FormatGraphView(bv *BlastRadiusView, tier RoutingTier, routerMode string, c
 	}
 	if len(chips) == 0 {
 		chips = []ActionChip{
-			{Hotkey: "1", Label: "Perf Signals", Command: "perf " + bv.Root.Name, Tier: TierLocalFast},
+			{Hotkey: "1", Label: "Perf Signals", Command: formatTargetChipCmd("perf", bv.Root), Tier: TierLocalFast},
 			{Hotkey: "2", Label: "Cluster Health", Command: "health", Tier: TierLocalFast},
 		}
 	}

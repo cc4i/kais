@@ -373,3 +373,38 @@ func TestDeepScrubbedModeWorkloadsAndValidationErrors(t *testing.T) {
 		t.Errorf("empty string scrub failed")
 	}
 }
+
+func TestProjectScrubsDocLabelsWhenRawOmitsMetadataLabels(t *testing.T) {
+	t.Parallel()
+
+	scrubber := redact.DefaultScrubber()
+	origLabels := map[string]string{
+		"app":   "payments",
+		"token": "super-secret-value",
+		"note":  "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+	}
+	doc := engine.ResourceDoc{
+		APIVersion: "v1",
+		Kind:       "Pod",
+		Ref:        engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "api-1"},
+		Labels:     origLabels,
+		Raw:        map[string]any{},
+	}
+
+	gotJSON, err := scrubber.ProjectJSON(doc)
+	if err != nil {
+		t.Fatalf("ProjectJSON: %v", err)
+	}
+	if !strings.Contains(gotJSON, `"app": "payments"`) {
+		t.Errorf("safe label lost: %s", gotJSON)
+	}
+	if strings.Contains(gotJSON, "super-secret-value") || strings.Contains(gotJSON, "eyJhbGciOiJIUzI1NiJ9") {
+		t.Fatalf("doc.Labels leaked secret when doc.Raw omitted metadata.labels: %s", gotJSON)
+	}
+	if !strings.Contains(gotJSON, "<REDACTED>") {
+		t.Errorf("expected <REDACTED> marker in labels: %s", gotJSON)
+	}
+	if origLabels["token"] != "super-secret-value" {
+		t.Errorf("Project mutated caller's doc.Labels map")
+	}
+}

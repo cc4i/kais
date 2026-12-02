@@ -1,0 +1,880 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/cc4i/kais/internal/tui"
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/k8s"
+)
+
+type countingCloseReader struct {
+	engine.ClusterReader
+	listErr    error
+	closeCalls atomic.Int32
+}
+
+func newFakeTUIReader() *countingCloseReader {
+	docs := map[engine.GVR][]engine.ResourceDoc{
+		engine.GVRPods: {
+			{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Ref:        engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "pay-0"},
+				Raw:        map[string]any{"status": map[string]any{"phase": "Running"}},
+			},
+		},
+		engine.GVRNodes: {
+			{
+				APIVersion: "v1",
+				Kind:       "Node",
+				Ref:        engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "node-1"},
+				Raw:        map[string]any{"status": map[string]any{"nodeInfo": map[string]any{"kubeletVersion": "v1.34.0"}}},
+			},
+		},
+	}
+	return &countingCloseReader{
+		ClusterReader: &stubReader{docs: docs},
+	}
+}
+
+func (r *countingCloseReader) List(ctx context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, error) {
+	if r.listErr != nil {
+		return nil, r.listErr
+	}
+	return r.ClusterReader.List(ctx, gvr, opts)
+}
+
+func (r *countingCloseReader) Close() {
+	r.closeCalls.Add(1)
+}
+
+type stubReader struct {
+	docs map[engine.GVR][]engine.ResourceDoc
+}
+
+func (s *stubReader) Capabilities(context.Context) (*engine.ServerCapabilities, error) {
+	return &engine.ServerCapabilities{ServerVersion: "v1.34.0", Major: 1, Minor: 34}, nil
+}
+
+func (s *stubReader) ResolveGVR(_ context.Context, short string) (engine.GVR, error) {
+	switch strings.ToLower(strings.TrimPrefix(short, ":")) {
+	case "no", "node", "nodes":
+		return engine.GVRNodes, nil
+	case "po", "pod", "pods":
+		return engine.GVRPods, nil
+	case "ns", "namespace", "namespaces":
+		return engine.GVRNamespaces, nil
+	default:
+		return engine.GVRPods, nil
+	}
+}
+
+func (s *stubReader) PreferredGVR(_ context.Context, candidates ...engine.GVR) (engine.GVR, bool, error) {
+	if len(candidates) > 0 {
+		return candidates[0], true, nil
+	}
+	return engine.GVR{}, false, nil
+}
+
+func (s *stubReader) Get(_ context.Context, gvr engine.GVR, ns, name string) (*engine.ResourceDoc, error) {
+	for _, d := range s.docs[gvr] {
+		if d.Ref.Namespace == ns && d.Ref.Name == name {
+			cp := d
+			return &cp, nil
+		}
+	}
+	return nil, errors.New("not found")
+}
+
+func (s *stubReader) List(_ context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, error) {
+	var out []engine.ResourceDoc
+	for _, d := range s.docs[gvr] {
+		if opts.Namespace == "" || d.Ref.Namespace == "" || d.Ref.Namespace == opts.Namespace {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func (s *stubReader) Describe(context.Context, engine.GVR, string, string) (string, error) {
+	return "", nil
+}
+
+func (s *stubReader) PodLogs(context.Context, string, string, string, engine.LogOptions) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("")), nil
+}
+
+func (s *stubReader) Metrics(context.Context, string) (*engine.MetricsSnapshot, error) {
+	return &engine.MetricsSnapshot{Available: false}, nil
+}
+
+func (s *stubReader) CanI(context.Context, string, engine.GVR, string, string) (bool, error) {
+	return true, nil
+}
+
+func (s *stubReader) DryRunPatch(context.Context, engine.GVR, string, string, []byte, engine.PatchType) (*engine.PatchPreview, error) {
+	return &engine.PatchPreview{}, nil
+}
+
+func (s *stubReader) ApplyPatch(context.Context, engine.GVR, string, string, []byte, engine.PatchType) (*engine.ResourceDoc, error) {
+	return &engine.ResourceDoc{}, nil
+}
+
+func (s *stubReader) Close() {}
+
+type countingContextManager struct {
+	engine.ContextManager
+	closeCalls atomic.Int32
+}
+
+func (m *countingContextManager) Close() {
+	m.closeCalls.Add(1)
+	m.ContextManager.Close()
+}
+
+func isolateTUIEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("CUSTOM_TEST_GEMINI_KEY", "")
+	t.Setenv("K9S_CONFIG_DIR", "")
+	t.Setenv("KAIS_CONFIG_DIR", "")
+	t.Setenv("KUBECONFIG", "")
+}
+
+func writeTestFile(t *testing.T, path, content string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+func execTUICmd(t *testing.T, cmd tea.Cmd) []tea.Msg {
+	t.Helper()
+	if cmd == nil {
+		return nil
+	}
+	done := make(chan tea.Msg, 1)
+	go func() {
+		done <- cmd()
+	}()
+	var msg tea.Msg
+	select {
+	case msg = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("tea.Cmd timed out")
+	}
+	if msg == nil {
+		return nil
+	}
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		var out []tea.Msg
+		for _, sub := range batch {
+			out = append(out, execTUICmd(t, sub)...)
+		}
+		return out
+	}
+	return []tea.Msg{msg}
+}
+
+func driveModel(t *testing.T, m *tui.Model, w, h int, msgs ...tea.Msg) (*tui.Model, bool) {
+	t.Helper()
+	var quit bool
+	queue := append([]tea.Msg{tea.WindowSizeMsg{Width: w, Height: h}}, execTUICmd(t, m.Init())...)
+	queue = append(queue, msgs...)
+	for steps := 0; len(queue) > 0; steps++ {
+		if steps > 128 {
+			t.Fatalf("driveModel exceeded 128 steps")
+		}
+		cur := queue[0]
+		queue = queue[1:]
+		if _, isQuit := cur.(tea.QuitMsg); isQuit {
+			quit = true
+			continue
+		}
+		next, cmd := m.Update(cur)
+		if next != nil {
+			m = next.(*tui.Model)
+		}
+		queue = append(queue, execTUICmd(t, cmd)...)
+	}
+	return m, quit
+}
+
+func TestTUIRootFlagsNamespaceAndUnconfiguredS2(t *testing.T) {
+	isolateTUIEnv(t)
+
+	for _, nsFlag := range []string{"all", "-"} {
+		t.Run("ns_"+nsFlag, func(t *testing.T) {
+			tmp := t.TempDir()
+			cfgDir := filepath.Join(tmp, "cfg")
+			if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			rd := newFakeTUIReader()
+			mgr := &countingContextManager{
+				ContextManager: k8s.NewStaticContextManager(
+					"dev-gke",
+					k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd},
+				),
+			}
+
+			var captured *tui.Model
+			cmd := newRootCmd(tuiDeps{
+				stdout:     io.Discard,
+				stderr:     io.Discard,
+				auditPath:  filepath.Join(tmp, "audit.jsonl"),
+				sessionDir: filepath.Join(tmp, "sessions"),
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					return mgr, nil
+				},
+				runProgram: func(model tea.Model) error {
+					captured = model.(*tui.Model)
+					captured, _ = driveModel(t, captured, 120, 36)
+					return nil
+				},
+			})
+			cmd.SetArgs([]string{"--config", cfgDir, "--readonly", "-n", nsFlag, "--view", ":po"})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("Execute failed: %v", err)
+			}
+			if mgr.closeCalls.Load() != 1 {
+				t.Fatalf("ContextManager.Close() calls = %d, want 1", mgr.closeCalls.Load())
+			}
+			if captured == nil || captured.ActiveView() == nil {
+				t.Fatalf("expected non-nil TUI Model and ActiveView")
+			}
+			plain := tui.SanitizeMultiline(captured.View().Content)
+			for _, want := range []string{"ctx:dev-gke", "ns:all", "mode:observe", "S2:unconfigured", "pay-0"} {
+				if !strings.Contains(plain, want) {
+					t.Errorf("view missing %q:\n%s", want, plain)
+				}
+			}
+		})
+	}
+}
+
+func TestTUIRootWiresK9sSkinsDir(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+	k9sDir := filepath.Join(tmp, "k9s")
+	writeTestFile(t, filepath.Join(k9sDir, "skins", "default.yaml"), `k9s:
+  frame:
+    title:
+      fgColor: "#ff00aa"
+`)
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestFile(t, filepath.Join(cfgDir, "kais.yaml"), `apiVersion: kais.io/v1alpha1
+k9sFallback:
+  enabled: true
+  configDir: `+k9sDir+"\n")
+
+	rd := newFakeTUIReader()
+	mgr := &countingContextManager{
+		ContextManager: k8s.NewStaticContextManager(
+			"dev-gke",
+			k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd},
+		),
+	}
+
+	var renderedRaw string
+	cmd := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			m, _ := driveModel(t, model.(*tui.Model), 120, 36)
+			renderedRaw = m.View().Content
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgDir})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if !strings.Contains(renderedRaw, "255;0;170") {
+		t.Fatalf("expected custom #ff00aa skin color (255;0;170 SGR) in rendered output, got:\n%q", renderedRaw)
+	}
+}
+
+func TestTUIRootDegradesGracefullyOnMissingAPIKey(t *testing.T) {
+	cases := []struct {
+		name      string
+		yaml      string
+		wantToken string
+	}{
+		{
+			name: "custom apiKeyEnv",
+			yaml: `apiVersion: kais.io/v1alpha1
+ai:
+  system2Profile: cloud
+  profiles:
+    cloud:
+      provider: gemini
+      model: gemini-3.8-flash
+      apiKeyEnv: CUSTOM_TEST_GEMINI_KEY
+`,
+			wantToken: "CUSTOM_TEST_GEMINI_KEY",
+		},
+		{
+			name: "provider default GEMINI_API_KEY",
+			yaml: `apiVersion: kais.io/v1alpha1
+ai:
+  system2Profile: cloud
+  profiles:
+    cloud:
+      provider: gemini
+      model: gemini-3.8-flash
+`,
+			wantToken: "GEMINI_API_KEY",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateTUIEnv(t)
+			tmp := t.TempDir()
+			cfgDir := filepath.Join(tmp, "cfg")
+			writeTestFile(t, filepath.Join(cfgDir, "kais.yaml"), tc.yaml)
+
+			rd := newFakeTUIReader()
+			mgr := &countingContextManager{
+				ContextManager: k8s.NewStaticContextManager(
+					"dev-gke",
+					k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd},
+				),
+			}
+
+			var captured *tui.Model
+			cmd := newRootCmd(tuiDeps{
+				stdout:     io.Discard,
+				stderr:     io.Discard,
+				auditPath:  filepath.Join(tmp, "audit.jsonl"),
+				sessionDir: filepath.Join(tmp, "sessions"),
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					return mgr, nil
+				},
+				runProgram: func(model tea.Model) error {
+					captured, _ = driveModel(t, model.(*tui.Model), 100, 24)
+					return nil
+				},
+			})
+			cmd.SetArgs([]string{"--config", cfgDir})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("missing API key must degrade to Tier-0 rather than exiting non-zero, got: %v", err)
+			}
+			if captured == nil || captured.ActiveView() == nil {
+				t.Fatalf("expected Tier-0 :po load despite missing API key")
+			}
+			plain := tui.SanitizeMultiline(captured.View().Content)
+			for _, want := range []string{"S2:key missing", "cloud", tc.wantToken, "pay-0"} {
+				if !strings.Contains(plain, want) {
+					t.Errorf("degraded view missing %q after :po completion:\n%s", want, plain)
+				}
+			}
+		})
+	}
+}
+
+func TestTUIRootUnsetCurrentContextOverridesViewToCtx(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	rd := newFakeTUIReader()
+	mgr := &countingContextManager{
+		ContextManager: k8s.NewStaticContextManager(
+			"",
+			k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd},
+			k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: rd},
+		),
+	}
+
+	var captured *tui.Model
+	cmd := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			captured, _ = driveModel(t, model.(*tui.Model), 120, 36)
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgDir, "--view", ":no"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if captured == nil || captured.ActiveView() == nil {
+		t.Fatalf("expected active view")
+	}
+	if tui.ClassifyDynamicTable(captured.ActiveView()) != tui.TableSubModeContextList {
+		t.Fatalf("expected TableSubModeContextList on unset current-context, got %v (%+v)",
+			tui.ClassifyDynamicTable(captured.ActiveView()), captured.ActiveView())
+	}
+	plain := tui.SanitizeMultiline(captured.View().Content)
+	for _, want := range []string{"dev-gke", "prod-gke"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("context table view missing %q:\n%s", want, plain)
+		}
+	}
+}
+
+func TestTUIRootNoLocalContextsFallbackRules(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("falls back to readerFactory when no --kubeconfig and no --context", func(t *testing.T) {
+		rd := newFakeTUIReader()
+		var captured *tui.Model
+		cmd := newRootCmd(tuiDeps{
+			stdout:     io.Discard,
+			stderr:     io.Discard,
+			auditPath:  filepath.Join(tmp, "audit.jsonl"),
+			sessionDir: filepath.Join(tmp, "sessions"),
+			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+				return nil, k8s.ErrNoLocalContexts
+			},
+			readerFactory: func(string, string) (engine.ClusterReader, string, error) {
+				return rd, "in-cluster", nil
+			},
+			runProgram: func(model tea.Model) error {
+				captured, _ = driveModel(t, model.(*tui.Model), 120, 36)
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"--config", cfgDir})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("in-cluster fallback failed: %v", err)
+		}
+		if rd.closeCalls.Load() != 1 {
+			t.Fatalf("reader.Close() calls = %d, want 1", rd.closeCalls.Load())
+		}
+		if captured == nil || !strings.Contains(tui.SanitizeMultiline(captured.View().Content), "ctx:in-cluster") {
+			t.Fatalf("expected ctx:in-cluster in view")
+		}
+	})
+
+	for _, args := range [][]string{
+		{"--config", cfgDir, "--kubeconfig", filepath.Join(tmp, "explicit.yaml")},
+		{"--config", cfgDir, "--context", "prod-gke"},
+	} {
+		t.Run("no fallback with "+args[2], func(t *testing.T) {
+			var readerCalled, programCalled bool
+			cmd := newRootCmd(tuiDeps{
+				stdout: io.Discard,
+				stderr: io.Discard,
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					return nil, k8s.ErrNoLocalContexts
+				},
+				readerFactory: func(string, string) (engine.ClusterReader, string, error) {
+					readerCalled = true
+					return newFakeTUIReader(), "in-cluster", nil
+				},
+				runProgram: func(tea.Model) error {
+					programCalled = true
+					return nil
+				},
+			})
+			cmd.SetArgs(args)
+			err := cmd.Execute()
+			if !errors.Is(err, k8s.ErrNoLocalContexts) {
+				t.Fatalf("expected ErrNoLocalContexts, got %v", err)
+			}
+			if readerCalled || programCalled {
+				t.Fatalf("readerCalled=%v programCalled=%v; expected both false", readerCalled, programCalled)
+			}
+		})
+	}
+
+	t.Run("readerFactory error fails before runProgram", func(t *testing.T) {
+		var programCalled bool
+		cmd := newRootCmd(tuiDeps{
+			stdout: io.Discard,
+			stderr: io.Discard,
+			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+				return nil, k8s.ErrNoLocalContexts
+			},
+			readerFactory: func(string, string) (engine.ClusterReader, string, error) {
+				return nil, "", errors.New("in-cluster token missing")
+			},
+			runProgram: func(tea.Model) error {
+				programCalled = true
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"--config", cfgDir})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "in-cluster token missing") {
+			t.Fatalf("expected readerFactory error, got %v", err)
+		}
+		if programCalled {
+			t.Fatalf("runProgram must not execute when readerFactory fails")
+		}
+	})
+}
+
+func TestTUIRootInitialRPCErrorEntersTUICleanly(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	rd := newFakeTUIReader()
+	rd.listErr = errors.New("RBAC 403 forbidden")
+	mgr := &countingContextManager{
+		ContextManager: k8s.NewStaticContextManager(
+			"dev-gke",
+			k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd},
+		),
+	}
+
+	var captured *tui.Model
+	var quitAfterQ bool
+	cmd := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			captured, _ = driveModel(t, model.(*tui.Model), 120, 36)
+			_, quitAfterQ = driveModel(t, captured, 120, 36, tea.KeyPressMsg{Code: 'q', Text: "q"})
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgDir, "--view", ":po"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("initial RPC error must still enter TUI cleanly, got: %v", err)
+	}
+	if captured == nil || captured.ActiveView() != nil {
+		t.Fatalf("expected empty canvas ActiveView == nil on initial RPC error, got %+v", captured.ActiveView())
+	}
+	if !strings.Contains(captured.StatusMessage(), "RBAC 403 forbidden") {
+		t.Fatalf("StatusMessage = %q; want RBAC 403 forbidden", captured.StatusMessage())
+	}
+	if !quitAfterQ || mgr.closeCalls.Load() != 1 {
+		t.Fatalf("quitAfterQ=%v closeCalls=%d; want true and 1", quitAfterQ, mgr.closeCalls.Load())
+	}
+}
+
+func TestTUIRootFailFastAndCleanupOnExits(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+
+	validKube := writeTestFile(t, filepath.Join(tmp, "kubeconfig"), `apiVersion: v1
+kind: Config
+clusters:
+- name: dev
+  cluster:
+    server: https://127.0.0.1:6443
+contexts:
+- name: dev-gke
+  context:
+    cluster: dev
+    user: dev-user
+current-context: dev-gke
+users:
+- name: dev-user
+  user:
+    token: dummy-token
+`)
+	emptyCfgDir := filepath.Join(tmp, "empty-cfg")
+	if err := os.MkdirAll(emptyCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	invalidSchemaDir := filepath.Join(tmp, "bad-schema")
+	writeTestFile(t, filepath.Join(invalidSchemaDir, "kais.yaml"), "apiVersion: invalid/v0\n")
+
+	publicCloudDir := filepath.Join(tmp, "public-cloud")
+	writeTestFile(t, filepath.Join(publicCloudDir, "kais.yaml"), `apiVersion: kais.io/v1alpha1
+ai:
+  system2Profile: cloud
+  profiles:
+    cloud:
+      provider: gemini
+      model: gemini-3.8-flash
+`)
+
+	badProviderDir := filepath.Join(tmp, "bad-provider")
+	writeTestFile(t, filepath.Join(badProviderDir, "kais.yaml"), `apiVersion: kais.io/v1alpha1
+ai:
+  system2Profile: bad
+  profiles:
+    bad:
+      provider: gemini-decision
+      model: gemini-decision-1
+`)
+
+	failCases := []struct {
+		name           string
+		args           []string
+		wantCloseCalls int32
+	}{
+		{
+			name: "invalid schema",
+			args: []string{"--config", invalidSchemaDir},
+		},
+		{
+			name: "airgapped violation",
+			args: []string{"--config", publicCloudDir, "--airgapped"},
+		},
+		{
+			name: "unknown context",
+			args: []string{"--config", emptyCfgDir, "--kubeconfig", validKube, "--context", "nonexistent"},
+		},
+		{
+			name: "unreadable explicit kubeconfig",
+			args: []string{"--config", emptyCfgDir, "--kubeconfig", filepath.Join(tmp, "missing-kubeconfig.yaml")},
+		},
+		{
+			name:           "unsupported S2 provider closes ContextManager",
+			args:           []string{"--config", badProviderDir},
+			wantCloseCalls: 1,
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var programCalled bool
+			mgr := &countingContextManager{
+				ContextManager: k8s.NewStaticContextManager(
+					"dev-gke",
+					k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: newFakeTUIReader()},
+				),
+			}
+			ctxFactory := func(kubePath, ctxName string) (engine.ContextManager, error) {
+				if kubePath != "" {
+					return k8s.NewKubeContextManager(kubePath, ctxName)
+				}
+				return mgr, nil
+			}
+			cmd := newRootCmd(tuiDeps{
+				stdout:                io.Discard,
+				stderr:                io.Discard,
+				auditPath:             filepath.Join(tmp, "audit.jsonl"),
+				sessionDir:            filepath.Join(tmp, "sessions"),
+				contextManagerFactory: ctxFactory,
+				runProgram: func(tea.Model) error {
+					programCalled = true
+					return nil
+				},
+			})
+			cmd.SetArgs(tc.args)
+			if err := cmd.Execute(); err == nil {
+				t.Fatalf("expected non-zero error for %s", tc.name)
+			}
+			if programCalled {
+				t.Fatalf("runProgram must not run on fail-fast error for %s", tc.name)
+			}
+			if tc.wantCloseCalls > 0 && mgr.closeCalls.Load() != tc.wantCloseCalls {
+				t.Fatalf("closeCalls = %d, want %d", mgr.closeCalls.Load(), tc.wantCloseCalls)
+			}
+		})
+	}
+
+	for _, exitKey := range []struct {
+		name string
+		key  tea.KeyPressMsg
+	}{
+		{name: "idle Ctrl-C closes ContextManager", key: tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}},
+		{name: "Canvas q closes ContextManager", key: tea.KeyPressMsg{Code: 'q', Text: "q"}},
+	} {
+		t.Run(exitKey.name, func(t *testing.T) {
+			mgr := &countingContextManager{
+				ContextManager: k8s.NewStaticContextManager(
+					"dev-gke",
+					k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: newFakeTUIReader()},
+				),
+			}
+			var gotQuit bool
+			cmd := newRootCmd(tuiDeps{
+				stdout:     io.Discard,
+				stderr:     io.Discard,
+				auditPath:  filepath.Join(tmp, "audit.jsonl"),
+				sessionDir: filepath.Join(tmp, "sessions"),
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					return mgr, nil
+				},
+				runProgram: func(model tea.Model) error {
+					_, gotQuit = driveModel(t, model.(*tui.Model), 120, 36, exitKey.key)
+					return nil
+				},
+			})
+			cmd.SetArgs([]string{"--config", emptyCfgDir})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("Execute failed: %v", err)
+			}
+			if !gotQuit || mgr.closeCalls.Load() != 1 {
+				t.Fatalf("gotQuit=%v closeCalls=%d; want true and 1", gotQuit, mgr.closeCalls.Load())
+			}
+		})
+	}
+
+	t.Run("runProgram error closes ContextManager", func(t *testing.T) {
+		mgr := &countingContextManager{
+			ContextManager: k8s.NewStaticContextManager(
+				"dev-gke",
+				k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: newFakeTUIReader()},
+			),
+		}
+		cmd := newRootCmd(tuiDeps{
+			stdout:     io.Discard,
+			stderr:     io.Discard,
+			auditPath:  filepath.Join(tmp, "audit.jsonl"),
+			sessionDir: filepath.Join(tmp, "sessions"),
+			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+				return mgr, nil
+			},
+			runProgram: func(tea.Model) error {
+				return errors.New("terminal broken")
+			},
+		})
+		cmd.SetArgs([]string{"--config", emptyCfgDir})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "terminal broken") {
+			t.Fatalf("expected runProgram error, got %v", err)
+		}
+		if mgr.closeCalls.Load() != 1 {
+			t.Fatalf("closeCalls = %d, want 1", mgr.closeCalls.Load())
+		}
+	})
+}
+
+func TestTUIRootConfiguredS1S2AndDefaultKeyEnvMessages(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+
+	cfgS1S2 := filepath.Join(tmp, "s1s2")
+	writeTestFile(t, filepath.Join(cfgS1S2, "kais.yaml"), `apiVersion: kais.io/v1alpha1
+ai:
+  system1Profile: s1
+  system2Profile: local
+  profiles:
+    s1:
+      provider: gemini-decision
+      model: gemini-decision-1
+      baseURL: http://127.0.0.1:1
+    local:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: http://127.0.0.1:11434/v1
+`)
+	rd := newFakeTUIReader()
+	mgr := &countingContextManager{
+		ContextManager: k8s.NewStaticContextManager(
+			"dev-gke",
+			k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd},
+		),
+	}
+	var captured *tui.Model
+	cmd := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(_ string, override string) (engine.ContextManager, error) {
+			if override != "" {
+				_, _ = mgr.SwitchContext(override)
+			}
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			captured, _ = driveModel(t, model.(*tui.Model), 120, 36)
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgS1S2, "--context", "dev-gke", "--view", ":no"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("configured S1+S2 startup failed: %v", err)
+	}
+	plain := tui.SanitizeMultiline(captured.View().Content)
+	for _, want := range []string{"S1:gemini-decision-1", "S2:gemma-4-26b-a4b-it", "node-1"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("configured S1+S2 view missing %q:\n%s", want, plain)
+		}
+	}
+
+	for _, tc := range []struct {
+		provider string
+		baseURL  string
+		wantEnv  string
+	}{
+		{provider: "anthropic", baseURL: "https://api.anthropic.com", wantEnv: "ANTHROPIC_API_KEY"},
+		{provider: "openai-compat", baseURL: "https://api.example.com/v1", wantEnv: "OPENAI_API_KEY"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			dir := filepath.Join(tmp, tc.provider)
+			writeTestFile(t, filepath.Join(dir, "kais.yaml"), `apiVersion: kais.io/v1alpha1
+ai:
+  defaultProfile: p
+  profiles:
+    p:
+      provider: `+tc.provider+`
+      model: claude-opus-5-5
+      baseURL: `+tc.baseURL+"\n")
+			rd2 := newFakeTUIReader()
+			mgr2 := &countingContextManager{
+				ContextManager: k8s.NewStaticContextManager(
+					"dev-gke",
+					k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd2},
+				),
+			}
+			var viewText string
+			c := newRootCmd(tuiDeps{
+				stdout:     io.Discard,
+				stderr:     io.Discard,
+				auditPath:  filepath.Join(tmp, "audit.jsonl"),
+				sessionDir: filepath.Join(tmp, "sessions"),
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					return mgr2, nil
+				},
+				runProgram: func(model tea.Model) error {
+					m, _ := driveModel(t, model.(*tui.Model), 100, 24)
+					viewText = tui.SanitizeMultiline(m.View().Content)
+					return nil
+				},
+			})
+			c.SetArgs([]string{"--config", dir})
+			if err := c.Execute(); err != nil {
+				t.Fatalf("Execute failed: %v", err)
+			}
+			if !strings.Contains(viewText, tc.wantEnv) {
+				t.Fatalf("missing %s in view:\n%s", tc.wantEnv, viewText)
+			}
+		})
+	}
+}

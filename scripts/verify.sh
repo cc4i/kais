@@ -97,8 +97,9 @@ for dir in kaiscore cmd internal pkg; do
     fi
 done
 if [ -n "$FOUND_TODOS" ]; then
-    echo "  ⚠️  Warning: Active TODO/FIXME comments detected:"
+    echo "  ❌ Active TODO/FIXME stubs detected in production directories:"
     printf "%s" "$FOUND_TODOS"
+    exit 1
 else
     echo "  ✓ Zero unapproved TODO/FIXME stubs in production directories."
 fi

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -22,15 +23,25 @@ import (
 // Fakes
 // ---------------------------------------------------------------------------
 
+type orchPodLogCall struct {
+	ns        string
+	pod       string
+	container string
+	opts      engine.LogOptions
+}
+
 type orchFakeReader struct {
-	name    string
-	docs    map[engine.GVR][]engine.ResourceDoc
-	metrics *engine.MetricsSnapshot
-	logs    map[string]string
+	name      string
+	docs      map[engine.GVR][]engine.ResourceDoc
+	metrics   *engine.MetricsSnapshot
+	logs      map[string]string
+	getErrors map[engine.GVR]error
 
 	mu          sync.Mutex
 	listCalls   int
 	listNS      map[engine.GVR][]string
+	podLogCalls []orchPodLogCall
+	logsClosed  []bool
 	dryRunCalls int
 	applyCalls  int
 }
@@ -46,8 +57,24 @@ func (f *orchFakeReader) ResolveGVR(_ context.Context, short string) (engine.GVR
 		return engine.GVRNodes, nil
 	case "deploy", "deployment", "deployments":
 		return engine.GVRDeployments, nil
+	case "sts", "statefulset", "statefulsets":
+		return engine.GVRStatefulSets, nil
+	case "ds", "daemonset", "daemonsets":
+		return engine.GVRDaemonSets, nil
+	case "rs", "replicaset", "replicasets":
+		return engine.GVRReplicaSets, nil
+	case "job", "jobs":
+		return engine.GVRJobs, nil
+	case "cj", "cronjob", "cronjobs":
+		return engine.GVRCronJobs, nil
 	case "svc", "service", "services":
 		return engine.GVRServices, nil
+	case "ns", "namespace", "namespaces":
+		return engine.GVRNamespaces, nil
+	case "secret", "secrets":
+		return engine.GVRSecrets, nil
+	case "cm", "configmap", "configmaps":
+		return engine.GVRConfigMaps, nil
 	default:
 		return engine.GVR{}, fmt.Errorf("unknown resource %q", short)
 	}
@@ -59,6 +86,9 @@ func (f *orchFakeReader) PreferredGVR(_ context.Context, candidates ...engine.GV
 	return engine.GVR{}, false, nil
 }
 func (f *orchFakeReader) Get(_ context.Context, gvr engine.GVR, ns, name string) (*engine.ResourceDoc, error) {
+	if err := f.getErrors[gvr]; err != nil {
+		return nil, err
+	}
 	for _, d := range f.docs[gvr] {
 		if d.Ref.Namespace == ns && d.Ref.Name == name {
 			cp := d
@@ -96,8 +126,52 @@ func (f *orchFakeReader) namespacesFor(gvr engine.GVR) []string {
 func (f *orchFakeReader) Describe(context.Context, engine.GVR, string, string) (string, error) {
 	return "kind: Pod\n", nil
 }
-func (f *orchFakeReader) PodLogs(_ context.Context, ns, pod, _ string, _ engine.LogOptions) (io.ReadCloser, error) {
-	return io.NopCloser(strings.NewReader(f.logs[ns+"/"+pod])), nil
+func (f *orchFakeReader) PodLogs(_ context.Context, ns, pod, container string, opts engine.LogOptions) (io.ReadCloser, error) {
+	closed := false
+	f.mu.Lock()
+	f.podLogCalls = append(f.podLogCalls, orchPodLogCall{ns: ns, pod: pod, container: container, opts: opts})
+	f.logsClosed = append(f.logsClosed, false)
+	idx := len(f.logsClosed) - 1
+	f.mu.Unlock()
+	_ = closed
+	// Track close inside a slice-safe closure.
+	return &funcCloseReader{Reader: strings.NewReader(f.logs[ns+"/"+pod]), onClose: func() {
+		f.mu.Lock()
+		f.logsClosed[idx] = true
+		f.mu.Unlock()
+	}}, nil
+}
+
+type funcCloseReader struct {
+	io.Reader
+	onClose func()
+}
+
+func (f *funcCloseReader) Close() error {
+	if f.onClose != nil {
+		f.onClose()
+	}
+	return nil
+}
+
+func (f *orchFakeReader) lastPodLogCall() (orchPodLogCall, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.podLogCalls) == 0 {
+		return orchPodLogCall{}, false
+	}
+	return f.podLogCalls[len(f.podLogCalls)-1], true
+}
+
+func (f *orchFakeReader) allLogsClosed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.logsClosed {
+		if !c {
+			return false
+		}
+	}
+	return true
 }
 func (f *orchFakeReader) Metrics(context.Context, string) (*engine.MetricsSnapshot, error) {
 	if f.metrics == nil {
@@ -595,8 +669,8 @@ func TestNaturalLanguageCapturedViewChipsAndContextSync(t *testing.T) {
 	if ws.ClusterContext != "prod-gke" || ws.PolicyMode != engine.PolicyObserve || ws.Namespace != "" || ws.ActiveResource != nil {
 		t.Fatalf("workspace not synced after conversational switch: %+v", ws)
 	}
-	if ws.LastPayload != `{"payload":"<REDACTED>"}` || ws.ActiveView != engine.ViewDynamicTable || ws.SessionID != "sess-9" {
-		t.Fatalf("workspace payload/view/session not synced: %+v", ws)
+	if ws.LastPayload != "" || ws.ActiveView != engine.ViewDynamicTable || ws.SessionID != "" {
+		t.Fatalf("workspace payload/view/session not cleared after conversational switch: %+v", ws)
 	}
 }
 
@@ -712,5 +786,639 @@ func TestOrchestratorCLIVerbsDiagnoseDeepAndPopView(t *testing.T) {
 	}
 	if _, err := orch.Dispatch(ctx, engine.Action{Kind: "bad", Input: "x"}, nil); err == nil {
 		t.Errorf("expected error on invalid action kind")
+	}
+}
+
+type stubResettableDeepAgent struct {
+	mu          sync.Mutex
+	calls       int
+	resets      int
+	livePayload string
+	lastReq     engine.DeepAnalysisRequest
+	onAnalyze   func(turn int)
+	result      *engine.DeepAnalysisResult
+	err         error
+}
+
+func (s *stubResettableDeepAgent) Analyze(_ context.Context, req engine.DeepAnalysisRequest, _ func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
+	s.mu.Lock()
+	s.calls++
+	turn := s.calls
+	s.lastReq = req
+	s.mu.Unlock()
+	if s.onAnalyze != nil {
+		s.onAnalyze(turn)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return nil, s.err
+	}
+	if s.result != nil {
+		return s.result, nil
+	}
+	return &engine.DeepAnalysisResult{Narrative: "ok", Provider: engine.ProviderGemini, Model: "gemini-4-neon", OutboundPayload: s.livePayload}, nil
+}
+func (s *stubResettableDeepAgent) CheckModels(context.Context) ([]engine.ModelHealth, error) {
+	return nil, nil
+}
+func (s *stubResettableDeepAgent) LastOutboundPayload() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.livePayload
+}
+func (s *stubResettableDeepAgent) ResetOutboundPayload() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resets++
+	s.livePayload = ""
+}
+func (s *stubResettableDeepAgent) setLivePayload(p string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.livePayload = p
+}
+
+type stubOutboundRouter struct {
+	mu      sync.Mutex
+	payload string
+	res     *engine.DecisionResult
+	err     error
+}
+
+func (s *stubOutboundRouter) Route(context.Context, engine.DecisionRequest) (*engine.DecisionResult, error) {
+	return s.res, s.err
+}
+func (s *stubOutboundRouter) Mode() string { return "gemini-decision" }
+func (s *stubOutboundRouter) LastOutboundPayload() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.payload
+}
+
+func TestOrchestratorNewInitializesEmptyActiveViewAndNormalizesNS(t *testing.T) {
+	t.Parallel()
+
+	for _, rawNS := range []string{"all", "-", "ALL"} {
+		orch := orchestrator.New(orchestrator.Dependencies{Reader: newTestFixtureReader("prod"), Namespace: rawNS})
+		ws := orch.Workspace()
+		if ws.Namespace != "" {
+			t.Fatalf("New(Namespace=%q).Namespace = %q, want \"\"", rawNS, ws.Namespace)
+		}
+		if ws.ActiveView != "" || len(ws.ViewStack) != 0 {
+			t.Fatalf("New must initialize empty ActiveView and ViewStack, got %+v", ws)
+		}
+	}
+
+	noReader := orchestrator.New(orchestrator.Dependencies{ClusterContext: "dev-gke"})
+	if _, err := noReader.Dispatch(context.Background(), engine.Action{Kind: engine.ActionShortcut, Input: ":po"}, nil); err == nil {
+		t.Fatalf("expected error on missing reader")
+	}
+	if ws := noReader.Workspace(); ws.ActiveView != "" || len(ws.ViewStack) != 0 {
+		t.Fatalf("failed initial dispatch must leave ActiveView/ViewStack empty, got %+v", ws)
+	}
+}
+
+func TestOrchestratorParseFlagsNSContainersAndSettersDeepCopy(t *testing.T) {
+	t.Parallel()
+
+	reader := newTestFixtureReader("prod")
+	reader.docs[engine.GVRNamespaces] = []engine.ResourceDoc{{
+		Kind: "Namespace",
+		Ref:  engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "payments"},
+		Raw:  map[string]any{"status": map[string]any{"phase": "Active"}},
+	}}
+	reader.docs[engine.GVRPods] = append(reader.docs[engine.GVRPods], engine.ResourceDoc{
+		APIVersion: "v1", Kind: "Pod",
+		Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "pay-1"},
+		Labels: map[string]string{"app": "pay"},
+		Raw:    map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "api"}, map[string]any{"name": "istio-proxy"}}}, "status": map[string]any{"phase": "Running"}},
+	})
+	reader.logs["payments/pay-1"] = "ERROR status=500 boom\n"
+
+	orch := orchestrator.New(orchestrator.Dependencies{Reader: reader, ClusterContext: "dev-gke", Namespace: "prod"})
+	ctx := context.Background()
+
+	// SetActiveResource + Workspace deep copy
+	origRef := &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-api-1"}
+	orch.SetActiveResource(origRef)
+	origRef.Name = "mutated-outside"
+	ws := orch.Workspace()
+	if ws.ActiveResource == nil || ws.ActiveResource.Name != "checkout-api-1" {
+		t.Fatalf("SetActiveResource must copy input pointer: %+v", ws.ActiveResource)
+	}
+	ws.ActiveResource.Name = "mutated-copy"
+	if orch.Workspace().ActiveResource.Name != "checkout-api-1" {
+		t.Fatalf("Workspace must return deep-copied ActiveResource")
+	}
+
+	// SetNamespace normalizes and clears ActiveResource ONLY when normalized namespace changes
+	orch.SetNamespace("prod") // no-op change keeps ActiveResource
+	if orch.Workspace().ActiveResource == nil {
+		t.Fatalf("SetNamespace same namespace should preserve ActiveResource")
+	}
+	orch.SetNamespace("payments")
+	if ws := orch.Workspace(); ws.Namespace != "payments" || ws.ActiveResource != nil {
+		t.Fatalf("SetNamespace change must normalize and clear ActiveResource: %+v", ws)
+	}
+	orch.SetNamespace("-")
+	if orch.Workspace().Namespace != "" {
+		t.Fatalf("SetNamespace(\"-\") must normalize to \"\"")
+	}
+	orch.SetActiveResource(&engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-api-1"})
+	orch.SetNamespace("all") // normalized "" -> "", unchanged so keeps ref
+	if orch.Workspace().ActiveResource == nil {
+		t.Fatalf("SetNamespace \"all\" when already \"\" should preserve ActiveResource")
+	}
+
+	// Persistent :ns commands vs one-shot :po -n all / :po -A
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":ns empty-ns"}, nil); err != nil {
+		t.Fatalf(":ns empty-ns: %v", err)
+	}
+	if ws := orch.Workspace(); ws.Namespace != "empty-ns" || ws.ActiveResource != nil {
+		t.Fatalf(":ns empty-ns must persist namespace and clear stale ActiveResource on 0 rows: %+v", ws)
+	}
+	orch.SetActiveResource(&engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-api-1"})
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":ns payments"}, nil); err != nil {
+		t.Fatalf(":ns payments: %v", err)
+	}
+	if ws := orch.Workspace(); ws.Namespace != "payments" || ws.ActiveResource == nil || ws.ActiveResource.Name != "pay-1" {
+		t.Fatalf(":ns payments must persist namespace and sync row 0 pay-1 (replacing stale prod ref): %+v", ws)
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":po -n all"}, nil); err != nil {
+		t.Fatalf(":po -n all: %v", err)
+	}
+	if orch.Workspace().Namespace != "payments" {
+		t.Fatalf(":po -n all must be one-shot, got ns=%q", orch.Workspace().Namespace)
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":po -A"}, nil); err != nil {
+		t.Fatalf(":po -A: %v", err)
+	}
+	if got := reader.namespacesFor(engine.GVRPods); len(got) < 2 || got[len(got)-1] != "" || got[len(got)-2] != "" {
+		t.Fatalf(":po -n all and :po -A must list with empty ns, got %v", got)
+	}
+	for _, cmd := range []string{":ns -", ":ns all", ":namespaces -"} {
+		orch.SetNamespace("payments")
+		if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: cmd}, nil); err != nil {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+		if orch.Workspace().Namespace != "" {
+			t.Fatalf("%s must clear Workspace.Namespace, got %q", cmd, orch.Workspace().Namespace)
+		}
+	}
+
+	// :po --namespace=payments, logs -c api / --container=istio-proxy, and dangling flag errors
+	if v, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":po --namespace=payments"}, nil); err != nil || v.Title != "PO (payments)" {
+		t.Fatalf(":po --namespace=payments = (%+v, %v)", v, err)
+	}
+	for _, lc := range []string{"logs pay-1 -n payments -c api", "logs pay-1 -n payments --container=istio-proxy"} {
+		if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: lc}, nil); err != nil {
+			t.Fatalf("%s: %v", lc, err)
+		}
+	}
+	if call, ok := reader.lastPodLogCall(); !ok || call.container != "istio-proxy" || call.opts.TailLines != 200 {
+		t.Fatalf("expected --container=istio-proxy with TailLines=200, got %+v", call)
+	}
+	for _, bad := range []string{":po -n", ":po --namespace", "logs pay-1 -c", "logs pay-1 --container"} {
+		if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: bad}, nil); err == nil {
+			t.Fatalf("expected usage error for dangling flag %q", bad)
+		}
+	}
+}
+
+func TestOrchestratorTurnScopedPayloadCaptureAndContextSwitchIsolation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dev := newTestFixtureReader("dev")
+	prod := newTestFixtureReader("prod")
+
+	// 1. S1 capture via outboundReader on HTTP 500 + Turn 2 clears Turn 1 payload before callback + post-turn Ctrl-V retains LastPayload.
+	mgr := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	gate, _ := devProdGate(t)
+	s1 := &stubOutboundRouter{payload: `{"s1":"<REDACTED>"}`, err: fmt.Errorf("%w: HTTP 500", engine.ErrDecisionUnavailable)}
+	s2 := &stubResettableDeepAgent{}
+	var midTurnS1 string
+	orch := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: mgr, DecisionRouter: s1, DeepAgent: s2, PolicyGate: gate,
+		Scrubber: redact.DefaultScrubber(), Namespace: "prod",
+	})
+	s2.onAnalyze = func(turn int) {
+		switch turn {
+		case 1:
+			midTurnS1 = orch.Workspace().LastPayload
+			s2.setLivePayload(`{"s2":"turn1"}`)
+		case 2:
+			// Before S2 captures, LastPayload should still hold Turn 2 S1 or empty — never Turn 1's `{"s2":"turn1"}`.
+			midTurnS1 = orch.Workspace().LastPayload
+		}
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "check pods"}, nil); err != nil {
+		t.Fatalf("Turn 1 NL: %v", err)
+	}
+	if midTurnS1 != `{"s1":"<REDACTED>"}` {
+		t.Fatalf("expected mid-turn S1 fallback payload, got %q", midTurnS1)
+	}
+	if orch.Workspace().LastPayload != `{"s2":"turn1"}` {
+		t.Fatalf("defer must retain Turn 1 LastPayload for post-turn Ctrl-V, got %q", orch.Workspace().LastPayload)
+	}
+
+	// Turn 2 via diagnose --deep with S2 failure before callback clears Turn 1's payload.
+	s2.err = errors.New("early cancel before callback")
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "diagnose checkout-api -n prod", Deep: true}, nil); err == nil {
+		t.Fatalf("expected Turn 2 error")
+	}
+	if orch.Workspace().LastPayload != "" {
+		t.Fatalf("Turn 2 failure before S2 callback must not retain Turn 1 payload, got %q", orch.Workspace().LastPayload)
+	}
+
+	// 2. S1 payload captured when PolicyGate.CheckMutation denies Turn.
+	s1Mut := &stubOutboundRouter{payload: `{"s1":"scale-req"}`, res: &engine.DecisionResult{MutationIntent: true, OutboundPayload: `{"s1":"scale-req"}`}}
+	orchMut := orchestrator.New(orchestrator.Dependencies{
+		Reader: dev, ContextManager: nil, ClusterContext: "prod-gke",
+		DecisionRouter: s1Mut, DeepAgent: &stubResettableDeepAgent{}, PolicyGate: gate, Scrubber: redact.DefaultScrubber(),
+	})
+	if _, err := orchMut.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "scale prod"}, nil); err == nil {
+		t.Fatalf("expected PolicyGate denial in prod-gke")
+	}
+	if ws := orchMut.Workspace(); ws.LastPayload != `{"s1":"scale-req"}` {
+		t.Fatalf("PolicyGate denial must retain S1 payload (and work when ContextManager==nil), got %+v", ws)
+	}
+
+	// 3. Ctrl-C cancel -> immediate :ctx prod-gke drops unwinding Turn 1 payload (zero cross-cluster bleed).
+	mgr3 := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	s2Race := &stubResettableDeepAgent{err: context.Canceled}
+	orchRace := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: mgr3, DeepAgent: s2Race, PolicyGate: gate, Scrubber: redact.DefaultScrubber(), Namespace: "prod",
+	})
+	s2Race.onAnalyze = func(int) {
+		close(started)
+		<-release
+		s2Race.setLivePayload(`{"s2":"dev-gke-leak"}`)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := orchRace.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "slow dev query", SessionID: "sess-dev"}, nil)
+		done <- err
+	}()
+	<-started
+	if _, err := orchRace.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":ctx prod-gke"}, nil); err != nil {
+		t.Fatalf(":ctx prod-gke: %v", err)
+	}
+	close(release)
+	<-done
+	if ws := orchRace.Workspace(); ws.ClusterContext != "prod-gke" || ws.LastPayload != "" || ws.SessionID != "" || s2Race.resets == 0 {
+		t.Fatalf("cross-cluster unwind bleed or missing reset: ws=%+v resets=%d", ws, s2Race.resets)
+	}
+
+	// 4. Mid-turn switch_kube_context invalidates Workspace() live payload via liveCtx != ClusterContext.
+	mgr4 := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	s2Mid := &stubResettableDeepAgent{}
+	orchMid := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: mgr4, DeepAgent: s2Mid, PolicyGate: gate, Scrubber: redact.DefaultScrubber(), Namespace: "prod",
+	})
+	var midPayloadAfterSwitch string
+	s2Mid.onAnalyze = func(int) {
+		s2Mid.setLivePayload(`{"s2":"before-switch"}`)
+		_, _ = mgr4.SwitchContext("prod-gke")
+		midPayloadAfterSwitch = orchMid.Workspace().LastPayload
+	}
+	if _, err := orchMid.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "switch"}, nil); err != nil {
+		t.Fatalf("mid-turn switch: %v", err)
+	}
+	if midPayloadAfterSwitch != "" {
+		t.Fatalf("Workspace() must return empty LastPayload when ContextManager switched mid-turn, got %q", midPayloadAfterSwitch)
+	}
+}
+
+func TestOrchestratorNarrativeOnlySkipsPushViewAndAll5ViewKindSync(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	r := newTestFixtureReader("prod")
+	s2 := &stubResettableDeepAgent{}
+	orch := orchestrator.New(orchestrator.Dependencies{Reader: r, DeepAgent: s2, ClusterContext: "prod-gke", Namespace: "prod"})
+
+	// Push initial view (:po) -> ActiveView = ViewDynamicTable
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":po"}, nil); err != nil {
+		t.Fatalf(":po: %v", err)
+	}
+
+	// Narrative-only reply (CapturedView == nil) skips PushView while returning synthetic view
+	s2.result = &engine.DeepAnalysisResult{Narrative: "etcd stores state", Provider: engine.ProviderGemini, Model: "gemini-4-neon"}
+	nv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "what is etcd?"}, nil)
+	if err != nil || nv.Title != "kais AI Response" {
+		t.Fatalf("narrative-only reply unexpected: (%+v, %v)", nv, err)
+	}
+	if ws := orch.Workspace(); ws.ActiveView != engine.ViewDynamicTable || len(ws.ViewStack) != 0 {
+		t.Fatalf("narrative-only reply must skip PushView: %+v", ws)
+	}
+
+	// ActionChipClick Deep=true routes to S2, Deep=false routes Tier-0
+	s2.result = &engine.DeepAnalysisResult{
+		Narrative: "perf ok",
+		Provider:  engine.ProviderGemini,
+		Model:     "gemini-4-neon",
+		CapturedView: engine.FormatPerfView(&engine.AppPerformanceReport{
+			Target: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-api-1"},
+		}, engine.TierSystem2Deep, "", nil),
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionChipClick, Input: "deep chip", Deep: true}, nil); err != nil {
+		t.Fatalf("deep chip: %v", err)
+	}
+	if ws := orch.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "checkout-api-1" || ws.ActiveView != engine.ViewPerformanceCanvas {
+		t.Fatalf("PerformanceCanvasView swap failed to sync ActiveResource: %+v", ws)
+	}
+	prevCalls := s2.calls
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionChipClick, Input: ":no", Deep: false}, nil); err != nil {
+		t.Fatalf("Tier-0 chip: %v", err)
+	}
+	if s2.calls != prevCalls {
+		t.Fatalf("Deep=false chip must not invoke S2")
+	}
+
+	// Verify Remaining ViewKinds sync ActiveResource properly: Graph, LogAnomalies, DiffPreview, DynamicTable (row0 & 0-row/ctx-list)
+	views := []*engine.ViewSpec{
+		engine.FormatGraphView(&engine.BlastRadiusView{Root: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "g-root"}}, engine.TierSystem2Deep, "", nil),
+		engine.FormatLogAnomalyView(&engine.LogAnomalyReport{Target: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "l-target"}}, engine.TierSystem2Deep, "", nil),
+		{
+			Kind: engine.ViewDiffConfirmation, Title: "Diff", Tier: engine.TierSystem2Deep,
+			DiffPreview: &engine.PatchPreview{Target: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "d-target"}},
+		},
+		engine.FormatResourceTable("PO", engine.GVRPods, r.docs[engine.GVRPods], engine.TierSystem2Deep),
+		engine.FormatResourceTable("EMPTY", engine.GVRPods, nil, engine.TierSystem2Deep),
+	}
+	wantNames := []string{"g-root", "l-target", "d-target", "checkout-api-1", ""}
+	for i, cv := range views {
+		s2.result = &engine.DeepAnalysisResult{Narrative: "done", CapturedView: cv}
+		if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: fmt.Sprintf("view %d", i)}, nil); err != nil {
+			t.Fatalf("dispatch %d: %v", i, err)
+		}
+		ws := orch.Workspace()
+		if wantNames[i] == "" {
+			if ws.ActiveResource != nil {
+				t.Fatalf("0-row table must clear ActiveResource, got %+v", ws.ActiveResource)
+			}
+		} else if ws.ActiveResource == nil || ws.ActiveResource.Name != wantNames[i] {
+			t.Fatalf("view %d (%s) synced ActiveResource = %+v, want %q", i, cv.Kind, ws.ActiveResource, wantNames[i])
+		}
+	}
+
+	// Context-list from S2 list_kube_contexts also clears ActiveResource.
+	orch.SetActiveResource(&engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "stale"})
+	ctxList := engine.FormatContextsView("Kube Contexts", "", []engine.ContextInfo{{Name: "dev-gke", Active: true}}, nil, engine.TierSystem2Deep, "gemini/gemini-4-neon")
+	s2.result = &engine.DeepAnalysisResult{Narrative: "listed contexts", CapturedView: ctxList}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "list contexts"}, nil); err != nil {
+		t.Fatalf("S2 context list: %v", err)
+	}
+	if orch.Workspace().ActiveResource != nil {
+		t.Fatalf("S2 context-list swap must clear ActiveResource, got %+v", orch.Workspace().ActiveResource)
+	}
+}
+
+func TestOrchestratorTargetResolverPerfDiagnoseAndTopo(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	r := newTestFixtureReader("prod")
+	r.docs[engine.GVRStatefulSets] = []engine.ResourceDoc{{
+		APIVersion: "apps/v1", Kind: "StatefulSet",
+		Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "statefulsets", Namespace: "prod", Name: "redis"},
+		Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "redis"}}}},
+	}}
+	r.docs[engine.GVRPods] = append(r.docs[engine.GVRPods], engine.ResourceDoc{
+		APIVersion: "v1", Kind: "Pod",
+		Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "pay-pod-1"},
+		Labels: map[string]string{"app": "pay"},
+		Raw:    map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app"}}}},
+	})
+	orch := orchestrator.New(orchestrator.Dependencies{Reader: r, ClusterContext: "prod-gke", Namespace: ""})
+
+	// 1. Invalid target grammar (>= 4 slash segments, unknown kind/, empty target for perf/topo/diagnose).
+	for _, bad := range []string{"perf a/b/c/d", "perf boguskind/api -n prod", "describe boguskind/api -n prod", "perf", "topo", "diagnose"} {
+		if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: bad}, nil); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+
+	// 2. Restricted ActiveResource.Namespace inheritance in all-NS mode: explicit ":perf checkout-api" ignores unrelated payments/pay-pod-1 selection,
+	//    then resolves actual workload namespace "prod" before Graph/Title/Chips.
+	orch.SetActiveResource(&engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "pay-pod-1"})
+	pv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "perf checkout-api"}, nil)
+	if err != nil {
+		t.Fatalf("perf checkout-api: %v", err)
+	}
+	if pv.Performance == nil || pv.Performance.Target.Namespace != "prod" || pv.Performance.Target.Name != "checkout-api" {
+		t.Fatalf("expected resolved Target prod/checkout-api, got %+v", pv.Performance)
+	}
+
+	// 3. ":perf sts/redis -n prod" preserves StatefulSet ResourceRef on Performance.Target, ActiveResource, and [1] chip.
+	stsPerf, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "perf sts/redis -n prod"}, nil)
+	if err != nil {
+		t.Fatalf("perf sts/redis: %v", err)
+	}
+	if stsPerf.Performance.Target.Resource != "statefulsets" || stsPerf.Chips[0].Command != "topo statefulsets/redis -n prod" {
+		t.Fatalf("perf clobbered non-deployment ref or chip: target=%+v chips=%+v", stsPerf.Performance.Target, stsPerf.Chips)
+	}
+	if ws := orch.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Resource != "statefulsets" || ws.ActiveResource.Name != "redis" {
+		t.Fatalf("perf must preserve ActiveResource statefulsets/redis, got %+v", ws.ActiveResource)
+	}
+
+	// 4. Shift-I ("diagnose" with Target = Pod) preserves Pod ResourceRef on Performance.Target, Graph, ActiveResource, and [1] chip.
+	podRef := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-api-1"}
+	dv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: "diagnose", Target: &podRef, Deep: false}, nil)
+	if err != nil {
+		t.Fatalf("Shift-I diagnose: %v", err)
+	}
+	if dv.Performance == nil || dv.Performance.Target.Resource != "pods" || dv.Performance.Target.Name != "checkout-api-1" {
+		t.Fatalf("diagnose clobbered Pod ref: %+v", dv.Performance)
+	}
+	if ws := orch.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Resource != "pods" {
+		t.Fatalf("diagnose must keep Pod ActiveResource, got %+v", ws.ActiveResource)
+	}
+
+	// 5. topo --bottom-up honors BottomUp direction.
+	tv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: "topo checkout-api -n prod --bottom-up"}, nil)
+	if err != nil || tv.Graph == nil || tv.Graph.Direction != "bottom-up" {
+		t.Fatalf("expected bottom-up topology graph, got (%+v, %v)", tv, err)
+	}
+
+	// 6. diagnose propagates perfErr when AnalyzeWorkload fails (nil reader or PodList error).
+	errReader := &failingPodListReader{orchFakeReader: r}
+	errOrch := orchestrator.New(orchestrator.Dependencies{Reader: errReader, Namespace: "prod"})
+	if _, err := errOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "diagnose checkout-api -n prod"}, nil); err == nil {
+		t.Fatalf("diagnose must propagate AnalyzeWorkload perfErr")
+	}
+}
+
+type failingPodListReader struct {
+	*orchFakeReader
+}
+
+func (f *failingPodListReader) List(ctx context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, error) {
+	if gvr == engine.GVRPods {
+		return nil, errors.New("pod list RBAC forbidden")
+	}
+	return f.orchFakeReader.List(ctx, gvr, opts)
+}
+
+func TestOrchestratorTier0NSDescribeYAMLAndLogs(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	r := newTestFixtureReader("prod")
+	r.docs[engine.GVRNamespaces] = []engine.ResourceDoc{{
+		Kind: "Namespace",
+		Ref:  engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "prod"},
+		Raw:  map[string]any{"status": map[string]any{"phase": "Active"}},
+	}}
+	// Secret with empty Kind field to test 9-Kind inference + SafeProjection + last-applied strip + doc.Labels scrub.
+	secretDoc := engine.ResourceDoc{
+		APIVersion: "v1",
+		Kind:       "",
+		Ref:        engine.ResourceRef{Version: "v1", Resource: "secrets", Namespace: "prod", Name: "stripe"},
+		Labels:     map[string]string{"app": "pay", "token": "tok_secret_inline_999"},
+		Annotations: map[string]string{
+			"kubectl.kubernetes.io/last-applied-configuration": `{"secret":"leaked"}`,
+			"owner": "platform",
+		},
+		Raw: map[string]any{
+			"type": "Opaque",
+			"data": map[string]any{"key": "c2tfbGl2ZV9zZWNyZXQ="},
+		},
+	}
+	r.docs[engine.GVRSecrets] = []engine.ResourceDoc{secretDoc}
+
+	// Large ConfigMap for 64 KiB inclusive UTF-8 truncation test (uses multi-byte UTF-8 runes).
+	r.docs[engine.GVRConfigMaps] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "ConfigMap",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "configmaps", Namespace: "prod", Name: "huge"},
+		Raw: map[string]any{"status": map[string]any{"note": strings.Repeat("é", 45000)}},
+	}}
+
+	// Multi-container pods + Deployments for logs (strict matchLabels vs prefix fallback, deterministic sort, 32 KiB inclusive cap, >2 MiB stream close).
+	r.docs[engine.GVRPods] = append(r.docs[engine.GVRPods],
+		engine.ResourceDoc{
+			APIVersion: "v1", Kind: "Pod",
+			Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-b"},
+			Labels: map[string]string{"tier": "backend"},
+			Raw:    map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "primary"}, map[string]any{"name": "sidecar"}}}},
+		},
+		engine.ResourceDoc{
+			APIVersion: "v1", Kind: "Pod",
+			Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-a"},
+			Labels: map[string]string{"tier": "backend"},
+			Raw:    map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "primary"}}}},
+		},
+	)
+	r.docs[engine.GVRDeployments] = append(r.docs[engine.GVRDeployments],
+		engine.ResourceDoc{
+			APIVersion: "apps/v1", Kind: "Deployment",
+			Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "matched"},
+			Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"tier": "backend"}}}},
+		},
+		engine.ResourceDoc{
+			APIVersion: "apps/v1", Kind: "Deployment",
+			Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "nomatch"},
+			Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"tier": "missing"}}}},
+		},
+	)
+
+	// Build 250 log lines + bearer secret to test trailing-200 retention and scrubbing.
+	var lines []string
+	for i := 1; i <= 250; i++ {
+		lines = append(lines, fmt.Sprintf("INFO line-%03d Authorization: Bearer secret_log_tok_12345", i))
+	}
+	r.logs["prod/api-a"] = strings.Join(lines, "\n") + "\n"
+
+	orch := orchestrator.New(orchestrator.Dependencies{Reader: r, ClusterContext: "prod-gke", Namespace: "prod"})
+
+	// 1. ns with no target lists GVRNamespaces; ns prod sets Namespace & lists pods.
+	nsView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":ns"}, nil)
+	if err != nil || len(nsView.Rows) != 1 || nsView.Rows[0].ID != "prod" {
+		t.Fatalf(":ns list failed: (%+v, %v)", nsView, err)
+	}
+
+	// 2. describe secret/stripe: infers Kind=Secret, omits raw secret/token/last-applied, sets Rows[i].Ref==nil, updates ActiveResource.
+	dv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "describe secret/stripe -n prod"}, nil)
+	if err != nil {
+		t.Fatalf("describe secret: %v", err)
+	}
+	for _, row := range dv.Rows {
+		if row.Ref != nil {
+			t.Fatalf("describe detail rows must have Ref == nil")
+		}
+	}
+	if strings.Contains(dv.Narrative, "tok_secret_inline_999") || strings.Contains(dv.Narrative, "leaked") || strings.Contains(dv.Narrative, "c2tfbGl2ZV9zZWNyZXQ=") || !strings.Contains(dv.Narrative, "<REDACTED:") {
+		t.Fatalf("describe secret projection wrong: %s", dv.Narrative)
+	}
+	if ws := orch.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Resource != "secrets" || ws.ActiveResource.Name != "stripe" {
+		t.Fatalf("describe must update ActiveResource to secret/stripe: %+v", ws.ActiveResource)
+	}
+
+	// 3. yaml targeting current ActiveResource (from describe) returns Columns:nil, Rows:nil, redacted YAML.
+	yv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: "yaml"}, nil)
+	if err != nil {
+		t.Fatalf("yaml chained after describe: %v", err)
+	}
+	if len(yv.Columns) != 0 || len(yv.Rows) != 0 || strings.Contains(yv.Narrative, "tok_secret_inline_999") {
+		t.Fatalf("yaml view contract violated: cols=%d rows=%d narrative=%s", len(yv.Columns), len(yv.Rows), yv.Narrative)
+	}
+
+	// 4. 64 KiB inclusive UTF-8 cap on huge ConfigMap.
+	hugeY, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "yaml cm/huge -n prod"}, nil)
+	if err != nil {
+		t.Fatalf("yaml cm/huge: %v", err)
+	}
+	if len(hugeY.Narrative) > 64*1024 || !strings.HasSuffix(hugeY.Narrative, "\n... [truncated]") || !utf8.ValidString(hugeY.Narrative) {
+		t.Fatalf("yaml truncation budget/UTF-8 violated: len=%d validUTF8=%v", len(hugeY.Narrative), utf8.ValidString(hugeY.Narrative))
+	}
+
+	// 5. logs on deployment "matched" deterministically sorts api-a before api-b, defaults container="primary", keeps trailing 200 lines, closes stream, sets ActiveResource=&podRef.
+	lv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "logs deploy/matched -n prod"}, nil)
+	if err != nil {
+		t.Fatalf("logs deploy/matched: %v", err)
+	}
+	call, _ := r.lastPodLogCall()
+	if call.pod != "api-a" || call.container != "primary" || call.opts.TailLines != 200 || !r.allLogsClosed() {
+		t.Fatalf("unexpected logs PodLogs call: %+v closed=%v", call, r.allLogsClosed())
+	}
+	if strings.Contains(lv.Narrative, "line-001") || !strings.Contains(lv.Narrative, "line-250") || strings.Contains(lv.Narrative, "secret_log_tok_12345") {
+		t.Fatalf("logs must keep scrubbed trailing 200 lines: %q", lv.Narrative)
+	}
+	if orch.Workspace().ActiveResource == nil || orch.Workspace().ActiveResource.Name != "api-a" {
+		t.Fatalf("logs must set ActiveResource to api-a, got %+v", orch.Workspace().ActiveResource)
+	}
+
+	// Strict matchLabels: deploy "nomatch" has matchLabels that match 0 pods -> explicit error (does NOT fall back to prefix).
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "logs deploy/nomatch -n prod"}, nil); err == nil {
+		t.Fatalf("expected 0-pod error when matchLabels matches zero pods")
+	}
+
+	// Unsupported kind error for logs.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "logs node/prod-node-1"}, nil); err == nil {
+		t.Fatalf("expected error for logs on node")
+	}
+
+	// pods/get RBAC denial falls back to container="" cleanly.
+	r.getErrors = map[engine.GVR]error{engine.GVRPods: errors.New("forbidden")}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "logs api-a -n prod"}, nil); err != nil {
+		t.Fatalf("logs pods/get fallback failed: %v", err)
+	}
+	if call, _ := r.lastPodLogCall(); call.container != "" {
+		t.Fatalf("expected empty container fallback on pods/get error, got %q", call.container)
+	}
+	r.getErrors = nil
+
+	// 32 KiB inclusive UTF-8 cap + single-pass 2 MiB read on >2.5 MiB single/multi-line stream.
+	r.logs["prod/api-b"] = strings.Repeat("ERROR logline="+strings.Repeat("é", 600)+"\n", 200)
+	hugeLogV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "logs api-b -n prod"}, nil)
+	if err != nil {
+		t.Fatalf("logs >32KiB: %v", err)
+	}
+	if len(hugeLogV.Narrative) > 32*1024 || !strings.HasSuffix(hugeLogV.Narrative, "\n... [truncated]") || !utf8.ValidString(hugeLogV.Narrative) || !r.allLogsClosed() {
+		t.Fatalf("logs 32 KiB inclusive cap / UTF-8 / Close violated: len=%d valid=%v", len(hugeLogV.Narrative), utf8.ValidString(hugeLogV.Narrative))
 	}
 }

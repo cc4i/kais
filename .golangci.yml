@@ -38,6 +38,8 @@ linters:
               desc: "Rule 1: kaiscore must not import tcell terminal packages."
             - pkg: "github.com/charmbracelet"
               desc: "Rule 1: kaiscore must not import Bubble Tea / Charmbracelet TUI packages."
+            - pkg: "charm.land"
+              desc: "Rule 1: kaiscore must not import Bubble Tea v2 / Charm packages."
 
         k8s_boundary:
           files:
@@ -49,6 +51,44 @@ linters:
               desc: "Rule 2: only kaiscore/pkg/k8s and kaiscore/pkg/remote may import k8s.io/api."
             - pkg: "k8s.io/client-go"
               desc: "Rule 2: only kaiscore/pkg/k8s and kaiscore/pkg/remote may import k8s.io/client-go."
+
+        tui_boundary:
+          files:
+            - "**/internal/tui/**.go"
+          deny:
+            - pkg: "k8s.io/api"
+              desc: "Rule 2: internal/tui must not import k8s.io/api."
+            - pkg: "k8s.io/client-go"
+              desc: "Rule 2: internal/tui must not import k8s.io/client-go."
+            - pkg: "k8s.io/apimachinery"
+              desc: "Rule 2: internal/tui must not import k8s.io/apimachinery."
+            - pkg: "google.golang.org/adk"
+              desc: "Rule 3: internal/tui must not import google.golang.org/adk."
+            - pkg: "google.golang.org/genai"
+              desc: "Rule 3: internal/tui must not import google.golang.org/genai."
+            - pkg: "github.com/derailed"
+              desc: "Rule 1: internal/tui must not import github.com/derailed."
+            - pkg: "github.com/cc4i/kais/kaiscore/pkg/k8s"
+              desc: "Boundary: internal/tui must not import kaiscore/pkg/k8s directly."
+            - pkg: "github.com/cc4i/kais/kaiscore/pkg/agent"
+              desc: "Boundary: internal/tui must not import kaiscore/pkg/agent directly."
+
+        cmd_boundary:
+          files:
+            - "**/cmd/**.go"
+          deny:
+            - pkg: "k8s.io/api"
+              desc: "Rule 2: cmd binaries must not import k8s.io/api."
+            - pkg: "k8s.io/client-go"
+              desc: "Rule 2: cmd binaries must not import k8s.io/client-go."
+            - pkg: "k8s.io/apimachinery"
+              desc: "Rule 2: cmd binaries must not import k8s.io/apimachinery."
+            - pkg: "google.golang.org/adk"
+              desc: "Rule 3: cmd binaries must not import google.golang.org/adk."
+            - pkg: "google.golang.org/genai"
+              desc: "Rule 3: cmd binaries must not import google.golang.org/genai."
+            - pkg: "github.com/derailed"
+              desc: "Rule 1: cmd binaries must not import github.com/derailed."
 
         adk_genai_encapsulation:
           files:

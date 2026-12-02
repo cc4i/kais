@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -18,6 +19,22 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
+// ErrMissingAPIKey indicates a non-local System 2 model profile lacks a required API key.
+var ErrMissingAPIKey = errors.New("missing API key for non-local model profile")
+
+func defaultAPIKeyEnv(provider string) string {
+	switch provider {
+	case engine.ProviderGemini, engine.ProviderGeminiDecision:
+		return "GEMINI_API_KEY"
+	case engine.ProviderAnthropic:
+		return "ANTHROPIC_API_KEY"
+	case engine.ProviderOpenAICompat:
+		return "OPENAI_API_KEY"
+	default:
+		return "API_KEY"
+	}
+}
+
 // BuildModel constructs an ADK-Go v2 model.LLM adapter for Gemini (via ADK model/gemini),
 // Anthropic Messages API, or OpenAI-compatible Chat Completions (Ollama/vLLM/OpenAI).
 // Non-local endpoints require an API key; the "ollama" placeholder key is local-only.
@@ -29,7 +46,12 @@ func BuildModel(ctx context.Context, profile engine.ModelProfile, apiKey string,
 		httpClient = http.DefaultClient
 	}
 	missingKey := func(endpoint string) error {
-		return fmt.Errorf("profile %q requires an API key for non-local endpoint %q (set apiKeyEnv in kais.yaml)", profile.Name, endpoint)
+		envName := strings.TrimSpace(profile.APIKeyEnv)
+		if envName == "" {
+			envName = defaultAPIKeyEnv(profile.Provider)
+		}
+		return fmt.Errorf("%w: profile %q requires an API key for non-local endpoint %q (set %s or apiKeyEnv in kais.yaml)",
+			ErrMissingAPIKey, profile.Name, endpoint, envName)
 	}
 	switch profile.Provider {
 	case engine.ProviderGemini:

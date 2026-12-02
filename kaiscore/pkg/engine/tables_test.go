@@ -296,3 +296,39 @@ func TestSharedViewBuilders(t *testing.T) {
 		t.Errorf("nil policyLookup should render empty POLICY, got %q", nilPolicy.Rows[0].Cells[3])
 	}
 }
+
+func TestFormatPerfAndGraphDefaultChipsPreserveNamespaceAndResource(t *testing.T) {
+	t.Parallel()
+
+	perfProd := &engine.AppPerformanceReport{
+		Target: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "api"},
+	}
+	pvProd := engine.FormatPerfView(perfProd, engine.TierLocalFast, "tier0-local", nil)
+	if pvProd.Chips[0].Command != "topo api -n prod" {
+		t.Fatalf("FormatPerfView default chip = %q, want %q", pvProd.Chips[0].Command, "topo api -n prod")
+	}
+
+	gvProd := engine.FormatGraphView(&engine.BlastRadiusView{Root: perfProd.Target}, engine.TierLocalFast, "tier0-local", nil)
+	if gvProd.Chips[0].Command != "perf api -n prod" {
+		t.Fatalf("FormatGraphView default chip = %q, want %q", gvProd.Chips[0].Command, "perf api -n prod")
+	}
+
+	perfPod := &engine.AppPerformanceReport{
+		Target: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "api-1"},
+	}
+	pvPod := engine.FormatPerfView(perfPod, engine.TierLocalFast, "tier0-local", nil)
+	if pvPod.Chips[0].Command != "topo pods/api-1 -n payments" {
+		t.Fatalf("FormatPerfView non-deploy chip = %q, want %q", pvPod.Chips[0].Command, "topo pods/api-1 -n payments")
+	}
+	gvPod := engine.FormatGraphView(&engine.BlastRadiusView{Root: perfPod.Target}, engine.TierLocalFast, "tier0-local", nil)
+	if gvPod.Chips[0].Command != "perf pods/api-1 -n payments" {
+		t.Fatalf("FormatGraphView non-deploy chip = %q, want %q", gvPod.Chips[0].Command, "perf pods/api-1 -n payments")
+	}
+
+	pvNoNS := engine.FormatPerfView(&engine.AppPerformanceReport{
+		Target: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Name: "api"},
+	}, engine.TierLocalFast, "tier0-local", nil)
+	if pvNoNS.Chips[0].Command != "topo api" {
+		t.Fatalf("FormatPerfView no-ns chip = %q, want %q", pvNoNS.Chips[0].Command, "topo api")
+	}
+}

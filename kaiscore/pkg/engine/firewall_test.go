@@ -32,6 +32,7 @@ func checkImports(relPath string, imports []string) []firewallViolation {
 		"github.com/derailed/tview",
 		"github.com/derailed/tcell",
 		"github.com/charmbracelet",
+		"charm.land",
 	}
 	rule2Denied := []string{
 		"k8s.io/api",
@@ -170,6 +171,7 @@ func TestKaiscoreGoModContainsZeroProhibitedModules(t *testing.T) {
 		"github.com/derailed/tview",
 		"github.com/derailed/tcell",
 		"github.com/charmbracelet/",
+		"charm.land/",
 	}
 	for _, mod := range prohibited {
 		if strings.Contains(content, mod) {
@@ -197,6 +199,12 @@ func TestFirewallRejectsProhibitedImports(t *testing.T) {
 			name:      "Rule 1 rejects charmbracelet bubbletea in pkg/config",
 			relPath:   "pkg/config/bad.go",
 			src:       `package config; import _ "github.com/charmbracelet/bubbletea"`,
+			wantCount: 1,
+		},
+		{
+			name:      "Rule 1 rejects charm.land/bubbletea/v2 in pkg/engine",
+			relPath:   "pkg/engine/bad.go",
+			src:       `package engine; import _ "charm.land/bubbletea/v2"`,
 			wantCount: 1,
 		},
 		{

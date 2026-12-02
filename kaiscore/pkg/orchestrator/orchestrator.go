@@ -20,6 +20,14 @@ import (
 
 const tier0Mode = "tier0-local"
 
+type payloadResetter interface {
+	ResetOutboundPayload()
+}
+
+type outboundReader interface {
+	LastOutboundPayload() string
+}
+
 // system2ToolNames advertises the System 2 tool surface to the optional System 1 router.
 var system2ToolNames = []string{
 	"list_kube_contexts", "switch_kube_context", "list_resources", "get_resource", "get_pod_logs",
@@ -57,8 +65,11 @@ type Dependencies struct {
 type Orchestrator struct {
 	deps Dependencies
 
-	mu        sync.RWMutex
-	workspace engine.WorkspaceState
+	mu             sync.RWMutex
+	workspace      engine.WorkspaceState
+	nextTurnID     uint64
+	inFlightTurnID uint64
+	inFlightCtx    string
 }
 
 // New constructs a centralized Orchestrator; the workspace policy mode follows PolicyGate.
@@ -69,6 +80,7 @@ func New(deps Dependencies) *Orchestrator {
 	if deps.EscalateThreshold <= 0 {
 		deps.EscalateThreshold = 0.60
 	}
+	deps.Namespace = normalizeNamespace(deps.Namespace)
 	o := &Orchestrator{deps: deps}
 	ctxName := deps.ClusterContext
 	if deps.ContextManager != nil {
@@ -78,7 +90,6 @@ func New(deps Dependencies) *Orchestrator {
 		ClusterContext: ctxName,
 		Namespace:      deps.Namespace,
 		PolicyMode:     o.policyFor(ctxName),
-		ActiveView:     engine.ViewDynamicTable,
 	}
 	return o
 }
@@ -86,12 +97,54 @@ func New(deps Dependencies) *Orchestrator {
 // Workspace returns a concurrency-safe snapshot of the current shared WorkspaceState.
 func (o *Orchestrator) Workspace() engine.WorkspaceState {
 	o.mu.RLock()
-	defer o.mu.RUnlock()
 	cp := o.workspace
+	if o.workspace.ActiveResource != nil {
+		refCp := *o.workspace.ActiveResource
+		cp.ActiveResource = &refCp
+	}
 	if len(o.workspace.ViewStack) > 0 {
 		cp.ViewStack = append([]engine.ViewKind(nil), o.workspace.ViewStack...)
 	}
+	turnID, startedCtx := o.inFlightTurnID, o.inFlightCtx
+	o.mu.RUnlock()
+
+	liveCtx := cp.ClusterContext
+	if o.deps.ContextManager != nil {
+		liveCtx = o.deps.ContextManager.CurrentContext()
+	}
+	if liveCtx != cp.ClusterContext {
+		cp.LastPayload = ""
+		return cp
+	}
+	if turnID > 0 && startedCtx == liveCtx && o.deps.DeepAgent != nil {
+		if live := o.deps.DeepAgent.LastOutboundPayload(); live != "" {
+			cp.LastPayload = live
+		}
+	}
 	return cp
+}
+
+// SetActiveResource updates the tracked active Kubernetes resource target.
+func (o *Orchestrator) SetActiveResource(ref *engine.ResourceRef) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if ref == nil {
+		o.workspace.ActiveResource = nil
+		return
+	}
+	cp := *ref
+	o.workspace.ActiveResource = &cp
+}
+
+// SetNamespace normalizes ns ("all"/"-" -> "") and clears ActiveResource when it changes.
+func (o *Orchestrator) SetNamespace(ns string) {
+	norm := normalizeNamespace(ns)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if norm != o.workspace.Namespace {
+		o.workspace.ActiveResource = nil
+	}
+	o.workspace.Namespace = norm
 }
 
 // PopView pops the previous ViewKind from WorkspaceState (mapped to Esc in TUI).
@@ -108,6 +161,61 @@ func (o *Orchestrator) policyFor(ctxName string) engine.PolicyMode {
 	return o.deps.PolicyGate.EffectiveMode(ctxName)
 }
 
+func (o *Orchestrator) liveContext() string {
+	if o.deps.ContextManager != nil {
+		return o.deps.ContextManager.CurrentContext()
+	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.workspace.ClusterContext
+}
+
+func (o *Orchestrator) resetAgentOutbound() {
+	if r, ok := o.deps.DeepAgent.(payloadResetter); ok && r != nil {
+		r.ResetOutboundPayload()
+	}
+}
+
+func (o *Orchestrator) beginAITurn(sessionID string) (uint64, string) {
+	startedCtx := o.liveContext()
+	o.mu.Lock()
+	o.workspace.LastPayload = ""
+	o.nextTurnID++
+	turnID := o.nextTurnID
+	o.inFlightTurnID = turnID
+	o.inFlightCtx = startedCtx
+	if sessionID != "" {
+		o.workspace.SessionID = sessionID
+	}
+	o.mu.Unlock()
+	o.resetAgentOutbound()
+	return turnID, startedCtx
+}
+
+func (o *Orchestrator) endAITurn(turnID uint64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.inFlightTurnID == turnID {
+		o.inFlightTurnID = 0
+		o.inFlightCtx = ""
+	}
+}
+
+func (o *Orchestrator) persistTurnPayload(turnID uint64, startedCtx, payload string) {
+	if payload == "" {
+		return
+	}
+	liveCtx := o.liveContext()
+	if liveCtx != startedCtx {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.inFlightTurnID == turnID && o.workspace.ClusterContext == startedCtx {
+		o.workspace.LastPayload = payload
+	}
+}
+
 // active atomically returns the live context name and reader.
 func (o *Orchestrator) active() (string, engine.ClusterReader, error) {
 	if o.deps.ContextManager != nil {
@@ -120,7 +228,7 @@ func (o *Orchestrator) active() (string, engine.ClusterReader, error) {
 }
 
 // syncContext re-reads the live context from ContextManager and re-binds workspace policy.
-// A context change clears namespace and active resource. It reports whether the context changed.
+// A context change clears namespace, active resource, view stack, active view, payload, and session.
 func (o *Orchestrator) syncContext() bool {
 	if o.deps.ContextManager == nil {
 		return false
@@ -128,14 +236,23 @@ func (o *Orchestrator) syncContext() bool {
 	name := o.deps.ContextManager.CurrentContext()
 	mode := o.policyFor(name)
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	changed := name != o.workspace.ClusterContext
 	if changed {
 		o.workspace.ClusterContext = name
 		o.workspace.Namespace = ""
 		o.workspace.ActiveResource = nil
+		o.workspace.ViewStack = nil
+		o.workspace.ActiveView = ""
+		o.workspace.LastPayload = ""
+		o.workspace.SessionID = ""
+		o.inFlightTurnID = 0
+		o.inFlightCtx = ""
 	}
 	o.workspace.PolicyMode = mode
+	o.mu.Unlock()
+	if changed {
+		o.resetAgentOutbound()
+	}
 	return changed
 }
 
@@ -144,14 +261,19 @@ func (o *Orchestrator) Dispatch(ctx context.Context, act engine.Action, onDelta 
 	if err := act.Validate(); err != nil {
 		return nil, err
 	}
-	ns := act.Namespace
+	ns := normalizeNamespace(act.Namespace)
 	if ns == "" {
 		ns = o.Workspace().Namespace
 	}
 	switch act.Kind {
 	case engine.ActionUndo:
 		return o.handleUndo(ctx, act)
-	case engine.ActionShortcut, engine.ActionChipClick, engine.ActionCLI:
+	case engine.ActionChipClick:
+		if act.Deep {
+			return o.handleNaturalLanguage(ctx, act, ns, onDelta)
+		}
+		return o.handleLocalOrCLI(ctx, act, ns, onDelta)
+	case engine.ActionShortcut, engine.ActionCLI:
 		return o.handleLocalOrCLI(ctx, act, ns, onDelta)
 	case engine.ActionNaturalLanguage:
 		return o.handleNaturalLanguage(ctx, act, ns, onDelta)
@@ -186,13 +308,16 @@ func (o *Orchestrator) handleUndo(ctx context.Context, act engine.Action) (*engi
 		RouterMode:  tier0Mode,
 		DiffPreview: preview,
 	}
-	o.updateWorkspace(view, "", nil)
+	o.updateWorkspace(view, &preview.Target)
 	return view, nil
 }
 
 func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, ns string, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 	cmd := parseCommand(act.Input, ns)
-	if cmd.namespace != "" {
+	if cmd.parseErr != nil {
+		return nil, cmd.parseErr
+	}
+	if cmd.hasNamespace {
 		ns = cmd.namespace
 	}
 	if cmd.verb == "ctx" || cmd.verb == "context" || cmd.verb == "contexts" {
@@ -205,13 +330,22 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 	}
 
 	switch cmd.verb {
+	case "ns", "namespace", "namespaces":
+		return o.handleNS(ctx, cmd, reader)
+
+	case "describe", "yaml":
+		return o.handleDescribeOrYAML(ctx, act, cmd, ns, reader)
+
+	case "logs":
+		return o.handleLogs(ctx, act, cmd, ns, reader)
+
 	case "health":
 		rep, err := health.NewRunner(reader, ctxName).Run(ctx, ns)
 		if err != nil {
 			return nil, err
 		}
 		view := engine.FormatHealthView(rep, "Cluster Health Report", engine.TierLocalFast, tier0Mode, nil)
-		o.updateWorkspace(view, "", nil)
+		o.syncWorkspaceView(view)
 		return view, nil
 
 	case "upgrade-check":
@@ -220,33 +354,46 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 			return nil, err
 		}
 		view := engine.FormatHealthView(rep, "Kubernetes Upgrade Readiness", engine.TierLocalFast, tier0Mode, nil)
-		o.updateWorkspace(view, "", nil)
+		o.syncWorkspaceView(view)
 		return view, nil
 
 	case "perf":
-		target := cmd.target
-		if target == "" && act.Target != nil {
-			target = act.Target.Name
-		}
-		rep, err := signals.NewCollector(reader, o.deps.Scrubber).AnalyzeWorkload(ctx, ns, target)
+		targetRef, rawTarget, err := o.resolveTarget(ctx, reader, act, cmd, ns, "deployments", false)
 		if err != nil {
 			return nil, err
 		}
+		bareDefault := rawTarget != "" && !strings.Contains(rawTarget, "/")
+		targetRef = resolveNamespacedRefIfEmpty(ctx, reader, targetRef, bareDefault)
+		rep, err := signals.NewCollector(reader, o.deps.Scrubber).AnalyzeWorkload(ctx, targetRef.Namespace, targetRef.Name)
+		if err != nil {
+			return nil, err
+		}
+		if rep != nil {
+			rep.Target = targetRef
+		}
 		view := engine.FormatPerfView(rep, engine.TierLocalFast, tier0Mode, nil)
-		o.updateWorkspace(view, "", &rep.Target)
+		o.updateWorkspace(view, &targetRef)
 		return view, nil
 
 	case "topo", "graph":
-		g, err := graph.NewBuilder(reader).Build(ctx, ns)
+		targetRef, rawTarget, err := o.resolveTarget(ctx, reader, act, cmd, ns, "deployments", false)
 		if err != nil {
 			return nil, err
 		}
-		ref := engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: ns, Name: cmd.target}
-		if act.Target != nil {
-			ref = *act.Target
+		bareDefault := rawTarget != "" && !strings.Contains(rawTarget, "/")
+		targetRef = resolveNamespacedRefIfEmpty(ctx, reader, targetRef, bareDefault)
+		g, err := graph.NewBuilder(reader).Build(ctx, targetRef.Namespace)
+		if err != nil {
+			return nil, err
 		}
-		view := engine.FormatGraphView(g.TopDown(ref), engine.TierLocalFast, tier0Mode, nil)
-		o.updateWorkspace(view, "", &ref)
+		var bv *engine.BlastRadiusView
+		if cmd.bottomUp {
+			bv = g.BottomUp(targetRef)
+		} else {
+			bv = g.TopDown(targetRef)
+		}
+		view := engine.FormatGraphView(bv, engine.TierLocalFast, tier0Mode, nil)
+		o.updateWorkspace(view, &targetRef)
 		return view, nil
 
 	case "diagnose":
@@ -268,7 +415,7 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 		}
 		view := engine.FormatResourceTable(tier0Title(cmd.verb, gvr, listNS, ctxName), gvr, docs, engine.TierLocalFast)
 		view.RouterMode = tier0Mode
-		o.updateWorkspace(view, "", nil)
+		o.syncWorkspaceView(view)
 		return view, nil
 	}
 }
@@ -305,7 +452,7 @@ func (o *Orchestrator) handleCtx(cmd parsedCommand) (*engine.ViewSpec, error) {
 		return nil, err
 	}
 	view := engine.FormatContextsView("Kube Contexts", subtitle, infos, o.policyFor, engine.TierLocalFast, tier0Mode)
-	o.updateWorkspace(view, "", nil)
+	o.syncWorkspaceView(view)
 	return view, nil
 }
 
@@ -313,74 +460,74 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 	if act.Deep && o.deps.DeepAgent == nil {
 		return nil, &AINotConfiguredError{Query: o.deps.Scrubber.ScrubText(act.Input)}
 	}
-	targetName := cmd.target
-	targetResource := "deployments"
-	if strings.Contains(targetName, "/") {
-		parts := strings.SplitN(targetName, "/", 2)
-		if gvr, err := reader.ResolveGVR(ctx, parts[0]); err == nil {
-			targetResource = gvr.Resource
-		}
-		targetName = parts[1]
+	targetRef, rawTarget, err := o.resolveTarget(ctx, reader, act, cmd, ns, "deployments", false)
+	if err != nil {
+		return nil, err
 	}
-	if act.Target != nil && act.Target.Name != "" {
-		targetName = act.Target.Name
-		if act.Target.Resource != "" {
-			targetResource = act.Target.Resource
-		}
-	}
+	bareDefault := rawTarget != "" && !strings.Contains(rawTarget, "/")
+	targetRef = resolveNamespacedRefIfEmpty(ctx, reader, targetRef, bareDefault)
 
-	healthRep, _ := health.NewRunner(reader, ctxName).Run(ctx, ns)
-	perfRep, _ := signals.NewCollector(reader, o.deps.Scrubber).AnalyzeWorkload(ctx, ns, targetName)
+	healthRep, _ := health.NewRunner(reader, ctxName).Run(ctx, targetRef.Namespace)
+	perfRep, perfErr := signals.NewCollector(reader, o.deps.Scrubber).AnalyzeWorkload(ctx, targetRef.Namespace, targetRef.Name)
+	if perfErr != nil {
+		return nil, perfErr
+	}
+	if perfRep != nil {
+		perfRep.Target = targetRef
+	}
 	var bv *engine.BlastRadiusView
-	if g, err := graph.NewBuilder(reader).Build(ctx, ns); err == nil {
-		bv = g.TopDown(engine.ResourceRef{Version: "v1", Resource: targetResource, Namespace: ns, Name: targetName})
+	if g, gErr := graph.NewBuilder(reader).Build(ctx, targetRef.Namespace); gErr == nil {
+		bv = g.TopDown(targetRef)
 	}
 
 	view := engine.FormatPerfView(perfRep, engine.TierLocalFast, tier0Mode, nil)
-	view.Title = fmt.Sprintf("Diagnosis: %s/%s", ns, targetName)
+	view.Title = fmt.Sprintf("Diagnosis: %s", targetRef.FQN())
 	view.Health = healthRep
 	view.Graph = bv
-	var activeRef *engine.ResourceRef
-	if perfRep != nil {
-		activeRef = &perfRep.Target
-	}
 
 	if !act.Deep {
-		o.updateWorkspace(view, "", activeRef)
+		o.updateWorkspace(view, &targetRef)
 		return view, nil
 	}
 
+	turnID, startedCtx := o.beginAITurn(act.SessionID)
+	defer o.endAITurn(turnID)
+
 	deepRes, err := o.deps.DeepAgent.Analyze(ctx, engine.DeepAnalysisRequest{
-		Query:       fmt.Sprintf("Diagnose %s/%s in namespace %s", targetResource, targetName, ns),
+		Query:       fmt.Sprintf("Diagnose %s/%s in namespace %s", targetRef.Resource, targetRef.Name, targetRef.Namespace),
 		Workspace:   o.Workspace(),
 		Turn0Health: healthRep,
 		Turn0Perf:   perfRep,
 		Turn0Graph:  bv,
 	}, onDelta)
 	changed := o.syncContext()
+	s2Payload := o.outbound(deepRes)
+	if !changed {
+		o.persistTurnPayload(turnID, startedCtx, s2Payload)
+	}
 	if err != nil {
 		return nil, err
 	}
+	activeRef := &targetRef
 	if changed {
 		activeRef = nil
 	}
 	view.Tier = engine.TierSystem2Deep
 	view.RouterMode = formatRouterMode(deepRes.Provider, deepRes.Model)
 	view.Narrative = deepRes.Narrative
-	o.updateWorkspace(view, o.outbound(deepRes), activeRef)
+	o.updateWorkspace(view, activeRef)
 	return view, nil
 }
 
 func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Action, ns string, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 	query := o.deps.Scrubber.ScrubText(act.Input)
-	if act.SessionID != "" {
-		o.mu.Lock()
-		o.workspace.SessionID = act.SessionID
-		o.mu.Unlock()
-	}
 	if o.deps.DeepAgent == nil {
 		return nil, &AINotConfiguredError{Query: query}
 	}
+
+	turnID, startedCtx := o.beginAITurn(act.SessionID)
+	defer o.endAITurn(turnID)
+
 	ws := o.Workspace()
 	if ns != "" {
 		ws.Namespace = ns
@@ -394,6 +541,8 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 			AvailableTools:    system2ToolNames,
 			EscalateThreshold: o.deps.EscalateThreshold,
 		})
+		s1Payload := o.s1Outbound(res)
+		o.persistTurnPayload(turnID, startedCtx, s1Payload)
 		switch {
 		case err == nil:
 			dec = res
@@ -414,14 +563,22 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 
 	deepRes, err := o.deps.DeepAgent.Analyze(ctx, engine.DeepAnalysisRequest{Query: query, Workspace: ws}, onDelta)
 	changed := o.syncContext()
+	s2Payload := o.outbound(deepRes)
+	if !changed {
+		o.persistTurnPayload(turnID, startedCtx, s2Payload)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	var view *engine.ViewSpec
+	var (
+		view       *engine.ViewSpec
+		updateView *engine.ViewSpec
+	)
 	if deepRes.CapturedView != nil {
 		cp := *deepRes.CapturedView
 		view = &cp
+		updateView = view
 	} else {
 		view = &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "kais AI Response"}
 	}
@@ -434,19 +591,36 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 	view.Narrative = deepRes.Narrative
 	view.Chips = mergeChips(deepRes.SuggestedChips, decChips, view.Chips)
 
-	active := act.Target
-	if changed {
-		active = nil
+	if updateView != nil && !changed {
+		o.syncWorkspaceView(updateView)
+	} else {
+		var active *engine.ResourceRef
+		if !changed {
+			active = act.Target
+		}
+		o.updateWorkspace(updateView, active)
 	}
-	o.updateWorkspace(view, o.outbound(deepRes), active)
 	return view, nil
 }
 
-func (o *Orchestrator) outbound(res *engine.DeepAnalysisResult) string {
-	if res.OutboundPayload != "" {
+func (o *Orchestrator) s1Outbound(res *engine.DecisionResult) string {
+	if res != nil && res.OutboundPayload != "" {
 		return res.OutboundPayload
 	}
-	return o.deps.DeepAgent.LastOutboundPayload()
+	if or, ok := o.deps.DecisionRouter.(outboundReader); ok && or != nil {
+		return or.LastOutboundPayload()
+	}
+	return ""
+}
+
+func (o *Orchestrator) outbound(res *engine.DeepAnalysisResult) string {
+	if res != nil && res.OutboundPayload != "" {
+		return res.OutboundPayload
+	}
+	if o.deps.DeepAgent != nil {
+		return o.deps.DeepAgent.LastOutboundPayload()
+	}
+	return ""
 }
 
 func formatRouterMode(provider, model string) string {
@@ -482,7 +656,63 @@ func mergeChips(lists ...[]engine.ActionChip) []engine.ActionChip {
 	return out
 }
 
-func (o *Orchestrator) updateWorkspace(view *engine.ViewSpec, outbound string, active *engine.ResourceRef) {
+func isContextListTable(v *engine.ViewSpec) bool {
+	return v != nil && v.Kind == engine.ViewDynamicTable &&
+		len(v.Columns) >= 4 &&
+		v.Columns[0].Name == "ACTIVE" &&
+		v.Columns[1].Name == "CONTEXT" &&
+		v.Columns[2].Name == "CLUSTER" &&
+		v.Columns[3].Name == "POLICY"
+}
+
+func activeRefForView(v *engine.ViewSpec) (*engine.ResourceRef, bool) {
+	if v == nil {
+		return nil, false
+	}
+	switch v.Kind {
+	case engine.ViewPerformanceCanvas:
+		if v.Performance != nil && v.Performance.Target.Name != "" {
+			cp := v.Performance.Target
+			return &cp, true
+		}
+	case engine.ViewTopologyGraph:
+		if v.Graph != nil && v.Graph.Root.Name != "" {
+			cp := v.Graph.Root
+			return &cp, true
+		}
+	case engine.ViewLogAnomaly:
+		if v.LogAnomalies != nil && v.LogAnomalies.Target.Name != "" {
+			cp := v.LogAnomalies.Target
+			return &cp, true
+		}
+	case engine.ViewDiffConfirmation:
+		if v.DiffPreview != nil && v.DiffPreview.Target.Name != "" {
+			cp := v.DiffPreview.Target
+			return &cp, true
+		}
+	case engine.ViewDynamicTable:
+		if isContextListTable(v) || len(v.Rows) == 0 || v.Rows[0].Ref == nil {
+			return nil, true
+		}
+		cp := *v.Rows[0].Ref
+		return &cp, true
+	}
+	return nil, false
+}
+
+func (o *Orchestrator) syncWorkspaceView(view *engine.ViewSpec) {
+	active, shouldUpdate := activeRefForView(view)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if view != nil && view.Kind.Valid() {
+		o.workspace.PushView(view.Kind)
+	}
+	if shouldUpdate {
+		o.workspace.ActiveResource = active
+	}
+}
+
+func (o *Orchestrator) updateWorkspace(view *engine.ViewSpec, active *engine.ResourceRef) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if view != nil && view.Kind.Valid() {
@@ -491,8 +721,5 @@ func (o *Orchestrator) updateWorkspace(view *engine.ViewSpec, outbound string, a
 	if active != nil {
 		cp := *active
 		o.workspace.ActiveResource = &cp
-	}
-	if outbound != "" {
-		o.workspace.LastPayload = outbound
 	}
 }

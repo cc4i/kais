@@ -1,0 +1,765 @@
+package tui_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"charm.land/lipgloss/v2"
+	"github.com/cc4i/kais/internal/tui"
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
+)
+
+func samplePodRef(ns, name string) *engine.ResourceRef {
+	return &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: ns, Name: name}
+}
+
+func assertRenderBoundsAndClean(t *testing.T, label, rendered string, width, height int) {
+	t.Helper()
+	if width <= 0 || height <= 0 {
+		if rendered != "" {
+			t.Errorf("%s at %dx%d expected empty output, got %q", label, width, height, rendered)
+		}
+		return
+	}
+	assertNoUnsafeTerminalBytes(t, rendered, true, true)
+	if tui.StripNonSGR(rendered) != rendered {
+		t.Errorf("%s contains non-SGR escape sequence in %q", label, rendered)
+	}
+	lines := strings.Split(rendered, "\n")
+	if len(lines) > height {
+		t.Errorf("%s at %dx%d has %d lines > %d", label, width, height, len(lines), height)
+	}
+	for i, line := range lines {
+		if w := lipgloss.Width(line); w > width {
+			t.Errorf("%s at %dx%d line %d width %d > %d: %q", label, width, height, i, w, width, line)
+		}
+	}
+}
+
+func TestClassifyDynamicTable(t *testing.T) {
+	t.Parallel()
+
+	ctxCols := []engine.TableColumn{
+		{Name: "ACTIVE", Key: "active"},
+		{Name: "CONTEXT", Key: "context"},
+		{Name: "CLUSTER", Key: "cluster"},
+		{Name: "POLICY", Key: "policy"},
+	}
+
+	cases := []struct {
+		name string
+		view *engine.ViewSpec
+		want tui.TableSubMode
+	}{
+		{
+			name: "nil view falls back to resource-list",
+			view: nil,
+			want: tui.TableSubModeResourceList,
+		},
+		{
+			name: "Tier-0 ctx table is context-list",
+			view: &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Title:   "Kube Contexts",
+				Tier:    engine.TierLocalFast,
+				Columns: ctxCols,
+			},
+			want: tui.TableSubModeContextList,
+		},
+		{
+			name: "System 2 list_kube_contexts with Narrative is still context-list",
+			view: &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Kube Contexts",
+				Tier:      engine.TierSystem2Deep,
+				Columns:   ctxCols,
+				Narrative: "# Context Summary\nAvailable clusters listed.",
+			},
+			want: tui.TableSubModeContextList,
+		},
+		{
+			name: "Tier-0 describe with summary rows and YAML narrative is detail/YAML",
+			view: &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Describe: payments/stripe",
+				Tier:      engine.TierLocalFast,
+				Columns:   []engine.TableColumn{{Name: "FIELD", Key: "field"}, {Name: "VALUE", Key: "value"}},
+				Rows:      []engine.TableRow{{ID: "kind", Cells: []string{"Kind", "Secret"}}},
+				Narrative: "apiVersion: v1\nkind: Secret\n",
+			},
+			want: tui.TableSubModeDetailYAML,
+		},
+		{
+			name: "Tier-0 yaml with nil columns and rows is detail/YAML",
+			view: &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "YAML: payments/stripe",
+				Tier:      engine.TierLocalFast,
+				Narrative: "apiVersion: v1\nkind: Secret\n",
+			},
+			want: tui.TableSubModeDetailYAML,
+		},
+		{
+			name: "System 2 resource table with Narrative stays resource-list",
+			view: &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Pods (AI)",
+				Tier:      engine.TierSystem2Deep,
+				Columns:   []engine.TableColumn{{Name: "NAMESPACE", Key: "ns"}, {Name: "NAME", Key: "name"}},
+				Rows:      []engine.TableRow{{ID: "p1", Cells: []string{"prod", "api-1"}, Ref: samplePodRef("prod", "api-1")}},
+				Narrative: "# System 2 Narrative Should Stay Off Canvas",
+			},
+			want: tui.TableSubModeResourceList,
+		},
+		{
+			name: "empty Tier-0 resource table is resource-list",
+			view: &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Title:   "PO (empty)",
+				Tier:    engine.TierLocalFast,
+				Columns: []engine.TableColumn{{Name: "NAME", Key: "name"}},
+			},
+			want: tui.TableSubModeResourceList,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tui.ClassifyDynamicTable(tc.view); got != tc.want {
+				t.Errorf("ClassifyDynamicTable = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderDynamicTableSubModes(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	t.Run("resource-list severity cursor filter and System 2 narrative exclusion", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:     engine.ViewDynamicTable,
+			Title:    "Pods",
+			Subtitle: "2 pod(s)",
+			Tier:     engine.TierSystem2Deep,
+			Columns:  []engine.TableColumn{{Name: "NS", Key: "ns"}, {Name: "NAME", Key: "name"}, {Name: "STATUS", Key: "status"}},
+			Rows: []engine.TableRow{
+				{ID: "r0", Cells: []string{"prod", "api-crit", "CrashLoopBackOff"}, Severity: engine.SeverityCritical, Ref: samplePodRef("prod", "api-crit")},
+				{ID: "r1", Cells: []string{"payments", "pay-warn", "Pending"}, Severity: engine.SeverityWarning, Ref: samplePodRef("payments", "pay-warn")},
+				{ID: "r2", Cells: []string{"kube-system", "coredns-ok", "Running"}, Severity: engine.SeverityInfo, Ref: samplePodRef("kube-system", "coredns-ok")},
+			},
+			Narrative: "SYSTEM2_UNIQUE_NARRATIVE_MARKER",
+		}
+
+		res := tui.RenderCanvas(view, tui.CanvasState{Cursor: 1}, theme, 100, 20)
+		plain := tui.SanitizeMultiline(res.Content)
+		for _, want := range []string{"Pods", "NS", "NAME", "STATUS", "api-crit", "pay-warn", "coredns-ok"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("expected %q in rendered resource-list:\n%s", want, plain)
+			}
+		}
+		if strings.Contains(plain, "SYSTEM2_UNIQUE_NARRATIVE_MARKER") {
+			t.Errorf("System 2 Narrative must NEVER appear on left canvas:\n%s", plain)
+		}
+		assertRenderBoundsAndClean(t, "resource-list", res.Content, 100, 20)
+
+		filtered := tui.FilterTableRows(view.Rows, "PAY")
+		if len(filtered) != 1 || filtered[0].ID != "r1" {
+			t.Fatalf("FilterTableRows(PAY) = %+v, want [r1]", filtered)
+		}
+		if ref := tui.TableRowRef(view, filtered, 0); ref == nil || ref.Name != "pay-warn" {
+			t.Errorf("TableRowRef = %+v, want pay-warn", ref)
+		}
+		if ref := tui.TableRowRef(view, tui.FilterTableRows(view.Rows, "zzznomatch"), 0); ref != nil {
+			t.Errorf("empty filter TableRowRef = %+v, want nil", ref)
+		}
+
+		noMatchRes := tui.RenderCanvas(view, tui.CanvasState{Filter: "zzznomatch"}, theme, 100, 20)
+		if !strings.Contains(tui.SanitizeMultiline(noMatchRes.Content), "no matching rows") {
+			t.Errorf("expected empty filter message in:\n%s", tui.SanitizeMultiline(noMatchRes.Content))
+		}
+	})
+
+	t.Run("context-list excludes System 2 narrative and TableRowRef returns nil", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:  engine.ViewDynamicTable,
+			Title: "Kube Contexts",
+			Tier:  engine.TierSystem2Deep,
+			Columns: []engine.TableColumn{
+				{Name: "ACTIVE", Key: "active"},
+				{Name: "CONTEXT", Key: "context"},
+				{Name: "CLUSTER", Key: "cluster"},
+				{Name: "POLICY", Key: "policy"},
+			},
+			Rows: []engine.TableRow{
+				{ID: "dev-gke", Cells: []string{"*", "dev-gke", "gke_dev", "observe"}, Ref: samplePodRef("", "should-ignore")},
+				{ID: "prod-gke", Cells: []string{"", "prod-gke", "gke_prod", "propose"}},
+			},
+			Narrative: "CONTEXT_NARRATIVE_SECRET_FROM_S2",
+		}
+
+		if ref := tui.TableRowRef(view, view.Rows, 0); ref != nil {
+			t.Errorf("context-list TableRowRef = %+v, want nil", ref)
+		}
+		res := tui.RenderCanvas(view, tui.CanvasState{Cursor: 1}, theme, 100, 18)
+		plain := tui.SanitizeMultiline(res.Content)
+		for _, want := range []string{"ACTIVE", "CONTEXT", "dev-gke", "prod-gke", "propose"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("expected %q in context-list:\n%s", want, plain)
+			}
+		}
+		if strings.Contains(plain, "CONTEXT_NARRATIVE_SECRET_FROM_S2") {
+			t.Errorf("System 2 context Narrative leaked onto left canvas:\n%s", plain)
+		}
+		assertRenderBoundsAndClean(t, "context-list", res.Content, 100, 18)
+	})
+
+	t.Run("detail/YAML scrolls narrative for describe and yaml", func(t *testing.T) {
+		t.Parallel()
+		var narr strings.Builder
+		for i := range 25 {
+			fmt.Fprintf(&narr, "yaml-line-%02d: value-%02d\n", i, i)
+		}
+		describeView := &engine.ViewSpec{
+			Kind:  engine.ViewDynamicTable,
+			Title: "Describe: Secret payments/stripe",
+			Tier:  engine.TierLocalFast,
+			Columns: []engine.TableColumn{
+				{Name: "FIELD", Key: "field"},
+				{Name: "VALUE", Key: "value"},
+			},
+			Rows: []engine.TableRow{
+				{ID: "kind", Cells: []string{"Kind", "Secret"}},
+				{ID: "name", Cells: []string{"Name", "stripe"}},
+			},
+			Narrative: narr.String(),
+		}
+
+		topRes := tui.RenderCanvas(describeView, tui.CanvasState{ScrollOffset: 0}, theme, 100, 14)
+		topPlain := tui.SanitizeMultiline(topRes.Content)
+		if !strings.Contains(topPlain, "Kind") || !strings.Contains(topPlain, "stripe") {
+			t.Errorf("expected summary rows in describe view:\n%s", topPlain)
+		}
+
+		scrolledRes := tui.RenderCanvas(describeView, tui.CanvasState{ScrollOffset: 99}, theme, 100, 14)
+		scrolledPlain := tui.SanitizeMultiline(scrolledRes.Content)
+		if !strings.Contains(scrolledPlain, "yaml-line-24") {
+			t.Errorf("expected scrolled YAML line 24 in:\n%s", scrolledPlain)
+		}
+		if topPlain == scrolledPlain {
+			t.Errorf("expected ScrollOffset to change detail/YAML output")
+		}
+
+		yamlOnly := &engine.ViewSpec{
+			Kind:      engine.ViewDynamicTable,
+			Title:     "YAML: Secret payments/stripe",
+			Tier:      engine.TierLocalFast,
+			Narrative: narr.String(),
+		}
+		yamlRes := tui.RenderCanvas(yamlOnly, tui.CanvasState{ScrollOffset: 10}, theme, 100, 12)
+		if !strings.Contains(tui.SanitizeMultiline(yamlRes.Content), "yaml-line-14") {
+			t.Errorf("expected yaml-line-14 in yaml sub-mode:\n%s", tui.SanitizeMultiline(yamlRes.Content))
+		}
+		assertRenderBoundsAndClean(t, "yaml-only", yamlRes.Content, 100, 12)
+	})
+}
+
+func TestRenderPerformanceCanvas(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	var samples []string
+	for i := range 20 {
+		samples = append(samples, fmt.Sprintf("2026-12-02 ERROR sample-line-%02d downstream timeout", i))
+	}
+
+	fullView := &engine.ViewSpec{
+		Kind:     engine.ViewPerformanceCanvas,
+		Title:    "Performance: payments/checkout",
+		Subtitle: "CPU throttling detected",
+		Tier:     engine.TierLocalFast,
+		Performance: &engine.AppPerformanceReport{
+			Target:                 engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "payments", Name: "checkout"},
+			CFSThrottlePct:         42.5,
+			MemoryHeadroomPct:      68.0,
+			OOMCount24h:            3,
+			RestartVelocityPerHr:   1.5,
+			ExitCodes:              map[int32]int{137: 3, 1: 2},
+			HPACurrentReplicas:     4,
+			HPAMaxReplicas:         10,
+			HPASaturationPct:       40.0,
+			PDBDisruptionsAllowed:  1,
+			HasPDB:                 true,
+			ReadinessFailures:      2,
+			LivenessFailures:       0,
+			ReadyEndpoints:         3,
+			TotalEndpoints:         4,
+			IngressBackendsHealthy: true,
+			LogErrorRatePerMin:     14.2,
+			LatencyP50Ms:           12.3,
+			LatencyP95Ms:           145.6,
+			LatencyP99Ms:           410.0,
+			LogSamples:             samples,
+			DegradedSources:        []string{"metrics-server unavailable"},
+			Summary:                "Throttling during burst",
+		},
+	}
+
+	res := tui.RenderCanvas(fullView, tui.CanvasState{ScrollOffset: 0}, theme, 100, 22)
+	plain := tui.SanitizeMultiline(res.Content)
+	for _, want := range []string{
+		"42.5%", "68.0%", "3", "1.5/hr", "137", "4/10", "disruptions allowed: 1",
+		"metrics-server unavailable", "14.2/min", "145.6", "410.0", "Throttling during burst",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("PerformanceCanvas missing %q in:\n%s", want, plain)
+		}
+	}
+	assertRenderBoundsAndClean(t, "perf-full", res.Content, 100, 22)
+
+	scrolled := tui.RenderCanvas(fullView, tui.CanvasState{ScrollOffset: 99}, theme, 100, 22)
+	scrolledPlain := tui.SanitizeMultiline(scrolled.Content)
+	if !strings.Contains(scrolledPlain, "sample-line-19") {
+		t.Errorf("expected scrolled LogSamples tail in:\n%s", scrolledPlain)
+	}
+
+	noHpaNoPdb := &engine.ViewSpec{
+		Kind:  engine.ViewPerformanceCanvas,
+		Title: "Performance: default/solo",
+		Tier:  engine.TierLocalFast,
+		Performance: &engine.AppPerformanceReport{
+			HPAMaxReplicas: 0,
+			HasPDB:         false,
+		},
+	}
+	noFlagsPlain := tui.SanitizeMultiline(tui.RenderCanvas(noHpaNoPdb, tui.CanvasState{}, theme, 90, 24).Content)
+	if !strings.Contains(noFlagsPlain, "No HPA") || !strings.Contains(noFlagsPlain, "No PDB") {
+		t.Errorf("expected 'No HPA' and 'No PDB' in:\n%s", noFlagsPlain)
+	}
+
+	nilPerf := &engine.ViewSpec{Kind: engine.ViewPerformanceCanvas, Title: "Performance: empty", Tier: engine.TierLocalFast}
+	nilRes := tui.RenderCanvas(nilPerf, tui.CanvasState{}, theme, 80, 12)
+	assertRenderBoundsAndClean(t, "perf-nil", nilRes.Content, 80, 12)
+}
+
+func TestRenderTopologyGraph(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	edges := make([]engine.GraphEdge, 0, 15)
+	for i := range 15 {
+		edges = append(edges, engine.GraphEdge{
+			From:     fmt.Sprintf("node-%02d", i),
+			To:       fmt.Sprintf("leaf-%02d", i),
+			Relation: "selects",
+			Broken:   i == 0,
+		})
+	}
+	view := &engine.ViewSpec{
+		Kind:  engine.ViewTopologyGraph,
+		Title: "Blast Radius (top-down): payments/checkout",
+		Tier:  engine.TierLocalFast,
+		Graph: &engine.BlastRadiusView{
+			Root:      engine.ResourceRef{Resource: "deployments", Namespace: "payments", Name: "checkout"},
+			Direction: "top-down",
+			Nodes: []engine.GraphNode{
+				{ID: "svc/checkout", Ref: engine.ResourceRef{Resource: "services", Namespace: "payments", Name: "checkout"}, ZeroEndpoints: true},
+				{ID: "cm/missing", Ref: engine.ResourceRef{Resource: "configmaps", Namespace: "payments", Name: "missing"}, Missing: true},
+			},
+			Edges:       edges,
+			PDBBlockers: []engine.ResourceRef{{Resource: "poddisruptionbudgets", Namespace: "payments", Name: "checkout-pdb"}},
+		},
+	}
+
+	res := tui.RenderCanvas(view, tui.CanvasState{ScrollOffset: 0}, theme, 100, 16)
+	plain := tui.SanitizeMultiline(res.Content)
+	for _, want := range []string{"top-down", "payments/checkout", "[0 ENDPOINTS]", "[MISSING]", "[BROKEN]", "checkout-pdb"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("TopologyGraph missing %q in:\n%s", want, plain)
+		}
+	}
+	assertRenderBoundsAndClean(t, "topo", res.Content, 100, 16)
+
+	scrolled := tui.RenderCanvas(view, tui.CanvasState{ScrollOffset: 12}, theme, 100, 16)
+	if !strings.Contains(tui.SanitizeMultiline(scrolled.Content), "leaf-14") {
+		t.Errorf("expected scrolled leaf-14 in:\n%s", tui.SanitizeMultiline(scrolled.Content))
+	}
+
+	nilGraph := &engine.ViewSpec{Kind: engine.ViewTopologyGraph, Title: "Blast Radius", Tier: engine.TierLocalFast}
+	nilRes := tui.RenderCanvas(nilGraph, tui.CanvasState{}, theme, 80, 12)
+	assertRenderBoundsAndClean(t, "topo-nil", nilRes.Content, 80, 12)
+}
+
+func TestRenderLogAnomaly(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	var tail strings.Builder
+	for i := range 20 {
+		fmt.Fprintf(&tail, "tail-log-%02d error retrying\n", i)
+	}
+
+	rep := &engine.LogAnomalyReport{
+		Target:          *samplePodRef("payments", "pay-1"),
+		TotalLines:      500,
+		ErrorLines:      12,
+		ErrorRatePerMin: 6.4,
+		P50Ms:           8,
+		P95Ms:           45,
+		P99Ms:           120,
+		Clusters: []engine.LogAnomalyCluster{
+			{Signature: "db connection refused", Count: 9, Level: "ERROR", SampleLine: "err=dial tcp 10.0.0.5:5432"},
+		},
+	}
+
+	t.Run("renders scrubbed log tail for TierLocalFast", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:         engine.ViewLogAnomaly,
+			Title:        "Logs: payments/pay-1",
+			Tier:         engine.TierLocalFast,
+			LogAnomalies: rep,
+			Narrative:    tail.String(),
+		}
+		res := tui.RenderCanvas(view, tui.CanvasState{ScrollOffset: 0}, theme, 100, 18)
+		plain := tui.SanitizeMultiline(res.Content)
+		for _, want := range []string{"500", "12", "6.4/min", "db connection refused", "tail-log-00"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("LogAnomaly missing %q in:\n%s", want, plain)
+			}
+		}
+		assertRenderBoundsAndClean(t, "logs-fast", res.Content, 100, 18)
+
+		scrolled := tui.RenderCanvas(view, tui.CanvasState{ScrollOffset: 14}, theme, 100, 18)
+		if !strings.Contains(tui.SanitizeMultiline(scrolled.Content), "tail-log-19") {
+			t.Errorf("expected scrolled tail-log-19 in:\n%s", tui.SanitizeMultiline(scrolled.Content))
+		}
+	})
+
+	t.Run("never renders System 2 Narrative as pod logs", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:         engine.ViewLogAnomaly,
+			Title:        "Log Analysis (S2)",
+			Tier:         engine.TierSystem2Deep,
+			LogAnomalies: rep,
+			Narrative:    "# Markdown from System 2\nDo not display as pod logs",
+		}
+		res := tui.RenderCanvas(view, tui.CanvasState{}, theme, 100, 22)
+		plain := tui.SanitizeMultiline(res.Content)
+		if strings.Contains(plain, "Do not display as pod logs") {
+			t.Errorf("System 2 Narrative leaked into LogAnomalyView tail:\n%s", plain)
+		}
+	})
+
+	t.Run("empty Narrative and nil LogAnomalies render cleanly", func(t *testing.T) {
+		t.Parallel()
+		emptyTail := &engine.ViewSpec{Kind: engine.ViewLogAnomaly, Title: "Logs", Tier: engine.TierLocalFast, LogAnomalies: rep}
+		emptyRes := tui.RenderCanvas(emptyTail, tui.CanvasState{}, theme, 90, 18)
+		if strings.Contains(tui.SanitizeMultiline(emptyRes.Content), "Scrubbed Log Tail") {
+			t.Errorf("did not expect log tail header when Narrative empty:\n%s", emptyRes.Content)
+		}
+
+		nilView := &engine.ViewSpec{Kind: engine.ViewLogAnomaly, Title: "Logs", Tier: engine.TierLocalFast}
+		assertRenderBoundsAndClean(t, "logs-nil", tui.RenderCanvas(nilView, tui.CanvasState{}, theme, 80, 12).Content, 80, 12)
+	})
+}
+
+func TestRenderDiffConfirmation(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	var diff strings.Builder
+	diff.WriteString("--- pre\n+++ post\n@@ -1,3 +1,3 @@\n")
+	diff.WriteString("-replicas: 1\n+replicas: 3\n")
+	for i := range 20 {
+		fmt.Fprintf(&diff, " line-%02d\n", i)
+	}
+
+	view := &engine.ViewSpec{
+		Kind:  engine.ViewDiffConfirmation,
+		Title: "Diff Preview: payments/checkout",
+		Tier:  engine.TierSystem2Deep,
+		DiffPreview: &engine.PatchPreview{
+			Target:          engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "payments", Name: "checkout"},
+			PatchType:       engine.PatchStrategicMerge,
+			ResourceVersion: "98765",
+			PDBWarnings:     []string{"PDB allows only 1 disruption"},
+			UnifiedDiff:     diff.String(),
+			DryRunPassed:    true,
+		},
+	}
+
+	modes := []struct {
+		mode       engine.PolicyMode
+		wantBanner string
+	}{
+		{mode: engine.PolicyObserve, wantBanner: "observe (RO)"},
+		{mode: engine.PolicyPropose, wantBanner: "propose (DryRunAll)"},
+		{mode: engine.PolicyAutoSafe, wantBanner: "auto-safe"},
+	}
+
+	for _, tc := range modes {
+		res := tui.RenderCanvas(view, tui.CanvasState{PolicyMode: tc.mode}, theme, 100, 22)
+		plain := tui.SanitizeMultiline(res.Content)
+		for _, want := range []string{tc.wantBanner, "98765", "PDB allows only 1 disruption", "-replicas: 1", "+replicas: 3", "Esc"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("PolicyMode %s missing %q in:\n%s", tc.mode, want, plain)
+			}
+		}
+		assertRenderBoundsAndClean(t, "diff-"+string(tc.mode), res.Content, 100, 22)
+	}
+
+	scrolled := tui.RenderCanvas(view, tui.CanvasState{PolicyMode: engine.PolicyPropose, ScrollOffset: 99}, theme, 100, 16)
+	if !strings.Contains(tui.SanitizeMultiline(scrolled.Content), "line-19") {
+		t.Errorf("expected scrolled line-19 in:\n%s", tui.SanitizeMultiline(scrolled.Content))
+	}
+
+	nilDiff := &engine.ViewSpec{Kind: engine.ViewDiffConfirmation, Title: "Diff", Tier: engine.TierLocalFast}
+	assertRenderBoundsAndClean(t, "diff-nil", tui.RenderCanvas(nilDiff, tui.CanvasState{}, theme, 80, 12).Content, 80, 12)
+}
+
+func TestRenderPayloadOverlay(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	t.Run("empty state shows modes and explanation", func(t *testing.T) {
+		t.Parallel()
+		res := tui.RenderPayloadOverlay(tui.PayloadOverlayData{
+			RedactionMode: engine.RedactionSafeProjection,
+			PolicyMode:    engine.PolicyObserve,
+			ClusterCtx:    "dev-gke",
+		}, theme, 90, 20)
+		plain := tui.SanitizeMultiline(res.Content)
+		for _, want := range []string{"safe-projection", "observe", "dev-gke", "No outbound LLM payload"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("empty payload overlay missing %q in:\n%s", want, plain)
+			}
+		}
+		assertRenderBoundsAndClean(t, "payload-empty", res.Content, 90, 20)
+	})
+
+	t.Run("valid JSON with embedded C1 and DEL is pretty-printed and scrubbed", func(t *testing.T) {
+		t.Parallel()
+		// U+009B and DEL 0x7F inside a valid JSON string literal.
+		rawJSON := "{\"cluster\":\"dev-gke\",\"token\":\"<REDACTED:12 bytes>\",\"log\":\"evil\xc2\x9b2J\x7fsafe\"}"
+		if !json.Valid([]byte(rawJSON)) {
+			t.Fatalf("fixture must be valid JSON")
+		}
+		body, count := tui.FormatPayloadBody(rawJSON)
+		if count != 1 {
+			t.Errorf("redacted count = %d, want 1", count)
+		}
+		if !strings.Contains(body, "\n") || !strings.Contains(body, "evilsafe") {
+			t.Errorf("expected indented scrubbed JSON, got %q", body)
+		}
+		assertNoUnsafeTerminalBytes(t, body, true, false)
+
+		res := tui.RenderPayloadOverlay(tui.PayloadOverlayData{
+			Payload:       rawJSON,
+			RedactionMode: engine.RedactionSafeProjection,
+			PolicyMode:    engine.PolicyPropose,
+			ClusterCtx:    "dev-gke",
+		}, theme, 90, 20)
+		plain := tui.SanitizeMultiline(res.Content)
+		if !strings.Contains(plain, "Redacted markers: 1") || !strings.Contains(plain, "evilsafe") {
+			t.Errorf("unexpected payload overlay content:\n%s", plain)
+		}
+		assertRenderBoundsAndClean(t, "payload-json", res.Content, 90, 20)
+	})
+
+	t.Run("non-JSON fallback counts markers and scrolls", func(t *testing.T) {
+		t.Parallel()
+		var raw strings.Builder
+		for i := range 30 {
+			fmt.Fprintf(&raw, "line-%02d value=<REDACTED:8 bytes>\n", i)
+		}
+		body, count := tui.FormatPayloadBody(raw.String())
+		if count != 30 {
+			t.Errorf("redacted count = %d, want 30", count)
+		}
+		if !strings.Contains(body, "line-29") {
+			t.Errorf("expected raw body preserved")
+		}
+		res := tui.RenderPayloadOverlay(tui.PayloadOverlayData{
+			Payload:       raw.String(),
+			RedactionMode: engine.RedactionDeepScrubbed,
+			PolicyMode:    engine.PolicyObserve,
+			ScrollOffset:  99,
+		}, theme, 90, 18)
+		if !strings.Contains(tui.SanitizeMultiline(res.Content), "line-29") {
+			t.Errorf("expected scrolled line-29 in:\n%s", tui.SanitizeMultiline(res.Content))
+		}
+	})
+
+	t.Run("oversized payload counts markers on raw payload and caps UTF-8 safely <= 128 KiB", func(t *testing.T) {
+		t.Parallel()
+		marker := "<REDACTED:8 bytes> "
+		padRune := "漢" // 3 bytes
+		var raw strings.Builder
+		raw.WriteString(marker)
+		raw.WriteString(strings.Repeat(padRune, (tui.MaxPayloadInspectorBytes/len(padRune))+2000))
+		raw.WriteString(" ")
+		raw.WriteString(marker) // Past 128 KiB boundary.
+
+		body, count := tui.FormatPayloadBody(raw.String())
+		if count != 2 {
+			t.Errorf("raw redacted count = %d, want 2 (including past-128KiB marker)", count)
+		}
+		if len(body) > tui.MaxPayloadInspectorBytes {
+			t.Errorf("len(body) = %d > %d", len(body), tui.MaxPayloadInspectorBytes)
+		}
+		if !strings.HasSuffix(body, tui.TruncationSuffix) {
+			t.Errorf("expected body to end with TruncationSuffix")
+		}
+		if !utf8.ValidString(body) {
+			t.Errorf("body contains invalid UTF-8 after truncation")
+		}
+	})
+}
+
+func TestRenderHelpOverlay(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+	km := tui.DefaultKeyMap()
+
+	res := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
+	plain := tui.SanitizeMultiline(res.Content)
+	for _, want := range []string{"Navigation", "Inspection", "Copilot", "Overlays", "ctrl+v", "shift+enter", "Esc"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("HelpOverlay missing %q in:\n%s", want, plain)
+		}
+	}
+	assertRenderBoundsAndClean(t, "help-top", res.Content, 96, 44)
+
+	scrolled := tui.RenderHelpOverlay(km, 99, theme, 96, 12)
+	assertRenderBoundsAndClean(t, "help-scrolled", scrolled.Content, 96, 12)
+	if !strings.Contains(tui.SanitizeMultiline(scrolled.Content), "Overlays") {
+		t.Errorf("expected scrolled HelpOverlay to reveal Overlays section:\n%s", tui.SanitizeMultiline(scrolled.Content))
+	}
+}
+
+func TestRenderEscapeNeutralizationBoundsAndPerf(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+	km := tui.DefaultKeyMap()
+
+	attack := "evil\x1b[2J\x1b]52;c;cHduZWQ=\x07\x1b]8;;https://evil\x1b\\bad\x1b]8;;\x1b\\\x1bP1$r\x1b\\\x1b_Ga=T\x1b\\\x1b^pm\x1b\\\x1bXsos\x1b\\\x1bc\u009b2J\x7f\rtail"
+
+	allViews := []*engine.ViewSpec{
+		nil,
+		{
+			Kind:     engine.ViewDynamicTable,
+			Title:    "Pods " + attack,
+			Subtitle: attack,
+			Tier:     engine.TierLocalFast,
+			Columns:  []engine.TableColumn{{Name: attack, Key: "c"}},
+			Rows:     []engine.TableRow{{ID: "1", Cells: []string{attack}, Severity: engine.SeverityCritical}},
+		},
+		{
+			Kind:  engine.ViewPerformanceCanvas,
+			Title: attack,
+			Tier:  engine.TierLocalFast,
+			Performance: &engine.AppPerformanceReport{
+				Target:          engine.ResourceRef{Namespace: "ns", Name: attack},
+				DegradedSources: []string{attack},
+				LogSamples:      []string{attack},
+				Summary:         attack,
+			},
+		},
+		{
+			Kind:  engine.ViewTopologyGraph,
+			Title: attack,
+			Tier:  engine.TierLocalFast,
+			Graph: &engine.BlastRadiusView{
+				Root:        engine.ResourceRef{Namespace: "ns", Name: attack},
+				Direction:   attack,
+				Nodes:       []engine.GraphNode{{ID: attack, Missing: true}},
+				Edges:       []engine.GraphEdge{{From: attack, To: attack, Relation: attack, Broken: true}},
+				PDBBlockers: []engine.ResourceRef{{Namespace: "ns", Name: attack}},
+			},
+		},
+		{
+			Kind:  engine.ViewLogAnomaly,
+			Title: attack,
+			Tier:  engine.TierLocalFast,
+			LogAnomalies: &engine.LogAnomalyReport{
+				Target:   engine.ResourceRef{Namespace: "ns", Name: attack},
+				Clusters: []engine.LogAnomalyCluster{{Signature: attack, Level: "ERROR", SampleLine: attack}},
+			},
+			Narrative: attack,
+		},
+		{
+			Kind:  engine.ViewDiffConfirmation,
+			Title: attack,
+			Tier:  engine.TierSystem2Deep,
+			DiffPreview: &engine.PatchPreview{
+				Target:          engine.ResourceRef{Namespace: "ns", Name: attack},
+				PatchType:       engine.PatchStrategicMerge,
+				ResourceVersion: attack,
+				PDBWarnings:     []string{attack},
+				UnifiedDiff:     "-" + attack + "\n+" + attack,
+			},
+		},
+	}
+
+	sizes := [][2]int{{0, 0}, {40, 10}, {80, 24}, {120, 36}}
+	for _, sz := range sizes {
+		w, h := sz[0], sz[1]
+		for i, v := range allViews {
+			res := tui.RenderCanvas(v, tui.CanvasState{PolicyMode: engine.PolicyPropose}, theme, w, h)
+			assertRenderBoundsAndClean(t, fmt.Sprintf("view[%d]", i), res.Content, w, h)
+		}
+		pRes := tui.RenderPayloadOverlay(tui.PayloadOverlayData{
+			Payload:       attack,
+			RedactionMode: engine.RedactionSafeProjection,
+			PolicyMode:    engine.PolicyObserve,
+			ClusterCtx:    attack,
+		}, theme, w, h)
+		assertRenderBoundsAndClean(t, "payload-attack", pRes.Content, w, h)
+
+		hRes := tui.RenderHelpOverlay(km, 0, theme, w, h)
+		assertRenderBoundsAndClean(t, "help", hRes.Content, w, h)
+	}
+
+	// 1,000-row DynamicTableView redraw budget (< 100 ms per cursor position).
+	rows := make([]engine.TableRow, 1000)
+	for i := range rows {
+		rows[i] = engine.TableRow{
+			ID:       fmt.Sprintf("pod-%04d", i),
+			Cells:    []string{"payments", fmt.Sprintf("payments-api-%04d", i), "Running", "0", "12m"},
+			Ref:      samplePodRef("payments", fmt.Sprintf("payments-api-%04d", i)),
+			Severity: engine.SeverityInfo,
+		}
+	}
+	bigTable := &engine.ViewSpec{
+		Kind:     engine.ViewDynamicTable,
+		Title:    "Pods (1000)",
+		Subtitle: "payments",
+		Tier:     engine.TierLocalFast,
+		Columns: []engine.TableColumn{
+			{Name: "NAMESPACE", Key: "ns"},
+			{Name: "NAME", Key: "name"},
+			{Name: "STATUS", Key: "status"},
+			{Name: "RESTARTS", Key: "restarts"},
+			{Name: "AGE", Key: "age"},
+		},
+		Rows: rows,
+	}
+	for _, cur := range []int{0, 500, 999} {
+		start := time.Now()
+		res := tui.RenderCanvas(bigTable, tui.CanvasState{Cursor: cur}, theme, 120, 36)
+		elapsed := time.Since(start)
+		if elapsed >= 100*time.Millisecond {
+			t.Errorf("1,000-row RenderCanvas(cursor=%d) took %v >= 100ms", cur, elapsed)
+		}
+		assertRenderBoundsAndClean(t, fmt.Sprintf("1000-row-cur-%d", cur), res.Content, 120, 36)
+	}
+}

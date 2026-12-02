@@ -1,0 +1,175 @@
+package tui
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"charm.land/lipgloss/v2"
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
+)
+
+// MaxPayloadInspectorBytes bounds Ctrl-V formatted outbound payload inspection inclusively.
+const MaxPayloadInspectorBytes = 128 * 1024
+
+// PayloadOverlayData carries live cluster redaction metadata and raw outbound LLM payload text.
+type PayloadOverlayData struct {
+	Payload       string
+	RedactionMode engine.RedactionMode
+	PolicyMode    engine.PolicyMode
+	ClusterCtx    string
+	ScrollOffset  int
+}
+
+// FormatPayloadBody counts raw <REDACTED markers, pretty-prints JSON via json.Indent when valid,
+// unconditionally runs SanitizeMultiline, and caps the result inclusively within 128 KiB.
+func FormatPayloadBody(rawPayload string) (string, int) {
+	redactedCount := strings.Count(rawPayload, "<REDACTED")
+	if strings.TrimSpace(rawPayload) == "" {
+		return "", 0
+	}
+
+	formatted := rawPayload
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, []byte(rawPayload), "", "  "); err == nil {
+		formatted = buf.String()
+	}
+
+	sanitized := SanitizeMultiline(formatted)
+	capped := TruncateUTF8Bytes(sanitized, MaxPayloadInspectorBytes, TruncationSuffix)
+	return capped, redactedCount
+}
+
+// RenderPayloadOverlay renders the Ctrl-V SafeProjection outbound payload inspector modal.
+func RenderPayloadOverlay(data PayloadOverlayData, theme Theme, width, height int) RenderResult {
+	if width <= 0 || height <= 0 {
+		return RenderResult{}
+	}
+
+	bodyText, redactedCount := FormatPayloadBody(data.Payload)
+	meta := fmt.Sprintf("Redaction: %s | Policy: %s | Context: %s | Redacted markers: %d",
+		nonEmpty(SanitizeInline(string(data.RedactionMode)), string(engine.RedactionSafeProjection)),
+		nonEmpty(SanitizeInline(string(data.PolicyMode)), string(engine.PolicyObserve)),
+		nonEmpty(SanitizeInline(data.ClusterCtx), "none"),
+		redactedCount,
+	)
+
+	var bodyLines []string
+	if bodyText == "" {
+		bodyLines = []string{
+			"No outbound LLM payload recorded for this cluster context yet.",
+			"Tier-0 commands (:po, d, y, l, I) run 100% locally with zero LLM egress.",
+			"Submit a natural-language Copilot query to inspect live SafeProjection JSON.",
+		}
+	} else {
+		bodyLines = strings.Split(strings.TrimRight(bodyText, "\n"), "\n")
+	}
+
+	return renderOverlayBox(
+		"SafeProjection Outbound Payload Inspector (Ctrl-V)",
+		meta,
+		bodyLines,
+		"j/k PgUp/PgDn g/G scroll | Esc / Ctrl-V / q close",
+		data.ScrollOffset,
+		theme,
+		width,
+		height,
+	)
+}
+
+// RenderHelpOverlay renders the "?" categorized keybinding cheat sheet modal.
+func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height int) RenderResult {
+	if width <= 0 || height <= 0 {
+		return RenderResult{}
+	}
+
+	sections := HelpSections(km)
+	bodyLines := make([]string, 0, 32)
+	for i, sec := range sections {
+		if i > 0 {
+			bodyLines = append(bodyLines, "")
+		}
+		bodyLines = append(bodyLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render(sec.Title))
+		for _, b := range sec.Bindings {
+			help := b.Help()
+			bodyLines = append(bodyLines, fmt.Sprintf("  %-18s %s", SanitizeInline(help.Key), SanitizeInline(help.Desc)))
+		}
+	}
+
+	return renderOverlayBox(
+		"Keyboard Shortcuts (?)",
+		"Mode-aware zero-collision k9s + Copilot keybindings",
+		bodyLines,
+		"j/k PgUp/PgDn g/G scroll | ? / Esc / q close",
+		scrollOffset,
+		theme,
+		width,
+		height,
+	)
+}
+
+func renderOverlayBox(title, subtitle string, bodyLines []string, footer string, scrollOffset int, theme Theme, width, height int) RenderResult {
+	useBorder := width >= 12 && height >= 5
+	innerW := width
+	innerH := height
+	if useBorder {
+		innerW = width - 2
+		innerH = height - 2
+	}
+
+	titleLine := styleTitle(theme).Render(fitPlainCell(title, innerW))
+	subLine := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TableHeaderFg)).Render(fitPlainCell(subtitle, innerW))
+	footLine := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render(fitPlainCell(footer, innerW))
+
+	if innerH <= 2 {
+		lines := clipLines([]string{titleLine, footLine}, innerW, innerH)
+		return RenderResult{Content: wrapOverlayBorder(lines, useBorder, theme, width, height), TotalLines: len(bodyLines)}
+	}
+
+	headerCount := 2
+	footerCount := 1
+	if innerH == 3 {
+		headerCount = 1
+	}
+
+	bodyH := max(innerH-headerCount-footerCount, 1)
+	visible, total := viewportSlice(bodyLines, scrollOffset, bodyH)
+
+	innerLines := make([]string, 0, innerH)
+	innerLines = append(innerLines, titleLine)
+	if headerCount > 1 {
+		innerLines = append(innerLines, subLine)
+	}
+	fgStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg))
+	for _, line := range visible {
+		if strings.ContainsRune(line, '\x1b') {
+			innerLines = append(innerLines, clipToWidth(line, innerW))
+		} else {
+			innerLines = append(innerLines, fgStyle.Render(clipToWidth(line, innerW)))
+		}
+	}
+	for len(innerLines) < innerH-footerCount {
+		innerLines = append(innerLines, "")
+	}
+	innerLines = append(innerLines, footLine)
+
+	content := clipLines(innerLines, innerW, innerH)
+	return RenderResult{
+		Content:    wrapOverlayBorder(content, useBorder, theme, width, height),
+		TotalLines: total,
+	}
+}
+
+func wrapOverlayBorder(inner string, useBorder bool, theme Theme, width, height int) string {
+	if !useBorder {
+		return clipLines(strings.Split(inner, "\n"), width, height)
+	}
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color(theme.BorderFocus)).
+		Width(width).
+		Height(height).
+		Render(inner)
+	return clipLines(strings.Split(box, "\n"), width, height)
+}

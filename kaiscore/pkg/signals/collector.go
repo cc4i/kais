@@ -207,7 +207,11 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 		if i >= 3 {
 			break
 		}
-		rc, lErr := c.reader.PodLogs(ctx, ns, p.Ref.Name, "", engine.LogOptions{TailLines: 200})
+		podNS := p.Ref.Namespace
+		if podNS == "" {
+			podNS = ns
+		}
+		rc, lErr := c.reader.PodLogs(ctx, podNS, p.Ref.Name, firstContainerName(p), engine.LogOptions{TailLines: 200})
 		if lErr != nil || rc == nil {
 			continue
 		}
@@ -237,6 +241,21 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 	sort.Strings(rep.DegradedSources)
 	rep.Summary = buildPerformanceSummary(rep)
 	return rep, nil
+}
+
+func firstContainerName(doc engine.ResourceDoc) string {
+	spec, _ := doc.Raw["spec"].(map[string]any)
+	containers, _ := spec["containers"].([]any)
+	for _, item := range containers {
+		cm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, ok := cm["name"].(string); ok && strings.TrimSpace(name) != "" {
+			return name
+		}
+	}
+	return ""
 }
 
 // AnalyzeLogs extracts scrubbed anomaly clusters and latency percentiles for one Pod.

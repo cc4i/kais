@@ -94,7 +94,7 @@ build-cli:
 		exit 1; \
 	fi
 	@mkdir -p "$(dir $(CLI_BIN))"
-	@(cd kaiscore && CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -tags=$(GO_TAGS) -ldflags "-w -s" -o "../$(CLI_BIN)" ./cmd/kais-cli)
+	@(cd kaiscore && GOWORK=off CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -tags=$(GO_TAGS) -ldflags "-w -s" -o "../$(CLI_BIN)" ./cmd/kais-cli)
 	@bytes=$$(wc -c < "$(CLI_BIN)" | tr -d ' '); \
 	mb=$$(( bytes / 1048576 )); \
 	max_bytes=$$(( $(CLI_MAX_MB) * 1048576 )); \
@@ -105,19 +105,27 @@ build-cli:
 	fi
 
 build:
-	@if [ ! -f "main.go" ]; then \
-		echo "❌ Root TUI shell main.go not yet implemented (Phase 2 after Path C vs Path D spike)."; \
+	@if [ ! -f "cmd/kais-tui/main.go" ]; then \
+		echo "❌ Root TUI shell cmd/kais-tui/main.go not yet implemented."; \
 		exit 1; \
 	fi
 	@mkdir -p "$(dir $(OUTPUT_BIN))"
-	@CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -tags=$(GO_TAGS) -ldflags "-w -s" -o "$(OUTPUT_BIN)" main.go
+	@CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -tags=$(GO_TAGS) -ldflags "-w -s" -o "$(OUTPUT_BIN)" ./cmd/kais-tui
 	@echo "✓ Built $(OUTPUT_BIN)"
 
 cover:
-	@if [ -f "kaiscore/go.mod" ]; then \
-		(cd kaiscore && go test -race -coverprofile=../cov.out ./...); \
+	@ran=0; \
+	if [ -f "kaiscore/go.mod" ]; then \
+		(cd kaiscore && GOWORK=off go test -race -coverprofile=../cov.out ./...); \
 		go tool cover -func=cov.out; \
-	else \
+		ran=1; \
+	fi; \
+	if [ -f "go.mod" ]; then \
+		go test -race -coverprofile=cov-root.out ./...; \
+		go tool cover -func=cov-root.out; \
+		ran=1; \
+	fi; \
+	if [ "$$ran" -eq 0 ]; then \
 		echo "  ℹ️  No Go modules initialized yet (Phase 0 pending)."; \
 	fi
 
@@ -158,4 +166,4 @@ release-push:
 
 clean:
 	@echo "🧹 Cleaning build outputs and caches..."
-	@rm -rf bin execs dist cov.out coverage.html .pytest_cache .uv_cache __pycache__ *.pyc
+	@rm -rf bin execs dist cov.out cov-root.out coverage.html .pytest_cache .uv_cache __pycache__ *.pyc

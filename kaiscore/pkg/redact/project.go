@@ -114,7 +114,7 @@ func (s *Scrubber) projectMetadata(doc engine.ResourceDoc) map[string]any {
 
 	if len(doc.Labels) > 0 {
 		if _, exists := meta["labels"]; !exists {
-			meta["labels"] = doc.Labels
+			meta["labels"] = s.scrubValue("labels", doc.Labels)
 		}
 	}
 	if len(doc.Finalizers) > 0 {
@@ -330,6 +330,19 @@ func (s *Scrubber) scrubValue(key string, v any) any {
 				continue
 			}
 			cp[k] = s.scrubValue(k, mv)
+		}
+		return cp
+	case map[string]string:
+		cp := make(map[string]string, len(val))
+		for k, mv := range val {
+			if k == "managedFields" || k == lastAppliedAnnotation {
+				continue
+			}
+			if IsSensitiveKey(k) {
+				cp[k] = redactedToken
+				continue
+			}
+			cp[k] = s.ScrubText(mv)
 		}
 		return cp
 	case []any:

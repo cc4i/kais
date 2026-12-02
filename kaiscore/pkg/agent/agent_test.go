@@ -13,7 +13,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	adkagent "google.golang.org/adk/v2/agent"
+	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 
@@ -1050,3 +1053,282 @@ func (a *agentReader) ApplyPatch(context.Context, engine.GVR, string, string, []
 	return nil, nil
 }
 func (a *agentReader) Close() {}
+
+type stubAgentCtx struct {
+	adkagent.Context
+	ctxErr error
+}
+
+func (s stubAgentCtx) Err() error { return s.ctxErr }
+
+func TestBuildModelErrMissingAPIKeyAndEnvVarNaming(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		profile     engine.ModelProfile
+		wantEnvName string
+	}{
+		{
+			name:        "custom apiKeyEnv overrides default",
+			profile:     engine.ModelProfile{Name: "custom", Provider: engine.ProviderGemini, Model: "gemini-4-neon", APIKeyEnv: "MY_CUSTOM_KEY"},
+			wantEnvName: "MY_CUSTOM_KEY",
+		},
+		{
+			name:        "gemini default env var",
+			profile:     engine.ModelProfile{Name: "gem", Provider: engine.ProviderGemini, Model: "gemini-4-neon"},
+			wantEnvName: "GEMINI_API_KEY",
+		},
+		{
+			name:        "anthropic default env var",
+			profile:     engine.ModelProfile{Name: "ant", Provider: engine.ProviderAnthropic, Model: "claude-opus-5-5"},
+			wantEnvName: "ANTHROPIC_API_KEY",
+		},
+		{
+			name:        "openai-compat default env var",
+			profile:     engine.ModelProfile{Name: "oai", Provider: engine.ProviderOpenAICompat, Model: "gpt-5", BaseURL: "https://api.example.com/v1"},
+			wantEnvName: "OPENAI_API_KEY",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := agent.BuildModel(context.Background(), tc.profile, "", nil)
+			if !errors.Is(err, agent.ErrMissingAPIKey) {
+				t.Fatalf("expected errors.Is(err, agent.ErrMissingAPIKey), got %v", err)
+			}
+			if !strings.Contains(err.Error(), "API key") {
+				t.Fatalf("expected error to retain 'API key' substring, got %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantEnvName) {
+				t.Fatalf("expected error to name %q, got %v", tc.wantEnvName, err)
+			}
+		})
+	}
+}
+
+func TestCallbackGuardResetTurnAndTurnGenRace(t *testing.T) {
+	t.Parallel()
+
+	var guard agent.CallbackGuard
+	cb := guard.BeforeModelCallback()
+	req := &adkmodel.LLMRequest{
+		Contents: []*genai.Content{
+			genai.NewContentFromText("turn1 Authorization: Bearer secret_turn1_tok_123456", genai.RoleUser),
+		},
+	}
+
+	// 1. Active Turn 1 succeeds and ResetTurn clears prior state.
+	guard.ResetTurn()
+	if _, err := cb(stubAgentCtx{}, req); err != nil {
+		t.Fatalf("Turn 1 BeforeModelCallback: %v", err)
+	}
+	if p := guard.LastOutboundPayload(); !strings.Contains(p, "turn1") || strings.Contains(p, "secret_turn1_tok_123456") {
+		t.Fatalf("unexpected Turn 1 payload: %q", p)
+	}
+
+	// ResetOutboundPayload clears lastOutboundPayload and bumps turnGen without bumping activeTurnGen.
+	guard.ResetOutboundPayload()
+	if guard.LastOutboundPayload() != "" {
+		t.Fatalf("expected empty LastOutboundPayload after ResetOutboundPayload, got %q", guard.LastOutboundPayload())
+	}
+
+	// 2a. Unwinding Turn 1 with cancelled context is rejected before writing.
+	if _, err := cb(stubAgentCtx{ctxErr: context.Canceled}, req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from BeforeModelCallback, got %v", err)
+	}
+	if guard.LastOutboundPayload() != "" {
+		t.Fatalf("cancelled unwinding callback overwrote payload: %q", guard.LastOutboundPayload())
+	}
+
+	// 2b. Unwinding Turn 1 whose generation was invalidated by ResetOutboundPayload cannot overwrite even if ctxErr==nil.
+	if _, err := cb(stubAgentCtx{ctxErr: nil}, req); err != nil {
+		t.Fatalf("unwinding gen-mismatch callback err = %v", err)
+	}
+	if guard.LastOutboundPayload() != "" {
+		t.Fatalf("stale turnGen overwrote LastOutboundPayload after ResetOutboundPayload: %q", guard.LastOutboundPayload())
+	}
+
+	// 3. New ResetTurn arms activeTurnGen == turnGen again and clears tool calls + payload.
+	guard.ResetTurn()
+	req2 := &adkmodel.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("turn2 hello", genai.RoleUser)}}
+	if _, err := cb(stubAgentCtx{}, req2); err != nil {
+		t.Fatalf("Turn 2 BeforeModelCallback: %v", err)
+	}
+	if !strings.Contains(guard.LastOutboundPayload(), "turn2 hello") {
+		t.Fatalf("expected Turn 2 payload captured, got %q", guard.LastOutboundPayload())
+	}
+
+	// 4. Runtime-level -race test: Turn 1 blocked in HTTP while cancelled + ResetOutboundPayload + Turn 2 waiting on runMu.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var call atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := call.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			close(started)
+			<-release
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "c1", "object": "chat.completion", "model": "gemma-4-26b-a4b-it",
+			"choices": []any{map[string]any{"index": 0, "message": textMsg("turn-ok"), "finish_reason": "stop"}},
+		})
+	}))
+	defer srv.Close()
+
+	rt := newProviderRuntime(t, openAIProfile(srv.URL), "", nil, devProdManager("dev-gke"))
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	turn1Done := make(chan error, 1)
+	go func() {
+		_, err := rt.Analyze(ctx1, engine.DeepAnalysisRequest{Query: "slow-turn1-marker", Workspace: engine.WorkspaceState{SessionID: "t1"}}, nil)
+		turn1Done <- err
+	}()
+	<-started
+	cancel1()
+	rt.ResetOutboundPayload()
+	if rt.LastOutboundPayload() != "" {
+		t.Fatalf("ResetOutboundPayload must clear immediately while Turn 1 holds runMu")
+	}
+
+	turn2Done := make(chan (*engine.DeepAnalysisResult), 1)
+	go func() {
+		res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{Query: "clean-turn2-marker", Workspace: engine.WorkspaceState{SessionID: "t2"}}, nil)
+		if err != nil {
+			t.Errorf("Turn 2 Analyze failed: %v", err)
+		}
+		turn2Done <- res
+	}()
+	close(release)
+	<-turn1Done
+	res2 := <-turn2Done
+	if res2 == nil || !strings.Contains(res2.OutboundPayload, "clean-turn2-marker") || strings.Contains(res2.OutboundPayload, "slow-turn1-marker") {
+		t.Fatalf("Turn 2 OutboundPayload contaminated or missing: %+v", res2)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDecisionRouterOutboundPayloadCaptureAndEarlyClear(t *testing.T) {
+	var okHits atomic.Int32
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		okHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"viewKind": "performance-canvas", "viewConfidence": 0.9, "escalateScore": 0.8,
+		})
+	}))
+	defer okSrv.Close()
+
+	err500Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer err500Srv.Close()
+
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+		w.WriteHeader(http.StatusGatewayTimeout)
+	}))
+	defer slowSrv.Close()
+
+	profile := engine.ModelProfile{Name: "s1", Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", BaseURL: okSrv.URL}
+	r := agent.NewDecisionRouter(agent.DecisionConfig{Profile: profile, APIKey: "k", Scrubber: redact.DefaultScrubber()})
+	req := engine.DecisionRequest{
+		Query:     "inspect Authorization: Bearer tok_supersecret_123456",
+		Workspace: engine.WorkspaceState{ClusterContext: "dev-gke", Namespace: "prod", PolicyMode: engine.PolicyObserve},
+	}
+
+	// 1. 200 OK captures unescaped <REDACTED> in both DecisionResult.OutboundPayload and LastOutboundPayload().
+	res, err := r.Route(context.Background(), req)
+	if err != nil || okHits.Load() != 1 {
+		t.Fatalf("200 Route failed: res=%+v err=%v", res, err)
+	}
+	for _, p := range []string{res.OutboundPayload, r.LastOutboundPayload()} {
+		if p == "" || !strings.Contains(p, "<REDACTED>") || strings.Contains(p, `\u003cREDACTED`) || strings.Contains(p, "tok_supersecret_123456") {
+			t.Fatalf("unexpected S1 OutboundPayload: %q", p)
+		}
+	}
+
+	// 2. Cancelled ctx.Err() clears Turn 1 LastOutboundPayload at Route entry.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.Route(cCtx, req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled err = %v", err)
+	}
+	if got := r.LastOutboundPayload(); got != "" {
+		t.Fatalf("canceled Route must clear prior LastOutboundPayload, got %q", got)
+	}
+
+	// 3. HTTP 500 preserves the transmitted payload via LastOutboundPayload().
+	r500 := agent.NewDecisionRouter(agent.DecisionConfig{
+		Profile:  engine.ModelProfile{Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", BaseURL: err500Srv.URL},
+		APIKey:   "k",
+		Scrubber: redact.DefaultScrubber(),
+	})
+	if _, err := r500.Route(context.Background(), req); !errors.Is(err, engine.ErrDecisionUnavailable) {
+		t.Fatalf("500 Route err = %v", err)
+	}
+	if got := r500.LastOutboundPayload(); got == "" || !strings.Contains(got, "<REDACTED>") {
+		t.Fatalf("HTTP 500 must retain transmitted S1 payload, got %q", got)
+	}
+
+	// 4. Client timeout preserves transmitted payload via LastOutboundPayload().
+	rTimeout := agent.NewDecisionRouter(agent.DecisionConfig{
+		Profile:    engine.ModelProfile{Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", BaseURL: slowSrv.URL},
+		APIKey:     "k",
+		HTTPClient: &http.Client{Timeout: 30 * time.Millisecond},
+		Scrubber:   redact.DefaultScrubber(),
+	})
+	if _, err := rTimeout.Route(context.Background(), req); !errors.Is(err, engine.ErrDecisionUnavailable) {
+		t.Fatalf("timeout Route err = %v", err)
+	}
+	if got := rTimeout.LastOutboundPayload(); got == "" || !strings.Contains(got, "<REDACTED>") {
+		t.Fatalf("timeout must retain transmitted S1 payload, got %q", got)
+	}
+
+	// 5. Missing-key and --airgapped early returns on non-local URL clear stale LastOutboundPayload at entry.
+	nonLocalClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"viewKind":"dynamic-table","viewConfidence":0.9,"escalateScore":0.2}`)),
+			}, nil
+		}),
+	}
+	rNonLocal := agent.NewDecisionRouter(agent.DecisionConfig{
+		Profile:    engine.ModelProfile{Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", APIKeyEnv: "KAIS_TEST_S1_DYN_KEY", BaseURL: "https://decision.example.com/decide"},
+		HTTPClient: nonLocalClient,
+		Scrubber:   redact.DefaultScrubber(),
+	})
+	t.Setenv("KAIS_TEST_S1_DYN_KEY", "dyn-key")
+	if _, err := rNonLocal.Route(context.Background(), req); err != nil {
+		t.Fatalf("rNonLocal Route with key: %v", err)
+	}
+	if rNonLocal.LastOutboundPayload() == "" {
+		t.Fatalf("expected non-empty LastOutboundPayload before missing-key check")
+	}
+	t.Setenv("KAIS_TEST_S1_DYN_KEY", "")
+	if _, err := rNonLocal.Route(context.Background(), req); !errors.Is(err, engine.ErrDecisionUnavailable) {
+		t.Fatalf("missing key on non-local URL err = %v, want ErrDecisionUnavailable", err)
+	}
+	if got := rNonLocal.LastOutboundPayload(); got != "" {
+		t.Fatalf("missing-key early return must clear stale LastOutboundPayload, got %q", got)
+	}
+
+	rAirgap := agent.NewDecisionRouter(agent.DecisionConfig{
+		Profile:   engine.ModelProfile{Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", BaseURL: "https://decision.example.com/decide"},
+		APIKey:    "k",
+		Airgapped: true,
+		Scrubber:  redact.DefaultScrubber(),
+	})
+	if _, err := rAirgap.Route(context.Background(), req); !errors.Is(err, engine.ErrDecisionUnavailable) || rAirgap.LastOutboundPayload() != "" {
+		t.Fatalf("airgap non-local Route err=%v payload=%q", err, rAirgap.LastOutboundPayload())
+	}
+}

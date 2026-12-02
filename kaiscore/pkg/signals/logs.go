@@ -2,6 +2,7 @@ package signals
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"math"
 	"regexp"
@@ -45,41 +46,43 @@ func ExtractLogMetrics(
 	var samples []string
 	clusterMap := make(map[string]*engine.LogAnomalyCluster)
 
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		rawLine := scanner.Text()
-		if strings.TrimSpace(rawLine) == "" {
-			continue
+	reader := bufio.NewReaderSize(r, 64*1024)
+	for {
+		rawLine, err := reader.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, nil, err
 		}
-		// Scrub every line BEFORE extracting samples or metrics.
-		line := scrubber.ScrubText(rawLine)
-		report.TotalLines++
+		trimmed := strings.TrimRight(rawLine, "\r\n")
+		if strings.TrimSpace(trimmed) != "" {
+			// Scrub every line BEFORE extracting samples or metrics.
+			line := scrubber.ScrubText(trimmed)
+			report.TotalLines++
 
-		if ms, ok := parseLatencyMs(line); ok {
-			latencies = append(latencies, ms)
-		}
-
-		if isErrorLine(line) {
-			report.ErrorLines++
-			if len(samples) < 10 {
-				samples = append(samples, line)
+			if ms, ok := parseLatencyMs(line); ok {
+				latencies = append(latencies, ms)
 			}
-			sig := normalizeSignature(line)
-			if cl, exists := clusterMap[sig]; exists {
-				cl.Count++
-			} else {
-				clusterMap[sig] = &engine.LogAnomalyCluster{
-					Signature:  sig,
-					Count:      1,
-					Level:      "error",
-					SampleLine: line,
+
+			if isErrorLine(line) {
+				report.ErrorLines++
+				if len(samples) < 10 {
+					samples = append(samples, line)
+				}
+				sig := normalizeSignature(line)
+				if cl, exists := clusterMap[sig]; exists {
+					cl.Count++
+				} else {
+					clusterMap[sig] = &engine.LogAnomalyCluster{
+						Signature:  sig,
+						Count:      1,
+						Level:      "error",
+						SampleLine: line,
+					}
 				}
 			}
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, nil, err
+		if errors.Is(err, io.EOF) {
+			break
+		}
 	}
 
 	report.ErrorRatePerMin = math.Round((float64(report.ErrorLines)/windowMinutes)*100) / 100

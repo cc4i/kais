@@ -12,10 +12,17 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/signals"
 )
 
+type podLogCall struct {
+	ns        string
+	pod       string
+	container string
+}
+
 type fakeClusterReader struct {
-	docs    map[engine.GVR][]engine.ResourceDoc
-	metrics *engine.MetricsSnapshot
-	logs    map[string]string
+	docs     map[engine.GVR][]engine.ResourceDoc
+	metrics  *engine.MetricsSnapshot
+	logs     map[string]string
+	logCalls []podLogCall
 }
 
 func (f *fakeClusterReader) Capabilities(context.Context) (*engine.ServerCapabilities, error) {
@@ -53,7 +60,8 @@ func (f *fakeClusterReader) List(_ context.Context, gvr engine.GVR, opts engine.
 func (f *fakeClusterReader) Describe(context.Context, engine.GVR, string, string) (string, error) {
 	return "", nil
 }
-func (f *fakeClusterReader) PodLogs(_ context.Context, ns, pod, _ string, _ engine.LogOptions) (io.ReadCloser, error) {
+func (f *fakeClusterReader) PodLogs(_ context.Context, ns, pod, container string, _ engine.LogOptions) (io.ReadCloser, error) {
+	f.logCalls = append(f.logCalls, podLogCall{ns: ns, pod: pod, container: container})
 	return io.NopCloser(strings.NewReader(f.logs[ns+"/"+pod])), nil
 }
 func (f *fakeClusterReader) Metrics(context.Context, string) (*engine.MetricsSnapshot, error) {
@@ -304,5 +312,62 @@ func TestAnalyzeWorkloadDegradesGracefullyWithoutMetricsServer(t *testing.T) {
 	}
 	if got := signals.ComputeMemoryHeadroomPct(100, 0); got != 100 {
 		t.Errorf("ComputeMemoryHeadroomPct no-limit = %v, want 100", got)
+	}
+}
+
+func TestAnalyzeWorkloadAllNamespacesMultiContainerLogs(t *testing.T) {
+	t.Parallel()
+
+	reader := &fakeClusterReader{
+		docs: map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRPods: {{
+				APIVersion: "v1",
+				Kind:       "Pod",
+				Ref:        engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "payments-api-7f9d"},
+				Labels:     map[string]string{"app": "payments-api"},
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"containers": []any{
+							map[string]any{"name": "api"},
+							map[string]any{"name": "istio-proxy"},
+						},
+					},
+				},
+			}},
+		},
+		logs: map[string]string{
+			"payments/payments-api-7f9d": "ERROR latency_ms=300 boom\n",
+		},
+	}
+
+	collector := signals.NewCollector(reader, redact.DefaultScrubber())
+	rep, err := collector.AnalyzeWorkload(context.Background(), "", "payments-api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload: %v", err)
+	}
+	if len(reader.logCalls) != 1 || reader.logCalls[0].ns != "payments" || reader.logCalls[0].container != "api" {
+		t.Fatalf("expected PodLogs(ns=payments, container=api), got %+v", reader.logCalls)
+	}
+	if rep.LogErrorRatePerMin <= 0 {
+		t.Fatalf("expected parsed log metrics from payments pod, got %+v", rep)
+	}
+}
+
+func TestExtractLogMetricsHandlesOver1MiBSingleLine(t *testing.T) {
+	t.Parallel()
+
+	hugePayload := strings.Repeat("x", 1200*1024)
+	stream := "INFO startup complete\nERROR latency_ms=250 msg=" + hugePayload + "\n"
+	rep, samples, err := signals.ExtractLogMetrics(
+		strings.NewReader(stream),
+		redact.DefaultScrubber(),
+		engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-1"},
+		5.0,
+	)
+	if err != nil {
+		t.Fatalf("ExtractLogMetrics >1MiB single line err = %v", err)
+	}
+	if rep.TotalLines != 2 || rep.ErrorLines != 1 || rep.P50Ms != 250 || len(samples) != 1 {
+		t.Fatalf("unexpected metrics for >1MiB line: rep=%+v samples=%d", rep, len(samples))
 	}
 }

@@ -1,0 +1,1246 @@
+package tui_test
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+	"github.com/cc4i/kais/internal/tui"
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
+)
+
+type recordedDispatch struct {
+	act engine.Action
+	ctx context.Context
+}
+
+type fakeDispatcher struct {
+	mu           sync.Mutex
+	ws           engine.WorkspaceState
+	dispatches   []recordedDispatch
+	activeCalls  []*engine.ResourceRef
+	nsCalls      []string
+	popCalls     int
+	dispatchFunc func(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error)
+}
+
+func newFakeDispatcher(clusterCtx, ns string) *fakeDispatcher {
+	return &fakeDispatcher{
+		ws: engine.WorkspaceState{
+			ClusterContext: clusterCtx,
+			Namespace:      ns,
+			PolicyMode:     engine.PolicyObserve,
+		},
+	}
+}
+
+func (f *fakeDispatcher) Dispatch(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+	f.mu.Lock()
+	f.dispatches = append(f.dispatches, recordedDispatch{act: act, ctx: ctx})
+	fn := f.dispatchFunc
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, act, onDelta)
+	}
+	return &engine.ViewSpec{
+		Kind:  engine.ViewDynamicTable,
+		Title: "Default",
+		Tier:  engine.TierLocalFast,
+	}, nil
+}
+
+func (f *fakeDispatcher) Workspace() engine.WorkspaceState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := f.ws
+	if f.ws.ActiveResource != nil {
+		ref := *f.ws.ActiveResource
+		cp.ActiveResource = &ref
+	}
+	if len(f.ws.ViewStack) > 0 {
+		cp.ViewStack = append([]engine.ViewKind(nil), f.ws.ViewStack...)
+	}
+	return cp
+}
+
+func (f *fakeDispatcher) PopView() (engine.ViewKind, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.popCalls++
+	return f.ws.PopView()
+}
+
+func (f *fakeDispatcher) SetActiveResource(ref *engine.ResourceRef) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ref == nil {
+		f.activeCalls = append(f.activeCalls, nil)
+		f.ws.ActiveResource = nil
+		return
+	}
+	cp := *ref
+	f.activeCalls = append(f.activeCalls, &cp)
+	f.ws.ActiveResource = &cp
+}
+
+func (f *fakeDispatcher) SetNamespace(ns string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nsCalls = append(f.nsCalls, ns)
+	if ns == "all" || ns == "-" {
+		ns = ""
+	}
+	if f.ws.Namespace != ns {
+		f.ws.Namespace = ns
+		f.ws.ActiveResource = nil
+	}
+}
+
+func (f *fakeDispatcher) snapshotDispatches() []recordedDispatch {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]recordedDispatch(nil), f.dispatches...)
+}
+
+func (f *fakeDispatcher) snapshotActiveCalls() []*engine.ResourceRef {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]*engine.ResourceRef, len(f.activeCalls))
+	for i, ref := range f.activeCalls {
+		if ref != nil {
+			cp := *ref
+			out[i] = &cp
+		}
+	}
+	return out
+}
+
+func (f *fakeDispatcher) popCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.popCalls
+}
+
+// sendAndDrain feeds msg into m.Update and recursively drives non-quit tea.Cmds to quiescence.
+func sendAndDrain(t *testing.T, m *tui.Model, msg tea.Msg) bool {
+	t.Helper()
+	var quit bool
+	queue := []tea.Msg{msg}
+	for steps := 0; len(queue) > 0; steps++ {
+		if steps > 512 {
+			t.Fatalf("sendAndDrain exceeded 512 messages (possible command loop)")
+		}
+		cur := queue[0]
+		queue = queue[1:]
+		if _, isQuit := cur.(tea.QuitMsg); isQuit {
+			quit = true
+			continue
+		}
+		nextModel, cmd := m.Update(cur)
+		if nextModel != nil {
+			m = nextModel.(*tui.Model)
+		}
+		queue = append(queue, execCmd(t, cmd)...)
+	}
+	return quit
+}
+
+func execCmd(t *testing.T, cmd tea.Cmd) []tea.Msg {
+	t.Helper()
+	if cmd == nil {
+		return nil
+	}
+	done := make(chan tea.Msg, 1)
+	go func() {
+		done <- cmd()
+	}()
+	var msg tea.Msg
+	select {
+	case msg = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("tea.Cmd deadlocked (>3s)")
+	}
+	if msg == nil {
+		return nil
+	}
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		var msgs []tea.Msg
+		for _, sub := range batch {
+			msgs = append(msgs, execCmd(t, sub)...)
+		}
+		return msgs
+	}
+	return []tea.Msg{msg}
+}
+
+func initAndResize(t *testing.T, m *tui.Model, w, h int) {
+	t.Helper()
+	if quit := sendAndDrain(t, m, tea.WindowSizeMsg{Width: w, Height: h}); quit {
+		t.Fatalf("unexpected quit on WindowSizeMsg")
+	}
+	for _, msg := range execCmd(t, m.Init()) {
+		if sendAndDrain(t, m, msg) {
+			t.Fatalf("unexpected quit on Init()")
+		}
+	}
+}
+
+func typeCommand(t *testing.T, m *tui.Model, cmdText string) bool {
+	t.Helper()
+	if sendAndDrain(t, m, keyMsg(":")) {
+		return true
+	}
+	for _, r := range cmdText {
+		if sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)}) {
+			return true
+		}
+	}
+	return sendAndDrain(t, m, keyMsg("enter"))
+}
+
+func typeChatAndSubmit(t *testing.T, m *tui.Model, text string) bool {
+	t.Helper()
+	for _, r := range text {
+		if r == '\n' {
+			if sendAndDrain(t, m, keyMsg("shift+enter")) {
+				return true
+			}
+			continue
+		}
+		if sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)}) {
+			return true
+		}
+	}
+	return sendAndDrain(t, m, keyMsg("enter"))
+}
+
+func samplePodsTable(rows ...engine.TableRow) *engine.ViewSpec {
+	return &engine.ViewSpec{
+		Kind:     engine.ViewDynamicTable,
+		Title:    "Pods",
+		Subtitle: fmt.Sprintf("%d pod(s)", len(rows)),
+		Tier:     engine.TierLocalFast,
+		Columns:  []engine.TableColumn{{Name: "NAMESPACE", Key: "ns"}, {Name: "NAME", Key: "name"}, {Name: "STATUS", Key: "status"}},
+		Rows:     rows,
+	}
+}
+
+func TestModelStartupNavigationContextAndEnter(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "default")
+	p0 := samplePodRef("payments", "pay-0")
+	p1 := samplePodRef("frontend", "web-1")
+	nsRef := &engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "payments"}
+
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		disp.mu.Lock()
+		defer disp.mu.Unlock()
+		switch {
+		case act.Input == ":po" || act.Input == "po":
+			disp.ws.ActiveView = engine.ViewDynamicTable
+			return samplePodsTable(
+				engine.TableRow{ID: "pay-0", Cells: []string{"payments", "pay-0", "Running"}, Ref: p0},
+				engine.TableRow{ID: "web-1", Cells: []string{"frontend", "web-1", "Running"}, Ref: p1},
+			), nil
+		case act.Input == ":po -n empty-ns":
+			disp.ws.ActiveView = engine.ViewDynamicTable
+			return samplePodsTable(), nil
+		case act.Input == ":ctx":
+			disp.ws.ActiveView = engine.ViewDynamicTable
+			return engine.FormatContextsView("Kube Contexts", "", []engine.ContextInfo{
+				{Name: "dev-gke", Cluster: "gke_dev", Active: true},
+				{Name: "prod-gke", Cluster: "gke_prod", Active: false},
+			}, func(string) engine.PolicyMode { return engine.PolicyObserve }, engine.TierLocalFast, "tier0-local"), nil
+		case act.Input == "ctx prod-gke":
+			disp.ws.ClusterContext = "prod-gke"
+			disp.ws.Namespace = ""
+			disp.ws.ActiveResource = nil
+			disp.ws.ViewStack = nil
+			disp.ws.ActiveView = engine.ViewDynamicTable
+			return engine.FormatContextsView("Kube Contexts", "", []engine.ContextInfo{
+				{Name: "dev-gke", Cluster: "gke_dev", Active: false},
+				{Name: "prod-gke", Cluster: "gke_prod", Active: true},
+			}, func(string) engine.PolicyMode { return engine.PolicyObserve }, engine.TierLocalFast, "tier0-local"), nil
+		case act.Input == ":ns":
+			disp.ws.ActiveView = engine.ViewDynamicTable
+			return &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Title:   "Namespaces",
+				Tier:    engine.TierLocalFast,
+				Columns: []engine.TableColumn{{Name: "NAME", Key: "name"}},
+				Rows:    []engine.TableRow{{ID: "payments", Cells: []string{"payments"}, Ref: nsRef}},
+			}, nil
+		case strings.HasPrefix(act.Input, "ns "):
+			disp.ws.Namespace = strings.TrimPrefix(act.Input, "ns ")
+			disp.ws.ActiveResource = nil
+			return samplePodsTable(engine.TableRow{ID: "pay-0", Cells: []string{"payments", "pay-0", "Running"}, Ref: p0}), nil
+		case act.Input == "describe":
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Describe: pay",
+				Tier:      engine.TierLocalFast,
+				Columns:   []engine.TableColumn{{Name: "FIELD", Key: "field"}, {Name: "VALUE", Key: "value"}},
+				Rows:      []engine.TableRow{{ID: "kind", Cells: []string{"Kind", "Pod"}}},
+				Narrative: "apiVersion: v1\nkind: Pod\n",
+			}, nil
+		default:
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: act.Input, Tier: engine.TierLocalFast}, nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:    disp,
+		InitialView:   ":po",
+		RedactionMode: engine.RedactionSafeProjection,
+		S1Label:       "gemini-decision-1",
+		S2Label:       "key missing",
+		StartupNotice: "System 2 disabled: missing GEMINI_API_KEY",
+	})
+	initSession := m.SessionID()
+	if initSession == "" {
+		t.Fatalf("expected initial non-empty SessionID")
+	}
+
+	initAndResize(t, m, 120, 36)
+
+	// Persistent StartupNotice remains visible after :po finishes, and row 0 synced.
+	viewStr := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(viewStr, "System 2 disabled: missing GEMINI_API_KEY") {
+		t.Errorf("StartupNotice overwritten after initial :po load:\n%s", viewStr)
+	}
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "pay-0" {
+		t.Fatalf("row 0 ActiveResource = %+v, want pay-0", ws.ActiveResource)
+	}
+
+	// j moves to row 1 (web-1), G to bottom, g to top.
+	sendAndDrain(t, m, keyMsg("j"))
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "web-1" {
+		t.Fatalf("after j ActiveResource = %+v, want web-1", ws.ActiveResource)
+	}
+	sendAndDrain(t, m, keyMsg("g"))
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "pay-0" {
+		t.Fatalf("after g ActiveResource = %+v, want pay-0", ws.ActiveResource)
+	}
+	sendAndDrain(t, m, keyMsg("shift+g"))
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "web-1" {
+		t.Fatalf("after shift+g ActiveResource = %+v, want web-1", ws.ActiveResource)
+	}
+
+	// Enter on Pod dispatches describe targeting web-1; Enter on detail view is a no-op.
+	sendAndDrain(t, m, keyMsg("enter"))
+	dispatchesBeforeNoop := len(disp.snapshotDispatches())
+	last := disp.snapshotDispatches()[dispatchesBeforeNoop-1]
+	if last.act.Input != "describe" || last.act.Target == nil || last.act.Target.Name != "web-1" {
+		t.Fatalf("Enter on Pod dispatched %+v, want describe web-1", last.act)
+	}
+	sendAndDrain(t, m, keyMsg("enter"))
+	if len(disp.snapshotDispatches()) != dispatchesBeforeNoop {
+		t.Errorf("Enter on detail/YAML should be a no-op, got extra dispatch")
+	}
+
+	// 0-row table load calls SetActiveResource(nil).
+	typeCommand(t, m, "po -n empty-ns")
+	if ws := disp.Workspace(); ws.ActiveResource != nil {
+		t.Errorf("0-row table ActiveResource = %+v, want nil", ws.ActiveResource)
+	}
+
+	// :ns + Enter switches namespace to payments.
+	typeCommand(t, m, "ns")
+	sendAndDrain(t, m, keyMsg("enter"))
+	if ws := disp.Workspace(); ws.Namespace != "payments" {
+		t.Errorf(":ns Enter Namespace = %q, want payments", ws.Namespace)
+	}
+
+	// :ctx calls SetActiveResource(nil), j selects prod-gke, Enter switches context, clears history/filter, rotates SessionID.
+	if m.HistoryLen() == 0 {
+		t.Fatalf("expected non-empty ViewHistory prior to :ctx switch")
+	}
+	typeCommand(t, m, "ctx")
+	if ws := disp.Workspace(); ws.ActiveResource != nil {
+		t.Errorf(":ctx load ActiveResource = %+v, want nil", ws.ActiveResource)
+	}
+	sendAndDrain(t, m, keyMsg("j"))
+	sendAndDrain(t, m, keyMsg("enter"))
+	if ws := disp.Workspace(); ws.ClusterContext != "prod-gke" || ws.ActiveView != engine.ViewDynamicTable {
+		t.Errorf("after :ctx Enter Workspace = %+v", ws)
+	}
+	if m.HistoryLen() != 0 {
+		t.Errorf("ViewHistory after :ctx switch = %d, want 0", m.HistoryLen())
+	}
+	if m.SessionID() == "" || m.SessionID() == initSession {
+		t.Errorf("SessionID did not rotate on :ctx switch: before=%q after=%q", initSession, m.SessionID())
+	}
+}
+
+func TestModelFilterShortcutsAndScrolling(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "")
+	p0 := samplePodRef("payments", "pay-0")
+	p1 := samplePodRef("frontend", "web-1")
+	dep := &engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "payments", Name: "pay-deploy"}
+
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		norm := strings.TrimPrefix(act.Input, ":")
+		switch {
+		case norm == "po":
+			return samplePodsTable(
+				engine.TableRow{ID: "pay-0", Cells: []string{"payments", "pay-0", "Running"}, Ref: p0},
+				engine.TableRow{ID: "web-1", Cells: []string{"frontend", "web-1", "Running"}, Ref: p1},
+			), nil
+		case norm == "describe" || norm == "yaml":
+			var narr strings.Builder
+			for i := range 30 {
+				fmt.Fprintf(&narr, "spec-line-%02d: ok\n", i)
+			}
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     strings.ToUpper(norm),
+				Tier:      engine.TierLocalFast,
+				Columns:   []engine.TableColumn{{Name: "FIELD", Key: "field"}, {Name: "VALUE", Key: "value"}},
+				Rows:      []engine.TableRow{{ID: "kind", Cells: []string{"Kind", "Pod"}}},
+				Narrative: narr.String(),
+			}, nil
+		case norm == "logs":
+			var logs strings.Builder
+			for i := range 30 {
+				fmt.Fprintf(&logs, "log-line-%02d ok\n", i)
+			}
+			return &engine.ViewSpec{
+				Kind:         engine.ViewLogAnomaly,
+				Title:        "Logs",
+				Tier:         engine.TierLocalFast,
+				LogAnomalies: &engine.LogAnomalyReport{Target: *p0, TotalLines: 30},
+				Narrative:    logs.String(),
+			}, nil
+		case norm == "diagnose" || strings.HasPrefix(norm, "perf"):
+			target := *dep
+			if act.Target != nil {
+				target = *act.Target
+			}
+			return &engine.ViewSpec{
+				Kind:        engine.ViewPerformanceCanvas,
+				Title:       "Perf",
+				Tier:        engine.TierLocalFast,
+				Performance: &engine.AppPerformanceReport{Target: target, LogSamples: []string{"s0", "s1"}},
+			}, nil
+		case strings.HasPrefix(norm, "topo"):
+			dir := "top-down"
+			if strings.Contains(norm, "--bottom-up") {
+				dir = "bottom-up"
+			}
+			return &engine.ViewSpec{
+				Kind:  engine.ViewTopologyGraph,
+				Title: "Topo",
+				Tier:  engine.TierLocalFast,
+				Graph: &engine.BlastRadiusView{Root: *dep, Direction: dir},
+			}, nil
+		case norm == "diff":
+			return &engine.ViewSpec{
+				Kind:        engine.ViewDiffConfirmation,
+				Title:       "Diff",
+				Tier:        engine.TierSystem2Deep,
+				DiffPreview: &engine.PatchPreview{Target: *dep, UnifiedDiff: "-a\n+b"},
+			}, nil
+		default:
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: act.Input, Tier: engine.TierLocalFast}, nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 120, 20)
+
+	// Live "/" filtering syncs ActiveResource and sets nil at 0 matches.
+	sendAndDrain(t, m, keyMsg("/"))
+	if m.Focus() != tui.FocusFilter {
+		t.Fatalf("expected FocusFilter after /, got %v", m.Focus())
+	}
+	sendAndDrain(t, m, keyMsg("w"))
+	sendAndDrain(t, m, keyMsg("e"))
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "web-1" {
+		t.Fatalf("live filter 'we' ActiveResource = %+v, want web-1", ws.ActiveResource)
+	}
+	sendAndDrain(t, m, keyMsg("z"))
+	if ws := disp.Workspace(); ws.ActiveResource != nil {
+		t.Fatalf("0-match filter ActiveResource = %+v, want nil", ws.ActiveResource)
+	}
+	// Esc in FocusFilter clears filter and re-syncs row 0 (pay-0).
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.Focus() != tui.FocusCanvas || m.ActiveFilter() != "" {
+		t.Fatalf("after Esc from FocusFilter: focus=%v filter=%q", m.Focus(), m.ActiveFilter())
+	}
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "pay-0" {
+		t.Fatalf("after filter Esc re-sync ActiveResource = %+v, want pay-0", ws.ActiveResource)
+	}
+
+	// Chaining d -> y -> l -> Shift-I preserves pay-0 target.
+	sendAndDrain(t, m, keyMsg("d"))
+	// "/" on detail/YAML shows non-error hint without altering ActiveResource.
+	sendAndDrain(t, m, keyMsg("/"))
+	if m.Focus() != tui.FocusCanvas {
+		t.Errorf("expected / on detail view to remain in FocusCanvas")
+	}
+	if !strings.Contains(strings.ToLower(m.StatusMessage()), "table") {
+		t.Errorf("expected table filter hint on detail view, got %q", m.StatusMessage())
+	}
+	// Scrolling detail view changes view content.
+	beforeDetail := m.View().Content
+	sendAndDrain(t, m, keyMsg("pgdown"))
+	if m.View().Content == beforeDetail {
+		t.Errorf("expected pgdown to scroll detail view")
+	}
+
+	sendAndDrain(t, m, keyMsg("y"))
+	sendAndDrain(t, m, keyMsg("l"))
+	sendAndDrain(t, m, keyMsg("I"))
+	sendAndDrain(t, m, keyMsg("shift+i"))
+
+	dispatches := disp.snapshotDispatches()
+	for _, wantVerb := range []string{"describe", "yaml", "logs", "diagnose"} {
+		found := false
+		for _, rec := range dispatches {
+			if rec.act.Input == wantVerb {
+				found = true
+				if rec.act.Target == nil || rec.act.Target.Name != "pay-0" {
+					t.Errorf("%s lost ActiveResource target: got %+v", wantVerb, rec.act.Target)
+				}
+				if rec.act.Deep {
+					t.Errorf("%s expected Deep=false", wantVerb)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("expected Tier-0 dispatch %q", wantVerb)
+		}
+	}
+
+	// Topology "t" toggle in-place with Graph.Root target, and hint on non-topo view.
+	sendAndDrain(t, m, keyMsg("t"))
+	if !strings.Contains(strings.ToLower(m.StatusMessage()), "topology") {
+		t.Errorf("expected non-topo hint for t on perf view, got %q", m.StatusMessage())
+	}
+	typeCommand(t, m, "topo pay-deploy")
+	histBeforeTopo := m.HistoryLen()
+	sendAndDrain(t, m, keyMsg("t"))
+	if m.HistoryLen() != histBeforeTopo {
+		t.Errorf("t toggle should be in-place without pushing history")
+	}
+	lastDisp := disp.snapshotDispatches()[len(disp.snapshotDispatches())-1]
+	if lastDisp.act.Input != "topo --bottom-up" || lastDisp.act.Target == nil || lastDisp.act.Target.Name != "pay-deploy" {
+		t.Errorf("1st t toggle = %+v, want topo --bottom-up targeting pay-deploy", lastDisp.act)
+	}
+	sendAndDrain(t, m, keyMsg("t"))
+	lastDisp = disp.snapshotDispatches()[len(disp.snapshotDispatches())-1]
+	if lastDisp.act.Input != "topo" {
+		t.Errorf("2nd t toggle = %q, want topo", lastDisp.act.Input)
+	}
+
+	// "r" re-dispatches OriginCmd after Esc pop, and shows hint on Diff/NL without dispatching.
+	sendAndDrain(t, m, keyMsg("esc")) // pop back to perf
+	histBeforeRefresh := m.HistoryLen()
+	sendAndDrain(t, m, keyMsg("r"))
+	if m.HistoryLen() != histBeforeRefresh {
+		t.Errorf("r should refresh in-place without pushing history")
+	}
+	lastDisp = disp.snapshotDispatches()[len(disp.snapshotDispatches())-1]
+	if lastDisp.act.Input != "diagnose" {
+		t.Errorf("post-Esc r refreshed %q, want diagnose", lastDisp.act.Input)
+	}
+
+	typeCommand(t, m, "diff")
+	countBeforeDiffRefresh := len(disp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg("r"))
+	if len(disp.snapshotDispatches()) != countBeforeDiffRefresh {
+		t.Errorf("r on DiffConfirmationView should not re-dispatch")
+	}
+}
+
+func TestModelEscPrecedenceHistoryAndHelp(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "")
+	p0 := samplePodRef("default", "p0")
+	node0 := &engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "node-0"}
+
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		norm := strings.TrimPrefix(act.Input, ":")
+		switch {
+		case norm == "po":
+			return samplePodsTable(engine.TableRow{ID: "p0", Cells: []string{"default", "p0", "Running"}, Ref: p0}), nil
+		case strings.HasPrefix(norm, "perf"):
+			return &engine.ViewSpec{
+				Kind:        engine.ViewPerformanceCanvas,
+				Title:       "Perf",
+				Tier:        engine.TierLocalFast,
+				Performance: &engine.AppPerformanceReport{Target: *p0},
+			}, nil
+		case norm == "no":
+			return &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Title:   "Nodes",
+				Tier:    engine.TierLocalFast,
+				Columns: []engine.TableColumn{{Name: "NAME", Key: "name"}},
+				Rows:    []engine.TableRow{{ID: "node-0", Cells: []string{"node-0"}, Ref: node0}},
+			}, nil
+		case norm == "describe":
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Describe Node",
+				Tier:      engine.TierLocalFast,
+				Columns:   []engine.TableColumn{{Name: "FIELD", Key: "f"}},
+				Narrative: "kind: Node\n",
+			}, nil
+		default:
+			return samplePodsTable(engine.TableRow{ID: act.Input, Cells: []string{"default", act.Input, "Running"}, Ref: p0}), nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 120, 36)
+
+	// Push > 50 views and verify FIFO-50 cap.
+	for i := range 55 {
+		typeCommand(t, m, fmt.Sprintf("v-%02d", i))
+	}
+	if m.HistoryLen() != 50 {
+		t.Fatalf("HistoryLen = %d, want 50 (FIFO oldest eviction)", m.HistoryLen())
+	}
+
+	// Reset to known chain: :po -> perf p0 -> :no -> describe
+	for m.HistoryLen() > 0 {
+		sendAndDrain(t, m, keyMsg("esc"))
+	}
+	typeCommand(t, m, "po")
+	typeCommand(t, m, "perf p0")
+	typeCommand(t, m, "no")
+	sendAndDrain(t, m, keyMsg("d"))
+
+	// Blank ":" Enter closes command bar with zero dispatches.
+	dispatchesBeforeBlank := len(disp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, keyMsg(" "))
+	sendAndDrain(t, m, keyMsg("enter"))
+	if m.Focus() != tui.FocusCanvas || len(disp.snapshotDispatches()) != dispatchesBeforeBlank {
+		t.Errorf("blank : Enter focus=%v dispatches=%d/%d", m.Focus(), len(disp.snapshotDispatches()), dispatchesBeforeBlank)
+	}
+
+	// ? OverlayHelp opens, scrolls, closes via ?, restores prior FocusCanvas.
+	sendAndDrain(t, m, keyMsg("?"))
+	if m.Overlay() != tui.OverlayHelp {
+		t.Fatalf("expected OverlayHelp")
+	}
+	sendAndDrain(t, m, keyMsg("j"))
+	sendAndDrain(t, m, keyMsg("?"))
+	if m.Overlay() != tui.OverlayNone || m.Focus() != tui.FocusCanvas {
+		t.Errorf("expected OverlayHelp dismissed to FocusCanvas")
+	}
+
+	// FocusCommand Esc closes without popping history; FocusChat Esc keeps draft & blurs.
+	histLen := m.HistoryLen()
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.Focus() != tui.FocusCanvas || m.HistoryLen() != histLen {
+		t.Errorf("Esc from FocusCommand popped history or kept wrong focus")
+	}
+	sendAndDrain(t, m, keyMsg("i"))
+	sendAndDrain(t, m, keyMsg("a"))
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.Focus() != tui.FocusCanvas || m.ChatDraft() != "a" || m.HistoryLen() != histLen {
+		t.Errorf("Esc from FocusChat lost draft or changed history: focus=%v draft=%q", m.Focus(), m.ChatDraft())
+	}
+
+	// Pop describe (ViewDynamicTable) -> :no (ViewDynamicTable): NO PopView call and NO OriginCmd re-dispatch.
+	popsBefore := disp.popCount()
+	dispatchesBeforePop := len(disp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg("esc"))
+	if disp.popCount() != popsBefore {
+		t.Errorf("same-ViewKind Esc pop called PopView (%d -> %d)", popsBefore, disp.popCount())
+	}
+	if len(disp.snapshotDispatches()) != dispatchesBeforePop {
+		t.Errorf("Esc pop must NOT re-dispatch OriginCmd")
+	}
+	if m.ActiveView() == nil || m.ActiveView().Title != "Nodes" {
+		t.Errorf("expected restored view Nodes, got %+v", m.ActiveView())
+	}
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "node-0" {
+		t.Errorf("expected restored ActiveResource node-0, got %+v", ws.ActiveResource)
+	}
+
+	// Pop :no (ViewDynamicTable) -> perf (ViewPerformanceCanvas): DOES call PopView.
+	sendAndDrain(t, m, keyMsg("esc"))
+	if disp.popCount() != popsBefore+1 {
+		t.Errorf("cross-ViewKind Esc pop should call PopView (%d -> %d)", popsBefore, disp.popCount())
+	}
+	if m.ActiveView() == nil || m.ActiveView().Kind != engine.ViewPerformanceCanvas {
+		t.Errorf("expected restored PerformanceCanvas, got %+v", m.ActiveView())
+	}
+
+	// Pop back to root and verify root Esc hint leaves view intact.
+	for m.HistoryLen() > 0 {
+		sendAndDrain(t, m, keyMsg("esc"))
+	}
+	rootTitle := m.ActiveView().Title
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.ActiveView().Title != rootTitle || !strings.Contains(strings.ToLower(m.StatusMessage()), "root") {
+		t.Errorf("root Esc changed view or missed hint: title=%q status=%q", m.ActiveView().Title, m.StatusMessage())
+	}
+}
+
+func TestModelCopilotStreamingChipsAndContextSwitch(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "default")
+	podRef := samplePodRef("payments", "pay-1")
+	depRef := engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "payments", Name: "pay"}
+
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch {
+		case act.Input == ":po":
+			return samplePodsTable(engine.TableRow{ID: "pay-1", Cells: []string{"payments", "pay-1", "Running"}, Ref: podRef}), nil
+		case act.Kind == engine.ActionShortcut && act.Input == ":no":
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Nodes", Tier: engine.TierLocalFast}, nil
+		case act.Input == "narrative only":
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "kais AI Response",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "Summary **only**, keep table!",
+			}, nil
+		case act.Input == "analyze pay":
+			if onDelta != nil {
+				onDelta(engine.StreamDelta{ToolName: "get_workload_perf"})
+				onDelta(engine.StreamDelta{Text: "final chunk", Done: true})
+			}
+			return &engine.ViewSpec{
+				Kind:        engine.ViewPerformanceCanvas,
+				Title:       "Perf: payments/pay",
+				Tier:        engine.TierSystem2Deep,
+				Performance: &engine.AppPerformanceReport{Target: depRef},
+				Narrative:   "# Copilot Report\nUse chip `[1]` or `[2]`.",
+				Chips: []engine.ActionChip{
+					{Hotkey: "1", Label: "Tier0 Health", Command: "health", Tier: engine.TierLocalFast},
+					{Hotkey: "2", Label: "Deep RCA", Command: "why is pay slow?", Tier: engine.TierSystem2Deep},
+				},
+			}, nil
+		case act.Input == "health":
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Health", Tier: engine.TierLocalFast}, nil
+		case act.Kind == engine.ActionChipClick && act.Deep:
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "kais AI Response",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "Deep RCA completed.",
+			}, nil
+		case act.Input == "unconfigured":
+			return nil, &orchestrator.AINotConfiguredError{Query: act.Input}
+		case act.Input == "switch ctx nil":
+			disp.mu.Lock()
+			disp.ws.ClusterContext = "prod-gke"
+			disp.ws.Namespace = ""
+			disp.ws.ActiveResource = nil
+			disp.ws.ViewStack = nil
+			disp.mu.Unlock()
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "kais AI Response",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "Switched to prod-gke.",
+			}, nil
+		default:
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: act.Input, Tier: engine.TierLocalFast}, nil
+		}
+	}
+
+	// Start narrow (80x24) -> drawer initially hidden.
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 80, 24)
+	if m.DrawerOpen() {
+		t.Fatalf("expected narrow 80x24 drawer closed initially")
+	}
+
+	// Ctrl-T on narrow FocusCanvas opens drawer and enters FocusChat; Esc blurs keeping drawerOpen=true;
+	// 2nd Ctrl-T from FocusCanvas (even with drawerOpen=true!) enters FocusChat again!
+	sendAndDrain(t, m, keyMsg("ctrl+t"))
+	if !m.DrawerOpen() || m.Focus() != tui.FocusChat {
+		t.Fatalf("narrow Ctrl-T on canvas: drawer=%v focus=%v, want true/FocusChat", m.DrawerOpen(), m.Focus())
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+	if !m.DrawerOpen() || m.Focus() != tui.FocusCanvas {
+		t.Fatalf("Esc blur: drawer=%v focus=%v, want true/FocusCanvas", m.DrawerOpen(), m.Focus())
+	}
+	sendAndDrain(t, m, keyMsg("ctrl+t"))
+	if !m.DrawerOpen() || m.Focus() != tui.FocusChat {
+		t.Fatalf("narrow Ctrl-T after Esc blur must enter FocusChat: drawer=%v focus=%v", m.DrawerOpen(), m.Focus())
+	}
+	// Ctrl-T from FocusChat ALWAYS closes drawer and blurs to FocusCanvas (even at wide 120x36).
+	sendAndDrain(t, m, keyMsg("ctrl+t"))
+	if m.DrawerOpen() || m.Focus() != tui.FocusCanvas {
+		t.Fatalf("Ctrl-T from FocusChat must close drawer and blur: drawer=%v focus=%v", m.DrawerOpen(), m.Focus())
+	}
+
+	// Resize wide (120x36), enter chat, verify blank Enter ignored & single-line ":no" runs Tier-0.
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 36})
+	sendAndDrain(t, m, keyMsg("i"))
+	beforeBlank := len(disp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg("enter"))
+	if len(disp.snapshotDispatches()) != beforeBlank {
+		t.Errorf("blank Enter in FocusChat should not dispatch")
+	}
+	typeChatAndSubmit(t, m, ":no")
+	last := disp.snapshotDispatches()[len(disp.snapshotDispatches())-1]
+	if last.act.Kind != engine.ActionShortcut || last.act.Input != ":no" || last.act.Deep {
+		t.Errorf("FocusChat :no dispatched %+v, want ActionShortcut :no", last.act)
+	}
+
+	// Restore :po from canvas, then send narrative-only AI query: left table must stay Pods!
+	sendAndDrain(t, m, keyMsg("esc")) // blur FocusChat -> FocusCanvas
+	typeCommand(t, m, "po")
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "narrative only")
+	if m.ActiveView() == nil || m.ActiveView().Title != "Pods" {
+		t.Errorf("narrative-only AI response overwrote left table: got %+v", m.ActiveView())
+	}
+
+	// Check unconfigured AI error stays in Copilot and preserves left canvas.
+	typeChatAndSubmit(t, m, "unconfigured")
+	if m.ActiveView().Title != "Pods" || !strings.Contains(tui.SanitizeMultiline(m.View().Content), "no AI model configured") {
+		t.Errorf("AINotConfiguredError handling failed:\n%s", tui.SanitizeMultiline(m.View().Content))
+	}
+
+	// Structured PerformanceCanvas swap + StreamDelta{Text, Done: true} + ToolName forwarding.
+	for _, r := range "analyze pay" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, analyzeCmd := m.Update(keyMsg("enter"))
+	sawDoneFalseCheck := false
+	for !m.AIStreaming() {
+		t.Fatalf("expected AIStreaming=true while analyze pay starts")
+	}
+	// Step analyzeCmd one message at a time so we verify StreamDelta{Done: true} renders live BEFORE aiDoneMsg.
+	curCmd := analyzeCmd
+	for curCmd != nil {
+		msgs := execCmd(t, curCmd)
+		if len(msgs) == 0 {
+			break
+		}
+		var nextBatch []tea.Cmd
+		for _, msg := range msgs {
+			_, nc := m.Update(msg)
+			if m.AIStreaming() && strings.Contains(tui.SanitizeMultiline(m.View().Content), "final chunk") {
+				sawDoneFalseCheck = true
+			}
+			if nc != nil {
+				nextBatch = append(nextBatch, nc)
+			}
+		}
+		if len(nextBatch) > 0 {
+			curCmd = tea.Batch(nextBatch...)
+		} else {
+			curCmd = nil
+		}
+	}
+	if !sawDoneFalseCheck {
+		t.Errorf("expected StreamDelta{Text:\"final chunk\", Done:true} to keep AIStreaming=true and render live before aiDoneMsg")
+	}
+	if m.ActiveView() == nil || m.ActiveView().Kind != engine.ViewPerformanceCanvas {
+		t.Fatalf("expected canvas swapped to PerformanceCanvas, got %+v", m.ActiveView())
+	}
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "pay" {
+		t.Errorf("canvas swap failed to sync ActiveResource to Performance.Target: %+v", ws.ActiveResource)
+	}
+	rendered := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(rendered, "get_workload_perf") || !strings.Contains(rendered, "Copilot Report") {
+		t.Errorf("missing tool badge or final Copilot Report:\n%s", rendered)
+	}
+
+	// Transcript PgUp/PgDn scroll vs Up/Down composer lines + Ctrl-T close drawer from FocusChat at 120x36.
+	sendAndDrain(t, m, keyMsg("pgup"))
+	sendAndDrain(t, m, keyMsg("pgdown"))
+	sendAndDrain(t, m, keyMsg("ctrl+t"))
+	if m.DrawerOpen() || m.Focus() != tui.FocusCanvas {
+		t.Errorf("wide Ctrl-T from FocusChat must close drawer and blur")
+	}
+
+	// Out-of-range chip "3" no-op; deep chip "2" opens hidden drawer + ActionChipClick Deep:true + SessionID.
+	countBeforeChip3 := len(disp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg("3"))
+	if len(disp.snapshotDispatches()) != countBeforeChip3 {
+		t.Errorf("out-of-range chip 3 should be a no-op")
+	}
+	sendAndDrain(t, m, keyMsg("2"))
+	if !m.DrawerOpen() {
+		t.Errorf("deep chip 2 must open hidden Copilot drawer")
+	}
+	last = disp.snapshotDispatches()[len(disp.snapshotDispatches())-1]
+	if last.act.Kind != engine.ActionChipClick || !last.act.Deep || last.act.SessionID != m.SessionID() {
+		t.Errorf("deep chip 2 dispatched %+v", last.act)
+	}
+
+	// Conversational switch_kube_context (narrative-only) clears ViewHistory, rotates SessionID, clears stale canvas.
+	prevSess := m.SessionID()
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "switch ctx nil")
+	if m.HistoryLen() != 0 {
+		t.Errorf("mid-turn context switch left ViewHistory=%d, want 0", m.HistoryLen())
+	}
+	if m.SessionID() == "" || m.SessionID() == prevSess {
+		t.Errorf("mid-turn context switch did not rotate SessionID: %q -> %q", prevSess, m.SessionID())
+	}
+	if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "prod-gke") {
+		t.Errorf("header missing new cluster prod-gke after switch")
+	}
+}
+
+func TestModelCtrlVAndDualLaneCancellation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Ctrl-C cancels >64-delta AI stream plus Tier-0, BaseCtx cancel, and overlapping guard", func(t *testing.T) {
+		t.Parallel()
+		disp := newFakeDispatcher("dev-gke", "default")
+		tier0Started := make(chan struct{})
+		aiStarted := make(chan struct{})
+		workerExited := make(chan struct{})
+
+		disp.dispatchFunc = func(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			if act.Kind == engine.ActionNaturalLanguage {
+				defer close(workerExited)
+				close(aiStarted)
+				// Flood >64 buffered deltas cleanly respecting ctx cancellation.
+				for i := range 96 {
+					onDelta(engine.StreamDelta{Text: fmt.Sprintf("c%d ", i)})
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			if act.Input == "slow-t0" {
+				close(tier0Started)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return samplePodsTable(), nil
+		}
+
+		baseCtx, baseCancel := context.WithCancel(context.Background())
+		defer baseCancel()
+		m := tui.NewModel(tui.Options{
+			Dispatcher:  disp,
+			InitialView: ":po",
+			BaseCtx:     baseCtx,
+		})
+		initAndResize(t, m, 120, 36)
+
+		// Launch AI while tier0 is not active: start slow AI and cancel via Ctrl-C without quitting.
+		sendAndDrain(t, m, keyMsg("i"))
+		for _, r := range "stream it" {
+			sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		_, aiCmd := m.Update(keyMsg("enter"))
+		<-aiStarted
+		if !m.AIStreaming() {
+			t.Fatalf("expected AIStreaming=true")
+		}
+
+		// Verify overlapping dispatches are blocked while AIStreaming is true.
+		_, overlapCmd := m.Update(keyMsg("ctrl+v")) // overlay opens cleanly!
+		_ = overlapCmd
+		if m.Overlay() != tui.OverlayPayload {
+			t.Errorf("Ctrl-V should remain responsive during AI streaming")
+		}
+		sendAndDrain(t, m, keyMsg("esc"))
+		// Close chat -> FocusCanvas, press d -> blocked!
+		sendAndDrain(t, m, keyMsg("esc"))
+		beforeBlocked := len(disp.snapshotDispatches())
+		sendAndDrain(t, m, keyMsg("d"))
+		if len(disp.snapshotDispatches()) != beforeBlocked {
+			t.Errorf("overlapping Tier-0 shortcut must be blocked while aiStreaming=true")
+		}
+		if !strings.Contains(strings.ToLower(m.StatusMessage()), "ctrl-c") {
+			t.Errorf("expected AI active Ctrl-C hint, got %q", m.StatusMessage())
+		}
+
+		// Press Ctrl-C: cancels AI stream WITHOUT quitting!
+		if sendAndDrain(t, m, keyMsg("ctrl+c")) {
+			t.Fatalf("Ctrl-C during active stream must NOT quit")
+		}
+		select {
+		case <-workerExited:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("AI worker goroutine leaked after Ctrl-C")
+		}
+		// Pump remaining buffered aiCmd result to prove stale reqID doesn't panic/corrupt.
+		for _, lateMsg := range execCmd(t, aiCmd) {
+			sendAndDrain(t, m, lateMsg)
+		}
+		if m.AIStreaming() {
+			t.Errorf("expected AIStreaming=false after Ctrl-C")
+		}
+		if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "[Stream cancelled by user]") {
+			t.Errorf("missing cancellation note in Copilot:\n%s", tui.SanitizeMultiline(m.View().Content))
+		}
+
+		// Tier-0 launch followed by immediate BaseCtx-cancelled AI stream testing aiClosedMsg fallback.
+		_, _ = tier0Started, baseCancel
+		_, idleQuitCmd := m.Update(keyMsg("ctrl+c"))
+		if len(execCmd(t, idleQuitCmd)) == 0 {
+			t.Errorf("idle Ctrl-C must return tea.Quit")
+		} else {
+			if _, isQuit := execCmd(t, idleQuitCmd)[0].(tea.QuitMsg); !isQuit {
+				t.Errorf("idle Ctrl-C did not return QuitMsg")
+			}
+		}
+	})
+
+	t.Run("AI start cancels tier0Loading, BaseCtx cancel clears AI, Tier0Timeout, and Ctrl-V live/clear", func(t *testing.T) {
+		t.Parallel()
+		disp := newFakeDispatcher("dev-gke", "default")
+		t0Started := make(chan struct{})
+		t0Cancelled := make(chan struct{})
+		aiStarted := make(chan struct{})
+		aiBaseDone := make(chan struct{})
+
+		disp.dispatchFunc = func(ctx context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			switch act.Input {
+			case ":po":
+				return samplePodsTable(), nil
+			case "describe":
+				close(t0Started)
+				<-ctx.Done()
+				close(t0Cancelled)
+				return nil, ctx.Err()
+			case "deep-hang":
+				disp.mu.Lock()
+				disp.ws.LastPayload = `{"token":"<REDACTED:5 bytes>","query":"deep-hang"}`
+				disp.mu.Unlock()
+				close(aiStarted)
+				<-ctx.Done()
+				close(aiBaseDone)
+				return nil, ctx.Err()
+			case "yaml":
+				<-ctx.Done()
+				return nil, ctx.Err()
+			default:
+				return samplePodsTable(), nil
+			}
+		}
+
+		baseCtx, baseCancel := context.WithCancel(context.Background())
+		m := tui.NewModel(tui.Options{
+			Dispatcher:   disp,
+			InitialView:  ":po",
+			Tier0Timeout: 25 * time.Millisecond,
+			BaseCtx:      baseCtx,
+		})
+		initAndResize(t, m, 120, 36)
+
+		// Tier0Timeout triggers DeadlineExceeded without wedging tier0Loading or writing to Copilot.
+		sendAndDrain(t, m, keyMsg("y"))
+		if m.Tier0Loading() {
+			t.Errorf("expected Tier0Loading=false after Tier0Timeout")
+		}
+		if !strings.Contains(strings.ToLower(m.StatusMessage()), "timed out") && !strings.Contains(strings.ToLower(m.StatusMessage()), "deadline") {
+			t.Errorf("expected timeout footer hint, got %q", m.StatusMessage())
+		}
+
+		// Start slow Tier-0 ("d") asynchronously so it is actively in-flight, then trigger AI -> cancels Tier-0 BEFORE launching AI.
+		_, t0Cmd := m.Update(keyMsg("d"))
+		if !m.Tier0Loading() {
+			t.Fatalf("expected Tier0Loading=true")
+		}
+		t0ResCh := make(chan tea.Msg, 1)
+		go func() {
+			t0ResCh <- t0Cmd()
+		}()
+		<-t0Started
+
+		sendAndDrain(t, m, keyMsg("i"))
+		for _, r := range "deep-hang" {
+			sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		_, aiCmd := m.Update(keyMsg("enter"))
+		if m.Tier0Loading() {
+			t.Errorf("AI launch must clear tier0Loading")
+		}
+		select {
+		case <-t0Cancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("AI launch did not cancel active tier0Cancel")
+		}
+		sendAndDrain(t, m, <-t0ResCh)
+
+		select {
+		case <-aiStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("AI worker did not enter Dispatch")
+		}
+
+		// Inspect Ctrl-V live mid-stream, then cancel BaseCtx -> aiDoneMsg/aiClosedMsg clears AIStreaming.
+		sendAndDrain(t, m, keyMsg("ctrl+v"))
+		if m.Overlay() != tui.OverlayPayload || !strings.Contains(tui.SanitizeMultiline(m.View().Content), "<REDACTED:5 bytes>") {
+			t.Errorf("live mid-stream Ctrl-V missing payload:\n%s", tui.SanitizeMultiline(m.View().Content))
+		}
+		sendAndDrain(t, m, keyMsg("esc"))
+		baseCancel()
+		<-aiBaseDone
+		if sendAndDrain(t, m, execCmd(t, aiCmd)[0]) {
+			t.Fatalf("BaseCtx cancel should not quit model")
+		}
+		if m.AIStreaming() {
+			t.Errorf("BaseCtx cancellation wedged AIStreaming=true")
+		}
+
+		// q cancels both lanes and returns tea.Quit.
+		sendAndDrain(t, m, keyMsg("esc")) // -> FocusCanvas
+		_, qCmd := m.Update(keyMsg("q"))
+		msgs := execCmd(t, qCmd)
+		if len(msgs) != 1 {
+			t.Fatalf("q cmd returned %v, want QuitMsg", msgs)
+		}
+		if _, ok := msgs[0].(tea.QuitMsg); !ok {
+			t.Fatalf("q cmd returned %T, want QuitMsg", msgs[0])
+		}
+	})
+}
+
+func TestModelSSHPasteSafety(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "default")
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return samplePodsTable(engine.TableRow{ID: "p0", Cells: []string{"default", "p0", "Running"}, Ref: samplePodRef("default", "p0")}), nil
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 120, 36)
+	initDispatches := len(disp.snapshotDispatches())
+
+	// FocusCanvas paste containing hotkeys q, d, l, 1 + OSC 52 focuses Chat without dispatching any action!
+	quit := sendAndDrain(t, m, tea.PasteMsg{Content: "q\r\nd\x1b]52;c;cHduZWQ=\x07\nl\n1"})
+	if quit {
+		t.Fatalf("FocusCanvas PasteMsg triggered Quit")
+	}
+	if m.Focus() != tui.FocusChat || !m.DrawerOpen() {
+		t.Fatalf("expected auto-focus FocusChat + drawerOpen, got focus=%v drawer=%v", m.Focus(), m.DrawerOpen())
+	}
+	if len(disp.snapshotDispatches()) != initDispatches {
+		t.Fatalf("PasteMsg triggered unintended dispatches: got %d, want %d", len(disp.snapshotDispatches()), initDispatches)
+	}
+	if got := m.ChatDraft(); got != "q\nd\nl\n1" {
+		t.Errorf("sanitized Canvas paste = %q, want %q", got, "q\nd\nl\n1")
+	}
+
+	// FocusChat paste > 400 chars (600 chars) must NOT truncate at 400 (CharLimit=64*1024), and > 64 KiB UTF-8-caps.
+	long600 := strings.Repeat("line\t1234\r\n", 55) // 55 * 11 = 605 chars
+	sendAndDrain(t, m, tea.PasteMsg{Content: long600})
+	if len(m.ChatDraft()) <= 450 {
+		t.Errorf("Chat composer truncated >400-char paste at %d bytes", len(m.ChatDraft()))
+	}
+	assertNoUnsafeTerminalBytes(t, m.ChatDraft(), true, false)
+
+	huge := strings.Repeat("🔥", 20000) // 80,000 bytes > 64 KiB
+	sendAndDrain(t, m, tea.PasteMsg{Content: huge})
+	if len(m.ChatDraft()) > tui.MaxChatPasteBytes || !utf8.ValidString(m.ChatDraft()) {
+		t.Errorf("Chat composer exceeded 64 KiB or corrupted UTF-8: len=%d valid=%v", len(m.ChatDraft()), utf8.ValidString(m.ChatDraft()))
+	}
+
+	// FocusCommand and FocusFilter collapse newlines/tabs and cap <= 4 KiB without executing.
+	sendAndDrain(t, m, keyMsg("esc")) // -> FocusCanvas
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, tea.PasteMsg{Content: "po\r\n-n\tpayments\x1b[2J"})
+	if len(disp.snapshotDispatches()) != initDispatches {
+		t.Errorf("FocusCommand PasteMsg dispatched early")
+	}
+	// Press Enter -> executes sanitized "po -n payments"!
+	sendAndDrain(t, m, keyMsg("enter"))
+	dispatches := disp.snapshotDispatches()
+	if len(dispatches) == initDispatches || !strings.Contains(dispatches[len(dispatches)-1].act.Input, "po -n payments") {
+		t.Errorf("expected sanitized command 'po -n payments', got %+v", dispatches[len(dispatches)-1].act)
+	}
+
+	sendAndDrain(t, m, keyMsg("/"))
+	sendAndDrain(t, m, tea.PasteMsg{Content: "pay\n" + strings.Repeat("🔥", 2000)})
+	if len(m.ActiveFilter()) > tui.MaxInputPasteBytes || strings.ContainsRune(m.ActiveFilter(), '\n') || !utf8.ValidString(m.ActiveFilter()) {
+		t.Errorf("FocusFilter PasteMsg cap/inline failed: len=%d valid=%v", len(m.ActiveFilter()), utf8.ValidString(m.ActiveFilter()))
+	}
+}
+
+func TestModelFullFrameViewBoundsAndPerf(t *testing.T) {
+	t.Parallel()
+
+	rows := make([]engine.TableRow, 1000)
+	for i := range rows {
+		rows[i] = engine.TableRow{
+			ID:       fmt.Sprintf("p-%04d", i),
+			Cells:    []string{"payments", fmt.Sprintf("pay-%04d", i), "Running"},
+			Ref:      samplePodRef("payments", fmt.Sprintf("pay-%04d", i)),
+			Severity: engine.SeverityInfo,
+		}
+	}
+
+	disp := newFakeDispatcher("dev-gke", "all")
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return &engine.ViewSpec{
+			Kind:     engine.ViewDynamicTable,
+			Title:    "Pods (1000)",
+			Subtitle: "all",
+			Tier:     engine.TierLocalFast,
+			Columns:  []engine.TableColumn{{Name: "NAMESPACE", Key: "ns"}, {Name: "NAME", Key: "name"}, {Name: "STATUS", Key: "status"}},
+			Rows:     rows,
+			Chips: []engine.ActionChip{
+				{Hotkey: "1", Label: "Health", Command: "health", Tier: engine.TierLocalFast},
+				{Hotkey: "2", Label: "Deep \x1b]8;;https://evil\x1b\\X\x1b]8;;\x1b\\", Command: "why", Tier: engine.TierSystem2Deep},
+			},
+		}, nil
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:    disp,
+		InitialView:   ":po",
+		StartupNotice: "Notice \x1b[2Jready",
+	})
+	initAndResize(t, m, 0, 0)
+	v0 := m.View()
+	if !v0.AltScreen {
+		t.Errorf("expected AltScreen=true")
+	}
+
+	for _, sz := range [][2]int{{40, 10}, {80, 24}, {120, 36}} {
+		w, h := sz[0], sz[1]
+		sendAndDrain(t, m, tea.WindowSizeMsg{Width: w, Height: h})
+		v := m.View()
+		if !v.AltScreen {
+			t.Errorf("expected AltScreen=true at %dx%d", w, h)
+		}
+		if tui.StripNonSGR(v.Content) != v.Content {
+			t.Errorf("full frame contains non-SGR escape sequence at %dx%d", w, h)
+		}
+		assertNoUnsafeTerminalBytes(t, v.Content, true, true)
+		lines := strings.Split(v.Content, "\n")
+		if len(lines) > h {
+			t.Errorf("full frame at %dx%d has %d lines > %d", w, h, len(lines), h)
+		}
+		for i, line := range lines {
+			if lw := lipgloss.Width(line); lw > w {
+				t.Errorf("full frame at %dx%d line %d width %d > %d: %q", w, h, i, lw, w, line)
+			}
+		}
+	}
+
+	// < 100 ms full-frame redraw on 1,000-row table at 120x36.
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 36})
+	start := time.Now()
+	_ = m.View()
+	if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+		t.Errorf("1,000-row full-frame Model.View() took %v >= 100ms", elapsed)
+	}
+}

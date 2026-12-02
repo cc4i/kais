@@ -107,6 +107,36 @@
       "targets": ["kaiscore/pkg/agent/"],
       "must_contain": ["list_kube_contexts", "switch_kube_context", "list_resources", "get_pod_logs", "ErrLLMCallsLimitExceeded", "SetEscapeHTML(false)"],
       "must_not_contain": ["DeterministicRoute", "\"github.com/cc4i/kais/kaiscore/pkg/orchestrator\""]
+    },
+    {
+      "id": "eval-phase2-tui-firewall-and-safety",
+      "name": "Milestone 003 internal/tui Boundary Firewall & Terminal/Glamour Safety",
+      "type": "directive",
+      "targets": ["internal/tui/"],
+      "must_contain": ["charm.land/bubbletea/v2", "SanitizeMultiline", "StripNonSGR", "WithStandardStyle", "OverlayPayload", "LoadTheme"],
+      "must_not_contain": [
+        "glamour.WithAutoStyle",
+        "glamour.WithEnvironmentConfig",
+        "\"k8s.io/",
+        "\"google.golang.org/adk",
+        "\"google.golang.org/genai",
+        "\"github.com/derailed",
+        "\"github.com/cc4i/kais/kaiscore/pkg/k8s\"",
+        "\"github.com/cc4i/kais/kaiscore/pkg/agent\""
+      ]
+    },
+    {
+      "id": "eval-phase2-cmd-tui-boundary",
+      "name": "Milestone 003 cmd/kais-tui CLI Boundary & Graceful Startup Degradation",
+      "type": "directive",
+      "targets": ["cmd/kais-tui/"],
+      "must_contain": ["NewProgram", "K9sSkinsDir", "ErrMissingAPIKey", "ErrNoLocalContexts", "StartupNotice"],
+      "must_not_contain": [
+        "\"k8s.io/",
+        "\"google.golang.org/adk",
+        "\"google.golang.org/genai",
+        "\"github.com/derailed"
+      ]
     }
   ]
 }

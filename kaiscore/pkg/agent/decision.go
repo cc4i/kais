@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -39,6 +40,16 @@ type DecisionConfig struct {
 // returns engine.ErrDecisionUnavailable; it never guesses intent with local heuristics.
 type DecisionRouter struct {
 	cfg DecisionConfig
+
+	mu                  sync.RWMutex
+	lastOutboundPayload string
+}
+
+// LastOutboundPayload returns the scrubbed outbound request JSON encoded on the latest Route attempt.
+func (r *DecisionRouter) LastOutboundPayload() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.lastOutboundPayload
 }
 
 // NewDecisionRouter creates a System 1 DecisionRouter.
@@ -102,6 +113,10 @@ func unavailable(reason string, args ...any) error {
 // Route dispatches a single zero-output-token prefill decision request to gemini-decision-1.
 // Context cancellation is propagated unchanged; every other failure wraps ErrDecisionUnavailable.
 func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) (*engine.DecisionResult, error) {
+	r.mu.Lock()
+	r.lastOutboundPayload = ""
+	r.mu.Unlock()
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -127,7 +142,10 @@ func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) 
 	if modelName == "" {
 		modelName = "gemini-decision-1"
 	}
-	body, err := json.Marshal(decisionWireRequest{
+	var bodyBuf bytes.Buffer
+	enc := json.NewEncoder(&bodyBuf)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(decisionWireRequest{
 		Model:           modelName,
 		MaxOutputTokens: 0,
 		Query:           r.cfg.Scrubber.ScrubText(req.Query),
@@ -149,7 +167,15 @@ func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) 
 	if err != nil {
 		return nil, unavailable("encode request: %v", err)
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	payload := strings.TrimSpace(bodyBuf.String())
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	r.lastOutboundPayload = payload
+	r.mu.Unlock()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte(payload)))
 	if err != nil {
 		return nil, unavailable("build request: %v", err)
 	}
@@ -188,6 +214,7 @@ func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) 
 		Chips:           selectChips(req, wireResp.SuggestedChipID),
 		RouterMode:      "gemini-decision",
 		LatencyMs:       time.Since(start).Milliseconds(),
+		OutboundPayload: payload,
 	}, nil
 }
 

@@ -1,0 +1,338 @@
+package tui
+
+import (
+	"charm.land/bubbles/v2/key"
+	tea "charm.land/bubbletea/v2"
+)
+
+// FocusMode selects which UI surface owns keyboard input when no modal overlay is open.
+type FocusMode int
+
+const (
+	// FocusCanvas delegates navigation and resource hotkeys to the active cluster canvas.
+	FocusCanvas FocusMode = iota
+	// FocusCommand captures Tier-0 ":" commands via the top command input.
+	FocusCommand
+	// FocusFilter captures live "/" table filter queries.
+	FocusFilter
+	// FocusChat focuses the Copilot drawer composer and transcript.
+	FocusChat
+)
+
+// OverlayKind selects the active modal overlay rendered over the workspace.
+type OverlayKind int
+
+const (
+	// OverlayNone indicates no modal overlay is active.
+	OverlayNone OverlayKind = iota
+	// OverlayPayload displays the Ctrl-V SafeProjection outbound payload inspector.
+	OverlayPayload
+	// OverlayHelp displays the "?" categorized keybinding cheat sheet.
+	OverlayHelp
+)
+
+// KeyAction identifies the normalized intent resolved from a key press in a given focus/overlay.
+type KeyAction int
+
+const (
+	// ActionIgnore drops an unhandled key without forwarding to child widgets.
+	ActionIgnore KeyAction = iota
+	// ActionDelegateInput forwards the key event to the active text widget.
+	ActionDelegateInput
+	// ActionCtrlC cancels active lanes or quits when both lanes are idle.
+	ActionCtrlC
+	// ActionOverlayPayload opens the Ctrl-V outbound payload inspector.
+	ActionOverlayPayload
+	// ActionOverlayHelp opens the "?" keybinding help modal.
+	ActionOverlayHelp
+	// ActionOverlayClose dismisses the open overlay and restores prior focus.
+	ActionOverlayClose
+	// ActionToggleDrawer toggles the Copilot drawer visibility and focus.
+	ActionToggleDrawer
+	// ActionBlurToCanvas blurs FocusChat back to FocusCanvas without clearing the draft.
+	ActionBlurToCanvas
+	// ActionCanvasEsc clears an active filter or pops ViewHistory on FocusCanvas.
+	ActionCanvasEsc
+	// ActionCancelInput exits FocusCommand or FocusFilter back to FocusCanvas.
+	ActionCancelInput
+	// ActionSubmit submits the active input (Command, Filter, or Chat).
+	ActionSubmit
+	// ActionCanvasEnter executes contextual Enter on FocusCanvas.
+	ActionCanvasEnter
+	// ActionInsertNewline inserts a newline into the FocusChat textarea composer.
+	ActionInsertNewline
+	// ActionSwitchFocus switches focus between FocusCanvas and FocusChat.
+	ActionSwitchFocus
+	// ActionPageUp scrolls up by a page.
+	ActionPageUp
+	// ActionPageDown scrolls down by a page.
+	ActionPageDown
+	// ActionScrollDown moves cursor or scroll offset down one line/row.
+	ActionScrollDown
+	// ActionScrollUp moves cursor or scroll offset up one line/row.
+	ActionScrollUp
+	// ActionScrollTop jumps to the top row or scroll offset.
+	ActionScrollTop
+	// ActionScrollBottom jumps to the bottom row or scroll offset.
+	ActionScrollBottom
+	// ActionLogs triggers Tier-0 log inspection ("l").
+	ActionLogs
+	// ActionDescribe triggers Tier-0 SafeProjection describe ("d").
+	ActionDescribe
+	// ActionYAML triggers Tier-0 SafeProjection YAML ("y").
+	ActionYAML
+	// ActionDiagnose triggers Tier-0 workload diagnostics ("I" / "shift+i").
+	ActionDiagnose
+	// ActionToggleTopo toggles topology direction ("t").
+	ActionToggleTopo
+	// ActionRefresh re-dispatches the current view's origin command/target ("r").
+	ActionRefresh
+	// ActionChip1 executes ActionChip[0] ("1").
+	ActionChip1
+	// ActionChip2 executes ActionChip[1] ("2").
+	ActionChip2
+	// ActionChip3 executes ActionChip[2] ("3").
+	ActionChip3
+	// ActionChip4 executes ActionChip[3] ("4").
+	ActionChip4
+	// ActionOpenCommand opens the ":" Tier-0 command bar.
+	ActionOpenCommand
+	// ActionOpenFilter opens the "/" live table filter input.
+	ActionOpenFilter
+	// ActionFocusChat opens the Copilot drawer and focuses the composer ("i").
+	ActionFocusChat
+	// ActionQuit cancels active lanes and exits the TUI ("q").
+	ActionQuit
+)
+
+// KeyMap holds the collision-free keybindings across all canvas, input, and overlay modes.
+type KeyMap struct {
+	CtrlC          key.Binding
+	OverlayPayload key.Binding
+	OverlayHelp    key.Binding
+	OverlayEsc     key.Binding
+	ToggleDrawer   key.Binding
+	CanvasEsc      key.Binding
+	ChatEsc        key.Binding
+	Enter          key.Binding
+	InsertNewline  key.Binding
+	SwitchFocus    key.Binding
+	PageUp         key.Binding
+	PageDown       key.Binding
+	ScrollDown     key.Binding
+	ScrollUp       key.Binding
+	ScrollTop      key.Binding
+	ScrollBottom   key.Binding
+	Logs           key.Binding
+	Describe       key.Binding
+	YAML           key.Binding
+	Diagnose       key.Binding
+	ToggleTopo     key.Binding
+	Refresh        key.Binding
+	Chip1          key.Binding
+	Chip2          key.Binding
+	Chip3          key.Binding
+	Chip4          key.Binding
+	OpenCommand    key.Binding
+	OpenFilter     key.Binding
+	FocusChat      key.Binding
+	Quit           key.Binding
+}
+
+// DefaultKeyMap returns the canonical k9s-compatible keybindings with zero intra-mode collisions.
+func DefaultKeyMap() KeyMap {
+	return KeyMap{
+		CtrlC:          key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("ctrl+c", "cancel / quit")),
+		OverlayPayload: key.NewBinding(key.WithKeys("ctrl+v"), key.WithHelp("ctrl+v", "payload inspector")),
+		OverlayHelp:    key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help overlay")),
+		OverlayEsc:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "close overlay")),
+		ToggleDrawer:   key.NewBinding(key.WithKeys("ctrl+t"), key.WithHelp("ctrl+t", "toggle copilot drawer")),
+		CanvasEsc:      key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter / back")),
+		ChatEsc:        key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "blur to canvas")),
+		Enter:          key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "open / submit")),
+		InsertNewline:  key.NewBinding(key.WithKeys("shift+enter", "alt+enter", "ctrl+j"), key.WithHelp("shift+enter", "newline in chat")),
+		SwitchFocus:    key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch canvas/chat")),
+		PageUp:         key.NewBinding(key.WithKeys("pgup", "ctrl+u"), key.WithHelp("pgup/ctrl+u", "page up")),
+		PageDown:       key.NewBinding(key.WithKeys("pgdown", "ctrl+d"), key.WithHelp("pgdown/ctrl+d", "page down")),
+		ScrollDown:     key.NewBinding(key.WithKeys("j", "down"), key.WithHelp("j/down", "down")),
+		ScrollUp:       key.NewBinding(key.WithKeys("k", "up"), key.WithHelp("k/up", "up")),
+		ScrollTop:      key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "top")),
+		ScrollBottom:   key.NewBinding(key.WithKeys("G", "shift+g"), key.WithHelp("G", "bottom")),
+		Logs:           key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "pod/workload logs")),
+		Describe:       key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "describe (redacted)")),
+		YAML:           key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "yaml (redacted)")),
+		Diagnose:       key.NewBinding(key.WithKeys("I", "shift+i"), key.WithHelp("I", "Tier-0 diagnose")),
+		ToggleTopo:     key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "toggle topology dir")),
+		Refresh:        key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh view")),
+		Chip1:          key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "action chip 1")),
+		Chip2:          key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "action chip 2")),
+		Chip3:          key.NewBinding(key.WithKeys("3"), key.WithHelp("3", "action chip 3")),
+		Chip4:          key.NewBinding(key.WithKeys("4"), key.WithHelp("4", "action chip 4")),
+		OpenCommand:    key.NewBinding(key.WithKeys(":"), key.WithHelp(":", "command bar")),
+		OpenFilter:     key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter table")),
+		FocusChat:      key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "focus copilot chat")),
+		Quit:           key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit")),
+	}
+}
+
+// ResolveKey maps msg under overlay and focus strictly according to the §3.5 collision matrix.
+func ResolveKey(overlay OverlayKind, focus FocusMode, msg tea.KeyPressMsg, km KeyMap) KeyAction {
+	if key.Matches(msg, km.CtrlC) {
+		return ActionCtrlC
+	}
+
+	switch overlay {
+	case OverlayPayload:
+		if key.Matches(msg, km.OverlayPayload, km.OverlayEsc, km.Quit) {
+			return ActionOverlayClose
+		}
+		return resolveScrollKey(msg, km)
+	case OverlayHelp:
+		if key.Matches(msg, km.OverlayHelp, km.OverlayEsc, km.Quit) {
+			return ActionOverlayClose
+		}
+		return resolveScrollKey(msg, km)
+	case OverlayNone:
+	}
+
+	if key.Matches(msg, km.OverlayPayload) {
+		return ActionOverlayPayload
+	}
+
+	switch focus {
+	case FocusCommand, FocusFilter:
+		return resolveSingleLineInputKey(msg, km)
+	case FocusChat:
+		return resolveChatKey(msg, km)
+	case FocusCanvas:
+		return resolveCanvasKey(msg, km)
+	default:
+		return ActionIgnore
+	}
+}
+
+func resolveScrollKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
+	switch {
+	case key.Matches(msg, km.PageUp):
+		return ActionPageUp
+	case key.Matches(msg, km.PageDown):
+		return ActionPageDown
+	case key.Matches(msg, km.ScrollDown):
+		return ActionScrollDown
+	case key.Matches(msg, km.ScrollUp):
+		return ActionScrollUp
+	case key.Matches(msg, km.ScrollTop):
+		return ActionScrollTop
+	case key.Matches(msg, km.ScrollBottom):
+		return ActionScrollBottom
+	default:
+		return ActionIgnore
+	}
+}
+
+func resolveSingleLineInputKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
+	switch {
+	case key.Matches(msg, km.ChatEsc):
+		return ActionCancelInput
+	case key.Matches(msg, km.Enter):
+		return ActionSubmit
+	case key.Matches(msg, km.ToggleDrawer, km.InsertNewline, km.SwitchFocus, km.PageUp, km.PageDown):
+		return ActionIgnore
+	default:
+		return ActionDelegateInput
+	}
+}
+
+func resolveChatKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
+	switch {
+	case key.Matches(msg, km.ToggleDrawer):
+		return ActionToggleDrawer
+	case key.Matches(msg, km.ChatEsc):
+		return ActionBlurToCanvas
+	case key.Matches(msg, km.Enter):
+		return ActionSubmit
+	case key.Matches(msg, km.InsertNewline):
+		return ActionInsertNewline
+	case key.Matches(msg, km.SwitchFocus):
+		return ActionSwitchFocus
+	case key.Matches(msg, km.PageUp):
+		return ActionPageUp
+	case key.Matches(msg, km.PageDown):
+		return ActionPageDown
+	default:
+		return ActionDelegateInput
+	}
+}
+
+func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
+	canvasBindings := []struct {
+		binding key.Binding
+		action  KeyAction
+	}{
+		{km.ToggleDrawer, ActionToggleDrawer},
+		{km.CanvasEsc, ActionCanvasEsc},
+		{km.Enter, ActionCanvasEnter},
+		{km.SwitchFocus, ActionSwitchFocus},
+		{km.Logs, ActionLogs},
+		{km.Describe, ActionDescribe},
+		{km.YAML, ActionYAML},
+		{km.Diagnose, ActionDiagnose},
+		{km.ToggleTopo, ActionToggleTopo},
+		{km.Refresh, ActionRefresh},
+		{km.Chip1, ActionChip1},
+		{km.Chip2, ActionChip2},
+		{km.Chip3, ActionChip3},
+		{km.Chip4, ActionChip4},
+		{km.OpenCommand, ActionOpenCommand},
+		{km.OpenFilter, ActionOpenFilter},
+		{km.FocusChat, ActionFocusChat},
+		{km.OverlayHelp, ActionOverlayHelp},
+		{km.Quit, ActionQuit},
+	}
+	for _, entry := range canvasBindings {
+		if key.Matches(msg, entry.binding) {
+			return entry.action
+		}
+	}
+	return resolveScrollKey(msg, km)
+}
+
+// HelpSection groups related keybindings for display in OverlayHelp.
+type HelpSection struct {
+	Title    string
+	Bindings []key.Binding
+}
+
+// HelpSections returns the four categorized keybinding groups rendered by OverlayHelp.
+func HelpSections(km KeyMap) []HelpSection {
+	return []HelpSection{
+		{
+			Title: "Navigation",
+			Bindings: []key.Binding{
+				km.ScrollDown, km.ScrollUp, km.PageDown, km.PageUp,
+				km.ScrollTop, km.ScrollBottom, km.Enter, km.CanvasEsc,
+				km.OpenCommand, km.OpenFilter,
+			},
+		},
+		{
+			Title: "Inspection",
+			Bindings: []key.Binding{
+				km.Logs, km.Describe, km.YAML, km.Diagnose,
+				km.ToggleTopo, km.Refresh, km.Chip1, km.Chip2, km.Chip3, km.Chip4,
+			},
+		},
+		{
+			Title: "Copilot",
+			Bindings: []key.Binding{
+				km.FocusChat, km.ToggleDrawer, km.SwitchFocus,
+				km.Enter, km.InsertNewline, km.ChatEsc,
+			},
+		},
+		{
+			Title: "Overlays",
+			Bindings: []key.Binding{
+				km.OverlayPayload, km.OverlayHelp, km.CtrlC, km.Quit,
+			},
+		},
+	}
+}

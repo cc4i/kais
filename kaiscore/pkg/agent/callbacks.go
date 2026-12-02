@@ -29,6 +29,8 @@ type CallbackGuard struct {
 	mu                  sync.RWMutex
 	lastOutboundPayload string
 	toolCalls           []string
+	turnGen             uint64
+	activeTurnGen       uint64
 }
 
 func newCallbackGuard(scrubber *redact.Scrubber, gate *policy.Gate, sc *sessionContext) *CallbackGuard {
@@ -61,6 +63,24 @@ func (g *CallbackGuard) ResetToolCalls() {
 	g.toolCalls = nil
 }
 
+// ResetTurn clears per-turn recorded tool calls and prior outbound payload and arms a new turn generation.
+func (g *CallbackGuard) ResetTurn() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.turnGen++
+	g.activeTurnGen = g.turnGen
+	g.toolCalls = nil
+	g.lastOutboundPayload = ""
+}
+
+// ResetOutboundPayload clears any captured outbound payload and invalidates the previous turn generation.
+func (g *CallbackGuard) ResetOutboundPayload() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.turnGen++
+	g.lastOutboundPayload = ""
+}
+
 func (g *CallbackGuard) liveContext() string {
 	if g.session == nil {
 		return ""
@@ -72,12 +92,19 @@ func (g *CallbackGuard) liveContext() string {
 // in place, captures the exact outbound payload (HTML-unescaped) for Ctrl-V, and blocks egress
 // if any string still changes under a second scrub pass.
 func (g *CallbackGuard) BeforeModelCallback() llmagent.BeforeModelCallback {
-	return func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+	return func(agentCtx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+		if agentCtx != nil && agentCtx.Err() != nil {
+			return nil, agentCtx.Err()
+		}
 		if req == nil {
 			return nil, nil
 		}
+		scrubber := g.scrubber
+		if scrubber == nil {
+			scrubber = redact.DefaultScrubber()
+		}
 		for _, content := range req.Contents {
-			scrubContentInPlace(content, g.scrubber)
+			scrubContentInPlace(content, scrubber)
 		}
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
@@ -88,12 +115,17 @@ func (g *CallbackGuard) BeforeModelCallback() llmagent.BeforeModelCallback {
 		var leaves []string
 		collectStrings(req.Contents, &leaves)
 		for _, s := range leaves {
-			if g.scrubber.HasUnredactedSecret(s) {
+			if scrubber.HasUnredactedSecret(s) {
 				return nil, errors.New("before-model safety gate blocked outbound request containing unredacted secret")
 			}
 		}
+		if agentCtx != nil && agentCtx.Err() != nil {
+			return nil, agentCtx.Err()
+		}
 		g.mu.Lock()
-		g.lastOutboundPayload = strings.TrimSpace(buf.String())
+		if g.activeTurnGen == g.turnGen {
+			g.lastOutboundPayload = strings.TrimSpace(buf.String())
+		}
 		g.mu.Unlock()
 		return nil, nil
 	}
