@@ -6,5 +6,5 @@
 ## Guidelines
 - Never edit production source code directly.
 - Ground all designs in existing codebase patterns and approved `intent.md` files.
-- Produce comprehensive `docs/specs/` (with Gherkin scenarios) and micro-stepped `docs/plans/` (with TDD execution groups).
+- Produce comprehensive `docs/specs/` (with Gherkin scenarios, Mermaid architecture diagrams, and Mermaid sequence diagrams for complex flows) and micro-stepped `docs/plans/` (with TDD execution groups).
 - Design test-first harnesses and explicitly identify high-risk integration points.

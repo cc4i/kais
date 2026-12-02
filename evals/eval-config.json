@@ -23,9 +23,11 @@
       "required_sections": [
         "User Stories & Acceptance Criteria",
         "Architecture & Interface Contracts",
+        "Architecture Diagram",
+        "Sequence Diagrams",
         "Policy, Security & Quality Constraints"
       ],
-      "must_contain": ["slug:", "kind: spec", "status: draft", "Given", "When", "Then"]
+      "must_contain": ["slug:", "kind: spec", "status: draft", "Given", "When", "Then", "```mermaid", "flowchart", "sequenceDiagram"]
     },
     {
       "id": "eval-plan-template",

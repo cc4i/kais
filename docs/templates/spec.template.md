@@ -50,7 +50,38 @@ And [no internal system details or stack traces are leaked]
 
 ## 3. Architecture & Interface Contracts
 
-### 3.1 Data Models & Schemas
+### 3.1 Architecture Diagram (Mermaid)
+*Required. Illustrate component boundaries, module/trust firewalls, and primary data/control flow using a Mermaid `flowchart` or `graph`.*
+
+```mermaid
+flowchart LR
+  Client["Caller / Client"] --> Gateway["API / Orchestrator Boundary"]
+  Gateway --> Core["Core Domain Engine"]
+  Core --> Store[("State / Downstream Store")]
+```
+
+### 3.2 Sequence Diagrams (Complex Flows)
+*Required for complicated, stateful, asynchronous, or multi-component flows such as streaming, cancellation, retries, auth/approval handshakes, or fallback/error paths. Add one Mermaid `sequenceDiagram` per complex flow detailing exact call ordering and error branches.*
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor Caller
+  participant Boundary as API / Orchestrator
+  participant Downstream as External Dependency
+
+  Caller->>Boundary: Request (validated input)
+  Boundary->>Downstream: Execute operation
+  alt Success
+    Downstream-->>Boundary: Result payload
+    Boundary-->>Caller: Structured response
+  else Timeout or Failure
+    Downstream-->>Boundary: Error / timeout
+    Boundary-->>Caller: Sanitized error + rollback state
+  end
+```
+
+### 3.3 Data Models & Schemas
 ```json
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
@@ -66,7 +97,7 @@ And [no internal system details or stack traces are leaked]
 }
 ```
 
-### 3.2 API Contracts (REST / gRPC / Events)
+### 3.4 API Contracts (REST / gRPC / Events)
 - **Method & Route**: `GET /api/v1/claims/{id}/status`
 - **Auth**: Bearer JWT (`scopes: ["claims:read"]`)
 - **Rate Limit**: 50 req/sec per tenant
