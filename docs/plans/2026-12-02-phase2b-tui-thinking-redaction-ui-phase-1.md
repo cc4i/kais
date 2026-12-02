@@ -1,7 +1,8 @@
 ---
 slug: phase2b-tui-thinking-redaction-ui
 kind: plan
-status: in-progress
+status: shipped
+shipped: 4893c3b
 parent: docs/specs/2026-12-02-phase2b-tui-thinking-redaction-ui-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-02-phase2b-tui-thinking-redaction-ui-design.md
 **Linked Spec**: [`docs/specs/2026-12-02-phase2b-tui-thinking-redaction-ui-design.md`](../specs/2026-12-02-phase2b-tui-thinking-redaction-ui-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-02  
-**Status**: In Progress  
+**Status**: Shipped (`4893c3b`)  
 
 ---
 
@@ -67,7 +68,7 @@ parent: docs/specs/2026-12-02-phase2b-tui-thinking-redaction-ui-design.md
 ### Execution Group 3: Feature Map, Binary Builds, Evals & 2-Commit Ship
 - [x] **Step 3.1**: Update `docs/FEATURE-MAP.md` for `kaiscore/pkg/{engine,agent}` and `internal/tui` changes, rebuild `bin/kais` and `bin/kais-cli` (`make build && make build-cli`), and run `make docs-index && make format && make verify && make eval && make audit && make check-bands && make cover`.
 - [x] **Step 3.2**: Write `docs/reviews/2026-12-02-phase2b-tui-thinking-redaction-ui-review.md` and create Commit 1 (verified code + updated docs while plan remains `status: in-progress`).
-- [ ] **Step 3.3**: Tick remaining plan checkboxes, stamp `status: shipped` and `shipped: <commit1-sha>`, update `docs/plans/00-ROADMAP.md` (`COMPLETED`), `docs/FEATURE-MAP.md`, and review doc, run `make docs-index && make verify && make eval && make audit`, and create docs-only Commit 2.
+- [x] **Step 3.3**: Tick remaining plan checkboxes, stamp `status: shipped` and `shipped: 4893c3b`, update `docs/plans/00-ROADMAP.md` (`COMPLETED`), `docs/FEATURE-MAP.md`, and review doc, run `make docs-index && make verify && make eval && make audit`, and create docs-only Commit 2.
 
 ---
 
@@ -83,7 +84,7 @@ parent: docs/specs/2026-12-02-phase2b-tui-thinking-redaction-ui-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `make verify && make eval && make audit && make check-bands && make build && make build-cli && make cover` exits code `0`.
-- [ ] **Unit & Race Tests**: `(cd kaiscore && GOWORK=off go test -count=1 -race -cover ./...)` and `go test -count=5 -race ./internal/tui/... ./cmd/kais-tui/...` pass with zero races or flakes and `>= 80.0%` coverage on `orchestrator`, `internal/tui`, and `cmd/kais-tui`.
-- [ ] **Live UX & Bug Reproduction Tests**: Multi-turn Gemini `ThoughtSignature` pass-through + SSE thinking/tool streaming tests pass; `bin/kais` compiles cleanly and `bin/kais-cli < 35 MB`.
-- [ ] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or edits under `reference/k9s/`.
+- [x] **Command**: `make verify && make eval && make audit && make check-bands && make build && make build-cli && make cover` exits code `0`.
+- [x] **Unit & Race Tests**: `(cd kaiscore && GOWORK=off go test -count=1 -race -cover ./...)` and `go test -count=5 -race ./internal/tui/... ./cmd/kais-tui/...` pass with zero races or flakes and `>= 80.0%` coverage on `orchestrator`, `internal/tui`, and `cmd/kais-tui`.
+- [x] **Live UX & Bug Reproduction Tests**: Multi-turn Gemini `ThoughtSignature` pass-through + SSE thinking/tool streaming tests pass; `bin/kais` compiles cleanly and `bin/kais-cli < 35 MB`.
+- [x] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or edits under `reference/k9s/`.

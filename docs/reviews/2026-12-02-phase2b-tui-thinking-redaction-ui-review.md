@@ -1,7 +1,7 @@
 # Adversarial Review: Milestone 003b / Phase 2b — Live Thinking Trace, Gemini 3 `ThoughtSignature` Unblocking & Mockup-Grade TUI Overhaul
 
 **Branch**: `feat/003b-tui-thinking-redaction-ui`  
-**Implementation Commit**: `pending Commit 1`  
+**Implementation Commit**: `4893c3b`  
 **Linked Spec**: [`docs/specs/2026-12-02-phase2b-tui-thinking-redaction-ui-design.md`](../specs/2026-12-02-phase2b-tui-thinking-redaction-ui-design.md)  
 **Linked Plan**: [`docs/plans/2026-12-02-phase2b-tui-thinking-redaction-ui-phase-1.md`](../plans/2026-12-02-phase2b-tui-thinking-redaction-ui-phase-1.md)  
 **Date**: 2026-12-02  
