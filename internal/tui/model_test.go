@@ -25,10 +25,12 @@ type fakeDispatcher struct {
 	mu           sync.Mutex
 	ws           engine.WorkspaceState
 	dispatches   []recordedDispatch
+	enrichCalls  int
 	activeCalls  []*engine.ResourceRef
 	nsCalls      []string
 	popCalls     int
 	dispatchFunc func(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error)
+	enrichFunc   func(ctx context.Context, view *engine.ViewSpec) (*engine.EnrichmentResult, error)
 }
 
 func newFakeDispatcher(clusterCtx, ns string) *fakeDispatcher {
@@ -101,6 +103,27 @@ func (f *fakeDispatcher) SetNamespace(ns string) {
 		f.ws.Namespace = ns
 		f.ws.ActiveResource = nil
 	}
+}
+
+func (f *fakeDispatcher) EnrichView(ctx context.Context, view *engine.ViewSpec) (*engine.EnrichmentResult, error) {
+	f.mu.Lock()
+	f.enrichCalls++
+	fn := f.enrichFunc
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, view)
+	}
+	return &engine.EnrichmentResult{
+		ClusterContext: f.Workspace().ClusterContext,
+		RouterMode:     "tier0-local",
+		SourceTier:     engine.TierLocalFast,
+	}, nil
+}
+
+func (f *fakeDispatcher) snapshotEnrichCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.enrichCalls
 }
 
 func (f *fakeDispatcher) snapshotDispatches() []recordedDispatch {
@@ -1349,7 +1372,7 @@ func TestModelUniqueSessionPerLaunchLiveThinkingAndMockupChrome(t *testing.T) {
 	donePlain := tui.SanitizeMultiline(doneView.Content)
 	for _, want := range []string{"Thinking", "Checking chaos-lab", "✓", "list_resources", "All 6 chaos-lab pods are healthy."} {
 		if !strings.Contains(donePlain, want) {
-			t.Errorf("completed Copilot view missing %q:\n%s", want, donePlain)
+			t.Errorf("completed Kopilot view missing %q:\n%s", want, donePlain)
 		}
 	}
 	if tui.StripNonSGR(doneView.Content) != doneView.Content {
@@ -1364,5 +1387,196 @@ func TestModelUniqueSessionPerLaunchLiveThinkingAndMockupChrome(t *testing.T) {
 		if lw := lipgloss.Width(line); lw > 120 {
 			t.Errorf("line %d exceeded width 120: got %d", i, lw)
 		}
+	}
+}
+
+func TestModelAsyncEnrichmentLiveRefreshAndKopilotBranding(t *testing.T) {
+	t.Parallel()
+
+	// 1. AsyncEnrichment=false emits zero EnrichView calls.
+	dispOff := newFakeDispatcher("dev-gke", "default")
+	mOff := tui.NewModel(tui.Options{Dispatcher: dispOff, InitialView: ":po", AsyncEnrichment: false})
+	initAndResize(t, mOff, 120, 36)
+	if calls := dispOff.snapshotEnrichCalls(); calls != 0 {
+		t.Fatalf("expected 0 EnrichView calls when AsyncEnrichment=false, got %d", calls)
+	}
+
+	// 2. AsyncEnrichment=true runs non-blocking EnrichView, updates chips + banner without touching HistoryLen,
+	//    and drops stale results when view navigates before delayed enrichment finishes.
+	disp := newFakeDispatcher("dev-gke", "payments")
+	staleGate := make(chan struct{})
+	disp.enrichFunc = func(ctx context.Context, view *engine.ViewSpec) (*engine.EnrichmentResult, error) {
+		if view != nil && strings.Contains(view.Title, "Slow") {
+			select {
+			case <-staleGate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &engine.EnrichmentResult{
+				ClusterContext: "dev-gke",
+				Banner:         "STALE_SHOULD_NOT_APPEAR",
+				RouterMode:     "gemini-decision",
+				SourceTier:     engine.TierSystem1Fast,
+				Chips:          []engine.ActionChip{{Hotkey: "1", Label: "StaleChip", Command: ":po", Tier: engine.TierLocalFast}},
+			}, nil
+		}
+		return &engine.EnrichmentResult{
+			ClusterContext:      "dev-gke",
+			Banner:              "1 critical netpol blocker detected",
+			Severity:            engine.SeverityCritical,
+			EscalateRecommended: true,
+			RouterMode:          "gemini-decision",
+			SourceTier:          engine.TierSystem1Fast,
+			Chips: []engine.ActionChip{
+				{Hotkey: "1", Label: "S1 Triage", Command: ":dash sre", Tier: engine.TierLocalFast},
+			},
+		}, nil
+	}
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch {
+		case act.Kind == engine.ActionNaturalLanguage && onDelta != nil:
+			onDelta(engine.StreamDelta{Thought: "Inspecting endpoints..."})
+			onDelta(engine.StreamDelta{Text: "Endpoint readiness is 0/1."})
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Kopilot Answer", Tier: engine.TierSystem2Deep, Narrative: "Endpoint readiness is 0/1."}, nil
+		case act.Input == ":slow":
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Slow View", Tier: engine.TierLocalFast}, nil
+		case strings.HasPrefix(act.Input, ":dash net"):
+			return &engine.ViewSpec{
+				Kind:  engine.ViewTopologyGraph,
+				Title: "Dash Net",
+				Tier:  engine.TierLocalFast,
+				Graph: &engine.BlastRadiusView{
+					Root:      engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "pay-svc"},
+					Direction: "top-down",
+					Nodes: []engine.GraphNode{
+						{ID: "ing/payments/gw", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses", Namespace: "payments", Name: "gw"}},
+						{ID: "svc/payments/pay-svc", Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "pay-svc"}, ZeroEndpoints: true},
+					},
+					Edges: []engine.GraphEdge{
+						{From: "ing/payments/gw", To: "svc/payments/pay-svc", Relation: "routes-to", Broken: true},
+					},
+				},
+				Cockpit: &engine.CockpitSummary{
+					Kind: "net",
+					KPIs: []engine.CockpitKPI{{Label: "L4 SVCS", Value: "1 0-EP", Severity: engine.SeverityCritical}},
+				},
+			}, nil
+		default:
+			return samplePodsTable(engine.TableRow{ID: "pay-0", Cells: []string{"payments", "pay-0", "Running"}, Ref: samplePodRef("payments", "pay-0")}), nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:          disp,
+		InitialView:         ":po",
+		AsyncEnrichment:     true,
+		AutoRefreshInterval: 20 * time.Millisecond,
+	})
+	if !m.AsyncEnrichmentEnabled() {
+		t.Fatalf("expected AsyncEnrichmentEnabled() = true")
+	}
+	initAndResize(t, m, 120, 36)
+
+	plain := tui.SanitizeMultiline(m.View().Content)
+	for _, want := range []string{"⎈ KAIS", "Kopilot", "S1 Triage", "1 critical netpol blocker detected"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("async-enriched view missing %q:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(strings.ToLower(plain), "copilot") {
+		t.Errorf("rendered view leaked legacy copilot string:\n%s", plain)
+	}
+	if m.HistoryLen() != 0 {
+		t.Errorf("async enrichment must not push ViewHistory, got %d", m.HistoryLen())
+	}
+
+	// Verify delayed enrichment from :slow is dropped cleanly after navigating away to :po.
+	sendAndDrain(t, m, keyMsg(":"))
+	for _, r := range "slow" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, enterCmd := m.Update(keyMsg("enter"))
+	t0Msgs := execCmd(t, enterCmd)
+	var delayedEnrichCmd tea.Cmd
+	if len(t0Msgs) > 0 {
+		_, delayedEnrichCmd = m.Update(t0Msgs[0])
+	}
+	sendAndDrain(t, m, keyMsg(":"))
+	for _, r := range "po" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	sendAndDrain(t, m, keyMsg("enter"))
+	close(staleGate)
+	for _, staleMsg := range execCmd(t, delayedEnrichCmd) {
+		m.Update(staleMsg)
+	}
+	afterNavPlain := tui.SanitizeMultiline(m.View().Content)
+	if strings.Contains(afterNavPlain, "STALE_SHOULD_NOT_APPEAR") || strings.Contains(afterNavPlain, "StaleChip") {
+		t.Fatalf("stale enrichment result polluted active view after navigation:\n%s", afterNavPlain)
+	}
+
+	// Switch to :dash net allowing 1 auto-refresh tick -> verify >1 dispatches, move graph cursor via 'j', check LIVE -> pause 'p' -> PAUSED.
+	beforeDash := len(disp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg(":"))
+	for _, r := range "dash net" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	sendAndDrainLiveTicks(t, m, keyMsg("enter"), 1)
+	dashCount := 0
+	for _, d := range disp.snapshotDispatches()[beforeDash:] {
+		if strings.HasPrefix(d.act.Input, ":dash net") {
+			dashCount++
+		}
+	}
+	if dashCount < 2 {
+		t.Errorf("expected at least 2 :dash net dispatches (initial + 1 live tick), got %d", dashCount)
+	}
+	sendAndDrainLiveTicks(t, m, keyMsg("j"), 0)
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "pay-svc" {
+		t.Errorf("j on TopologyGraph did not sync ActiveResource to second node pay-svc: %+v", ws.ActiveResource)
+	}
+	dashPlain := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(dashPlain, "LIVE") {
+		t.Errorf("expected LIVE auto-refresh badge on :dash net:\n%s", dashPlain)
+	}
+	sendAndDrain(t, m, keyMsg("p"))
+	pausedPlain := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(pausedPlain, "PAUSED") {
+		t.Errorf("expected PAUSED badge after pressing 'p':\n%s", pausedPlain)
+	}
+
+	// Verify AI turn uses Kopilot branding with zero copilot leakage.
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "check endpoints")
+	chatPlain := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(chatPlain, "▌ Kopilot") || strings.Contains(strings.ToLower(chatPlain), "copilot") {
+		t.Errorf("chat view Kopilot branding check failed:\n%s", chatPlain)
+	}
+}
+
+func sendAndDrainLiveTicks(t *testing.T, m *tui.Model, msg tea.Msg, maxTicks int) {
+	t.Helper()
+	ticksSeen := 0
+	queue := []tea.Msg{msg}
+	for steps := 0; len(queue) > 0; steps++ {
+		if steps > 512 {
+			t.Fatalf("sendAndDrainLiveTicks exceeded 512 messages")
+		}
+		cur := queue[0]
+		queue = queue[1:]
+		if _, isQuit := cur.(tea.QuitMsg); isQuit {
+			return
+		}
+		if strings.HasSuffix(fmt.Sprintf("%T", cur), "liveTickMsg") {
+			if ticksSeen >= maxTicks {
+				continue
+			}
+			ticksSeen++
+		}
+		nextModel, cmd := m.Update(cur)
+		if nextModel != nil {
+			m = nextModel.(*tui.Model)
+		}
+		queue = append(queue, execCmd(t, cmd)...)
 	}
 }

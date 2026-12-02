@@ -531,3 +531,49 @@ func TestRenderViewSpecLogGraphAndDiffViews(t *testing.T) {
 		t.Errorf("expected unsupported format error from renderModelHealth")
 	}
 }
+
+func TestCLIDashCockpitsAndFormats(t *testing.T) {
+	t.Parallel()
+
+	rd := newCLIFixture()
+	rd.docs[engine.GVRServices] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "Service",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "prod", Name: "pay-svc"},
+		Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "checkout-api"}}},
+	}}
+	rd.docs[engine.GVRNetworkPolicies] = []engine.ResourceDoc{{
+		APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy",
+		Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "prod", Name: "deny-all"},
+		Raw: map[string]any{"spec": map[string]any{"podSelector": map[string]any{"matchLabels": map[string]any{"app": "checkout-api"}}, "policyTypes": []any{"Egress"}}},
+	}}
+
+	h := newHarness(t)
+	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
+		return k8s.NewStaticContextManager("staging-gke",
+			k8s.StaticContext{Name: "staging-gke", Cluster: "gke-staging", Reader: rd},
+		), nil
+	}
+
+	cfgDir := writeKaisYAML(t, filepath.Join(t.TempDir(), "cfg"), "apiVersion: kais.io/v1alpha1\n")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"dash", "sre", "--format", "json"}, `"kind": "sre"`},
+		{[]string{"dash", "compute", "-n", "prod", "--format", "table"}, "WORKLOAD"},
+		{[]string{"dash", "topo", "--bottom-up", "--format", "md"}, "## Cockpit KPIs"},
+		{[]string{"dash", "net", "-n", "prod", "--format", "json"}, `"kind": "net"`},
+	} {
+		out, err := h.run(cfgDir, tc.args...)
+		if err != nil {
+			t.Fatalf("kais-cli %v failed: %v\nout=%s", tc.args, err, out)
+		}
+		if !strings.Contains(out, tc.want) {
+			t.Errorf("kais-cli %v missing %q:\n%s", tc.args, tc.want, out)
+		}
+	}
+
+	if _, err := h.run(cfgDir, "dash", "bogus"); err == nil {
+		t.Fatalf("expected error on unknown dash subcommand")
+	}
+}

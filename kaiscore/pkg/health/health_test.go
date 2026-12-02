@@ -510,3 +510,69 @@ func TestHealthSecurityPostureAuthorizedAndAPISkip(t *testing.T) {
 		t.Errorf("expected >=3 security_posture findings, got %d", byName["security_posture"].FindingCount)
 	}
 }
+
+func TestRunnerRunAnalyzersSubsetAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	crtB64 := base64.StdEncoding.EncodeToString([]byte(makeExpiringCertPEM(t, time.Now().Add(48*time.Hour))))
+	reader := &healthFakeReader{
+		docs: map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRServices: {
+				{
+					APIVersion: "v1", Kind: "Service",
+					Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "pay-svc"},
+					Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "pay"}}},
+				},
+			},
+			engine.GVRSecrets: {
+				{
+					APIVersion: "v1", Kind: "Secret",
+					Ref: engine.ResourceRef{Version: "v1", Resource: "secrets", Namespace: "payments", Name: "pay-tls"},
+					Raw: map[string]any{
+						"type": "kubernetes.io/tls",
+						"data": map[string]any{
+							"tls.crt": crtB64,
+							"tls.key": base64.StdEncoding.EncodeToString([]byte("PRIVATE-KEY-DO-NOT-LEAK")),
+						},
+					},
+				},
+			},
+			engine.GVRPods: {
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "crash-0"},
+					Raw: map[string]any{
+						"status": map[string]any{
+							"containerStatuses": []any{
+								map[string]any{
+									"name":  "app",
+									"ready": false,
+									"state": map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	rep, err := health.NewRunner(reader, "prod-gke").RunAnalyzers(context.Background(), "payments", "networking_policy", "tls_cert_expiry")
+	if err != nil {
+		t.Fatalf("RunAnalyzers: %v", err)
+	}
+	if len(rep.Analyzers) != 2 {
+		t.Fatalf("RunAnalyzers executed %d analyzers, want 2: %+v", len(rep.Analyzers), rep.Analyzers)
+	}
+	for _, f := range rep.Findings {
+		if f.Analyzer == "pod_crash_oom" {
+			t.Fatalf("unexpected non-network analyzer finding: %+v", f)
+		}
+		if strings.Contains(f.Message+f.Evidence+f.Remediation, "PRIVATE-KEY-DO-NOT-LEAK") {
+			t.Fatalf("tls.key leaked into finding: %+v", f)
+		}
+	}
+	if len(rep.Findings) < 2 {
+		t.Fatalf("expected 0-endpoint service and expiring TLS findings, got %+v", rep.Findings)
+	}
+}

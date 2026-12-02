@@ -54,8 +54,10 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 
 	opts := engine.ListOptions{Namespace: ns}
 	ingresses, _ := b.reader.List(ctx, engine.GVRIngresses, opts)
+	httpRoutes, _ := b.reader.List(ctx, engine.GVRHTTPRoutes, opts)
 	services, _ := b.reader.List(ctx, engine.GVRServices, opts)
 	epSlices, _ := b.reader.List(ctx, engine.GVREndpointSlices, opts)
+	netPols, _ := b.reader.List(ctx, engine.GVRNetworkPolicies, opts)
 	deployments, _ := b.reader.List(ctx, engine.GVRDeployments, opts)
 	statefulSets, _ := b.reader.List(ctx, engine.GVRStatefulSets, opts)
 	daemonSets, _ := b.reader.List(ctx, engine.GVRDaemonSets, opts)
@@ -78,8 +80,10 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 		}
 	}
 	register(ingresses)
+	register(httpRoutes)
 	register(services)
 	register(epSlices)
+	register(netPols)
 	register(deployments)
 	register(statefulSets)
 	register(daemonSets)
@@ -178,12 +182,74 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 					continue
 				}
 				svcRef := engine.ResourceRef{Version: "v1", Resource: "services", Namespace: ing.Ref.Namespace, Name: svcName}
-				svcID := NodeID(svcRef)
-				missing := !existing[svcID]
-				if missing {
-					g.upsertNode(engine.GraphNode{ID: svcID, Ref: svcRef, Missing: true, Status: "missing"})
+				g.linkDependency(ingID, svcRef, "routes-to", existing)
+			}
+		}
+	}
+
+	// Gateway API HTTPRoute -> Service backendRefs edges.
+	for _, hr := range httpRoutes {
+		hrID := NodeID(hr.Ref)
+		spec, _ := hr.Raw["spec"].(map[string]any)
+		rules, _ := spec["rules"].([]any)
+		for _, r := range rules {
+			rm, ok := r.(map[string]any)
+			if !ok {
+				continue
+			}
+			bRefs, _ := rm["backendRefs"].([]any)
+			for _, br := range bRefs {
+				bm, ok := br.(map[string]any)
+				if !ok {
+					continue
 				}
-				g.addEdge(ingID, svcID, "routes-to", missing)
+				svcName := fmt.Sprint(bm["name"])
+				if svcName == "" || svcName == "<nil>" {
+					continue
+				}
+				svcRef := engine.ResourceRef{Version: "v1", Resource: "services", Namespace: hr.Ref.Namespace, Name: svcName}
+				g.linkDependency(hrID, svcRef, "routes-to", existing)
+			}
+		}
+	}
+
+	// NetworkPolicy -> Pod reachability edges (explicitly flagging default-deny Ingress/Egress traps).
+	for _, np := range netPols {
+		npID := NodeID(np.Ref)
+		spec, _ := np.Raw["spec"].(map[string]any)
+		sel := extractML(spec["podSelector"])
+		hasIngressType := false
+		hasEgressType := false
+		if pts, ok := spec["policyTypes"].([]any); ok {
+			for _, pt := range pts {
+				switch fmt.Sprint(pt) {
+				case "Ingress":
+					hasIngressType = true
+				case "Egress":
+					hasEgressType = true
+				}
+			}
+		}
+		inRules, _ := spec["ingress"].([]any)
+		egRules, _ := spec["egress"].([]any)
+
+		rel := "allows-traffic"
+		broken := false
+		switch {
+		case hasEgressType && len(egRules) == 0:
+			rel = "default-deny-egress"
+			broken = true
+		case hasIngressType && len(inRules) == 0:
+			rel = "default-deny-ingress"
+			broken = true
+		}
+
+		for _, p := range pods {
+			if p.Ref.Namespace != np.Ref.Namespace {
+				continue
+			}
+			if len(sel) == 0 || matchSelector(p.Labels, sel) {
+				g.addEdge(npID, NodeID(p.Ref), rel, broken)
 			}
 		}
 	}
@@ -392,6 +458,144 @@ func (g *Graph) traverse(root engine.ResourceRef, dir string, adj map[string][]e
 	sort.Slice(view.Affected, func(i, j int) bool { return NodeID(view.Affected[i]) < NodeID(view.Affected[j]) })
 	sort.Slice(view.PDBBlockers, func(i, j int) bool { return NodeID(view.PDBBlockers[i]) < NodeID(view.PDBBlockers[j]) })
 	return view
+}
+
+// Overview returns a deterministic cluster/namespace summary BlastRadiusView when no target is specified.
+func (g *Graph) Overview(ns string) *engine.BlastRadiusView {
+	return g.filteredOverview(ns, false)
+}
+
+// NetworkOverview returns a focused L7/L4/NetworkPolicy/Pod reachability subgraph for :dash net.
+func (g *Graph) NetworkOverview(ns string) *engine.BlastRadiusView {
+	return g.filteredOverview(ns, true)
+}
+
+func (g *Graph) filteredOverview(ns string, networkOnly bool) *engine.BlastRadiusView {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	fallbackRes := "cluster"
+	fallbackKind := "namespaces"
+	if networkOnly {
+		fallbackRes = "network"
+		fallbackKind = "services"
+	}
+	fallbackRoot := engine.ResourceRef{Version: "v1", Resource: fallbackKind, Namespace: ns, Name: fallbackRes}
+
+	isNetworkNode := func(id string, n engine.GraphNode) bool {
+		switch strings.ToLower(n.Ref.Resource) {
+		case "ingresses", "httproutes", "services", "endpointslices", "networkpolicies":
+			return true
+		}
+		for _, e := range g.reverse[id] {
+			if strings.HasPrefix(e.From, "ingresses/") || strings.HasPrefix(e.From, "httproutes/") ||
+				strings.HasPrefix(e.From, "services/") || strings.HasPrefix(e.From, "endpointslices/") ||
+				strings.HasPrefix(e.From, "networkpolicies/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	view := &engine.BlastRadiusView{
+		Root:      fallbackRoot,
+		Direction: "top-down",
+	}
+
+	selectedNodes := make(map[string]bool)
+	for id, n := range g.nodes {
+		if networkOnly && !isNetworkNode(id, n) {
+			continue
+		}
+		selectedNodes[id] = true
+		view.Nodes = append(view.Nodes, n)
+		if blocker, ok := g.pdbBlockers[id]; ok {
+			view.PDBBlockers = append(view.PDBBlockers, blocker)
+		}
+	}
+
+	edgeSeen := make(map[string]bool)
+	brokenByID := make(map[string]int)
+	for from, edges := range g.forward {
+		for _, e := range edges {
+			if networkOnly && !isNetworkEdge(e) {
+				continue
+			}
+			key := e.From + "|" + e.Relation + "|" + e.To
+			if edgeSeen[key] {
+				continue
+			}
+			edgeSeen[key] = true
+			view.Edges = append(view.Edges, e)
+			if e.Broken {
+				brokenByID[from]++
+			}
+			if !selectedNodes[e.From] {
+				if n, ok := g.nodes[e.From]; ok {
+					view.Nodes = append(view.Nodes, n)
+					selectedNodes[e.From] = true
+				}
+			}
+			if !selectedNodes[e.To] {
+				if n, ok := g.nodes[e.To]; ok {
+					view.Nodes = append(view.Nodes, n)
+					selectedNodes[e.To] = true
+				}
+			}
+		}
+	}
+
+	sort.Slice(view.Nodes, func(i, j int) bool { return view.Nodes[i].ID < view.Nodes[j].ID })
+	sort.Slice(view.Edges, func(i, j int) bool {
+		if view.Edges[i].From != view.Edges[j].From {
+			return view.Edges[i].From < view.Edges[j].From
+		}
+		if view.Edges[i].To != view.Edges[j].To {
+			return view.Edges[i].To < view.Edges[j].To
+		}
+		return view.Edges[i].Relation < view.Edges[j].Relation
+	})
+
+	if len(view.Nodes) > 0 {
+		best := view.Nodes[0]
+		bestScore := -1
+		for _, n := range view.Nodes {
+			score := len(g.forward[n.ID]) + brokenByID[n.ID]*10
+			if n.ZeroEndpoints || n.Missing {
+				score += 20
+			}
+			switch strings.ToLower(n.Ref.Resource) {
+			case "ingresses", "httproutes":
+				score += 8
+			case "networkpolicies":
+				score += 6
+			case "deployments", "services":
+				score += 4
+			}
+			if score > bestScore {
+				best = n
+				bestScore = score
+			}
+		}
+		view.Root = best.Ref
+	}
+
+	for _, n := range view.Nodes {
+		if NodeID(n.Ref) != NodeID(view.Root) {
+			view.Affected = append(view.Affected, n.Ref)
+		}
+	}
+	sort.Slice(view.Affected, func(i, j int) bool { return NodeID(view.Affected[i]) < NodeID(view.Affected[j]) })
+	sort.Slice(view.PDBBlockers, func(i, j int) bool { return NodeID(view.PDBBlockers[i]) < NodeID(view.PDBBlockers[j]) })
+	return view
+}
+
+func isNetworkEdge(e engine.GraphEdge) bool {
+	return strings.HasPrefix(e.From, "ingresses/") ||
+		strings.HasPrefix(e.From, "httproutes/") ||
+		strings.HasPrefix(e.From, "services/") ||
+		strings.HasPrefix(e.From, "endpointslices/") ||
+		strings.HasPrefix(e.From, "networkpolicies/")
 }
 
 func (g *Graph) upsertNode(n engine.GraphNode) {

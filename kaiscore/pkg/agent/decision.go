@@ -88,13 +88,20 @@ func (r *DecisionRouter) Mode() string {
 	}
 }
 
+type wireCandidateChip struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Command string `json:"command"`
+}
+
 type decisionWireRequest struct {
-	Model           string         `json:"model"`
-	MaxOutputTokens int            `json:"maxOutputTokens"`
-	Query           string         `json:"query"`
-	Context         map[string]any `json:"context"`
-	Choices         []string       `json:"choices"`
-	Tools           []string       `json:"tools"`
+	Model           string              `json:"model"`
+	MaxOutputTokens int                 `json:"maxOutputTokens"`
+	Query           string              `json:"query"`
+	Context         map[string]any      `json:"context"`
+	Choices         []string            `json:"choices"`
+	Tools           []string            `json:"tools"`
+	CandidateChips  []wireCandidateChip `json:"candidateChips,omitempty"`
 }
 
 type decisionWireResponse struct {
@@ -142,6 +149,23 @@ func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) 
 	if modelName == "" {
 		modelName = "gemini-decision-1"
 	}
+	ctxMap := map[string]any{
+		"clusterContext": req.Workspace.ClusterContext,
+		"namespace":      req.Workspace.Namespace,
+		"policyMode":     req.Workspace.PolicyMode,
+		"activeView":     req.Workspace.ActiveView,
+	}
+	if req.Workspace.ActiveResource != nil && req.Workspace.ActiveResource.Name != "" {
+		ctxMap["activeResource"] = r.cfg.Scrubber.ScrubText(req.Workspace.ActiveResource.FQN())
+	}
+	var candWire []wireCandidateChip
+	for _, c := range req.CandidateChips {
+		candWire = append(candWire, wireCandidateChip{
+			ID:      c.Hotkey,
+			Label:   r.cfg.Scrubber.ScrubText(c.Label),
+			Command: r.cfg.Scrubber.ScrubText(c.Command),
+		})
+	}
 	var bodyBuf bytes.Buffer
 	enc := json.NewEncoder(&bodyBuf)
 	enc.SetEscapeHTML(false)
@@ -149,12 +173,7 @@ func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) 
 		Model:           modelName,
 		MaxOutputTokens: 0,
 		Query:           r.cfg.Scrubber.ScrubText(req.Query),
-		Context: map[string]any{
-			"clusterContext": req.Workspace.ClusterContext,
-			"namespace":      req.Workspace.Namespace,
-			"policyMode":     req.Workspace.PolicyMode,
-			"activeView":     req.Workspace.ActiveView,
-		},
+		Context:         ctxMap,
 		Choices: []string{
 			string(engine.ViewDynamicTable),
 			string(engine.ViewPerformanceCanvas),
@@ -162,7 +181,8 @@ func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) 
 			string(engine.ViewLogAnomaly),
 			string(engine.ViewDiffConfirmation),
 		},
-		Tools: req.AvailableTools,
+		Tools:          req.AvailableTools,
+		CandidateChips: candWire,
 	})
 	if err != nil {
 		return nil, unavailable("encode request: %v", err)

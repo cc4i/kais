@@ -67,6 +67,24 @@ func (r *Runner) RunUpgradeReadiness(ctx context.Context, ns string) (*engine.He
 	return r.runSubset(ctx, ns, []Analyzer{upgradeReadinessAnalyzer{}})
 }
 
+// RunAnalyzers executes only analyzers whose Name() matches names (or all analyzers when names is empty).
+func (r *Runner) RunAnalyzers(ctx context.Context, ns string, names ...string) (*engine.HealthReport, error) {
+	if len(names) == 0 {
+		return r.Run(ctx, ns)
+	}
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[strings.TrimSpace(strings.ToLower(n))] = true
+	}
+	selected := make([]Analyzer, 0, len(names))
+	for _, a := range r.analyzers {
+		if want[strings.ToLower(a.Name())] {
+			selected = append(selected, a)
+		}
+	}
+	return r.runSubset(ctx, ns, selected)
+}
+
 func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*engine.HealthReport, error) {
 	if r.reader == nil {
 		return nil, fmt.Errorf("cluster reader is nil")

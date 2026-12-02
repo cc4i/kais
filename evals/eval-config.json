@@ -137,6 +137,43 @@
         "\"google.golang.org/genai",
         "\"github.com/derailed"
       ]
+    },
+    {
+      "id": "eval-phase3-cockpits-and-enrichment",
+      "name": "Milestone 004 Built-In SRE Cockpits & Non-Blocking System-1 Enrichment",
+      "type": "directive",
+      "targets": [
+        "kaiscore/pkg/orchestrator/"
+      ],
+      "must_contain": [
+        "EnrichView",
+        "FormatDashSREView",
+        "FormatDashComputeView",
+        "FormatDashTopoView",
+        "FormatDashNetView",
+        "NetworkOverview",
+        "EnrichmentResult"
+      ]
+    },
+    {
+      "id": "eval-phase3-kopilot-branding-and-live-graph",
+      "name": "Milestone 004 KAIS Emblem, Kopilot Branding & Live 2D Network/Topo Graph",
+      "type": "directive",
+      "targets": [
+        "internal/tui/"
+      ],
+      "must_contain": [
+        "AsyncEnrichment",
+        "renderKaisLogo",
+        "renderLayeredGraphDiagram",
+        "ActionToggleLive",
+        "Kopilot",
+        "⎈ KAIS"
+      ],
+      "must_not_contain": [
+        "Copilot",
+        "copilot"
+      ]
     }
   ]
 }

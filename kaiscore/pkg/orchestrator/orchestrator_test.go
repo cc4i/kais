@@ -1422,3 +1422,114 @@ func TestOrchestratorTier0NSDescribeYAMLAndLogs(t *testing.T) {
 		t.Fatalf("logs 32 KiB inclusive cap / UTF-8 / Close violated: len=%d valid=%v", len(hugeLogV.Narrative), utf8.ValidString(hugeLogV.Narrative))
 	}
 }
+
+func TestOrchestratorDashCockpitsAndEnrichView(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	r := newTestFixtureReader("prod")
+	r.docs[engine.GVRDeployments] = []engine.ResourceDoc{{
+		APIVersion: "apps/v1", Kind: "Deployment",
+		Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+		Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "checkout-api"}}}},
+	}}
+	r.docs[engine.GVRServices] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "Service",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "prod", Name: "pay-svc"},
+		Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "checkout-api"}}},
+	}}
+	r.docs[engine.GVRHTTPRoutes] = []engine.ResourceDoc{{
+		APIVersion: "gateway.networking.k8s.io/v1", Kind: "HTTPRoute",
+		Ref: engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes", Namespace: "prod", Name: "pay-gw"},
+		Raw: map[string]any{"spec": map[string]any{"rules": []any{map[string]any{"backendRefs": []any{map[string]any{"name": "pay-svc"}}}}}},
+	}}
+	r.docs[engine.GVRNetworkPolicies] = []engine.ResourceDoc{{
+		APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy",
+		Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "prod", Name: "deny-egress"},
+		Raw: map[string]any{"spec": map[string]any{"podSelector": map[string]any{"matchLabels": map[string]any{"app": "checkout-api"}}, "policyTypes": []any{"Egress"}}},
+	}}
+	r.metrics = &engine.MetricsSnapshot{
+		Available: true,
+		Pods: []engine.PodMetrics{{
+			Namespace: "prod", Name: "checkout-api-1",
+			Containers: []engine.ContainerMetrics{{Name: "app", CFSPeriods: 100, CFSThrottled: 45, WorkingSetBytes: 800, MemoryLimitBytes: 1000}},
+		}},
+	}
+
+	s1 := &stubDecisionRouter{
+		result: &engine.DecisionResult{
+			ViewKind:        engine.ViewTopologyGraph,
+			EscalateScore:   0.75,
+			EscalateSystem2: true,
+			RouterMode:      "gemini-decision",
+			Chips: []engine.ActionChip{
+				{Hotkey: "1", Label: "Inspect Net", Command: ":dash net", Tier: engine.TierLocalFast},
+			},
+		},
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         r,
+		DecisionRouter: s1,
+		DeepAgent:      &stubDeepAgent{},
+		ClusterContext: "prod-gke",
+		Namespace:      "prod",
+	})
+
+	// 1. :dash defaults to :dash sre; also verify compute, topo (overview + bottom-up target), net, and invalid dash name.
+	for _, tc := range []struct {
+		cmd      string
+		wantKind engine.ViewKind
+		wantDash string
+	}{
+		{":dash", engine.ViewDynamicTable, "sre"},
+		{":dash sre -n prod", engine.ViewDynamicTable, "sre"},
+		{":dash compute -n prod", engine.ViewDynamicTable, "compute"},
+		{":dash topo", engine.ViewTopologyGraph, "topo"},
+		{":dash topo checkout-api --bottom-up", engine.ViewTopologyGraph, "topo"},
+		{":dash net -n prod", engine.ViewTopologyGraph, "net"},
+	} {
+		v, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: tc.cmd}, nil)
+		if err != nil {
+			t.Fatalf("Dispatch(%q): %v", tc.cmd, err)
+		}
+		if v.Kind != tc.wantKind || v.Cockpit == nil || v.Cockpit.Kind != tc.wantDash || len(v.Cockpit.KPIs) != 4 {
+			t.Fatalf("Dispatch(%q) invalid cockpit view: kind=%v cockpit=%+v", tc.cmd, v.Kind, v.Cockpit)
+		}
+		if strings.Contains(tc.cmd, "--bottom-up") && (v.Graph == nil || v.Graph.Direction != "bottom-up") {
+			t.Fatalf("expected bottom-up direction on :dash topo --bottom-up, got %+v", v.Graph)
+		}
+		if tc.wantDash == "net" && (v.Graph == nil || len(v.Graph.Edges) == 0 || len(v.Rows) == 0) {
+			t.Fatalf("expected :dash net graph edges and finding rows, got graph=%+v rows=%+v", v.Graph, v.Rows)
+		}
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash invalid"}, nil); err == nil {
+		t.Fatalf("expected validation error for unknown :dash subcommand")
+	}
+
+	// 2. EnrichView merges System-1 chips & escalation hint without touching S2 LastPayload when idle.
+	netView, _ := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash net -n prod"}, nil)
+	enr, err := orch.EnrichView(ctx, netView)
+	if err != nil {
+		t.Fatalf("EnrichView(S1): %v", err)
+	}
+	if enr.SourceTier != engine.TierSystem1Fast || enr.RouterMode != "gemini-decision" || !enr.EscalateRecommended || len(enr.Chips) == 0 {
+		t.Fatalf("unexpected S1 EnrichmentResult: %+v", enr)
+	}
+
+	// 3. Offline/ErrDecisionUnavailable falls back deterministically to TierLocalFast without error.
+	s1.err = engine.ErrDecisionUnavailable
+	enrFallback, err := orch.EnrichView(ctx, netView)
+	if err != nil {
+		t.Fatalf("EnrichView(fallback): %v", err)
+	}
+	if enrFallback.SourceTier != engine.TierLocalFast || enrFallback.RouterMode != "tier0-local" || len(enrFallback.Chips) == 0 || enrFallback.Banner == "" {
+		t.Fatalf("unexpected fallback EnrichmentResult: %+v", enrFallback)
+	}
+
+	// 4. Context cancellation returns error cleanly.
+	canCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := orch.EnrichView(canCtx, netView); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cancelled EnrichView, got %v", err)
+	}
+}

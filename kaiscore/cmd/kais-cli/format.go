@@ -52,6 +52,15 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 	if meta := routingMeta(view); meta != "" {
 		fmt.Fprintf(w, "%s\n", meta)
 	}
+	if view.Cockpit != nil && len(view.Cockpit.KPIs) > 0 {
+		fmt.Fprintln(w)
+		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "KPI\tVALUE\tDETAIL\tSEVERITY")
+		for _, k := range view.Cockpit.KPIs {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", k.Label, k.Value, k.Detail, k.Severity)
+		}
+		_ = tw.Flush()
+	}
 	fmt.Fprintln(w)
 
 	if view.Performance != nil {
@@ -141,6 +150,16 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 	}
 	if meta := routingMeta(view); meta != "" {
 		fmt.Fprintf(w, "_%s_\n\n", meta)
+	}
+	if view.Cockpit != nil && len(view.Cockpit.KPIs) > 0 {
+		fmt.Fprintln(w, "## Cockpit KPIs")
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "| KPI | Value | Detail | Severity |")
+		fmt.Fprintln(w, "| :--- | :--- | :--- | :--- |")
+		for _, k := range view.Cockpit.KPIs {
+			fmt.Fprintf(w, "| %s | %s | %s | %s |\n", k.Label, k.Value, k.Detail, k.Severity)
+		}
+		fmt.Fprintln(w)
 	}
 	if view.Performance != nil {
 		p := view.Performance

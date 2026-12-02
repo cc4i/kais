@@ -878,3 +878,42 @@ ai:
 		})
 	}
 }
+
+func TestTUIRootWiresAsyncEnrichmentAndKopilotBranding(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+	cfgDisabled := filepath.Join(tmp, "disabled")
+	writeTestFile(t, filepath.Join(cfgDisabled, "kais.yaml"), `apiVersion: kais.io/v1alpha1
+ai:
+  asyncEnrichment: false
+`)
+	rd := newFakeTUIReader()
+	mgr := &countingContextManager{
+		ContextManager: k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd}),
+	}
+	var mOut *tui.Model
+	cmd := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			mOut, _ = driveModel(t, model.(*tui.Model), 120, 36)
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgDisabled})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if mOut.AsyncEnrichmentEnabled() {
+		t.Fatalf("expected AsyncEnrichmentEnabled=false when kais.yaml sets asyncEnrichment: false")
+	}
+	plain := tui.SanitizeMultiline(mOut.View().Content)
+	if !strings.Contains(plain, "⎈ KAIS") || !strings.Contains(plain, "Kopilot") || strings.Contains(strings.ToLower(plain), "copilot") {
+		t.Fatalf("unexpected KAIS badge / Kopilot branding:\n%s", plain)
+	}
+}

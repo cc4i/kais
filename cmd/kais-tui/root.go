@@ -186,14 +186,16 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	}
 
 	model := tui.NewModel(tui.Options{
-		Dispatcher:    orch,
-		InitialView:   initialView,
-		RedactionMode: cfg.Redaction.Mode,
-		S1Label:       s1Label,
-		S2Label:       s2Label,
-		K9sSkinsDir:   cfg.Fallback.SkinsDir,
-		StartupNotice: startupNotice,
-		BaseCtx:       cmd.Context(),
+		Dispatcher:          orch,
+		InitialView:         initialView,
+		RedactionMode:       cfg.Redaction.Mode,
+		S1Label:             s1Label,
+		S2Label:             s2Label,
+		K9sSkinsDir:         cfg.Fallback.SkinsDir,
+		StartupNotice:       startupNotice,
+		AsyncEnrichment:     cfg.AI.AsyncEnrichment,
+		AutoRefreshInterval: tui.DefaultLiveRefreshInterval,
+		BaseCtx:             cmd.Context(),
 	})
 
 	runFn := deps.runProgram

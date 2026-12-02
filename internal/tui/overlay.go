@@ -60,7 +60,7 @@ func RenderPayloadOverlay(data PayloadOverlayData, theme Theme, width, height in
 		bodyLines = []string{
 			"No outbound LLM payload recorded for this cluster context yet.",
 			"Tier-0 commands (:po, d, y, l, I) run 100% locally with zero LLM egress.",
-			"Submit a natural-language Copilot query to inspect live SafeProjection JSON.",
+			"Submit a natural-language Kopilot query to inspect live SafeProjection JSON.",
 		}
 	} else {
 		bodyLines = strings.Split(strings.TrimRight(bodyText, "\n"), "\n")
@@ -85,7 +85,7 @@ func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height i
 	}
 
 	sections := HelpSections(km)
-	bodyLines := make([]string, 0, 32)
+	bodyLines := make([]string, 0, 40)
 	for i, sec := range sections {
 		if i > 0 {
 			bodyLines = append(bodyLines, "")
@@ -97,9 +97,23 @@ func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height i
 		}
 	}
 
+	innerW := width
+	if width >= 12 && height >= 5 {
+		innerW = width - 2
+	}
+	if height >= 18 && innerW >= 74 && len(bodyLines) >= 5 {
+		logo := renderKaisLogo(theme, 32)
+		if len(logo) > 0 && len(logo) <= len(bodyLines) {
+			leftW := innerW - 34
+			for i, lLine := range logo {
+				bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
+			}
+		}
+	}
+
 	return renderOverlayBox(
-		"Keyboard Shortcuts (?)",
-		"Mode-aware zero-collision k9s + Copilot keybindings",
+		"⎈ KAIS — Keyboard Shortcuts (?)",
+		"Mode-aware zero-collision k9s + Kopilot keybindings",
 		bodyLines,
 		"j/k PgUp/PgDn g/G scroll | ? / Esc / q close",
 		scrollOffset,

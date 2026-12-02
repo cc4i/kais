@@ -399,6 +399,9 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 	case "diagnose":
 		return o.handleDiagnose(ctx, act, cmd, ns, ctxName, reader, onDelta)
 
+	case "dash", "dashboard":
+		return o.handleDash(ctx, act, cmd, ns, ctxName, reader)
+
 	default:
 		// Tier-0 k9s resource alias fast-path (":po -n prod", ":no", ":deploy", ":svc") with 0 AI calls.
 		gvr, err := reader.ResolveGVR(ctx, cmd.verb)

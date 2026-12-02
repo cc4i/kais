@@ -282,3 +282,109 @@ func TestBlastRadiusGraphHPAReplicaSetPVCConfigMapAndDanglingIngress(t *testing.
 		t.Errorf("expected error for nil reader")
 	}
 }
+
+func TestNetworkPolicyHTTPRouteOverviewAndNetworkOverview(t *testing.T) {
+	t.Parallel()
+
+	reader := &graphFakeReader{
+		docs: map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRHTTPRoutes: {
+				{
+					APIVersion: "gateway.networking.k8s.io/v1",
+					Kind:       "HTTPRoute",
+					Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes", Namespace: "payments", Name: "pay-route"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"rules": []any{
+								map[string]any{
+									"backendRefs": []any{
+										map[string]any{"name": "pay-svc"},
+										map[string]any{"name": "missing-backend"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			engine.GVRServices: {
+				{
+					APIVersion: "v1", Kind: "Service",
+					Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "pay-svc"},
+					Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "pay"}}},
+				},
+			},
+			engine.GVRPods: {
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "pay-0"},
+					Labels: map[string]string{"app": "pay"},
+				},
+			},
+			engine.GVRNetworkPolicies: {
+				{
+					APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy",
+					Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "payments", Name: "deny-all-egress"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"podSelector": map[string]any{"matchLabels": map[string]any{"app": "pay"}},
+							"policyTypes": []any{"Egress"},
+						},
+					},
+				},
+				{
+					APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy",
+					Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "payments", Name: "allow-ingress"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"podSelector": map[string]any{"matchLabels": map[string]any{"app": "pay"}},
+							"policyTypes": []any{"Ingress"},
+							"ingress":     []any{map[string]any{}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	g, err := graph.NewBuilder(reader).Build(context.Background(), "payments")
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	ov := g.Overview("payments")
+	if ov == nil || ov.Root.Name == "" || len(ov.Nodes) == 0 || len(ov.Edges) == 0 {
+		t.Fatalf("unexpected Overview: %+v", ov)
+	}
+
+	netOv := g.NetworkOverview("payments")
+	if netOv == nil || len(netOv.Edges) == 0 {
+		t.Fatalf("unexpected NetworkOverview: %+v", netOv)
+	}
+	var sawRoute, sawDeny, sawAllow bool
+	for _, e := range netOv.Edges {
+		if strings.Contains(e.From, "httproutes/") && strings.Contains(e.To, "services/") && e.Relation == "routes-to" {
+			sawRoute = true
+		}
+		if strings.Contains(e.From, "deny-all-egress") && strings.Contains(e.To, "pods/payments/pay-0") && e.Relation == "default-deny-egress" && e.Broken {
+			sawDeny = true
+		}
+		if strings.Contains(e.From, "allow-ingress") && strings.Contains(e.To, "pods/payments/pay-0") && e.Relation == "allows-traffic" && !e.Broken {
+			sawAllow = true
+		}
+	}
+	if !sawRoute || !sawDeny || !sawAllow {
+		t.Fatalf("missing expected L7/NetPol edges (route=%v deny=%v allow=%v): %+v", sawRoute, sawDeny, sawAllow, netOv.Edges)
+	}
+
+	emptyG, err := graph.NewBuilder(&graphFakeReader{}).Build(context.Background(), "empty")
+	if err != nil {
+		t.Fatalf("empty Build: %v", err)
+	}
+	if emptyOv := emptyG.Overview("empty"); emptyOv == nil || emptyOv.Root.Namespace != "empty" {
+		t.Fatalf("unexpected empty Overview: %+v", emptyOv)
+	}
+	if emptyNet := emptyG.NetworkOverview("empty"); emptyNet == nil || emptyNet.Root.Namespace != "empty" {
+		t.Fatalf("unexpected empty NetworkOverview: %+v", emptyNet)
+	}
+}

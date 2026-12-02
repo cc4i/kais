@@ -15,6 +15,10 @@ const (
 	MaxChatPasteBytes = 64 * 1024
 	// MaxInputPasteBytes caps sanitized single-line command and filter pastes.
 	MaxInputPasteBytes = 4 * 1024
+	// DefaultEnrichTimeout bounds background System-1 enrichment calls.
+	DefaultEnrichTimeout = 2 * time.Second
+	// DefaultLiveRefreshInterval is the default auto-refresh cadence for :dash views.
+	DefaultLiveRefreshInterval = 5 * time.Second
 
 	aiStreamBufferSize = 64
 )
@@ -43,6 +47,18 @@ type aiDoneMsg struct {
 
 type aiClosedMsg struct {
 	reqID uint64
+}
+
+type enrichDoneMsg struct {
+	reqID       uint64
+	gen         uint64
+	result      *engine.EnrichmentResult
+	err         error
+	prevCluster string
+}
+
+type liveTickMsg struct {
+	seq uint64
 }
 
 func runTier0Cmd(
@@ -132,4 +148,35 @@ func cloneResourceRef(ref *engine.ResourceRef) *engine.ResourceRef {
 	}
 	cp := *ref
 	return &cp
+}
+
+func runEnrichCmd(
+	reqCtx context.Context,
+	cancel context.CancelFunc,
+	reqID uint64,
+	gen uint64,
+	disp Dispatcher,
+	view *engine.ViewSpec,
+	prevCluster string,
+) tea.Cmd {
+	return func() tea.Msg {
+		defer cancel()
+		res, err := disp.EnrichView(reqCtx, view)
+		return enrichDoneMsg{
+			reqID:       reqID,
+			gen:         gen,
+			result:      res,
+			err:         err,
+			prevCluster: prevCluster,
+		}
+	}
+}
+
+func scheduleLiveTickCmd(seq uint64, interval time.Duration) tea.Cmd {
+	if interval <= 0 {
+		return nil
+	}
+	return tea.Tick(interval, func(time.Time) tea.Msg {
+		return liveTickMsg{seq: seq}
+	})
 }

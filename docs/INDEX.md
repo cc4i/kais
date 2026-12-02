@@ -46,3 +46,11 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-02-phase2b-tui-thinking-redaction-ui-intent.md](intent/2026-12-02-phase2b-tui-thinking-redaction-ui-intent.md) | intent | accepted | - |
 | [2026-12-02-phase2b-tui-thinking-redaction-ui-design.md](specs/2026-12-02-phase2b-tui-thinking-redaction-ui-design.md) | spec | approved | - |
 | [2026-12-02-phase2b-tui-thinking-redaction-ui-phase-1.md](plans/2026-12-02-phase2b-tui-thinking-redaction-ui-phase-1.md) | plan | shipped | 4893c3b |
+
+## phase3-async-s1-sre-cockpits
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-02-phase3-async-s1-sre-cockpits-intent.md](intent/2026-12-02-phase3-async-s1-sre-cockpits-intent.md) | intent | accepted | - |
+| [2026-12-02-phase3-async-s1-sre-cockpits-design.md](specs/2026-12-02-phase3-async-s1-sre-cockpits-design.md) | spec | approved | - |
+| [2026-12-02-phase3-async-s1-sre-cockpits-phase-1.md](plans/2026-12-02-phase3-async-s1-sre-cockpits-phase-1.md) | plan | in-progress | - |

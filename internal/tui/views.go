@@ -107,10 +107,15 @@ func RenderCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, 
 		return RenderResult{}
 	}
 	if view == nil {
-		lines := []string{
-			styleTitle(theme).Render(fitPlainCell("kais — Kubernetes SRE Workspace", width)),
-			lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Render(fitPlainCell("No active view loaded. Press ':' for Tier-0 commands or 'i' to ask Copilot.", width)),
+		lines := make([]string, 0, 8)
+		if height >= 8 && width >= 20 {
+			lines = append(lines, renderKaisLogo(theme, width)...)
+			lines = append(lines, "")
 		}
+		lines = append(lines,
+			styleTitle(theme).Render(fitPlainCell("⎈ KAIS — Kubernetes SRE Workspace", width)),
+			lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Render(fitPlainCell("No active view loaded. Press ':' for Tier-0 commands or 'i' to ask Kopilot.", width)),
+		)
 		return RenderResult{
 			Content:    clipLines(lines, width, height),
 			TotalLines: len(lines),
@@ -152,6 +157,9 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 		headerLines = append(headerLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
 			fitPlainCell("Filter (/): "+filterText+"  [Esc clears filter]", width),
 		))
+	}
+	if cockpitLines := renderCockpitStrip(view.Cockpit, theme, width, height-len(headerLines)-4); len(cockpitLines) > 0 {
+		headerLines = append(headerLines, cockpitLines...)
 	}
 
 	filtered := FilterTableRows(view.Rows, state.Filter)
@@ -808,8 +816,14 @@ func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, 
 	headerLines := renderViewHeader(view, theme, width)
 	g := view.Graph
 	if g == nil {
-		body := []string{lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Topology graph unavailable (nil data).")}
+		body := make([]string, 0, 8)
+		body = append(body, renderCockpitStrip(view.Cockpit, theme, width, max(height-len(headerLines)-3, 1))...)
+		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Topology graph unavailable (nil data)."))
 		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	}
+
+	if view.Cockpit != nil {
+		return renderLiveCockpitGraph(view, g, headerLines, state, theme, width, height)
 	}
 
 	pal := theme.Palette()
@@ -889,6 +903,498 @@ func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, 
 	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
 }
 
+func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, headerLines []string, state CanvasState, theme Theme, width, height int) RenderResult {
+	pal := theme.Palette()
+	body := make([]string, 0, 32+len(g.Nodes)+len(g.Edges)+len(view.Rows))
+	availCockpitH := max(height-len(headerLines)-8, 1)
+	if strip := renderCockpitStrip(view.Cockpit, theme, width, availCockpitH); len(strip) > 0 {
+		body = append(body, strip...)
+	}
+
+	rootFQN := nonEmpty(SanitizeInline(g.Root.FQN()), "unknown")
+	selLabel := rootFQN
+	selStatus := ""
+	if len(g.Nodes) > 0 {
+		idx := clampIndex(state.Cursor, len(g.Nodes))
+		n := g.Nodes[idx]
+		selLabel = nonEmpty(SanitizeInline(n.Ref.FQN()), SanitizeInline(n.ID))
+		switch {
+		case n.Missing:
+			selStatus = " [MISSING]"
+		case n.ZeroEndpoints:
+			selStatus = " [0 ENDPOINTS]"
+		case strings.TrimSpace(n.Status) != "":
+			selStatus = " (" + SanitizeInline(n.Status) + ")"
+		}
+	}
+	selLine := fmt.Sprintf("Selected: %s%s  [j/k:node · d:desc · y:yaml · I:diag · t:dir · p:live]", selLabel, selStatus)
+	body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render(fitPlainCell(selLine, width)))
+
+	if width >= 52 && len(g.Nodes) > 0 {
+		body = append(body, renderLayeredGraphDiagram(g, state.Cursor, theme, width)...)
+	} else {
+		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("● "+rootFQN))
+		selIdx := clampIndex(state.Cursor, len(g.Nodes))
+		for i, n := range g.Nodes {
+			branch := "├── "
+			if i == len(g.Nodes)-1 && len(g.Edges) == 0 {
+				branch = "└── "
+			}
+			prefix := " "
+			if i == selIdx {
+				prefix = "▸"
+			}
+			label := fmt.Sprintf("%s %s (%s)", prefix, nonEmpty(SanitizeInline(n.Ref.FQN()), SanitizeInline(n.ID)), SanitizeInline(n.Status))
+			st := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg))
+			if n.Missing || n.ZeroEndpoints {
+				st = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true)
+			} else if i == selIdx {
+				st = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true)
+			}
+			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branch)+st.Render(label))
+		}
+		for i, e := range g.Edges {
+			branch := "├── "
+			if i == len(g.Edges)-1 {
+				branch = "└── "
+			}
+			glyph, edgeColor := edgeWireStyle(e, theme)
+			line := fmt.Sprintf("%s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
+			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branch)+
+				lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Bold(e.Broken).Render(line))
+		}
+	}
+
+	if len(view.Rows) > 0 {
+		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Prioritized Findings:"))
+		for _, r := range view.Rows {
+			badge := lipgloss.NewStyle().Foreground(lipgloss.Color(cockpitSeverityColor(r.Severity, theme))).Bold(true).Render(
+				fmt.Sprintf("[%s]", strings.ToUpper(nonEmpty(string(r.Severity), "info"))),
+			)
+			body = append(body, "  "+badge+" "+SanitizeInline(strings.Join(r.Cells, " | ")))
+		}
+	}
+
+	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+}
+
+type graphTierGroup struct {
+	label string
+	nodes []int
+}
+
+func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Theme, width int) []string {
+	if g == nil || len(g.Nodes) == 0 {
+		return nil
+	}
+	selIdx := clampIndex(cursor, len(g.Nodes))
+	tierNames := [4]string{"L7 INGRESS / ROUTE", "L4 SERVICE / EP", "NETPOL / POLICY", "WORKLOAD / POD"}
+	var tierBuckets [4][]int
+	for i, n := range g.Nodes {
+		tierBuckets[classifyGraphNodeTier(n)] = append(tierBuckets[classifyGraphNodeTier(n)], i)
+	}
+	var tiers []graphTierGroup
+	for t := range 4 {
+		if len(tierBuckets[t]) > 0 {
+			tiers = append(tiers, graphTierGroup{label: tierNames[t], nodes: tierBuckets[t]})
+		}
+	}
+	if len(tiers) == 0 {
+		return nil
+	}
+
+	nodeBox := func(idx int, boxW int) []string {
+		n := g.Nodes[idx]
+		selected := idx == selIdx
+		unhealthy := n.Missing || n.ZeroEndpoints
+		borderColor := theme.StatusAdd
+		switch {
+		case unhealthy:
+			borderColor = theme.StatusError
+		case selected:
+			borderColor = theme.BorderFocus
+		case containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/"):
+			borderColor = theme.StatusHighlight
+		}
+		marker := "·"
+		if selected {
+			marker = "▸"
+		}
+		kind := shortGraphKind(n.Ref.Resource)
+		tag := ""
+		switch {
+		case n.Missing:
+			tag = " [MISS]"
+		case n.ZeroEndpoints:
+			tag = " [0-EP]"
+		case strings.TrimSpace(n.Status) != "":
+			st := SanitizeInline(n.Status)
+			if len(st) > 10 {
+				st = st[:10]
+			}
+			tag = " [" + st + "]"
+		}
+		title := fmt.Sprintf("%s %s%s", marker, kind, tag)
+		name := SanitizeInline(n.Ref.Name)
+		if name == "" {
+			name = SanitizeInline(n.ID)
+		} else if ns := SanitizeInline(n.Ref.Namespace); ns != "" && len(ns)+1+len(name) <= max(boxW-4, 8) {
+			name = ns + "/" + name
+		}
+		lineColor := theme.Fg
+		if unhealthy {
+			lineColor = theme.StatusError
+		} else if selected {
+			lineColor = theme.BorderFocus
+		}
+		lineRendered := lipgloss.NewStyle().Foreground(lipgloss.Color(lineColor)).Bold(selected || unhealthy).Render(name)
+		return renderBoxCard(title, []string{lineRendered}, borderColor, theme, boxW)
+	}
+
+	pal := theme.Palette()
+	var lines []string
+
+	if width >= 88 && len(tiers) >= 2 {
+		const wireW = 6
+		colCount := len(tiers)
+		colW := max((width-(colCount-1)*wireW)/colCount, 16)
+		cols := make([][]string, colCount)
+		maxH := 0
+		for ci, tier := range tiers {
+			colLines := []string{
+				lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render(fitPlainCell(tier.label, colW)),
+			}
+			limit := min(len(tier.nodes), 3)
+			for ni := range limit {
+				colLines = append(colLines, nodeBox(tier.nodes[ni], colW)...)
+			}
+			if len(tier.nodes) > limit {
+				colLines = append(colLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(
+					fitPlainCell(fmt.Sprintf("+%d more nodes", len(tier.nodes)-limit), colW),
+				))
+			}
+			cols[ci] = colLines
+			if len(colLines) > maxH {
+				maxH = len(colLines)
+			}
+		}
+
+		gapWires := make([]string, max(colCount-1, 0))
+		for ci := range colCount - 1 {
+			gapWires[ci] = renderedGapWire(g, tiers, ci, theme)
+		}
+		blankGap := strings.Repeat(" ", wireW)
+
+		for r := range maxH {
+			var row strings.Builder
+			for ci := range colCount {
+				cell := ""
+				if r < len(cols[ci]) {
+					cell = cols[ci][r]
+				}
+				row.WriteString(fitANSICell(cell, colW))
+				if ci < colCount-1 {
+					if r == 2 {
+						row.WriteString(gapWires[ci])
+					} else {
+						row.WriteString(blankGap)
+					}
+				}
+			}
+			lines = append(lines, row.String())
+		}
+	} else {
+		boxW := min(max(width-4, 24), 60)
+		for ti, tier := range tiers {
+			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render("▸ "+tier.label))
+			for _, ni := range tier.nodes {
+				lines = append(lines, nodeBox(ni, boxW)...)
+			}
+			if ti < len(tiers)-1 {
+				wire := renderedTierConnector(g, tiers[ti].nodes, tiers[ti+1].nodes, theme)
+				lines = append(lines, "  "+wire)
+			}
+		}
+	}
+
+	if len(g.Edges) > 0 {
+		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render("Wire Flow:"))
+		maxEdges := min(len(g.Edges), 6)
+		for i := range maxEdges {
+			e := g.Edges[i]
+			glyph, wireColor := edgeWireStyle(e, theme)
+			edgeStr := fmt.Sprintf("  %s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
+			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(wireColor)).Bold(e.Broken).Render(edgeStr))
+		}
+		if len(g.Edges) > maxEdges {
+			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fmt.Sprintf("  +%d additional edges", len(g.Edges)-maxEdges)))
+		}
+	}
+	return lines
+}
+
+func classifyGraphNodeTier(n engine.GraphNode) int {
+	res := strings.ToLower(strings.TrimSpace(n.Ref.Resource))
+	id := strings.ToLower(strings.TrimSpace(n.ID))
+	switch {
+	case res == "ingresses" || res == "httproutes" || res == "gateways" || res == "grpcroutes" ||
+		strings.HasPrefix(id, "ing/") || strings.HasPrefix(id, "route/") || strings.HasPrefix(id, "gw/"):
+		return 0
+	case res == "services" || res == "endpoints" || res == "endpointslices" ||
+		strings.HasPrefix(id, "svc/") || strings.HasPrefix(id, "ep/"):
+		return 1
+	case res == "networkpolicies" || res == "poddisruptionbudgets" ||
+		strings.HasPrefix(id, "netpol/") || strings.HasPrefix(id, "pdb/"):
+		return 2
+	default:
+		return 3
+	}
+}
+
+func shortGraphKind(resource string) string {
+	switch strings.ToLower(strings.TrimSpace(resource)) {
+	case "ingresses":
+		return "ingress"
+	case "httproutes":
+		return "httproute"
+	case "services":
+		return "svc"
+	case "networkpolicies":
+		return "netpol"
+	case "poddisruptionbudgets":
+		return "pdb"
+	case "deployments":
+		return "deploy"
+	case "statefulsets":
+		return "sts"
+	case "daemonsets":
+		return "ds"
+	case "pods":
+		return "pod"
+	case "":
+		return "node"
+	default:
+		return SanitizeInline(resource)
+	}
+}
+
+func containsAnyFold(s string, subs ...string) bool {
+	low := strings.ToLower(s)
+	for _, sub := range subs {
+		if strings.Contains(low, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func edgeWireStyle(e engine.GraphEdge, theme Theme) (string, string) {
+	if strings.Contains(strings.ToLower(e.Relation), "deny") {
+		return "──⊘▶", theme.StatusError
+	}
+	if e.Broken {
+		return "──╳▶", theme.StatusError
+	}
+	return "───▶", theme.StatusAdd
+}
+
+func renderedGapWire(g *engine.BlastRadiusView, tiers []graphTierGroup, colIdx int, theme Theme) string {
+	leftIDs := make(map[string]struct{})
+	for c := 0; c <= colIdx; c++ {
+		for _, ni := range tiers[c].nodes {
+			leftIDs[g.Nodes[ni].ID] = struct{}{}
+		}
+	}
+	rightIDs := make(map[string]struct{})
+	for _, ni := range tiers[colIdx+1].nodes {
+		rightIDs[g.Nodes[ni].ID] = struct{}{}
+	}
+	glyph := "───▶"
+	color := theme.StatusAdd
+	for _, e := range g.Edges {
+		_, fromL := leftIDs[e.From]
+		_, toR := rightIDs[e.To]
+		if !fromL || !toR {
+			continue
+		}
+		eg, ec := edgeWireStyle(e, theme)
+		if eg == "──⊘▶" {
+			glyph, color = eg, ec
+			break
+		}
+		if eg == "──╳▶" {
+			glyph, color = eg, ec
+		}
+	}
+	return lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Bold(true).Render(" " + glyph + " ")
+}
+
+func renderedTierConnector(g *engine.BlastRadiusView, fromNodes, toNodes []int, theme Theme) string {
+	fromIDs := make(map[string]struct{}, len(fromNodes))
+	for _, ni := range fromNodes {
+		fromIDs[g.Nodes[ni].ID] = struct{}{}
+	}
+	toIDs := make(map[string]struct{}, len(toNodes))
+	for _, ni := range toNodes {
+		toIDs[g.Nodes[ni].ID] = struct{}{}
+	}
+	glyph := "───▶"
+	color := theme.StatusAdd
+	for _, e := range g.Edges {
+		_, fOK := fromIDs[e.From]
+		_, tOK := toIDs[e.To]
+		if fOK && tOK {
+			eg, ec := edgeWireStyle(e, theme)
+			if eg == "──⊘▶" {
+				glyph, color = eg, ec
+				break
+			}
+			if eg == "──╳▶" {
+				glyph, color = eg, ec
+			}
+		}
+	}
+	return lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Bold(true).Render("└──" + glyph)
+}
+
+func cockpitSeverityColor(sev engine.Severity, theme Theme) string {
+	switch sev {
+	case engine.SeverityCritical:
+		return theme.StatusError
+	case engine.SeverityWarning:
+		return theme.StatusHighlight
+	case engine.SeverityInfo:
+		return theme.BorderFocus
+	default:
+		return theme.StatusAdd
+	}
+}
+
+func renderCockpitStrip(cockpit *engine.CockpitSummary, theme Theme, width, availH int) []string {
+	if cockpit == nil || len(cockpit.KPIs) == 0 || width <= 0 || availH <= 0 {
+		return nil
+	}
+	count := min(len(cockpit.KPIs), 4)
+	if availH < 8 || width < 48 {
+		parts := make([]string, 0, count)
+		for i := range count {
+			k := cockpit.KPIs[i]
+			c := cockpitSeverityColor(k.Severity, theme)
+			parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color(c)).Bold(true).Render(
+				strings.ToUpper(SanitizeInline(k.Label))+": "+SanitizeInline(k.Value),
+			))
+		}
+		return []string{clipToWidth(strings.Join(parts, " | "), width)}
+	}
+
+	buildCard := func(k engine.CockpitKPI, cardW int) []string {
+		c := cockpitSeverityColor(k.Severity, theme)
+		valLine := lipgloss.NewStyle().Foreground(lipgloss.Color(c)).Bold(true).Render(SanitizeInline(k.Value))
+		detail := SanitizeInline(k.Detail)
+		if k.HasBar {
+			barW := min(max(cardW-12, 4), 10)
+			detail = fmt.Sprintf("%s %.0f%%", renderColoredBar(k.Pct, barW, c, theme), k.Pct)
+		} else if detail != "" {
+			detail = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().MutedFg)).Render(detail)
+		}
+		body := []string{valLine}
+		if detail != "" {
+			body = append(body, detail)
+		}
+		return renderBoxCard(strings.ToUpper(SanitizeInline(k.Label)), body, c, theme, cardW)
+	}
+
+	if width >= 88 {
+		const gap = 1
+		rem := width - gap*(count-1)
+		baseW := max(rem/count, 10)
+		cards := make([][]string, count)
+		for i := range count {
+			cw := baseW
+			if i == count-1 {
+				cw = max(rem-baseW*(count-1), 10)
+			}
+			cards[i] = buildCard(cockpit.KPIs[i], cw)
+		}
+		return joinCardsRow(cards, gap)
+	}
+
+	if count == 1 {
+		return buildCard(cockpit.KPIs[0], width)
+	}
+	leftW := (width - 2) / 2
+	rightW := width - 2 - leftW
+	out := joinCardsSideBySide(buildCard(cockpit.KPIs[0], leftW), buildCard(cockpit.KPIs[1], rightW))
+	if count >= 3 && availH >= 12 {
+		c2 := buildCard(cockpit.KPIs[2], leftW)
+		if count == 4 {
+			out = append(out, joinCardsSideBySide(c2, buildCard(cockpit.KPIs[3], rightW))...)
+		} else {
+			out = append(out, c2...)
+		}
+	}
+	return out
+}
+
+func joinCardsRow(cards [][]string, gap int) []string {
+	if len(cards) == 0 {
+		return nil
+	}
+	maxH := 0
+	widths := make([]int, len(cards))
+	for i, card := range cards {
+		if len(card) > maxH {
+			maxH = len(card)
+		}
+		for _, l := range card {
+			if lw := lipgloss.Width(l); lw > widths[i] {
+				widths[i] = lw
+			}
+		}
+	}
+	gapStr := strings.Repeat(" ", max(gap, 0))
+	out := make([]string, maxH)
+	for r := range maxH {
+		var row strings.Builder
+		for ci, card := range cards {
+			cell := ""
+			if r < len(card) {
+				cell = card[r]
+			}
+			row.WriteString(fitANSICell(cell, widths[ci]))
+			if ci < len(cards)-1 {
+				row.WriteString(gapStr)
+			}
+		}
+		out[r] = row.String()
+	}
+	return out
+}
+
+func renderKaisLogo(theme Theme, maxWidth int) []string {
+	if maxWidth < 19 {
+		return nil
+	}
+	pal := theme.Palette()
+	raw := []string{
+		"█ ▄▀  ▄▀▄  ▀█▀  ▄▀▀",
+		"██▄   █▀█   █   ▀▀▄",
+		"█  █  █ █  ▄█▄  ▄▄▀",
+	}
+	colors := []string{theme.TitleFg, theme.BorderFocus, pal.AccentCyan}
+	styled := make([]string, len(raw))
+	for i, line := range raw {
+		styled[i] = lipgloss.NewStyle().Foreground(lipgloss.Color(colors[i])).Bold(true).Render(line)
+	}
+	if maxWidth >= 28 {
+		return renderBoxCard("⎈ KAIS", styled, theme.TitleFg, theme, min(maxWidth, 34))
+	}
+	for i := range styled {
+		styled[i] = clipToWidth(styled[i], maxWidth)
+	}
+	return styled
+}
+
 func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
 	headerLines := renderViewHeader(view, theme, width)
 	body := make([]string, 0, 24)
@@ -927,7 +1433,7 @@ func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Log anomaly report unavailable (nil data)."))
 	}
 
-	// Render log tail ONLY from TierLocalFast; System 2 Narrative stays inside the Copilot drawer.
+	// Render log tail ONLY from TierLocalFast; System 2 Narrative stays inside the Kopilot drawer.
 	if view.Tier == engine.TierLocalFast && strings.TrimSpace(view.Narrative) != "" {
 		tail := strings.TrimRight(SanitizeMultiline(view.Narrative), "\n")
 		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Scrubbed Log Tail:"))

@@ -1,0 +1,163 @@
+package orchestrator
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/graph"
+	"github.com/cc4i/kais/kaiscore/pkg/health"
+	"github.com/cc4i/kais/kaiscore/pkg/signals"
+)
+
+func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd parsedCommand, ns, ctxName string, reader engine.ClusterReader) (*engine.ViewSpec, error) {
+	sub := strings.ToLower(strings.TrimSpace(cmd.target))
+	if sub == "" {
+		sub = "sre"
+	}
+
+	switch sub {
+	case "sre":
+		rep, err := health.NewRunner(reader, ctxName).Run(ctx, ns)
+		if err != nil {
+			return nil, err
+		}
+		pods, _ := reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: ns})
+		view := engine.FormatDashSREView(rep, len(pods), tier0Mode)
+		o.syncWorkspaceView(view)
+		return view, nil
+
+	case "compute":
+		rep, err := signals.NewCollector(reader, o.deps.Scrubber).AnalyzeNamespaceCompute(ctx, ns)
+		if err != nil {
+			return nil, err
+		}
+		rows := make([]engine.TableRow, 0, len(rep.Rows))
+		for _, r := range rep.Rows {
+			ref := r.Target
+			hpaVal := "-"
+			if r.HPAMax > 0 {
+				hpaVal = fmt.Sprintf("%.0f%% (%d/%d)", r.HPASaturationPct, r.HPACurrent, r.HPAMax)
+			}
+			pdbVal := "-"
+			if r.HasPDB {
+				pdbVal = fmt.Sprintf("%d allowed", r.PDBDisruptionsAllowed)
+			}
+			rows = append(rows, engine.TableRow{
+				ID: r.Target.FQN(),
+				Cells: []string{
+					r.Target.FQN(),
+					fmt.Sprintf("%.1f%%", r.CFSThrottlePct),
+					fmt.Sprintf("%.1f%%", r.MemoryHeadroomPct),
+					fmt.Sprintf("%d", r.OOMCount24h),
+					hpaVal,
+					pdbVal,
+				},
+				Ref:      &ref,
+				Severity: r.Severity,
+			})
+		}
+		kpis := []engine.CockpitKPI{
+			{
+				Label:    "AVG CFS THROTTLE",
+				Value:    fmt.Sprintf("%.1f%%", rep.AvgCFSThrottlePct),
+				Detail:   fmt.Sprintf("%d workload(s)", len(rep.Rows)),
+				Pct:      rep.AvgCFSThrottlePct,
+				HasBar:   true,
+				Severity: computeDashSev(rep.AvgCFSThrottlePct >= 50, rep.AvgCFSThrottlePct >= 25),
+			},
+			{
+				Label:    "MIN MEM HEADROOM",
+				Value:    fmt.Sprintf("%.1f%%", rep.MinMemoryHeadroomPct),
+				Detail:   "lowest container",
+				Pct:      100 - rep.MinMemoryHeadroomPct,
+				HasBar:   true,
+				Severity: computeDashSev(rep.MinMemoryHeadroomPct <= 15, rep.MinMemoryHeadroomPct <= 30),
+			},
+			{
+				Label:    "OOMKILLS (24H)",
+				Value:    fmt.Sprintf("%d", rep.TotalOOM24h),
+				Detail:   "termination signals",
+				Severity: computeDashSev(rep.TotalOOM24h > 0, false),
+			},
+			{
+				Label:    "MAX HPA SATURATION",
+				Value:    fmt.Sprintf("%.0f%%", rep.MaxHPASaturationPct),
+				Detail:   "replica ceiling",
+				Pct:      rep.MaxHPASaturationPct,
+				HasBar:   true,
+				Severity: computeDashSev(rep.MaxHPASaturationPct >= 95, rep.MaxHPASaturationPct >= 80),
+			},
+		}
+		view := engine.FormatDashComputeView(ns, rows, kpis, rep.DegradedSources, tier0Mode)
+		o.syncWorkspaceView(view)
+		return view, nil
+
+	case "topo":
+		g, err := graph.NewBuilder(reader).Build(ctx, ns)
+		if err != nil {
+			return nil, err
+		}
+		var bv *engine.BlastRadiusView
+		var targetRef *engine.ResourceRef
+		if len(cmd.extraTargets) > 0 {
+			subCmd := parsedCommand{verb: "topo", target: cmd.extraTargets[0], bottomUp: cmd.bottomUp}
+			resolved, rawTarget, err := o.resolveTarget(ctx, reader, act, subCmd, ns, "deployments", false)
+			if err != nil {
+				return nil, err
+			}
+			bareDefault := rawTarget != "" && !strings.Contains(rawTarget, "/")
+			resolved = resolveNamespacedRefIfEmpty(ctx, reader, resolved, bareDefault)
+			targetRef = &resolved
+			if cmd.bottomUp {
+				bv = g.BottomUp(resolved)
+			} else {
+				bv = g.TopDown(resolved)
+			}
+		} else {
+			bv = g.Overview(ns)
+			if cmd.bottomUp {
+				bv = g.BottomUp(bv.Root)
+			}
+		}
+		view := engine.FormatDashTopoView(bv, tier0Mode)
+		if targetRef != nil {
+			o.updateWorkspace(view, targetRef)
+		} else {
+			o.syncWorkspaceView(view)
+		}
+		return view, nil
+
+	case "net":
+		rep, err := health.NewRunner(reader, ctxName).RunAnalyzers(ctx, ns, "networking_policy", "tls_cert_expiry")
+		if err != nil {
+			return nil, err
+		}
+		g, err := graph.NewBuilder(reader).Build(ctx, ns)
+		if err != nil {
+			return nil, err
+		}
+		bv := g.NetworkOverview(ns)
+		if cmd.bottomUp {
+			bv = g.BottomUp(bv.Root)
+		}
+		view := engine.FormatDashNetView(rep, bv, tier0Mode)
+		o.syncWorkspaceView(view)
+		return view, nil
+
+	default:
+		return nil, fmt.Errorf("unknown dashboard %q (supported: sre, compute, topo, net)", sub)
+	}
+}
+
+func computeDashSev(crit, warn bool) engine.Severity {
+	switch {
+	case crit:
+		return engine.SeverityCritical
+	case warn:
+		return engine.SeverityWarning
+	default:
+		return engine.SeverityInfo
+	}
+}

@@ -632,10 +632,13 @@ func TestRenderHelpOverlay(t *testing.T) {
 
 	res := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
 	plain := tui.SanitizeMultiline(res.Content)
-	for _, want := range []string{"Navigation", "Inspection", "Copilot", "Overlays", "ctrl+v", "shift+enter", "Esc"} {
+	for _, want := range []string{"Navigation", "Inspection", "Kopilot", "Overlays", "ctrl+v", "shift+enter", "Esc", "KAIS"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("HelpOverlay missing %q in:\n%s", want, plain)
 		}
+	}
+	if strings.Contains(strings.ToLower(plain), "copilot") {
+		t.Errorf("HelpOverlay leaked legacy copilot branding:\n%s", plain)
 	}
 	assertRenderBoundsAndClean(t, "help-top", res.Content, 96, 44)
 
@@ -853,4 +856,85 @@ func TestMockupPriorityTableWidthsSemanticColorsAndVisuals(t *testing.T) {
 		t.Errorf("expected tree connectors (● and ├──/└──) in TopologyGraphView:\n%s", topoPlain)
 	}
 	assertRenderBoundsAndClean(t, "mockup-topo-100", topoRes.Content, 100, 24)
+}
+
+func TestCockpitKPIStripLive2DGraphAndKaisLogo(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	// 1. Empty canvas renders geometric KAIS wordmark + Kopilot branding (zero Copilot).
+	emptyRes := tui.RenderCanvas(nil, tui.CanvasState{}, theme, 80, 24)
+	emptyPlain := tui.SanitizeMultiline(emptyRes.Content)
+	if !strings.Contains(emptyPlain, "▄▀") || !strings.Contains(emptyPlain, "Kopilot") || strings.Contains(strings.ToLower(emptyPlain), "copilot") {
+		t.Fatalf("empty canvas missing KAIS wordmark or Kopilot branding:\n%s", emptyPlain)
+	}
+	assertRenderBoundsAndClean(t, "empty-logo-80", emptyRes.Content, 80, 24)
+
+	// 2. Payload overlay uses Kopilot branding cleanly.
+	payRes := tui.RenderPayloadOverlay(tui.PayloadOverlayData{ClusterCtx: "prod"}, theme, 80, 20)
+	payPlain := tui.SanitizeMultiline(payRes.Content)
+	if !strings.Contains(payPlain, "Kopilot") || strings.Contains(strings.ToLower(payPlain), "copilot") {
+		t.Fatalf("payload overlay branding mismatch:\n%s", payPlain)
+	}
+
+	// 3. Cockpit table renders 4-card KPI strip cleanly above table.
+	rep := &engine.HealthReport{
+		ClusterContext: "prod-gke",
+		Namespace:      "payments",
+		Score:          82,
+		Findings: []engine.Finding{
+			{
+				ID:       "f1",
+				Analyzer: "pod_crash_oom",
+				Severity: engine.SeverityCritical,
+				Resource: *samplePodRef("payments", "pay-0"),
+				Title:    "CrashLoopBackOff",
+				Message:  "crashing",
+			},
+		},
+	}
+	sreDash := engine.FormatDashSREView(rep, 12, "tier0-local")
+	sreRes := tui.RenderCanvas(sreDash, tui.CanvasState{Cursor: 0}, theme, 110, 28)
+	srePlain := tui.SanitizeMultiline(sreRes.Content)
+	for _, want := range []string{"CLUSTER HEALTH", "82/100", "FINDINGS", "INCIDENTS", "WORKLOAD PODS", "╭", "█"} {
+		if !strings.Contains(srePlain, want) {
+			t.Errorf("Dash SRE missing %q:\n%s", want, srePlain)
+		}
+	}
+	assertRenderBoundsAndClean(t, "dash-sre-110", sreRes.Content, 110, 28)
+
+	// 4. :dash net renders responsive 2D box-and-wire layered graph across wide (110), split (70), and narrow (44).
+	netGraph := &engine.BlastRadiusView{
+		Root:      engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses", Namespace: "payments", Name: "pay-gw"},
+		Direction: "top-down",
+		Nodes: []engine.GraphNode{
+			{ID: "ing/payments/pay-gw", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses", Namespace: "payments", Name: "pay-gw"}},
+			{ID: "svc/payments/pay-svc", Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "pay-svc"}, ZeroEndpoints: true},
+			{ID: "netpol/payments/deny-egress", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "payments", Name: "deny-egress"}},
+			{ID: "pods/payments/pay-0", Ref: *samplePodRef("payments", "pay-0")},
+		},
+		Edges: []engine.GraphEdge{
+			{From: "ing/payments/pay-gw", To: "svc/payments/pay-svc", Relation: "routes-to", Broken: true},
+			{From: "svc/payments/pay-svc", To: "pods/payments/pay-0", Relation: "selects", Broken: true},
+			{From: "netpol/payments/deny-egress", To: "pods/payments/pay-0", Relation: "default-deny-egress", Broken: true},
+		},
+	}
+	netDash := engine.FormatDashNetView(rep, netGraph, "tier0-local")
+	for _, w := range []int{110, 70, 44} {
+		nr := tui.RenderCanvas(netDash, tui.CanvasState{Cursor: 1}, theme, w, 30)
+		plain := tui.SanitizeMultiline(nr.Content)
+		if w >= 52 {
+			if !strings.Contains(plain, "╭─") || (!strings.Contains(plain, "──╳▶") && !strings.Contains(plain, "──⊘▶") && !strings.Contains(plain, "───▶")) {
+				t.Errorf("width=%d expected 2D box-and-wire diagram:\n%s", w, plain)
+			}
+		} else {
+			if !strings.Contains(plain, "●") {
+				t.Errorf("width=%d expected compact tree fallback:\n%s", w, plain)
+			}
+		}
+		if !strings.Contains(plain, "Selected:") {
+			t.Errorf("width=%d expected Selected node status bar:\n%s", w, plain)
+		}
+		assertRenderBoundsAndClean(t, fmt.Sprintf("dash-net-%d", w), nr.Content, w, 30)
+	}
 }

@@ -15,7 +15,7 @@ const (
 	FocusCommand
 	// FocusFilter captures live "/" table filter queries.
 	FocusFilter
-	// FocusChat focuses the Copilot drawer composer and transcript.
+	// FocusChat focuses the Kopilot drawer composer and transcript.
 	FocusChat
 )
 
@@ -47,7 +47,7 @@ const (
 	ActionOverlayHelp
 	// ActionOverlayClose dismisses the open overlay and restores prior focus.
 	ActionOverlayClose
-	// ActionToggleDrawer toggles the Copilot drawer visibility and focus.
+	// ActionToggleDrawer toggles the Kopilot drawer visibility and focus.
 	ActionToggleDrawer
 	// ActionBlurToCanvas blurs FocusChat back to FocusCanvas without clearing the draft.
 	ActionBlurToCanvas
@@ -87,6 +87,8 @@ const (
 	ActionToggleTopo
 	// ActionRefresh re-dispatches the current view's origin command/target ("r").
 	ActionRefresh
+	// ActionToggleLive toggles auto-refresh on live :dash cockpits ("p").
+	ActionToggleLive
 	// ActionChip1 executes ActionChip[0] ("1").
 	ActionChip1
 	// ActionChip2 executes ActionChip[1] ("2").
@@ -99,7 +101,7 @@ const (
 	ActionOpenCommand
 	// ActionOpenFilter opens the "/" live table filter input.
 	ActionOpenFilter
-	// ActionFocusChat opens the Copilot drawer and focuses the composer ("i").
+	// ActionFocusChat opens the Kopilot drawer and focuses the composer ("i").
 	ActionFocusChat
 	// ActionQuit cancels active lanes and exits the TUI ("q").
 	ActionQuit
@@ -129,6 +131,7 @@ type KeyMap struct {
 	Diagnose       key.Binding
 	ToggleTopo     key.Binding
 	Refresh        key.Binding
+	ToggleLive     key.Binding
 	Chip1          key.Binding
 	Chip2          key.Binding
 	Chip3          key.Binding
@@ -146,7 +149,7 @@ func DefaultKeyMap() KeyMap {
 		OverlayPayload: key.NewBinding(key.WithKeys("ctrl+v"), key.WithHelp("ctrl+v", "payload inspector")),
 		OverlayHelp:    key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help overlay")),
 		OverlayEsc:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "close overlay")),
-		ToggleDrawer:   key.NewBinding(key.WithKeys("ctrl+t"), key.WithHelp("ctrl+t", "toggle copilot drawer")),
+		ToggleDrawer:   key.NewBinding(key.WithKeys("ctrl+t"), key.WithHelp("ctrl+t", "toggle kopilot drawer")),
 		CanvasEsc:      key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter / back")),
 		ChatEsc:        key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "blur to canvas")),
 		Enter:          key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "open / submit")),
@@ -164,13 +167,14 @@ func DefaultKeyMap() KeyMap {
 		Diagnose:       key.NewBinding(key.WithKeys("I", "shift+i"), key.WithHelp("I", "Tier-0 diagnose")),
 		ToggleTopo:     key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "toggle topology dir")),
 		Refresh:        key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh view")),
+		ToggleLive:     key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pause/resume live")),
 		Chip1:          key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "action chip 1")),
 		Chip2:          key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "action chip 2")),
 		Chip3:          key.NewBinding(key.WithKeys("3"), key.WithHelp("3", "action chip 3")),
 		Chip4:          key.NewBinding(key.WithKeys("4"), key.WithHelp("4", "action chip 4")),
 		OpenCommand:    key.NewBinding(key.WithKeys(":"), key.WithHelp(":", "command bar")),
 		OpenFilter:     key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter table")),
-		FocusChat:      key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "focus copilot chat")),
+		FocusChat:      key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "focus kopilot chat")),
 		Quit:           key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit")),
 	}
 }
@@ -279,6 +283,7 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		{km.Diagnose, ActionDiagnose},
 		{km.ToggleTopo, ActionToggleTopo},
 		{km.Refresh, ActionRefresh},
+		{km.ToggleLive, ActionToggleLive},
 		{km.Chip1, ActionChip1},
 		{km.Chip2, ActionChip2},
 		{km.Chip3, ActionChip3},
@@ -318,11 +323,11 @@ func HelpSections(km KeyMap) []HelpSection {
 			Title: "Inspection",
 			Bindings: []key.Binding{
 				km.Logs, km.Describe, km.YAML, km.Diagnose,
-				km.ToggleTopo, km.Refresh, km.Chip1, km.Chip2, km.Chip3, km.Chip4,
+				km.ToggleTopo, km.Refresh, km.ToggleLive, km.Chip1, km.Chip2, km.Chip3, km.Chip4,
 			},
 		},
 		{
-			Title: "Copilot",
+			Title: "Kopilot",
 			Bindings: []key.Binding{
 				km.FocusChat, km.ToggleDrawer, km.SwitchFocus,
 				km.Enter, km.InsertNewline, km.ChatEsc,

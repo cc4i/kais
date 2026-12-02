@@ -1544,3 +1544,62 @@ func TestGeminiSSEStreamingThoughtsToolStepsAndZeroDuplication(t *testing.T) {
 		t.Errorf("tool lifecycle deltas missing: start=%v args=%v done=%v (deltas=%+v)", sawToolStart, sawToolArgs, sawToolDone, deltas)
 	}
 }
+
+func TestDecisionRouterCandidateChipsAndRedactedContext(t *testing.T) {
+	t.Parallel()
+
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"viewKind":        "topology-graph",
+			"viewConfidence":  0.91,
+			"tools":           []string{"get_blast_radius"},
+			"escalateScore":   0.82,
+			"mutationIntent":  false,
+			"suggestedChipID": []string{"2", "1"},
+		})
+	}))
+	defer srv.Close()
+
+	router := agent.NewDecisionRouter(agent.DecisionConfig{
+		Profile:  engine.ModelProfile{Name: "s1", Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", BaseURL: srv.URL},
+		APIKey:   "test-key",
+		Scrubber: redact.DefaultScrubber(),
+	})
+
+	req := engine.DecisionRequest{
+		Query: "Enrich Dash Net Bearer super_secret_token_xyz123",
+		Workspace: engine.WorkspaceState{
+			ClusterContext: "prod-gke",
+			Namespace:      "payments",
+			PolicyMode:     engine.PolicyObserve,
+			ActiveView:     engine.ViewTopologyGraph,
+			ActiveResource: &engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "pay-svc"},
+		},
+		CandidateChips: []engine.ActionChip{
+			{Hotkey: "1", Label: "Inspect SRE", Command: ":dash sre", Tier: engine.TierLocalFast},
+			{Hotkey: "2", Label: "Deep RCA", Command: "diagnose services/pay-svc --deep", Tier: engine.TierSystem2Deep},
+		},
+	}
+
+	res, err := router.Route(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Route: %v", err)
+	}
+	if len(res.Chips) != 2 || res.Chips[0].Hotkey != "2" || res.Chips[1].Hotkey != "1" {
+		t.Fatalf("expected matched ordered chips [2,1], got %+v", res.Chips)
+	}
+	candRaw, ok := captured["candidateChips"].([]any)
+	if !ok || len(candRaw) != 2 {
+		t.Fatalf("expected wire candidateChips array of length 2, got %#v", captured["candidateChips"])
+	}
+	ctxMap, _ := captured["context"].(map[string]any)
+	if ctxMap["activeResource"] != "payments/pay-svc" {
+		t.Fatalf("expected context.activeResource=payments/pay-svc, got %#v", ctxMap["activeResource"])
+	}
+	if strings.Contains(res.OutboundPayload, "super_secret_token_xyz123") {
+		t.Fatalf("OutboundPayload leaked unredacted secret: %s", res.OutboundPayload)
+	}
+}

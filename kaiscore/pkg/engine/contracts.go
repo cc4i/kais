@@ -422,6 +422,39 @@ type TableRow struct {
 	Severity Severity     `json:"severity,omitempty"`
 }
 
+// CockpitKPI represents one compact metric summary card shown at the top of a :dash cockpit.
+type CockpitKPI struct {
+	Label    string   `json:"label"`
+	Value    string   `json:"value"`
+	Detail   string   `json:"detail,omitempty"`
+	Pct      float64  `json:"pct,omitempty"`
+	HasBar   bool     `json:"hasBar,omitempty"`
+	Severity Severity `json:"severity,omitempty"`
+}
+
+// CockpitSummary carries header KPI cards and banner metadata for the 4 built-in :dash cockpits.
+type CockpitSummary struct {
+	Kind            string       `json:"kind"` // sre | compute | topo | net
+	KPIs            []CockpitKPI `json:"kpis,omitempty"`
+	Banner          string       `json:"banner,omitempty"`
+	DegradedSources []string     `json:"degradedSources,omitempty"`
+}
+
+// EnrichmentResult carries non-blocking System-1 (or offline Tier-0 fallback) view triage and chips.
+type EnrichmentResult struct {
+	ClusterContext      string       `json:"clusterContext,omitempty"`
+	ViewTitle           string       `json:"viewTitle,omitempty"`
+	ViewKind            ViewKind     `json:"viewKind"`
+	Banner              string       `json:"banner,omitempty"`
+	Severity            Severity     `json:"severity,omitempty"`
+	EscalateScore       float64      `json:"escalateScore,omitempty"`
+	EscalateRecommended bool         `json:"escalateRecommended,omitempty"`
+	Chips               []ActionChip `json:"chips,omitempty"`
+	RouterMode          string       `json:"routerMode"`
+	SourceTier          RoutingTier  `json:"sourceTier"`
+	OutboundPayload     string       `json:"outboundPayload,omitempty"`
+}
+
 // ViewSpec is the typed generative view emitted by pkg/orchestrator to CLI and TUI shells.
 type ViewSpec struct {
 	Kind         ViewKind              `json:"kind"`
@@ -436,11 +469,12 @@ type ViewSpec struct {
 	Graph        *BlastRadiusView      `json:"graph,omitempty"`
 	LogAnomalies *LogAnomalyReport     `json:"logAnomalies,omitempty"`
 	DiffPreview  *PatchPreview         `json:"diffPreview,omitempty"`
+	Cockpit      *CockpitSummary       `json:"cockpit,omitempty"`
 	Narrative    string                `json:"narrative,omitempty"`
 	Chips        []ActionChip          `json:"chips,omitempty"`
 }
 
-// Validate checks ViewSpec invariants, including bounded [1..4] ActionChips.
+// Validate checks ViewSpec invariants, including bounded [1..4] ActionChips and Cockpit KPIs.
 func (v ViewSpec) Validate() error {
 	if !v.Kind.Valid() {
 		return fmt.Errorf("invalid view kind %q", v.Kind)
@@ -458,6 +492,9 @@ func (v ViewSpec) Validate() error {
 		if err := c.Validate(); err != nil {
 			return fmt.Errorf("chip[%d]: %w", i, err)
 		}
+	}
+	if v.Cockpit != nil && len(v.Cockpit.KPIs) > 4 {
+		return fmt.Errorf("cockpit has %d KPIs, maximum is 4", len(v.Cockpit.KPIs))
 	}
 	return nil
 }

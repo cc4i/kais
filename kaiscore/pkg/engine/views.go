@@ -155,3 +155,264 @@ func FormatContextsView(title, subtitle string, ctxs []ContextInfo, policyLookup
 		Rows:       rows,
 	}
 }
+
+func severityCount(findings []EngineSeverityCarrier) (crit, warn int) {
+	for _, f := range findings {
+		switch f.Sev {
+		case SeverityCritical:
+			crit++
+		case SeverityWarning:
+			warn++
+		}
+	}
+	return crit, warn
+}
+
+// EngineSeverityCarrier avoids allocating full finding slices when summarizing counts.
+type EngineSeverityCarrier struct {
+	Sev Severity
+}
+
+func countFindingSeverities(findings []Finding) (crit, warn int) {
+	carriers := make([]EngineSeverityCarrier, len(findings))
+	for i, f := range findings {
+		carriers[i].Sev = f.Severity
+	}
+	return severityCount(carriers)
+}
+
+func scoreSeverity(score, crit int) Severity {
+	if crit > 0 || score < 60 {
+		return SeverityCritical
+	}
+	if score < 85 {
+		return SeverityWarning
+	}
+	return SeverityInfo
+}
+
+func scopeLabel(ns string) string {
+	if strings.TrimSpace(ns) == "" {
+		return "all namespaces"
+	}
+	return ns
+}
+
+// FormatDashSREView formats the :dash sre cluster reliability cockpit ViewSpec.
+func FormatDashSREView(rep *HealthReport, podCount int, routerMode string) *ViewSpec {
+	if rep == nil {
+		rep = &HealthReport{}
+	}
+	crit, warn := countFindingSeverities(rep.Findings)
+	view := FormatHealthView(
+		rep,
+		fmt.Sprintf("Dash SRE (%s)", scopeLabel(rep.Namespace)),
+		TierLocalFast,
+		routerMode,
+		[]ActionChip{
+			{Hotkey: "1", Label: "Compute", Command: ":dash compute", Tier: TierLocalFast},
+			{Hotkey: "2", Label: "Net/L4-L7", Command: ":dash net", Tier: TierLocalFast},
+			{Hotkey: "3", Label: "Topology", Command: ":dash topo", Tier: TierLocalFast},
+			{Hotkey: "4", Label: "Upgrade", Command: "upgrade-check", Tier: TierLocalFast},
+		},
+	)
+	critPods := 0
+	for _, f := range rep.Findings {
+		if f.Severity == SeverityCritical && strings.EqualFold(f.Resource.Resource, "pods") {
+			critPods++
+		}
+	}
+	view.Cockpit = &CockpitSummary{
+		Kind: "sre",
+		KPIs: []CockpitKPI{
+			{
+				Label:    "CLUSTER HEALTH",
+				Value:    fmt.Sprintf("%d/100", rep.Score),
+				Detail:   fmt.Sprintf("%d analyzer(s)", len(rep.Analyzers)),
+				Pct:      float64(rep.Score),
+				HasBar:   true,
+				Severity: scoreSeverity(rep.Score, crit),
+			},
+			{
+				Label:    "FINDINGS",
+				Value:    fmt.Sprintf("%d crit · %d warn", crit, warn),
+				Detail:   fmt.Sprintf("%d total", len(rep.Findings)),
+				Severity: scoreSeverity(rep.Score, crit),
+			},
+			{
+				Label:    "INCIDENTS",
+				Value:    fmt.Sprintf("%d active", len(rep.Incidents)),
+				Detail:   "correlated DAG",
+				Severity: boolSeverity(len(rep.Incidents) > 0, SeverityCritical),
+			},
+			{
+				Label:    "WORKLOAD PODS",
+				Value:    fmt.Sprintf("%d total", podCount),
+				Detail:   fmt.Sprintf("%d critical", critPods),
+				Severity: boolSeverity(critPods > 0, SeverityWarning),
+			},
+		},
+	}
+	return view
+}
+
+// FormatDashComputeView formats the :dash compute workload saturation cockpit ViewSpec.
+func FormatDashComputeView(ns string, rows []TableRow, kpis []CockpitKPI, degraded []string, routerMode string) *ViewSpec {
+	if len(kpis) > 4 {
+		kpis = append([]CockpitKPI(nil), kpis[:4]...)
+	}
+	sub := fmt.Sprintf("%d workload(s) sorted worst-first", len(rows))
+	if len(degraded) > 0 {
+		sub += " | degraded: " + strings.Join(degraded, ", ")
+	}
+	return &ViewSpec{
+		Kind:       ViewDynamicTable,
+		Title:      fmt.Sprintf("Dash Compute (%s)", scopeLabel(ns)),
+		Subtitle:   sub,
+		Tier:       TierLocalFast,
+		RouterMode: routerMode,
+		Columns:    tableColumns("WORKLOAD", "CFS_THROTTLE%", "MEM_HEADROOM%", "OOM_24H", "HPA_SAT%", "PDB"),
+		Rows:       rows,
+		Cockpit: &CockpitSummary{
+			Kind:            "compute",
+			KPIs:            kpis,
+			DegradedSources: append([]string(nil), degraded...),
+		},
+		Chips: []ActionChip{
+			{Hotkey: "1", Label: "SRE", Command: ":dash sre", Tier: TierLocalFast},
+			{Hotkey: "2", Label: "Topology", Command: ":dash topo", Tier: TierLocalFast},
+			{Hotkey: "3", Label: "Net/L4-L7", Command: ":dash net", Tier: TierLocalFast},
+			{Hotkey: "4", Label: "Pods", Command: ":po", Tier: TierLocalFast},
+		},
+	}
+}
+
+// FormatDashTopoView formats the :dash topo blast-radius diagram ViewSpec.
+func FormatDashTopoView(bv *BlastRadiusView, routerMode string) *ViewSpec {
+	if bv == nil {
+		bv = &BlastRadiusView{Direction: "top-down"}
+	}
+	broken := 0
+	missing := 0
+	zeroEP := 0
+	for _, n := range bv.Nodes {
+		if n.Missing {
+			missing++
+		}
+		if n.ZeroEndpoints {
+			zeroEP++
+		}
+	}
+	for _, e := range bv.Edges {
+		if e.Broken {
+			broken++
+		}
+	}
+	view := FormatGraphView(bv, TierLocalFast, routerMode, []ActionChip{
+		{Hotkey: "1", Label: "SRE", Command: ":dash sre", Tier: TierLocalFast},
+		{Hotkey: "2", Label: "Net/L4-L7", Command: ":dash net", Tier: TierLocalFast},
+		{Hotkey: "3", Label: "Compute", Command: ":dash compute", Tier: TierLocalFast},
+		{Hotkey: "4", Label: "Health", Command: "health", Tier: TierLocalFast},
+	})
+	view.Title = fmt.Sprintf("Dash Topo (%s): %s", nonEmptyStr(bv.Direction, "top-down"), nonEmptyStr(bv.Root.FQN(), "cluster"))
+	view.Cockpit = &CockpitSummary{
+		Kind: "topo",
+		KPIs: []CockpitKPI{
+			{Label: "NODES / EDGES", Value: fmt.Sprintf("%d / %d", len(bv.Nodes), len(bv.Edges)), Detail: nonEmptyStr(bv.Direction, "top-down"), Severity: SeverityInfo},
+			{Label: "BROKEN LINKS", Value: fmt.Sprintf("%d", broken), Detail: fmt.Sprintf("%d missing", missing), Severity: boolSeverity(broken > 0 || missing > 0, SeverityCritical)},
+			{Label: "ZERO ENDPOINTS", Value: fmt.Sprintf("%d svc(s)", zeroEP), Detail: "L4 readiness", Severity: boolSeverity(zeroEP > 0, SeverityCritical)},
+			{Label: "PDB BLOCKERS", Value: fmt.Sprintf("%d", len(bv.PDBBlockers)), Detail: "drain impact", Severity: boolSeverity(len(bv.PDBBlockers) > 0, SeverityWarning)},
+		},
+	}
+	return view
+}
+
+// FormatDashNetView formats the :dash net NetworkPolicy & L4/L7 live topology cockpit ViewSpec.
+func FormatDashNetView(rep *HealthReport, bv *BlastRadiusView, routerMode string) *ViewSpec {
+	if rep == nil {
+		rep = &HealthReport{}
+	}
+	if bv == nil {
+		bv = &BlastRadiusView{Direction: "top-down"}
+	}
+	l7Routes := 0
+	l4Svcs := 0
+	zeroEPSvcs := 0
+	netpolTraps := 0
+	for _, n := range bv.Nodes {
+		switch strings.ToLower(n.Ref.Resource) {
+		case "ingresses", "httproutes":
+			l7Routes++
+		case "services":
+			l4Svcs++
+			if n.ZeroEndpoints {
+				zeroEPSvcs++
+			}
+		}
+	}
+	tlsExpiring := 0
+	rows := make([]TableRow, 0, len(rep.Findings))
+	for _, f := range rep.Findings {
+		if strings.HasPrefix(strings.ToLower(f.Title), "networkpolicy default-deny") {
+			netpolTraps++
+		}
+		if f.Analyzer == "tls_cert_expiry" {
+			tlsExpiring++
+		}
+		ref := f.Resource
+		rows = append(rows, TableRow{
+			ID:       f.ID,
+			Cells:    []string{string(f.Severity), nonEmptyStr(f.Resource.Resource, f.Analyzer), f.Resource.FQN(), f.Title, f.Message},
+			Ref:      &ref,
+			Severity: f.Severity,
+		})
+	}
+	if netpolTraps == 0 {
+		for _, e := range bv.Edges {
+			if strings.HasPrefix(e.Relation, "default-deny") {
+				netpolTraps++
+			}
+		}
+	}
+	crit, _ := countFindingSeverities(rep.Findings)
+	return &ViewSpec{
+		Kind:       ViewTopologyGraph,
+		Title:      fmt.Sprintf("Dash Net — NetworkPolicy & L4/L7 Topology (%s)", scopeLabel(rep.Namespace)),
+		Subtitle:   fmt.Sprintf("%d route(s) | %d svc(s) (%d 0-EP) | %d netpol trap(s) | %d TLS warning(s)", l7Routes, l4Svcs, zeroEPSvcs, netpolTraps, tlsExpiring),
+		Tier:       TierLocalFast,
+		RouterMode: routerMode,
+		Columns:    tableColumns("SEV", "KIND", "RESOURCE", "DIAGNOSIS", "DETAIL"),
+		Rows:       rows,
+		Health:     rep,
+		Graph:      bv,
+		Cockpit: &CockpitSummary{
+			Kind: "net",
+			KPIs: []CockpitKPI{
+				{Label: "L7 INGRESS / GW", Value: fmt.Sprintf("%d route(s)", l7Routes), Detail: fmt.Sprintf("%d finding(s)", crit), Severity: boolSeverity(crit > 0, SeverityWarning)},
+				{Label: "L4 SVCS / 0-EP", Value: fmt.Sprintf("%d svc · %d 0-EP", l4Svcs, zeroEPSvcs), Detail: "EndpointSlices", Severity: boolSeverity(zeroEPSvcs > 0, SeverityCritical)},
+				{Label: "NETPOL TRAPS", Value: fmt.Sprintf("%d deny rule(s)", netpolTraps), Detail: "static selector check", Severity: boolSeverity(netpolTraps > 0, SeverityWarning)},
+				{Label: "TLS CERTS", Value: fmt.Sprintf("%d expiring", tlsExpiring), Detail: "tls.crt only", Severity: boolSeverity(tlsExpiring > 0, SeverityCritical)},
+			},
+		},
+		Chips: []ActionChip{
+			{Hotkey: "1", Label: "SRE", Command: ":dash sre", Tier: TierLocalFast},
+			{Hotkey: "2", Label: "Compute", Command: ":dash compute", Tier: TierLocalFast},
+			{Hotkey: "3", Label: "Full Topo", Command: ":dash topo", Tier: TierLocalFast},
+			{Hotkey: "4", Label: "Services", Command: ":svc", Tier: TierLocalFast},
+		},
+	}
+}
+
+func boolSeverity(cond bool, whenTrue Severity) Severity {
+	if cond {
+		return whenTrue
+	}
+	return SeverityInfo
+}
+
+func nonEmptyStr(val, fallback string) string {
+	if strings.TrimSpace(val) == "" {
+		return fallback
+	}
+	return val
+}

@@ -332,3 +332,75 @@ func TestFormatPerfAndGraphDefaultChipsPreserveNamespaceAndResource(t *testing.T
 		t.Fatalf("FormatPerfView no-ns chip = %q, want %q", pvNoNS.Chips[0].Command, "topo api")
 	}
 }
+
+func TestFormatDashViewsAndCockpitValidation(t *testing.T) {
+	t.Parallel()
+
+	healthRep := &engine.HealthReport{
+		ClusterContext: "prod-gke",
+		Namespace:      "payments",
+		Score:          65,
+		Findings: []engine.Finding{
+			{
+				ID:       "f1",
+				Analyzer: "pod_crash_oom",
+				Severity: engine.SeverityCritical,
+				Resource: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "api-0"},
+				Title:    "CrashLoopBackOff",
+				Message:  "restarting rapidly",
+			},
+		},
+		Incidents: []engine.Incident{
+			{ID: "inc1", Severity: engine.SeverityCritical, Summary: "payments degraded"},
+		},
+	}
+
+	sreView := engine.FormatDashSREView(healthRep, 18, "tier0-local")
+	if err := sreView.Validate(); err != nil {
+		t.Fatalf("FormatDashSREView Validate: %v", err)
+	}
+	if sreView.Cockpit == nil || sreView.Cockpit.Kind != "sre" || len(sreView.Cockpit.KPIs) != 4 {
+		t.Fatalf("unexpected SRE cockpit summary: %+v", sreView.Cockpit)
+	}
+
+	computeKPIs := []engine.CockpitKPI{
+		{Label: "CFS THROTTLE", Value: "48.0%", Pct: 48, HasBar: true, Severity: engine.SeverityWarning},
+		{Label: "MEM HEADROOM", Value: "18.0%", Pct: 82, HasBar: true, Severity: engine.SeverityCritical},
+		{Label: "OOMKILLS 24H", Value: "5", Severity: engine.SeverityCritical},
+		{Label: "HPA SATURATION", Value: "100%", Pct: 100, HasBar: true, Severity: engine.SeverityCritical},
+	}
+	compRows := []engine.TableRow{
+		{ID: "api", Cells: []string{"payments/api", "48.0%", "18.0%", "5", "100%", "1"}, Severity: engine.SeverityCritical},
+	}
+	compView := engine.FormatDashComputeView("payments", compRows, computeKPIs, []string{"metrics-server unavailable"}, "tier0-local")
+	if err := compView.Validate(); err != nil {
+		t.Fatalf("FormatDashComputeView Validate: %v", err)
+	}
+	if compView.Cockpit == nil || compView.Cockpit.Kind != "compute" || len(compView.Cockpit.DegradedSources) != 1 {
+		t.Fatalf("unexpected Compute cockpit: %+v", compView.Cockpit)
+	}
+
+	bv := &engine.BlastRadiusView{
+		Root:      engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "api"},
+		Direction: "top-down",
+		Nodes: []engine.GraphNode{
+			{ID: "ing/payments/web", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses", Namespace: "payments", Name: "web"}},
+			{ID: "svc/payments/api", Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "api"}, ZeroEndpoints: true},
+		},
+		Edges: []engine.GraphEdge{
+			{From: "ing/payments/web", To: "svc/payments/api", Relation: "routes-to", Broken: true},
+		},
+	}
+	topoView := engine.FormatDashTopoView(bv, "tier0-local")
+	if err := topoView.Validate(); err != nil || topoView.Cockpit == nil || topoView.Cockpit.Kind != "topo" {
+		t.Fatalf("unexpected Topo cockpit: %+v err=%v", topoView, err)
+	}
+
+	netView := engine.FormatDashNetView(healthRep, bv, "tier0-local")
+	if err := netView.Validate(); err != nil {
+		t.Fatalf("FormatDashNetView Validate: %v", err)
+	}
+	if netView.Kind != engine.ViewTopologyGraph || netView.Cockpit == nil || netView.Cockpit.Kind != "net" || len(netView.Cockpit.KPIs) != 4 {
+		t.Fatalf("unexpected Net cockpit: %+v", netView)
+	}
+}

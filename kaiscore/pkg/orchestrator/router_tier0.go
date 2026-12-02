@@ -17,6 +17,7 @@ func normalizeNamespace(ns string) string {
 type parsedCommand struct {
 	verb          string
 	target        string
+	extraTargets  []string
 	namespace     string
 	hasNamespace  bool
 	allNamespaces bool
@@ -73,8 +74,12 @@ func parseCommand(input, defaultNS string) parsedCommand {
 			cmd.container = val
 		case f == "--bottom-up":
 			cmd.bottomUp = true
-		case cmd.target == "" && (f == "-" || !strings.HasPrefix(f, "-")):
-			cmd.target = f
+		case f == "-" || !strings.HasPrefix(f, "-"):
+			if cmd.target == "" {
+				cmd.target = f
+			} else {
+				cmd.extraTargets = append(cmd.extraTargets, f)
+			}
 		}
 	}
 	return cmd

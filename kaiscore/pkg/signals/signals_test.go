@@ -371,3 +371,111 @@ func TestExtractLogMetricsHandlesOver1MiBSingleLine(t *testing.T) {
 		t.Fatalf("unexpected metrics for >1MiB line: rep=%+v samples=%d", rep, len(samples))
 	}
 }
+
+func TestAnalyzeNamespaceComputeWorstFirstAndDegraded(t *testing.T) {
+	t.Parallel()
+
+	reader := &fakeClusterReader{
+		docs: map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRDeployments: {
+				{
+					APIVersion: "apps/v1", Kind: "Deployment",
+					Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "payments", Name: "worker-ok"},
+					Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "worker"}}}},
+				},
+				{
+					APIVersion: "apps/v1", Kind: "Deployment",
+					Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "payments", Name: "api-hot"},
+					Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "api"}}}},
+				},
+			},
+			engine.GVRPods: {
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "worker-0"},
+					Labels: map[string]string{"app": "worker"},
+					Raw:    map[string]any{"status": map[string]any{"phase": "Running"}},
+				},
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "api-0"},
+					Labels: map[string]string{"app": "api"},
+					Raw: map[string]any{
+						"status": map[string]any{
+							"containerStatuses": []any{
+								map[string]any{
+									"name":         "app",
+									"restartCount": 6,
+									"lastState":    map[string]any{"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled"}},
+								},
+							},
+						},
+					},
+				},
+			},
+			engine.GVRHorizontalPodAutoscalers: {
+				{
+					APIVersion: "autoscaling/v2", Kind: "HorizontalPodAutoscaler",
+					Ref: engine.ResourceRef{Group: "autoscaling", Version: "v2", Resource: "horizontalpodautoscalers", Namespace: "payments", Name: "api-hpa"},
+					Raw: map[string]any{
+						"spec":   map[string]any{"maxReplicas": 10, "scaleTargetRef": map[string]any{"name": "api-hot"}},
+						"status": map[string]any{"currentReplicas": 10},
+					},
+				},
+			},
+			engine.GVRPodDisruptionBudgets: {
+				{
+					APIVersion: "policy/v1", Kind: "PodDisruptionBudget",
+					Ref: engine.ResourceRef{Group: "policy", Version: "v1", Resource: "poddisruptionbudgets", Namespace: "payments", Name: "api-pdb"},
+					Raw: map[string]any{
+						"spec":   map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "api"}}},
+						"status": map[string]any{"disruptionsAllowed": 0},
+					},
+				},
+			},
+		},
+		metrics: &engine.MetricsSnapshot{
+			Available: true,
+			Pods: []engine.PodMetrics{
+				{
+					Namespace: "payments", Name: "api-0",
+					Containers: []engine.ContainerMetrics{
+						{Name: "app", CFSPeriods: 1000, CFSThrottled: 600, WorkingSetBytes: 900, MemoryLimitBytes: 1000},
+					},
+				},
+				{
+					Namespace: "payments", Name: "worker-0",
+					Containers: []engine.ContainerMetrics{
+						{Name: "app", CFSPeriods: 1000, CFSThrottled: 10, WorkingSetBytes: 150, MemoryLimitBytes: 1000},
+					},
+				},
+			},
+		},
+	}
+
+	rep, err := signals.NewCollector(reader, nil).AnalyzeNamespaceCompute(context.Background(), "payments")
+	if err != nil {
+		t.Fatalf("AnalyzeNamespaceCompute: %v", err)
+	}
+	if len(rep.Rows) != 2 {
+		t.Fatalf("expected 2 workload rows, got %+v", rep.Rows)
+	}
+	if rep.Rows[0].Target.Name != "api-hot" {
+		t.Fatalf("expected worst-first ordering with api-hot first, got %s", rep.Rows[0].Target.Name)
+	}
+	if rep.Rows[0].CFSThrottlePct != 60 || rep.Rows[0].MemoryHeadroomPct != 10 || rep.Rows[0].OOMCount24h != 6 || rep.Rows[0].HPASaturationPct != 100 || !rep.Rows[0].HasPDB || rep.Rows[0].PDBDisruptionsAllowed != 0 {
+		t.Fatalf("unexpected api-hot compute row: %+v", rep.Rows[0])
+	}
+	if rep.TotalOOM24h != 6 || rep.MinMemoryHeadroomPct != 10 {
+		t.Fatalf("unexpected compute rollups: %+v", rep)
+	}
+
+	reader.metrics = nil
+	degRep, err := signals.NewCollector(reader, nil).AnalyzeNamespaceCompute(context.Background(), "payments")
+	if err != nil {
+		t.Fatalf("AnalyzeNamespaceCompute degraded: %v", err)
+	}
+	if len(degRep.DegradedSources) == 0 || degRep.TotalOOM24h != 6 {
+		t.Fatalf("expected degraded metrics notice and preserved lifecycle OOMs, got %+v", degRep)
+	}
+}

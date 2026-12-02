@@ -41,15 +41,18 @@ type ViewHistoryEntry struct {
 
 // Options configures the Bubble Tea v2 root TUI Model.
 type Options struct {
-	Dispatcher    Dispatcher
-	InitialView   string
-	RedactionMode engine.RedactionMode
-	S1Label       string
-	S2Label       string
-	K9sSkinsDir   string
-	StartupNotice string
-	Tier0Timeout  time.Duration
-	BaseCtx       context.Context
+	Dispatcher          Dispatcher
+	InitialView         string
+	RedactionMode       engine.RedactionMode
+	S1Label             string
+	S2Label             string
+	K9sSkinsDir         string
+	StartupNotice       string
+	Tier0Timeout        time.Duration
+	AsyncEnrichment     bool
+	EnrichTimeout       time.Duration
+	AutoRefreshInterval time.Duration
+	BaseCtx             context.Context
 }
 
 type toolTraceStep struct {
@@ -69,16 +72,19 @@ type chatEntry struct {
 }
 
 // Model owns the Bubble Tea v2 application state, dual-lane async coordination,
-// collision-free modal focus state machine, view history stack, and Copilot drawer.
+// collision-free modal focus state machine, view history stack, and Kopilot drawer.
 type Model struct {
-	disp          Dispatcher
-	baseCtx       context.Context
-	initialView   string
-	redactionMode engine.RedactionMode
-	s1Label       string
-	s2Label       string
-	startupNotice string
-	tier0Timeout  time.Duration
+	disp                Dispatcher
+	baseCtx             context.Context
+	initialView         string
+	redactionMode       engine.RedactionMode
+	s1Label             string
+	s2Label             string
+	startupNotice       string
+	tier0Timeout        time.Duration
+	asyncEnrichment     bool
+	enrichTimeout       time.Duration
+	autoRefreshInterval time.Duration
 
 	theme   Theme
 	keyMap  KeyMap
@@ -126,11 +132,21 @@ type Model struct {
 	aiCancel    context.CancelFunc
 	aiCh        <-chan tea.Msg
 
+	enrichReqID  uint64
+	enrichGen    uint64
+	enrichCancel context.CancelFunc
+	enrichBanner string
+	enrichSev    engine.Severity
+	enrichMode   string
+
+	livePaused  bool
+	liveTickSeq uint64
+
 	statusMsg string
 }
 
 // NewModel initializes a Bubble Tea v2 root Model configured with static dark styling,
-// bounded 64 KiB SSH-safe composer limits, and collision-free k9s/Copilot keybindings.
+// bounded 64 KiB SSH-safe composer limits, and collision-free k9s/Kopilot keybindings.
 func NewModel(opts Options) *Model {
 	baseCtx := opts.BaseCtx
 	if baseCtx == nil {
@@ -139,6 +155,10 @@ func NewModel(opts Options) *Model {
 	t0Timeout := opts.Tier0Timeout
 	if t0Timeout <= 0 {
 		t0Timeout = DefaultTier0Timeout
+	}
+	enTimeout := opts.EnrichTimeout
+	if enTimeout <= 0 {
+		enTimeout = DefaultEnrichTimeout
 	}
 	initView := strings.TrimSpace(opts.InitialView)
 	if initView == "" {
@@ -154,7 +174,7 @@ func NewModel(opts Options) *Model {
 
 	cmdIn := textinput.New()
 	cmdIn.Prompt = ":"
-	cmdIn.Placeholder = "po, no, deploy, ctx, ns <name>, perf <target>, topo <target>"
+	cmdIn.Placeholder = "po, no, deploy, ctx, ns <name>, dash sre|compute|topo|net, topo <target>"
 	cmdIn.CharLimit = MaxInputPasteBytes
 	cmdIn.SetStyles(tiDark)
 
@@ -183,7 +203,7 @@ func NewModel(opts Options) *Model {
 	taDark.Blurred.Prompt = lipgloss.NewStyle().Foreground(lipgloss.Color("#64748b")).Background(surfBg)
 
 	ta := textarea.New()
-	ta.Placeholder = "Ask Copilot about pods, errors, diffs..."
+	ta.Placeholder = "Ask Kopilot about pods, errors, diffs..."
 	ta.Prompt = "› "
 	ta.ShowLineNumbers = false
 	ta.CharLimit = MaxChatPasteBytes
@@ -197,25 +217,28 @@ func NewModel(opts Options) *Model {
 
 	runID := newSessionRunID()
 	m := &Model{
-		disp:          opts.Dispatcher,
-		baseCtx:       baseCtx,
-		initialView:   initView,
-		redactionMode: redMode,
-		s1Label:       nonEmpty(SanitizeInline(opts.S1Label), "off"),
-		s2Label:       nonEmpty(SanitizeInline(opts.S2Label), "unconfigured"),
-		startupNotice: SanitizeInline(opts.StartupNotice),
-		tier0Timeout:  t0Timeout,
-		theme:         LoadTheme(opts.K9sSkinsDir),
-		keyMap:        DefaultKeyMap(),
-		mdCache:       NewMarkdownCache(),
-		focus:         FocusCanvas,
-		priorFocus:    FocusCanvas,
-		cmdInput:      cmdIn,
-		filterInput:   fltIn,
-		chatInput:     ta,
-		runID:         runID,
-		sessionSeq:    1,
-		sessionID:     formatSessionID(opts.Dispatcher, runID, 1),
+		disp:                opts.Dispatcher,
+		baseCtx:             baseCtx,
+		initialView:         initView,
+		redactionMode:       redMode,
+		s1Label:             nonEmpty(SanitizeInline(opts.S1Label), "off"),
+		s2Label:             nonEmpty(SanitizeInline(opts.S2Label), "unconfigured"),
+		startupNotice:       SanitizeInline(opts.StartupNotice),
+		tier0Timeout:        t0Timeout,
+		asyncEnrichment:     opts.AsyncEnrichment,
+		enrichTimeout:       enTimeout,
+		autoRefreshInterval: opts.AutoRefreshInterval,
+		theme:               LoadTheme(opts.K9sSkinsDir),
+		keyMap:              DefaultKeyMap(),
+		mdCache:             NewMarkdownCache(),
+		focus:               FocusCanvas,
+		priorFocus:          FocusCanvas,
+		cmdInput:            cmdIn,
+		filterInput:         fltIn,
+		chatInput:           ta,
+		runID:               runID,
+		sessionSeq:          1,
+		sessionID:           formatSessionID(opts.Dispatcher, runID, 1),
 	}
 	return m
 }
@@ -255,10 +278,10 @@ func (m *Model) Focus() FocusMode { return m.focus }
 // Overlay returns the currently active OverlayKind.
 func (m *Model) Overlay() OverlayKind { return m.overlay }
 
-// SessionID returns the active per-context Copilot SessionID.
+// SessionID returns the active per-context Kopilot SessionID.
 func (m *Model) SessionID() string { return m.sessionID }
 
-// DrawerOpen reports whether the Copilot side drawer is currently visible.
+// DrawerOpen reports whether the Kopilot side drawer is currently visible.
 func (m *Model) DrawerOpen() bool { return m.drawerOpen }
 
 // ActiveView returns the current left-canvas ViewSpec (or nil when unset).
@@ -273,10 +296,13 @@ func (m *Model) AIStreaming() bool { return m.aiStreaming }
 // Tier0Loading reports whether a synchronous-timeout Tier-0 RPC command is in flight.
 func (m *Model) Tier0Loading() bool { return m.tier0Loading }
 
+// AsyncEnrichmentEnabled reports whether background System-1 enrichment is active.
+func (m *Model) AsyncEnrichmentEnabled() bool { return m.asyncEnrichment }
+
 // ActiveFilter returns the active live table filter text.
 func (m *Model) ActiveFilter() string { return m.activeFilter }
 
-// ChatDraft returns the current unsent text in the Copilot textarea composer.
+// ChatDraft returns the current unsent text in the Kopilot textarea composer.
 func (m *Model) ChatDraft() string { return m.chatInput.Value() }
 
 // StatusMessage returns the latest footer status or flash hint message.
@@ -319,6 +345,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case aiClosedMsg:
 		return m.handleAIClosed(msg)
 
+	case enrichDoneMsg:
+		return m.handleEnrichDone(msg)
+
+	case liveTickMsg:
+		return m.handleLiveTick(msg)
+
 	case tea.PasteMsg:
 		return m.handlePaste(msg)
 
@@ -357,7 +389,147 @@ func (m *Model) handleTier0Done(msg tier0DoneMsg) (tea.Model, tea.Cmd) {
 		m.applyView(msg.view, msg.pushHistory, msg.originCmd, msg.originTarget)
 		m.statusMsg = SanitizeInline(msg.view.Title)
 	}
+	var cmds []tea.Cmd
+	curCluster := ""
+	if m.disp != nil {
+		curCluster = m.disp.Workspace().ClusterContext
+	}
+	if ec := m.startEnrich(msg.view, curCluster); ec != nil {
+		cmds = append(cmds, ec)
+	}
+	if m.autoRefreshInterval > 0 && !m.livePaused && m.isLiveDashView() {
+		m.liveTickSeq++
+		if tc := scheduleLiveTickCmd(m.liveTickSeq, m.autoRefreshInterval); tc != nil {
+			cmds = append(cmds, tc)
+		}
+	}
+	switch len(cmds) {
+	case 0:
+		return m, nil
+	case 1:
+		return m, cmds[0]
+	default:
+		return m, tea.Batch(cmds...)
+	}
+}
+
+func (m *Model) cancelEnrich() {
+	if m.enrichCancel != nil {
+		m.enrichCancel()
+		m.enrichCancel = nil
+	}
+	m.enrichReqID++
+}
+
+func (m *Model) clearEnrichState() {
+	m.cancelEnrich()
+	m.enrichGen++
+	m.enrichBanner = ""
+	m.enrichSev = ""
+	m.enrichMode = ""
+}
+
+func (m *Model) startEnrich(view *engine.ViewSpec, prevCluster string) tea.Cmd {
+	if !m.asyncEnrichment || m.disp == nil || view == nil {
+		return nil
+	}
+	m.cancelEnrich()
+	m.enrichReqID++
+	reqID := m.enrichReqID
+	gen := m.enrichGen
+	reqCtx, cancel := context.WithTimeout(m.baseCtx, m.enrichTimeout)
+	m.enrichCancel = cancel
+	return runEnrichCmd(reqCtx, cancel, reqID, gen, m.disp, view, prevCluster)
+}
+
+func (m *Model) handleEnrichDone(msg enrichDoneMsg) (tea.Model, tea.Cmd) {
+	if msg.reqID != m.enrichReqID || msg.gen != m.enrichGen {
+		return m, nil
+	}
+	m.enrichCancel = nil
+	if msg.err != nil || msg.result == nil || m.currentView == nil {
+		return m, nil
+	}
+	curCluster := ""
+	if m.disp != nil {
+		curCluster = m.disp.Workspace().ClusterContext
+	}
+	if curCluster != msg.prevCluster || (msg.result.ClusterContext != "" && msg.result.ClusterContext != curCluster) {
+		return m, nil
+	}
+	if b := strings.TrimSpace(SanitizeInline(msg.result.Banner)); b != "" {
+		m.enrichBanner = b
+		m.enrichSev = msg.result.Severity
+	}
+	if rm := strings.TrimSpace(SanitizeInline(msg.result.RouterMode)); rm != "" {
+		m.enrichMode = rm
+	}
+	if len(msg.result.Chips) > 0 {
+		m.currentView.Chips = mergeEnrichedChips(m.currentView.Chips, msg.result.Chips)
+	}
 	return m, nil
+}
+
+func mergeEnrichedChips(existing, enriched []engine.ActionChip) []engine.ActionChip {
+	seen := make(map[string]struct{}, len(existing)+len(enriched))
+	out := make([]engine.ActionChip, 0, 4)
+	add := func(c engine.ActionChip) {
+		if len(out) >= 4 {
+			return
+		}
+		key := strings.ToLower(strings.TrimSpace(c.Command))
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(c.Label))
+		}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		c.Hotkey = fmt.Sprintf("%d", len(out)+1)
+		out = append(out, c)
+	}
+	for _, c := range enriched {
+		add(c)
+	}
+	for _, c := range existing {
+		add(c)
+	}
+	return out
+}
+
+func isLiveDashCmd(cmd string) bool {
+	norm := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cmd), ":"))
+	return norm == "dash" || strings.HasPrefix(norm, "dash ") || norm == "dashboard" || strings.HasPrefix(norm, "dashboard ")
+}
+
+func (m *Model) isLiveDashView() bool {
+	return m.currentView != nil && m.currentView.Cockpit != nil && isLiveDashCmd(m.originCmd)
+}
+
+func (m *Model) handleToggleLive() (tea.Model, tea.Cmd) {
+	if !m.isLiveDashView() {
+		m.statusMsg = "Live pause ('p') applies to :dash cockpit views"
+		return m, nil
+	}
+	m.livePaused = !m.livePaused
+	m.liveTickSeq++
+	if m.livePaused {
+		m.statusMsg = "Live cockpit refresh PAUSED ('p' to resume)"
+		return m, nil
+	}
+	m.statusMsg = "Live cockpit refresh LIVE"
+	return m, scheduleLiveTickCmd(m.liveTickSeq, m.autoRefreshInterval)
+}
+
+func (m *Model) handleLiveTick(msg liveTickMsg) (tea.Model, tea.Cmd) {
+	if msg.seq != m.liveTickSeq || m.livePaused || !m.isLiveDashView() || m.autoRefreshInterval <= 0 {
+		return m, nil
+	}
+	if m.aiStreaming || m.tier0Loading || m.focus == FocusCommand || m.focus == FocusFilter || m.overlay != OverlayNone {
+		m.liveTickSeq++
+		return m, scheduleLiveTickCmd(m.liveTickSeq, m.autoRefreshInterval)
+	}
+	return m.handleRefresh()
 }
 
 func (m *Model) handleAIDelta(msg aiDeltaMsg) (tea.Model, tea.Cmd) {
@@ -446,7 +618,7 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 				role:    "system",
 				content: notCfg.Error(),
 			})
-			m.statusMsg = "Copilot unconfigured (use Tier-0 commands)"
+			m.statusMsg = "Kopilot unconfigured (use Tier-0 commands)"
 		case errors.Is(msg.err, context.Canceled):
 			m.statusMsg = "AI stream cancelled"
 		default:
@@ -498,7 +670,7 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 		if clusterChanged {
 			m.clearStaleCanvas()
 		}
-		m.statusMsg = "Copilot updated"
+		m.statusMsg = "Kopilot updated"
 		return m, nil
 	}
 
@@ -545,10 +717,14 @@ func (m *Model) appendChatEntry(e chatEntry) {
 func (m *Model) onClusterSwitched() {
 	m.viewHistory = nil
 	m.clearFilterState()
+	m.clearEnrichState()
+	m.liveTickSeq++
 	m.rotateSessionID()
 }
 
 func (m *Model) clearStaleCanvas() {
+	m.clearEnrichState()
+	m.liveTickSeq++
 	m.currentView = nil
 	m.cursor = 0
 	m.scrollOffset = 0
@@ -592,14 +768,37 @@ func (m *Model) applyView(view *engine.ViewSpec, pushHistory bool, originCmd str
 	nonInPlace := pushHistory || (m.currentView == nil) || (view.Kind != m.currentView.Kind) || (originCmd != m.originCmd)
 	if nonInPlace {
 		m.clearFilterState()
+		m.clearEnrichState()
+		m.liveTickSeq++
+		if isLiveDashCmd(originCmd) {
+			m.livePaused = false
+		}
+		m.cursor = 0
+		m.scrollOffset = 0
+	} else {
+		m.cursor = m.clampCursorForView(view, m.cursor)
 	}
 
 	m.currentView = view
-	m.cursor = 0
-	m.scrollOffset = 0
 	m.originCmd = originCmd
 	m.originTarget = cloneResourceRef(originTarget)
 	m.syncActiveResourceForView(view)
+}
+
+func (m *Model) clampCursorForView(view *engine.ViewSpec, cur int) int {
+	if view == nil {
+		return 0
+	}
+	switch view.Kind {
+	case engine.ViewDynamicTable:
+		filtered := FilterTableRows(view.Rows, m.activeFilter)
+		return clampIndex(cur, len(filtered))
+	case engine.ViewTopologyGraph:
+		if view.Graph != nil && len(view.Graph.Nodes) > 0 {
+			return clampIndex(cur, len(view.Graph.Nodes))
+		}
+	}
+	return 0
 }
 
 func (m *Model) snapshotActiveResource() *engine.ResourceRef {
@@ -630,8 +829,18 @@ func (m *Model) syncActiveResourceForView(view *engine.ViewSpec) {
 			m.disp.SetActiveResource(cloneResourceRef(&view.Performance.Target))
 		}
 	case engine.ViewTopologyGraph:
-		if view.Graph != nil && view.Graph.Root.Name != "" {
-			m.disp.SetActiveResource(cloneResourceRef(&view.Graph.Root))
+		if view.Graph != nil {
+			if len(view.Graph.Nodes) > 0 {
+				idx := clampIndex(m.cursor, len(view.Graph.Nodes))
+				ref := view.Graph.Nodes[idx].Ref
+				if ref.Name != "" {
+					m.disp.SetActiveResource(cloneResourceRef(&ref))
+					return
+				}
+			}
+			if view.Graph.Root.Name != "" {
+				m.disp.SetActiveResource(cloneResourceRef(&view.Graph.Root))
+			}
 		}
 	case engine.ViewLogAnomaly:
 		if view.LogAnomalies != nil && view.LogAnomalies.Target.Name != "" {
@@ -762,6 +971,7 @@ func (m *Model) handleCtrlC() (tea.Model, tea.Cmd) {
 func (m *Model) cancelBothLanes(appendChatCancel bool) {
 	m.cancelAI(appendChatCancel)
 	m.cancelTier0()
+	m.cancelEnrich()
 }
 
 func (m *Model) cancelAI(appendChatNote bool) {
@@ -1023,6 +1233,8 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 		return m.handleToggleTopo()
 	case ActionRefresh:
 		return m.handleRefresh()
+	case ActionToggleLive:
+		return m.handleToggleLive()
 	case ActionChip1:
 		return m.handleChip(0)
 	case ActionChip2:
@@ -1070,6 +1282,8 @@ func (m *Model) handleCanvasEsc() (tea.Model, tea.Cmd) {
 	m.viewHistory = m.viewHistory[:len(m.viewHistory)-1]
 
 	m.clearFilterState()
+	m.clearEnrichState()
+	m.liveTickSeq++
 	m.currentView = snap.View
 	m.cursor = snap.Cursor
 	m.scrollOffset = snap.ScrollOffset
@@ -1140,6 +1354,13 @@ func (m *Model) isTableListMode() bool {
 	return ClassifyDynamicTable(m.currentView) != TableSubModeDetailYAML
 }
 
+func (m *Model) isGraphNodeSelectMode() bool {
+	return m.currentView != nil &&
+		m.currentView.Kind == engine.ViewTopologyGraph &&
+		m.currentView.Graph != nil &&
+		len(m.currentView.Graph.Nodes) > 0
+}
+
 func (m *Model) moveCanvasCursorOrScroll(delta int) (tea.Model, tea.Cmd) {
 	if m.currentView == nil {
 		return m, nil
@@ -1151,6 +1372,11 @@ func (m *Model) moveCanvasCursorOrScroll(delta int) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.cursor = clampIndex(m.cursor+delta, len(filtered))
+		m.syncActiveResourceForView(m.currentView)
+		return m, nil
+	}
+	if m.isGraphNodeSelectMode() {
+		m.cursor = clampIndex(m.cursor+delta, len(m.currentView.Graph.Nodes))
 		m.syncActiveResourceForView(m.currentView)
 		return m, nil
 	}
@@ -1168,6 +1394,15 @@ func (m *Model) jumpCanvasTopOrBottom(top bool) (tea.Model, tea.Cmd) {
 			m.cursor = 0
 		} else {
 			m.cursor = len(filtered) - 1
+		}
+		m.syncActiveResourceForView(m.currentView)
+		return m, nil
+	}
+	if m.isGraphNodeSelectMode() {
+		if top {
+			m.cursor = 0
+		} else {
+			m.cursor = len(m.currentView.Graph.Nodes) - 1
 		}
 		m.syncActiveResourceForView(m.currentView)
 		return m, nil
@@ -1319,7 +1554,7 @@ func (m *Model) dispatchAI(act engine.Action) (tea.Model, tea.Cmd) {
 	reqCtx, cancel := context.WithCancel(m.baseCtx)
 	m.aiCancel = cancel
 	prevCluster := m.disp.Workspace().ClusterContext
-	m.statusMsg = "Copilot streaming..."
+	m.statusMsg = "Kopilot streaming..."
 
 	ch, cmd := startAIStreamCmd(reqCtx, cancel, reqID, m.disp, act, prevCluster)
 	m.aiCh = ch
@@ -1345,6 +1580,17 @@ func (m *Model) View() tea.View {
 	topLines = append(topLines, m.renderTopHeader(ws))
 	if m.height >= 12 {
 		topLines = append(topLines, m.renderViewStackBar(ws))
+	}
+	if m.enrichBanner != "" && m.height >= 10 {
+		sevColor := cockpitSeverityColor(m.enrichSev, m.theme)
+		prefix := "✦ S1: "
+		if m.enrichMode != "" {
+			prefix = "✦ S1 (" + m.enrichMode + "): "
+		}
+		topLines = append(topLines, lipgloss.NewStyle().
+			Foreground(lipgloss.Color(sevColor)).
+			Bold(true).
+			Render(fitPlainCell(prefix+m.enrichBanner, m.width)))
 	}
 	if m.focus == FocusCommand {
 		topLines = append(topLines, clipToWidth(SanitizeMultiline(m.cmdInput.View()), m.width))
@@ -1408,7 +1654,7 @@ func (m *Model) renderTopHeader(ws engine.WorkspaceState) string {
 		sel = SanitizeInline(ws.ActiveResource.FQN())
 	}
 
-	brand := styleTitle(m.theme).Render(" KAIS ")
+	brand := styleTitle(m.theme).Render(" ⎈ KAIS ")
 	barBg := lipgloss.Color(pal.BadgeBg)
 	sep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render("│")
 	mutedChip := func(s string) string {
@@ -1472,17 +1718,26 @@ func (m *Model) renderViewStackBar(ws engine.WorkspaceState) string {
 		stackNames = append([]string{"…"}, stackNames[len(stackNames)-3:]...)
 	}
 
+	liveText := ""
+	if m.isLiveDashView() {
+		if m.livePaused {
+			liveText = lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Background(bg).Bold(true).Render("  ⏸ PAUSED")
+		} else {
+			liveText = lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Background(bg).Bold(true).Render("  ● LIVE")
+		}
+	}
+
 	stackText := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(bg).Render("  ViewStack: ") +
 		lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(bg).Render(strings.Join(stackNames, " › "))
 
-	drawerLabel := "Ctrl-T:Copilot"
+	drawerLabel := "Ctrl-T:Kopilot"
 	if m.drawerOpen {
 		drawerLabel = "Tab/Esc:Pane"
 	}
 	hintText := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(bg).Render(
 		fmt.Sprintf("   %s  Ctrl-V:Payload  ?:Help  ns:%s", drawerLabel, nonEmpty(SanitizeInline(ws.Namespace), "all")),
 	)
-	line := tierBadge + stackText + hintText
+	line := tierBadge + liveText + stackText + hintText
 	if lw := lipgloss.Width(line); lw < m.width {
 		line += lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", m.width-lw))
 	}
@@ -1570,6 +1825,8 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 			title = string(m.currentView.Kind)
 			if m.currentView.Kind == engine.ViewDynamicTable && len(m.currentView.Rows) > 0 {
 				badge = fmt.Sprintf("%d rows", len(FilterTableRows(m.currentView.Rows, m.activeFilter)))
+			} else if m.currentView.Kind == engine.ViewTopologyGraph && m.currentView.Graph != nil {
+				badge = fmt.Sprintf("%d nodes", len(m.currentView.Graph.Nodes))
 			}
 		}
 		return renderFramedPanel(title, badge, inner, m.focus != FocusChat, m.theme, w, h)
@@ -1581,7 +1838,7 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 
 	if m.width < splitMinWidth {
 		if m.focus == FocusChat {
-			return m.renderCopilotPane(m.width, bodyH)
+			return m.renderKopilotPane(m.width, bodyH)
 		}
 		return renderCanvasPane(m.width, bodyH)
 	}
@@ -1592,7 +1849,7 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 	}
 	rightW := m.width - leftW - 1
 	leftLines := padLineSlice(renderCanvasPane(leftW, bodyH), leftW, bodyH)
-	rightLines := padLineSlice(m.renderCopilotPane(rightW, bodyH), rightW, bodyH)
+	rightLines := padLineSlice(m.renderKopilotPane(rightW, bodyH), rightW, bodyH)
 
 	joined := make([]string, bodyH)
 	for i := range bodyH {
@@ -1605,7 +1862,7 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 	return joined
 }
 
-func (m *Model) renderCopilotPane(width, height int) []string {
+func (m *Model) renderKopilotPane(width, height int) []string {
 	if width <= 0 || height <= 0 {
 		return nil
 	}
@@ -1632,17 +1889,17 @@ func (m *Model) renderCopilotPane(width, height int) []string {
 		badge = "○ Tier-0 Only"
 	}
 
-	innerLines := m.renderCopilotInner(innerW, innerH, pal)
+	innerLines := m.renderKopilotInner(innerW, innerH, pal)
 	if useFrame {
-		return renderFramedPanel("ORCHESTRATOR CHAT", badge, innerLines, m.focus == FocusChat, m.theme, width, height)
+		return renderFramedPanel("KOPILOT · ORCHESTRATOR", badge, innerLines, m.focus == FocusChat, m.theme, width, height)
 	}
-	titlePrefix := "Copilot [" + SanitizeInline(m.sessionID) + "]"
+	titlePrefix := "Kopilot [" + SanitizeInline(m.sessionID) + "]"
 	hdr := styleTitle(m.theme).Render(fitPlainCell(titlePrefix, width))
 	out := append([]string{hdr}, innerLines...)
 	return padLineSlice(out, width, height)
 }
 
-func (m *Model) renderCopilotInner(innerW, innerH int, pal Palette) []string {
+func (m *Model) renderKopilotInner(innerW, innerH int, pal Palette) []string {
 	if innerW <= 0 || innerH <= 0 {
 		return nil
 	}
@@ -1696,7 +1953,7 @@ func (m *Model) renderCopilotInner(innerW, innerH int, pal Palette) []string {
 	}
 
 	if framedComposer {
-		out = append(out, renderBoxCard("Ask Copilot (i:focus · Esc:canvas)", compPadded, compBorderColor, m.theme, innerW)...)
+		out = append(out, renderBoxCard("Ask Kopilot (i:focus · Esc:canvas)", compPadded, compBorderColor, m.theme, innerW)...)
 	} else {
 		out = append(out, compPadded...)
 	}
@@ -1726,10 +1983,16 @@ func (m *Model) renderCopilotInner(innerW, innerH int, pal Palette) []string {
 func (m *Model) renderTranscriptLines(width int) []string {
 	pal := m.theme.Palette()
 	if len(m.chatEntries) == 0 && !m.aiStreaming && m.streamingText == "" && m.streamingThoughts == "" && len(m.streamTools) == 0 && len(m.streamToolSteps) == 0 {
-		return []string{
-			lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("Copilot ready. Press 'i' to ask a cluster question,", width)),
-			lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("':' for Tier-0 commands, or 'Ctrl-V' to inspect egress.", width)),
+		out := make([]string, 0, 8)
+		if width >= 20 {
+			out = append(out, renderKaisLogo(m.theme, width)...)
+			out = append(out, "")
 		}
+		out = append(out,
+			lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("Kopilot ready. Press 'i' to ask a cluster question,", width)),
+			lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("':' for Tier-0 commands, or 'Ctrl-V' to inspect egress.", width)),
+		)
+		return out
 	}
 
 	wrapW := max(width-3, 10)
@@ -1804,7 +2067,7 @@ func (m *Model) renderTranscriptLines(width int) []string {
 				}
 			}
 		default:
-			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Bold(true).Render("▌ Copilot"))
+			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Bold(true).Render("▌ Kopilot"))
 			lines = append(lines, renderThoughtBlock(entry.thoughts, "Thinking")...)
 			lines = append(lines, renderToolStepLines(entry.toolSteps, entry.tools, true)...)
 			if strings.TrimSpace(entry.content) != "" {
@@ -1828,7 +2091,7 @@ func (m *Model) renderTranscriptLines(width int) []string {
 	}
 
 	if m.aiStreaming {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Bold(true).Render("▌ Copilot · streaming"))
+		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Bold(true).Render("▌ Kopilot · streaming"))
 		lines = append(lines, renderThoughtBlock(m.streamingThoughts, "Thinking...")...)
 		lines = append(lines, renderToolStepLines(m.streamToolSteps, m.streamTools, false)...)
 		if m.streamingText != "" {

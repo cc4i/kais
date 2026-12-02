@@ -79,7 +79,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 		km.CtrlC, km.OverlayPayload, km.ToggleDrawer, km.CanvasEsc, km.Enter,
 		km.SwitchFocus, km.PageUp, km.PageDown, km.ScrollDown, km.ScrollUp,
 		km.ScrollTop, km.ScrollBottom, km.Logs, km.Describe, km.YAML,
-		km.Diagnose, km.ToggleTopo, km.Refresh, km.Chip1, km.Chip2, km.Chip3,
+		km.Diagnose, km.ToggleTopo, km.ToggleLive, km.Refresh, km.Chip1, km.Chip2, km.Chip3,
 		km.Chip4, km.OpenCommand, km.OpenFilter, km.FocusChat, km.OverlayHelp, km.Quit,
 	)
 	assertNoDuplicateKeys("FocusChat",
@@ -261,6 +261,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"I":           tui.ActionDiagnose,
 				"shift+i":     tui.ActionDiagnose,
 				"t":           tui.ActionToggleTopo,
+				"p":           tui.ActionToggleLive,
 				"r":           tui.ActionRefresh,
 				"1":           tui.ActionChip1,
 				"2":           tui.ActionChip2,
@@ -290,7 +291,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 
 	sections := tui.HelpSections(km)
 	if len(sections) != 4 {
-		t.Errorf("HelpSections count = %d, want 4 (Navigation, Inspection, Copilot, Overlays)", len(sections))
+		t.Errorf("HelpSections count = %d, want 4 (Navigation, Inspection, Kopilot, Overlays)", len(sections))
 	}
 }
 

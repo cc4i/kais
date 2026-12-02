@@ -12,6 +12,7 @@ import (
 // Kubernetes clients and ADK/GenAI runtime implementations.
 type Dispatcher interface {
 	Dispatch(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error)
+	EnrichView(ctx context.Context, view *engine.ViewSpec) (*engine.EnrichmentResult, error)
 	Workspace() engine.WorkspaceState
 	PopView() (engine.ViewKind, bool)
 	SetActiveResource(ref *engine.ResourceRef)

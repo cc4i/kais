@@ -335,6 +335,29 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	undoCmd.Flags().BoolVar(&undoDryRun, "dry-run", false, "preview rollback diff without applying")
 	undoCmd.Flags().BoolVar(&undoYes, "yes", false, "confirm rollback execution")
 
-	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, undoCmd)
+	// 9. dash [sre|compute|topo|net]
+	var dashBottomUp bool
+	dashCmd := &cobra.Command{
+		Use:   "dash [sre|compute|topo|net] [target]",
+		Short: "Render one of the 4 built-in SRE cockpits (sre, compute, topo, net) with zero LLM tokens",
+		Args:  cobra.RangeArgs(0, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			input := "dash"
+			if len(args) > 0 {
+				input += " " + strings.Join(args, " ")
+			}
+			if dashBottomUp {
+				input += " --bottom-up"
+			}
+			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: input})
+			if err != nil {
+				return err
+			}
+			return renderViewSpec(deps.stdout, view, flags.format)
+		},
+	}
+	dashCmd.Flags().BoolVar(&dashBottomUp, "bottom-up", false, "reverse blast-radius traversal direction for dash topo/net")
+
+	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, undoCmd, dashCmd)
 	return root
 }
