@@ -4,12 +4,12 @@ kind: spec
 status: draft
 ---
 
-# Spec: Generative Bubble Tea v2 TUI Shell (`cmd/kais-tui`, Path D) + `k9s` Keymap (v3)
+# Spec: Generative Bubble Tea v2 TUI Shell (`cmd/kais-tui`, Path D) + `k9s` Keymap (v3.1)
 
 **Linked Intent**: [`docs/intent/2026-12-02-phase2-generative-bubbletea-tui-intent.md`](../intent/2026-12-02-phase2-generative-bubbletea-tui-intent.md)  
 **Author**: Architect Agent  
 **Date**: 2026-12-02  
-**Status**: Draft (v3 — Revised from Round-1 & Round-2 `spec-validator` and `plan-validator` reviews)
+**Status**: Draft (v3.1 — Revised from Round-1 & Round-2 reviews + Mermaid diagrams & S1 error-path/reset tightening)
 
 ---
 
@@ -273,7 +273,137 @@ Then SanitizeInline with a UTF-8-safe 4 KiB cap collapses newlines to "po -n pay
 
 ## 3. Architecture & Interface Contracts
 
-### 3.1 Pure-Go `kaiscore` Extensions (Zero TUI Dependencies)
+### 3.1 Architecture Diagram (Mermaid)
+
+```mermaid
+flowchart TB
+  subgraph root["Root Go Module (github.com/cc4i/kais)"]
+    CLI["cmd/kais-tui (Cobra CLI + tuiDeps DI Seam)"]
+    TUI["internal/tui (Bubble Tea v2 Model, 5 ViewSpec Renderers, Sanitize*, LoadTheme, Cached Glamour v2, Dispatcher Interface)"]
+    CLI --> TUI
+  end
+
+  subgraph core["Standalone kaiscore Module (github.com/cc4i/kais/kaiscore, GOWORK=off, zero charm.land/charmbracelet/derailed)"]
+    ORCH["pkg/orchestrator (Action Bus, Tier-0 Router, WorkspaceState, Turn-ID Payload Tracker)"]
+    ENG["pkg/engine (Pure Contracts, ViewSpec, Format*View, ContextManager Interface)"]
+    DOMAIN["pkg/redact (SafeProjection), pkg/policy (PolicyGate, audit.jsonl), pkg/signals, pkg/graph, pkg/health"]
+    K8S["pkg/k8s (Sole k8s.io/* Boundary: KubeContextManager, DirectReader)"]
+    AGT["pkg/agent (Sole ADK-Go v2 & genai Boundary: S1 DecisionRouter, S2 Runtime, CallbackGuard, JSONLSessionService)"]
+
+    ORCH --> ENG
+    ORCH --> DOMAIN
+    ORCH --> AGT
+    AGT --> ENG
+    AGT --> DOMAIN
+    K8S --> ENG
+    DOMAIN --> ENG
+  end
+
+  CLI -->|"Wires ContextManager, PolicyGate, S1/S2, SkinsDir"| ORCH
+  CLI -->|"Creates ContextManager / Reader"| K8S
+  CLI -->|"Builds S1 / S2"| AGT
+  TUI -->|"Calls Narrow Dispatcher Interface Only (Bans pkg/k8s, pkg/agent, k8s.io/*, adk, genai)"| ORCH
+```
+
+### 3.2 Sequence Diagrams (Complex Flows)
+
+#### Flow A: Dual-Lane Async Dispatch (`aiStreaming` vs `tier0Loading`), Concurrency Guard & Cancellation
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor Op as Operator
+  participant TUI as Bubble Tea Model
+  participant T0 as Tier-0 Cmd
+  participant AI as AI Worker
+  participant Orch as Orchestrator
+
+  alt Tier-0 Action (or TierLocalFast Chip) while aiStreaming is false
+    Op->>TUI: Key / :cmd / [1..4] TierLocalFast chip
+    TUI->>TUI: Cancel prior tier0Cancel, bump tier0ReqID, set tier0Loading=true
+    TUI->>T0: Return direct tea.Cmd with Tier0Timeout (15s)
+    T0->>Orch: Dispatch(ctx, tier0Action)
+    alt Success or DeadlineExceeded / Cancel
+      Orch-->>T0: ViewSpec or error
+      T0-->>TUI: tier0DoneMsg (direct return, never blocks)
+      TUI->>TUI: Clear tier0Loading=false (ignore if reqID stale)
+    end
+  else Natural-Language or Non-TierLocalFast Chip
+    Op->>TUI: FocusChat Enter or [1..4] Deep Chip
+    alt aiStreaming is already true
+      TUI-->>Op: Footer hint: AI stream active, press Ctrl-C first
+    else aiStreaming is false
+      TUI->>TUI: Set aiStreaming=true, bump aiReqID, ch=make(chan tea.Msg, 64)
+      TUI->>AI: Spawn worker goroutine + waitAIMsg(ch)
+      AI->>Orch: Dispatch(reqCtx, action, onDelta)
+      loop Incremental Deltas
+        Orch-->>AI: StreamDelta (ignore Done=true)
+        AI-->>TUI: select send aiDeltaMsg or reqCtx.Done() -> waitAIMsg(ch)
+      end
+      Orch-->>AI: Final ViewSpec or error
+      AI-->>TUI: select send aiDoneMsg or reqCtx.Done(), defer close(ch)
+      TUI->>TUI: On aiDoneMsg: finalize once, clear aiStreaming=false
+    end
+  end
+
+  opt Ctrl-C Pressed
+    Op->>TUI: Ctrl-C (from any FocusMode or Overlay)
+    alt aiStreaming is true
+      TUI->>TUI: aiCancel(), bump aiReqID, aiStreaming=false, append cancelled notice in Copilot
+    else tier0Loading is true
+      TUI->>TUI: tier0Cancel(), bump tier0ReqID, tier0Loading=false, footer hint only
+    else Both lanes idle
+      TUI-->>Op: tea.Quit -> defer cleanup() closes ContextManager
+    end
+  end
+```
+
+#### Flow B: Turn-Scoped S1/S2 `Ctrl-V` Payload Capture & Mid-Turn / Post-`Ctrl-C` `:ctx` Switch Isolation
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant TUI as TUI / Ctrl-V
+  participant Orch as Orchestrator
+  participant S1 as DecisionRouter (S1)
+  participant Gate as PolicyGate
+  participant S2 as DeepAgent (S2)
+  participant CtxMgr as ContextManager
+
+  TUI->>Orch: Dispatch Turn 1 (dev-gke)
+  Orch->>Orch: Clear Workspace.LastPayload="", stamp myTurnID=1, startedCtx="dev-gke"
+  Orch->>S2: ResetOutboundPayload()
+  Orch->>S1: Route(ctx, scrubbedReq)
+  S1->>S1: Clear lastOutboundPayload="" on entry, encode SetEscapeHTML(false)
+  S1->>S1: Save wire JSON before HTTPClient.Do (survives 5xx/timeout/decode err)
+  S1-->>Orch: DecisionResult or ErrDecisionUnavailable
+  Orch->>Orch: Persist S1 payload into LastPayload (via DecisionResult or outboundReader)
+  opt MutationIntent == true
+    Orch->>Gate: CheckMutation("dev-gke", ...)
+    Note over Orch,Gate: On denial, S1 payload remains inspectable in Ctrl-V
+  end
+  Orch->>S2: Analyze(reqCtx, ws, onDelta)
+  S2->>S2: CallbackGuard.ResetTurn() + BeforeModelCallback captures scrubbed JSON
+
+  opt Operator Presses Ctrl-V Mid-Turn
+    TUI->>Orch: Workspace()
+    Orch->>CtxMgr: CurrentContext() == "dev-gke"
+    Orch-->>TUI: Returns live S2 payload (or S1 fallback) when inFlightTurnID>0 and ctx matches
+  end
+
+  opt Ctrl-C Cancel Followed Immediately by :ctx prod-gke
+    TUI->>Orch: Dispatch ":ctx prod-gke"
+    Orch->>CtxMgr: SwitchContext("prod-gke")
+    Orch->>Orch: syncContext() clears Namespace, ActiveResource, ViewStack, ActiveView, LastPayload, SessionID, inFlightTurnID=0
+    Orch->>S2: ResetOutboundPayload()
+    S2-->>Orch: Unwinding Turn 1 returns context.Canceled
+    Orch->>Orch: Check inFlightTurnID==1 && liveCtx=="dev-gke" -> false (drop stale dev-gke payload)
+  end
+
+  Note over Orch,S2: On normal/error exit where inFlightTurnID==myTurnID, Orch resets inFlightTurnID=0
+```
+
+### 3.3 Pure-Go `kaiscore` Extensions (Zero TUI Dependencies)
 1. **`kaiscore/pkg/engine/contracts.go` & `views.go`**:
    - Add `OutboundPayload string` to `DecisionResult`; cap `WorkspaceState.ViewStack` at 50 entries inside `PushView`.
    - Update `FormatPerfView` and `FormatGraphView` default `[1]` chip commands to append `-n <ns>` whenever `Target.Namespace` / `Root.Namespace` is non-empty.
@@ -282,7 +412,7 @@ Then SanitizeInline with a UTF-8-safe 4 KiB cap collapses newlines to "po -n pay
 3. **`kaiscore/pkg/agent/`**:
    - `models.go`: Export `var ErrMissingAPIKey = errors.New("missing API key for non-local model profile")`; `missingKey` wraps `ErrMissingAPIKey` and names `profile.APIKeyEnv` (or provider default `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`).
    - `callbacks.go` & `runtime.go`: Add `CallbackGuard.ResetTurn()` (clearing `toolCalls` and `lastOutboundPayload`) called at `Runtime.Analyze` start, plus `(*Runtime).ResetOutboundPayload()` (satisfying an internal `payloadResetter` interface in `pkg/orchestrator` without breaking `engine.DeepAgent`).
-   - `decision.go`: Encode `decisionWireRequest` with `SetEscapeHTML(false)`, store scrubbed outbound JSON under mutex right before `HTTPClient.Do` (accessible via `LastOutboundPayload()` even on HTTP 5xx/timeout/decode error), and populate `DecisionResult.OutboundPayload`.
+   - `decision.go`: Encode `decisionWireRequest` with `SetEscapeHTML(false)`, clear `lastOutboundPayload = ""` at `Route` entry (before early returns on `ctx.Err()`, `--airgapped`, or missing API key), store scrubbed outbound JSON under mutex right before `HTTPClient.Do` (accessible via `LastOutboundPayload()` even on HTTP 5xx/timeout/decode error), and populate `DecisionResult.OutboundPayload`.
 4. **`kaiscore/pkg/signals/collector.go`**:
    - In step 9 (`PodLogs` loop), resolve `podNS := p.Ref.Namespace; if podNS == "" { podNS = ns }` and default container `firstContainerName(p)` before calling `c.reader.PodLogs`.
 5. **`kaiscore/pkg/orchestrator/router_tier0.go` & `orchestrator.go`**:
@@ -291,7 +421,7 @@ Then SanitizeInline with a UTF-8-safe 4 KiB cap collapses newlines to "po -n pay
    - `SetActiveResource(ref *engine.ResourceRef)` and `SetNamespace(ns string)` (`"all"`/`"-"`/`""` -> `""`).
    - `syncContext()`: on context change, clears `Namespace = ""`, `ActiveResource = nil`, `ViewStack = nil`, `ActiveView = ""`, `LastPayload = ""`, `SessionID = ""`, `inFlightTurnID = 0`, `inFlightCtx = ""`, and calls `ResetOutboundPayload()` if implemented by `DeepAgent`.
    - `Workspace()`: deep-copies `ActiveResource` (`*engine.ResourceRef`) and `ViewStack`; checks live `ContextManager.CurrentContext()` (when non-nil) and surfaces live `DeepAgent.LastOutboundPayload()` ONLY when `inFlightTurnID > 0 && inFlightCtx == liveCtx && liveCtx == o.workspace.ClusterContext`.
-   - Turn-scoped payload capture: at the start of `handleNaturalLanguage` and `handleDiagnose(Deep: true)`, clear `o.workspace.LastPayload = ""`, call `ResetOutboundPayload()` if available, stamp monotonic `myTurnID` + `startedCtx`; persist S1 outbound JSON immediately after `DecisionRouter.Route` (before `PolicyGate.CheckMutation`); on `DeepAgent.Analyze` return (success or error/cancel), persist non-empty live S2 payload ONLY when `o.inFlightTurnID == myTurnID && liveCtx == startedCtx`.
+   - Turn-scoped payload capture: at the start of `handleNaturalLanguage` and `handleDiagnose(Deep: true)`, clear `o.workspace.LastPayload = ""`, call `ResetOutboundPayload()` if available, stamp monotonic `myTurnID` + `startedCtx` (and clear `o.inFlightTurnID = 0`, `o.inFlightCtx = ""` via `defer` under `o.mu` whenever `o.inFlightTurnID == myTurnID` on exit); immediately after `DecisionRouter.Route` returns (on success, `ErrDecisionUnavailable`, or error), persist non-empty S1 outbound JSON from `DecisionResult.OutboundPayload` or an internal `outboundReader` (`LastOutboundPayload() string`) interface assertion on `DecisionRouter` (before `PolicyGate.CheckMutation` and `DeepAgent.Analyze`) gated on `o.inFlightTurnID == myTurnID && liveCtx == startedCtx`; on `DeepAgent.Analyze` return (success or error/cancel), persist non-empty live S2 payload ONLY when `o.inFlightTurnID == myTurnID && liveCtx == startedCtx`.
    - `handleNaturalLanguage`: when `deepRes.CapturedView == nil`, pass `nil` view to `updateWorkspace` (skipping `PushView` while preserving CLI synthetic `"kais AI Response"` return); when `deepRes.CapturedView != nil`, sync `ActiveResource` from `CapturedView.Performance.Target` or `CapturedView.Graph.Root` when context unchanged.
    - `Dispatch`: routes `ActionChipClick` with `act.Deep == true` to `handleNaturalLanguage`.
    - Per-verb target resolver (`cmd.target` > `act.Target` > `ActiveResource`; bare-name defaults: `logs` -> `pods`, `perf`/`topo`/`diagnose` -> `deployments` preserving matching ref GVR, `describe`/`yaml` -> inherit `ActiveResource` GVR else usage error; namespace order: `-n` -> `kind/ns/name` -> `act.Target.Namespace` -> `ActiveResource.Namespace` -> `Workspace.Namespace`, cleared for cluster-scoped GVRs; strict `"namespace required"` only on `describe`/`yaml`/`logs`; non-empty target required on `perf`/`topo`/`diagnose`).
@@ -300,9 +430,9 @@ Then SanitizeInline with a UTF-8-safe 4 KiB cap collapses newlines to "po -n pay
      - `logs [target] [-c container]`: supports `pods` and workloads (`deployments`, `statefulsets`, `daemonsets`, `replicasets`, `jobs`: strict `spec.selector.matchLabels` when present, prefix `<name>-` fallback only when absent); defaults container to `spec.containers[0].name` (falling back to `""` on `pods/get` RBAC denial); reads once behind `io.LimitReader(rc, 2<<20)`, closes stream, runs `ExtractLogMetrics`, populates UTF-8-safe scrubbed tail (`<= 200` lines, `<= 32 KiB` with `\n... [truncated]`), updates `ActiveResource` to `&podRef`.
      - `describe [target]` & `yaml [target]`: calls `reader.Get`, infers canonical `Kind` across all 9 SafeProjection kinds if empty, projects via `Scrubber.Project(*doc)`, derives ALL `describe` summary `(FIELD, VALUE)` rows AND YAML `Narrative` strictly from the projected map (`yaml` sets `Columns: nil, Rows: nil`), UTF-8-safe capped at `64 KiB`, updates `ActiveResource` to `&resolvedRef`.
      - `topo [target] [--bottom-up]`: honors `--bottom-up` (`g.BottomUp`) vs default `g.TopDown`.
-     - `diagnose [target]`: preserves resolved `targetRef` for `g.TopDown` and `ActiveResource` (never clobbering Pod refs with `deployments`), propagates `perfErr` when `AnalyzeWorkload` fails.
+     - `diagnose [target]`: preserves resolved `targetRef` for `g.TopDown`, `perfRep.Target` (when `perfRep != nil` before `FormatPerfView`), and `ActiveResource` (never clobbering Pod refs with `deployments`), propagates `perfErr` when `AnalyzeWorkload` fails.
 
-### 3.2 `internal/tui` Package Boundaries & Contracts
+### 3.4 `internal/tui` Package Boundaries & Contracts
 ```go
 // internal/tui/dispatcher.go
 type Dispatcher interface {
@@ -345,7 +475,7 @@ type Options struct {
 - **Glamour v2 Markdown cache**: Use `glamour.WithStandardStyle("dark")` + `glamour.WithWordWrap(width)` ONLY (explicitly banning `WithAutoStyle()` and `WithEnvironmentConfig()`); cache rendered Markdown by `(entryID, contentHash, width)`.
 - **Read-only `k9s` theme loader (`LoadTheme(skinsDir)`)**: Uses `os.DirFS(skinsDir)` + `io.LimitReader(f, (64<<10)+1)` (`gosec` G304 clean, ignoring directories, rejecting `len(data) > 64<<10`), loads `default.yaml` else first alphabetical `*.yaml`, validates hex (`#RRGGBB`) / ANSI (`0`–`255`) color tokens per-field (falling back per-field on `"default"` or invalid tokens, and full-theme fallback on read/YAML syntax error).
 
-### 3.3 Exhaustive Keybinding Collision Matrix (Zero Collisions)
+### 3.5 Exhaustive Keybinding Collision Matrix (Zero Collisions)
 
 | Key / Event | `OverlayPayload` | `OverlayHelp` | `FocusCommand` (`:`) | `FocusFilter` (`/`) | `FocusChat` (Copilot) | `FocusCanvas` (Normal) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -364,12 +494,12 @@ type Options struct {
 | `1` / `2` / `3` / `4` | Ignored | Ignored | Text input | Text input | Text input | Trigger `Chips[0..3]` (`TierLocalFast` -> Tier-0; other tiers -> `aiStreaming`; out-of-range no-op) |
 | `:` / `/` / `i` / `?` / `q` | `q` Close | `?`/`q` Close | Text input | Text input | Text input | Command / Filter / Chat / Help / Cancel both lanes & Quit |
 
-### 3.4 `cmd/kais-tui` CLI Flag Surface & Testable DI Seam
+### 3.6 `cmd/kais-tui` CLI Flag Surface & Testable DI Seam
 - Flags: `-n/--namespace`, `--context`, `--kubeconfig`, `--config`, `--readonly`, `--airgapped`, `--view` (default `:po`).
 - Must pass `cfg.Fallback.SkinsDir` into `Options.K9sSkinsDir`.
 - Dependency-injection seam `tuiDeps` (`stdout`, `stderr`, `auditPath`, `sessionDir`, `readerFactory`, `contextManagerFactory`, `runProgram func(model tea.Model) error`) enabling hermetic flag/startup/degradation/in-cluster/cleanup tests in `cmd/kais-tui/root_test.go`.
 
-### 3.5 Dual-Lane Race-Free Bubble Tea v2 Async & Streaming Protocol
+### 3.7 Dual-Lane Race-Free Bubble Tea v2 Async & Streaming Protocol
 1. **AI Streaming lane** (`aiStreaming`, `aiReqID`, `aiCancel`, `aiCh`): runs `ActionNaturalLanguage` and non-`TierLocalFast` `ActionChipClick` dispatches with `SessionID: m.sessionID` and NO `Tier0Timeout`. Worker runs with `context.WithCancel(m.baseCtx)`, buffered `ch := make(chan tea.Msg, 64)`, and `defer close(ch)`. Both `aiDeltaMsg{reqID, delta}` and `aiDoneMsg{reqID, view, err, ...}` send via `select { case ch <- msg: case <-reqCtx.Done(): }`. `waitAIMsg(ch)` returns `nil` when `!ok`; `StreamDelta{Done: true}` is ignored so finalization occurs strictly once on `aiDoneMsg`.
 2. **Tier-0 RPC lane** (`tier0Loading`, `tier0ReqID`, `tier0Cancel`): runs all Tier-0 dispatches as direct `tea.Cmd` closures under `context.WithTimeout(m.baseCtx, m.tier0Timeout)` returning `tier0DoneMsg{reqID, view, err, originCmd, originTarget, pushHistory}` (zero channel, so `DeadlineExceeded` always resolves `tier0Loading = false`). Starting a new Tier-0 command cancels any superseded `tier0Cancel`.
 3. **Concurrency Guard**: While `aiStreaming` is true, ALL overlapping `Dispatcher.Dispatch` triggers (new NL prompts, `:ctx`/`:context`/`:contexts` from any entry point, `:ns`, Tier-0 commands, `Enter`, chips) return a non-destructive footer hint (`"AI stream active — press Ctrl-C to cancel first"`), while local UI controls (scrolling, `Ctrl-V`, `?`, `Ctrl-T`, typing draft, `Ctrl-C`, `q`) remain 100% responsive.
