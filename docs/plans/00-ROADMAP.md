@@ -4,11 +4,11 @@ Project: **kais** (`github.com/cc4i/kais` / `github.com/cc4i/kais/kaiscore`)
 Authoritative Architecture Reference: [`docs/references/kais_master_design_plan.md`](../references/kais_master_design_plan.md)  
 Interactive UI Prototype: [`docs/references/kais_tui_mockup.html`](../references/kais_tui_mockup.html)  
 Generated Artifact Index: [`docs/INDEX.md`](../INDEX.md)  
-Active Release: **v0.1-foundation (Phase 0–1 Centralized Orchestrator, K8s-Native Deep Signals & Headless CLI)**
+Active Release: **v0.2-generative-tui-and-sre (Phase 2–5 Generative Bubble Tea TUI, SRE Cockpits, HITL & Private Remote)**
 
 ---
 
-## 🚀 Active Release: v0.1-foundation (Phase 0–1)
+## ✅ Completed Release: v0.1-foundation (Phase 0–1.5)
 
 | Milestone | Phase Mapping | Linked Intent | Linked Spec | Linked Plan | Status | Shipped Commit | Owner |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -18,11 +18,16 @@ Active Release: **v0.1-foundation (Phase 0–1 Centralized Orchestrator, K8s-Nat
 
 ---
 
-## 🧭 Upcoming Release: v0.2-generative-tui-and-sre (Phase 2–5, Bubble Tea Path D Locked)
+## 🚀 Active Release: v0.2-generative-tui-and-sre (Phase 2–5, Bubble Tea Path D Locked)
+
+| Milestone | Phase Mapping | Linked Intent | Linked Spec | Linked Plan | Status | Shipped Commit | Owner |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **003: Generative Bubble Tea v2 TUI (`cmd/kais-tui`, Path D Locked) + `k9s` Keymap** | Phase 2 (Wk 7–9) | [`2026-12-02-phase2-generative-bubbletea-tui-intent.md`](../intent/2026-12-02-phase2-generative-bubbletea-tui-intent.md) | [`2026-12-02-phase2-generative-bubbletea-tui-design.md`](../specs/2026-12-02-phase2-generative-bubbletea-tui-design.md) | [`2026-12-02-phase2-generative-bubbletea-tui-phase-1.md`](../plans/2026-12-02-phase2-generative-bubbletea-tui-phase-1.md) | PLAN_DRAFT | `-` | @cc4i |
+
+### Upcoming Milestones in v0.2
 
 | Milestone | Phase Mapping | Status | Scope Summary |
 | :--- | :--- | :--- | :--- |
-| **003: Generative Bubble Tea TUI (`cmd/kais-tui`, Path D Locked) + `k9s` Keymap** | Phase 2 (Wk 7–9) | PROPOSED | Bubble Tea v2 shell with `k9s`-compatible keybindings (`j`/`k`, `:po`, `l`, `d`, `y`, `Esc`), typed `ViewSpec` renderer (`DynamicTableView`, `PerformanceCanvasView`, `TopologyGraphView`, `LogAnomalyView`, `DiffConfirmationView`), conversational canvas swapping, `[1..4]` next-step guidance chips, `Ctrl-V` `SafeProjection` inspector, and `Ctrl-C` stream cancellation. |
 | **004: Proactive System-1 Async Enrichment & 4 Built-In SRE Cockpits (`:dash`)** | Phase 3 (Wk 10–12) | PROPOSED | Non-blocking System 1 enrichment on Tier-0 views plus 4 built-in `ViewSpec` cockpits (`:dash sre`, `:dash compute`, `:dash topo`, `:dash net`) driven by K8s-native deep signals (CFS throttling, OOMs, HPA/PDB, probes/Ingress, live log err/p95). |
 | **005: HITL Dry-Run Remediation, `kais undo` & Optional ADK `mcptoolset`** | Phase 4 (Wk 13–14) | PROPOSED | ADK `RequireConfirmation` + `hitl_bridge.go` rendering `DiffConfirmationView` (Server-Side `DryRunAll` + PDB check), 60s readiness watch, `audit.jsonl` rollback (`0 ms` Tier-0 `kais undo`), plus optional read-only MCP connectors (Prometheus, Loki, ArgoCD, PagerDuty). |
 | **006: Private Remote Transport, Native Exec/Debug & Auto-PF** | Phase 5 (Wk 15–16) | PROPOSED | SSH `ProxyJump`/SOCKS5 in `rest.Config.Dial`, IAP/SSM/Tailscale hooks, native `remotecommand` (`SPDYOverWebSocket`), `v1.EphemeralContainer` (`Shift-B`), auto-reconnecting PF. |
