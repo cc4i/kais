@@ -20,6 +20,8 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
+var version = tui.DefaultVersion
+
 type readerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.ClusterReader, string, error)
 
 type contextManagerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.ContextManager, error)
@@ -49,6 +51,7 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 
 	root := &cobra.Command{
 		Use:           "kais",
+		Version:       version,
 		Short:         "kais — AI-powered, model-agnostic Kubernetes SRE terminal (Bubble Tea v2)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -191,6 +194,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		RedactionMode:       cfg.Redaction.Mode,
 		S1Label:             s1Label,
 		S2Label:             s2Label,
+		Version:             version,
 		K9sSkinsDir:         cfg.Fallback.SkinsDir,
 		StartupNotice:       startupNotice,
 		AsyncEnrichment:     cfg.AI.AsyncEnrichment,

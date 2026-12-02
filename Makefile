@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 
 NAME            ?= kais
-VERSION         ?= v0.1.0-dev
+VERSION         ?= v0.2.0-dev
 MODULE          ?= github.com/cc4i/kais
 CORE_MODULE     ?= $(MODULE)/kaiscore
 OUTPUT_BIN      ?= bin/$(NAME)
@@ -110,7 +110,7 @@ build:
 		exit 1; \
 	fi
 	@mkdir -p "$(dir $(OUTPUT_BIN))"
-	@CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -tags=$(GO_TAGS) -ldflags "-w -s" -o "$(OUTPUT_BIN)" ./cmd/kais-tui
+	@CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -tags=$(GO_TAGS) -ldflags "-w -s -X main.version=$(VERSION)" -o "$(OUTPUT_BIN)" ./cmd/kais-tui
 	@echo "✓ Built $(OUTPUT_BIN)"
 
 cover:

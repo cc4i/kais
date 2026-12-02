@@ -862,11 +862,16 @@ func TestCockpitKPIStripLive2DGraphAndKaisLogo(t *testing.T) {
 	t.Parallel()
 	theme := tui.DefaultTheme()
 
-	// 1. Empty canvas renders geometric KAIS wordmark + Kopilot branding (zero Copilot).
+	// 1. Empty canvas renders geometric KAIS wordmark + version + by CC + Kopilot branding (zero Copilot).
 	emptyRes := tui.RenderCanvas(nil, tui.CanvasState{}, theme, 80, 24)
 	emptyPlain := tui.SanitizeMultiline(emptyRes.Content)
-	if !strings.Contains(emptyPlain, "▄▀") || !strings.Contains(emptyPlain, "Kopilot") || strings.Contains(strings.ToLower(emptyPlain), "copilot") {
-		t.Fatalf("empty canvas missing KAIS wordmark or Kopilot branding:\n%s", emptyPlain)
+	for _, want := range []string{"▄▀", "v0.2.0-dev", "by CC", "Kopilot"} {
+		if !strings.Contains(emptyPlain, want) {
+			t.Fatalf("empty canvas missing %q:\n%s", want, emptyPlain)
+		}
+	}
+	if strings.Contains(strings.ToLower(emptyPlain), "copilot") {
+		t.Fatalf("empty canvas leaked copilot branding:\n%s", emptyPlain)
 	}
 	assertRenderBoundsAndClean(t, "empty-logo-80", emptyRes.Content, 80, 24)
 

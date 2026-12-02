@@ -109,7 +109,7 @@ func RenderCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, 
 	if view == nil {
 		lines := make([]string, 0, 8)
 		if height >= 8 && width >= 20 {
-			lines = append(lines, renderKaisLogo(theme, width)...)
+			lines = append(lines, renderKaisLogo(theme, DefaultVersion, width)...)
 			lines = append(lines, "")
 		}
 		lines = append(lines,
@@ -1371,15 +1371,61 @@ func joinCardsRow(cards [][]string, gap int) []string {
 	return out
 }
 
-func renderKaisLogo(theme Theme, maxWidth int) []string {
+const (
+	// DefaultVersion is the fallback version label rendered in the header emblem.
+	DefaultVersion = "v0.2.0-dev"
+	// BrandCredit is the attribution label pinned beside the persistent KAIS wordmark.
+	BrandCredit = "by CC"
+)
+
+func renderKaisHeaderLogo(theme Theme, version, bgHex string) ([3]string, int) {
+	pal := theme.Palette()
+	ver := nonEmpty(SanitizeInline(version), DefaultVersion)
+	logoW := max(31, 21+lipgloss.Width(ver))
+	bg := lipgloss.Color(bgHex)
+
+	g0 := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Background(bg).Bold(true).Render("█ ▄▀  ▄▀▄  ▀█▀  ▄▀▀")
+	g1 := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Background(bg).Bold(true).Render("██▄   █▀█   █   ▀▀▄")
+	g2 := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.AccentCyan)).Background(bg).Bold(true).Render("█  █  █ █  ▄█▄  ▄▄▀")
+
+	bgSpace := lipgloss.NewStyle().Background(bg).Render(" ")
+	bgGap2 := lipgloss.NewStyle().Background(bg).Render("  ")
+	pill := styleTitle(theme).Render(" ⎈ KAIS ")
+	verStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(bg).Render(ver)
+	credStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Background(bg).Bold(true).Render(BrandCredit)
+
+	rawLines := [3]string{
+		g0 + bgSpace + pill,
+		g1 + bgGap2 + verStyle,
+		g2 + bgGap2 + credStyle,
+	}
+	for i, l := range rawLines {
+		if w := lipgloss.Width(l); w < logoW {
+			rawLines[i] = l + lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", logoW-w))
+		} else if w > logoW {
+			rawLines[i] = clipToWidth(l, logoW)
+		}
+	}
+	return rawLines, logoW
+}
+
+func renderKaisLogo(theme Theme, version string, maxWidth int) []string {
 	if maxWidth < 19 {
 		return nil
 	}
 	pal := theme.Palette()
+	ver := nonEmpty(SanitizeInline(version), DefaultVersion)
 	raw := []string{
 		"█ ▄▀  ▄▀▄  ▀█▀  ▄▀▀",
 		"██▄   █▀█   █   ▀▀▄",
 		"█  █  █ █  ▄█▄  ▄▄▀",
+	}
+	if maxWidth >= 36 {
+		raw[0] += "  ⎈ KAIS"
+		raw[1] += "  " + ver
+		raw[2] += "  " + BrandCredit
+	} else if maxWidth >= 28 {
+		raw[2] += "  " + BrandCredit
 	}
 	colors := []string{theme.TitleFg, theme.BorderFocus, pal.AccentCyan}
 	styled := make([]string, len(raw))
@@ -1387,7 +1433,11 @@ func renderKaisLogo(theme Theme, maxWidth int) []string {
 		styled[i] = lipgloss.NewStyle().Foreground(lipgloss.Color(colors[i])).Bold(true).Render(line)
 	}
 	if maxWidth >= 28 {
-		return renderBoxCard("⎈ KAIS", styled, theme.TitleFg, theme, min(maxWidth, 34))
+		title := "⎈ KAIS"
+		if maxWidth < 36 {
+			title = "⎈ KAIS " + ver
+		}
+		return renderBoxCard(title, styled, theme.TitleFg, theme, min(maxWidth, 38))
 	}
 	for i := range styled {
 		styled[i] = clipToWidth(styled[i], maxWidth)

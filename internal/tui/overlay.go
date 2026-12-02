@@ -101,8 +101,16 @@ func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height i
 	if width >= 12 && height >= 5 {
 		innerW = width - 2
 	}
-	if height >= 18 && innerW >= 74 && len(bodyLines) >= 5 {
-		logo := renderKaisLogo(theme, 32)
+	if height >= 18 && innerW >= 78 && len(bodyLines) >= 5 {
+		logo := renderKaisLogo(theme, DefaultVersion, 38)
+		if len(logo) > 0 && len(logo) <= len(bodyLines) {
+			leftW := innerW - 40
+			for i, lLine := range logo {
+				bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
+			}
+		}
+	} else if height >= 18 && innerW >= 74 && len(bodyLines) >= 5 {
+		logo := renderKaisLogo(theme, DefaultVersion, 32)
 		if len(logo) > 0 && len(logo) <= len(bodyLines) {
 			leftW := innerW - 34
 			for i, lLine := range logo {

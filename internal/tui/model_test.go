@@ -1580,3 +1580,92 @@ func sendAndDrainLiveTicks(t *testing.T, m *tui.Model, msg tea.Msg, maxTicks int
 		queue = append(queue, execCmd(t, cmd)...)
 	}
 }
+
+func TestPersistentKaisHeaderLogoVersionAndCredit(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("gke_multi-gke-ops_asia-southeast1_coda-omni", "payments")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch {
+		case act.Kind == engine.ActionNaturalLanguage && onDelta != nil:
+			onDelta(engine.StreamDelta{Text: "Cluster checks healthy."})
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Kopilot Reply", Tier: engine.TierSystem2Deep, Narrative: "Cluster checks healthy."}, nil
+		case strings.HasPrefix(act.Input, ":dash net"):
+			return &engine.ViewSpec{
+				Kind:  engine.ViewTopologyGraph,
+				Title: "Dash Net",
+				Tier:  engine.TierLocalFast,
+				Graph: &engine.BlastRadiusView{
+					Root:      engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "pay-svc"},
+					Direction: "top-down",
+					Nodes: []engine.GraphNode{
+						{ID: "svc/payments/pay-svc", Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "pay-svc"}},
+					},
+				},
+				Cockpit: &engine.CockpitSummary{
+					Kind: "net",
+					KPIs: []engine.CockpitKPI{{Label: "L4 SVCS", Value: "1 OK", Severity: engine.SeverityInfo}},
+				},
+			}, nil
+		default:
+			return samplePodsTable(engine.TableRow{ID: "pay-0", Cells: []string{"payments", "pay-0", "Running"}, Ref: samplePodRef("payments", "pay-0")}), nil
+		}
+	}
+
+	assertPersistentTokens := func(t *testing.T, tag, raw string, w, h int, ver string) {
+		t.Helper()
+		assertRenderBoundsAndClean(t, tag, raw, w, h)
+		plain := tui.SanitizeMultiline(raw)
+		for _, want := range []string{"▄▀", "██▄", "⎈ KAIS", ver, "by CC", "ctx:", "ns:", "mode:", "S1:", "S2:", "ViewStack:"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("%s (%dx%d) missing %q:\n%s", tag, w, h, want, plain)
+			}
+		}
+		if strings.Contains(strings.ToLower(plain), "copilot") {
+			t.Errorf("%s leaked copilot string:\n%s", tag, plain)
+		}
+	}
+
+	// 1. Custom Version persists across :po, :dash net, and Kopilot chat at 120x36 and 100x30.
+	m := tui.NewModel(tui.Options{
+		Dispatcher:  disp,
+		InitialView: ":po",
+		S1Label:     "gemini-decision-1",
+		S2Label:     "gemini-3.8-flash",
+		Version:     "v0.2.0-rc1",
+	})
+	initAndResize(t, m, 120, 36)
+	assertPersistentTokens(t, "po-120", m.View().Content, 120, 36, "v0.2.0-rc1")
+
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	assertPersistentTokens(t, "po-100", m.View().Content, 100, 30, "v0.2.0-rc1")
+
+	sendAndDrain(t, m, keyMsg(":"))
+	for _, r := range "dash net" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	sendAndDrain(t, m, keyMsg("enter"))
+	assertPersistentTokens(t, "dash-100", m.View().Content, 100, 30, "v0.2.0-rc1")
+
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "status summary")
+	assertPersistentTokens(t, "chat-100", m.View().Content, 100, 30, "v0.2.0-rc1")
+
+	// 2. Compact viewports (80x24 and 40x10) degrade cleanly within bounds and keep row visibility.
+	sendAndDrain(t, m, keyMsg("esc"))
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 80, Height: 24})
+	raw80 := m.View().Content
+	assertRenderBoundsAndClean(t, "compact-80", raw80, 80, 24)
+	plain80 := tui.SanitizeMultiline(raw80)
+	if !strings.Contains(plain80, "⎈ KAIS") || !strings.Contains(plain80, "by CC") {
+		t.Errorf("80x24 compact header missing ⎈ KAIS or by CC:\n%s", plain80)
+	}
+
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 40, Height: 10})
+	assertRenderBoundsAndClean(t, "compact-40", m.View().Content, 40, 10)
+
+	// 3. Default Version falls back to v0.2.0-dev when Options.Version is omitted.
+	mDef := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, mDef, 120, 36)
+	assertPersistentTokens(t, "default-ver-120", mDef.View().Content, 120, 36, "v0.2.0-dev")
+}

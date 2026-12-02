@@ -913,7 +913,22 @@ ai:
 		t.Fatalf("expected AsyncEnrichmentEnabled=false when kais.yaml sets asyncEnrichment: false")
 	}
 	plain := tui.SanitizeMultiline(mOut.View().Content)
-	if !strings.Contains(plain, "⎈ KAIS") || !strings.Contains(plain, "Kopilot") || strings.Contains(strings.ToLower(plain), "copilot") {
-		t.Fatalf("unexpected KAIS badge / Kopilot branding:\n%s", plain)
+	for _, want := range []string{"⎈ KAIS", "▄▀", "v0.2.0-dev", "by CC", "Kopilot"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("missing %q in root view:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(strings.ToLower(plain), "copilot") {
+		t.Fatalf("unexpected copilot string in root view:\n%s", plain)
+	}
+
+	var verBuf strings.Builder
+	verCmd := newRootCmd(tuiDeps{stdout: &verBuf, stderr: io.Discard})
+	verCmd.SetArgs([]string{"--version"})
+	if err := verCmd.Execute(); err != nil {
+		t.Fatalf("--version Execute failed: %v", err)
+	}
+	if !strings.Contains(verBuf.String(), "v0.2.0-dev") {
+		t.Fatalf("expected --version output to contain v0.2.0-dev, got %q", verBuf.String())
 	}
 }

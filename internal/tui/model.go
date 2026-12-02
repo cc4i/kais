@@ -46,6 +46,7 @@ type Options struct {
 	RedactionMode       engine.RedactionMode
 	S1Label             string
 	S2Label             string
+	Version             string
 	K9sSkinsDir         string
 	StartupNotice       string
 	Tier0Timeout        time.Duration
@@ -80,6 +81,7 @@ type Model struct {
 	redactionMode       engine.RedactionMode
 	s1Label             string
 	s2Label             string
+	version             string
 	startupNotice       string
 	tier0Timeout        time.Duration
 	asyncEnrichment     bool
@@ -223,6 +225,7 @@ func NewModel(opts Options) *Model {
 		redactionMode:       redMode,
 		s1Label:             nonEmpty(SanitizeInline(opts.S1Label), "off"),
 		s2Label:             nonEmpty(SanitizeInline(opts.S2Label), "unconfigured"),
+		version:             nonEmpty(SanitizeInline(opts.Version), DefaultVersion),
 		startupNotice:       SanitizeInline(opts.StartupNotice),
 		tier0Timeout:        t0Timeout,
 		asyncEnrichment:     opts.AsyncEnrichment,
@@ -1577,10 +1580,7 @@ func (m *Model) View() tea.View {
 	}
 
 	var topLines []string
-	topLines = append(topLines, m.renderTopHeader(ws))
-	if m.height >= 12 {
-		topLines = append(topLines, m.renderViewStackBar(ws))
-	}
+	topLines = append(topLines, m.renderPersistentHeader(ws)...)
 	if m.enrichBanner != "" && m.height >= 10 {
 		sevColor := cockpitSeverityColor(m.enrichSev, m.theme)
 		prefix := "✦ S1: "
@@ -1643,6 +1643,77 @@ func (m *Model) View() tea.View {
 	return v
 }
 
+func (m *Model) renderPersistentHeader(ws engine.WorkspaceState) []string {
+	if m.width < 96 || m.height < 16 {
+		lines := []string{m.renderTopHeader(ws)}
+		if m.height >= 12 {
+			lines = append(lines, m.renderViewStackBar(ws))
+		}
+		return lines
+	}
+
+	pal := m.theme.Palette()
+	barBg := lipgloss.Color(pal.BadgeBg)
+	ctxName := nonEmpty(SanitizeInline(ws.ClusterContext), "none")
+	ns := nonEmpty(SanitizeInline(ws.Namespace), "all")
+	mode := nonEmpty(SanitizeInline(string(ws.PolicyMode)), string(engine.PolicyObserve))
+	red := nonEmpty(SanitizeInline(string(m.redactionMode)), string(engine.RedactionSafeProjection))
+	sel := "none"
+	if ws.ActiveResource != nil && ws.ActiveResource.Name != "" {
+		sel = SanitizeInline(ws.ActiveResource.FQN())
+	}
+	modeColor, s2Color := m.headerStatusColors(ws.PolicyMode, pal)
+
+	logoLines, logoW := renderKaisHeaderLogo(m.theme, m.version, pal.BadgeBg)
+	midSep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render(" │ ")
+	sep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render(" │ ")
+	leftW := max(m.width-logoW-3, 12)
+
+	nsSeg := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(barBg).Render("ns:" + ns)
+	modeSeg := lipgloss.NewStyle().Foreground(lipgloss.Color(modeColor)).Background(barBg).Bold(true).Render("mode:" + mode + " ")
+	fixedRow0W := 5 + 3 + lipgloss.Width("ns:"+ns) + 3 + lipgloss.Width("mode:"+mode+" ")
+	maxCtxW := max(leftW-fixedRow0W, 8)
+	ctxLabel := ctxName
+	if lipgloss.Width(ctxLabel) > maxCtxW {
+		ctxLabel = strings.TrimRight(fitPlainCell(ctxLabel, maxCtxW), " ")
+	}
+	row0Left := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.BorderFocus)).Background(barBg).Bold(true).Render(" ctx:"+ctxLabel) +
+		sep + nsSeg + sep + modeSeg
+
+	row1Left := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(barBg).Render(" S1:"+m.s1Label) +
+		sep + lipgloss.NewStyle().Foreground(lipgloss.Color(s2Color)).Background(barBg).Bold(true).Render("S2:"+m.s2Label) +
+		sep + lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render("sel:"+sel) +
+		sep + lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render("red:"+red+" ")
+
+	row2Left := m.renderViewStackContent(ws, pal.BadgeBg, true)
+
+	leftRows := [3]string{row0Left, row1Left, row2Left}
+	out := make([]string, 3)
+	for i := range 3 {
+		cell := clipToWidth(leftRows[i], leftW)
+		if lw := lipgloss.Width(cell); lw < leftW {
+			cell += lipgloss.NewStyle().Background(barBg).Render(strings.Repeat(" ", leftW-lw))
+		}
+		out[i] = clipToWidth(cell+midSep+logoLines[i], m.width)
+	}
+	return out
+}
+
+func (m *Model) headerStatusColors(policyMode engine.PolicyMode, pal Palette) (string, string) {
+	modeColor := m.theme.StatusAdd
+	switch policyMode {
+	case engine.PolicyPropose:
+		modeColor = m.theme.StatusHighlight
+	case engine.PolicyAutoSafe:
+		modeColor = m.theme.StatusModify
+	}
+	s2Color := pal.AccentCyan
+	if strings.Contains(m.s2Label, "missing") || m.s2Label == "unconfigured" {
+		s2Color = m.theme.StatusHighlight
+	}
+	return modeColor, s2Color
+}
+
 func (m *Model) renderTopHeader(ws engine.WorkspaceState) string {
 	pal := m.theme.Palette()
 	ctxName := nonEmpty(SanitizeInline(ws.ClusterContext), "none")
@@ -1654,25 +1725,19 @@ func (m *Model) renderTopHeader(ws engine.WorkspaceState) string {
 		sel = SanitizeInline(ws.ActiveResource.FQN())
 	}
 
-	brand := styleTitle(m.theme).Render(" ⎈ KAIS ")
+	brandLabel := " ⎈ KAIS " + m.version + " · " + BrandCredit + " "
+	if m.width < 60 {
+		brandLabel = " ⎈ KAIS "
+	}
+	brand := styleTitle(m.theme).Render(brandLabel)
 	barBg := lipgloss.Color(pal.BadgeBg)
 	sep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render("│")
 	mutedChip := func(s string) string {
 		return lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(barBg).Render(s)
 	}
-	modeColor := m.theme.StatusAdd
-	switch ws.PolicyMode {
-	case engine.PolicyPropose:
-		modeColor = m.theme.StatusHighlight
-	case engine.PolicyAutoSafe:
-		modeColor = m.theme.StatusModify
-	}
-	s2Color := pal.AccentCyan
-	if strings.Contains(m.s2Label, "missing") || m.s2Label == "unconfigured" {
-		s2Color = m.theme.StatusHighlight
-	}
+	modeColor, s2Color := m.headerStatusColors(ws.PolicyMode, pal)
 
-	// Place ctx/ns/mode/S1/S2 before long sel/red tokens so 100-col terminals keep S2 status visible.
+	// Place ctx/ns/mode/S1/S2 before long sel/red tokens so compact terminals keep S2 status visible.
 	parts := []string{
 		brand,
 		lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.BorderFocus)).Background(barBg).Bold(true).Render(" ctx:" + ctxName + " "),
@@ -1693,6 +1758,16 @@ func (m *Model) renderTopHeader(ws engine.WorkspaceState) string {
 func (m *Model) renderViewStackBar(ws engine.WorkspaceState) string {
 	pal := m.theme.Palette()
 	bg := lipgloss.Color(pal.SurfaceBg)
+	line := m.renderViewStackContent(ws, pal.SurfaceBg, false)
+	if lw := lipgloss.Width(line); lw < m.width {
+		line += lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", m.width-lw))
+	}
+	return clipToWidth(line, m.width)
+}
+
+func (m *Model) renderViewStackContent(ws engine.WorkspaceState, bgHex string, compactHints bool) string {
+	pal := m.theme.Palette()
+	bg := lipgloss.Color(bgHex)
 	tierBadge := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Background(bg).Bold(true).Render(" ● Tier-0 Local")
 	switch {
 	case m.aiStreaming:
@@ -1734,14 +1809,14 @@ func (m *Model) renderViewStackBar(ws engine.WorkspaceState) string {
 	if m.drawerOpen {
 		drawerLabel = "Tab/Esc:Pane"
 	}
-	hintText := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(bg).Render(
-		fmt.Sprintf("   %s  Ctrl-V:Payload  ?:Help  ns:%s", drawerLabel, nonEmpty(SanitizeInline(ws.Namespace), "all")),
-	)
-	line := tierBadge + liveText + stackText + hintText
-	if lw := lipgloss.Width(line); lw < m.width {
-		line += lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", m.width-lw))
+	var hints string
+	if compactHints {
+		hints = fmt.Sprintf("  %s  Ctrl-V  ?:Help", drawerLabel)
+	} else {
+		hints = fmt.Sprintf("   %s  Ctrl-V:Payload  ?:Help  ns:%s", drawerLabel, nonEmpty(SanitizeInline(ws.Namespace), "all"))
 	}
-	return clipToWidth(line, m.width)
+	hintText := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(bg).Render(hints)
+	return tierBadge + liveText + stackText + hintText
 }
 
 func formatViewBreadcrumb(v *engine.ViewSpec) string {
@@ -1983,16 +2058,10 @@ func (m *Model) renderKopilotInner(innerW, innerH int, pal Palette) []string {
 func (m *Model) renderTranscriptLines(width int) []string {
 	pal := m.theme.Palette()
 	if len(m.chatEntries) == 0 && !m.aiStreaming && m.streamingText == "" && m.streamingThoughts == "" && len(m.streamTools) == 0 && len(m.streamToolSteps) == 0 {
-		out := make([]string, 0, 8)
-		if width >= 20 {
-			out = append(out, renderKaisLogo(m.theme, width)...)
-			out = append(out, "")
-		}
-		out = append(out,
+		return []string{
 			lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("Kopilot ready. Press 'i' to ask a cluster question,", width)),
 			lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("':' for Tier-0 commands, or 'Ctrl-V' to inspect egress.", width)),
-		)
-		return out
+		}
 	}
 
 	wrapW := max(width-3, 10)
