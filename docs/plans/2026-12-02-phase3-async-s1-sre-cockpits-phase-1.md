@@ -1,8 +1,9 @@
 ---
 slug: phase3-async-s1-sre-cockpits
 kind: plan
-status: in-progress
+status: shipped
 parent: docs/specs/2026-12-02-phase3-async-s1-sre-cockpits-design.md
+shipped: 557e3a5
 ---
 
 # Plan: Proactive System-1 Async Enrichment & 4 Built-In SRE Cockpits (`:dash`) (`Milestone 004`)
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-02-phase3-async-s1-sre-cockpits-design.md
 **Linked Spec**: [`docs/specs/2026-12-02-phase3-async-s1-sre-cockpits-design.md`](../specs/2026-12-02-phase3-async-s1-sre-cockpits-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-02  
-**Status**: In Progress (Approved with Live Graph)  
+**Status**: Shipped (`557e3a5`)  
 
 ---
 
@@ -87,7 +88,7 @@ parent: docs/specs/2026-12-02-phase3-async-s1-sre-cockpits-design.md
 ### Execution Group 4: Evals, Surface Map, Binaries, Review & 2-Commit Ship
 - [x] **Step 4.1**: Add Milestone `004` directive/contract checks (including zero `"Copilot"` user-facing TUI branding check) to `evals/eval-config.json` and update SHA-256 dataset lock in `evals/manifest.json` (plus mutant validation check).
 - [x] **Step 4.2**: Update `docs/FEATURE-MAP.md` Sections 3 & 4, rebuild `bin/kais` and `bin/kais-cli` (`make build && make build-cli`), run full `make docs-index && make format && make verify && make eval && make audit && make check-bands && make cover`.
-- [ ] **Step 4.3**: Write `docs/reviews/2026-12-02-phase3-async-s1-sre-cockpits-review.md`, create **Commit 1** (verified code + docs with plan at `status: in-progress`), then stamp `status: shipped` + `<commit1-sha>` across plan, roadmap, feature map, and review in docs-only **Commit 2**.
+- [x] **Step 4.3**: Write `docs/reviews/2026-12-02-phase3-async-s1-sre-cockpits-review.md`, create **Commit 1** (verified code + docs with plan at `status: in-progress`), then stamp `status: shipped` + `<commit1-sha>` across plan, roadmap, feature map, and review in docs-only **Commit 2**.
 
 ---
 
@@ -104,7 +105,7 @@ parent: docs/specs/2026-12-02-phase3-async-s1-sre-cockpits-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `make verify && make eval && make audit && make check-bands && make build && make build-cli && make cover` exits code `0`.
-- [ ] **Unit & Race Tests**: `(cd kaiscore && GOWORK=off go test -count=1 -race -cover ./...)` and `go test -count=5 -race ./internal/tui/... ./cmd/kais-tui/...` pass with zero races/flakes and `>= 80.0%` coverage on `orchestrator`, `health`, `signals`, `internal/tui`, and `cmd/kais-tui`.
-- [ ] **CLI & TUI Contract Checks**: `bin/kais-cli dash sre|compute|topo|net` works offline (< 35 MB binary) and `AsyncEnrichment` non-blocking / stale-drop tests pass.
-- [ ] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or edits under `reference/k9s/`.
+- [x] **Command**: `make verify && make eval && make audit && make check-bands && make build && make build-cli && make cover` exits code `0`.
+- [x] **Unit & Race Tests**: `(cd kaiscore && GOWORK=off go test -count=1 -race -cover ./...)` and `go test -count=5 -race ./internal/tui/... ./cmd/kais-tui/...` pass with zero races/flakes and `>= 80.0%` coverage on `orchestrator`, `health`, `signals`, `internal/tui`, and `cmd/kais-tui`.
+- [x] **CLI & TUI Contract Checks**: `bin/kais-cli dash sre|compute|topo|net` works offline (< 35 MB binary) and `AsyncEnrichment` non-blocking / stale-drop tests pass.
+- [x] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, or edits under `reference/k9s/`.
