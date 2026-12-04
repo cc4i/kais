@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -922,5 +924,489 @@ mcp:
 	}
 	if alive {
 		t.Fatalf("stdio MCP subprocess pid=%d was NOT reaped when kais-cli exited", pid)
+	}
+}
+
+type cliHITLReader struct {
+	*cliFakeReader
+	mu             sync.Mutex
+	rv             string
+	hasPDB         bool
+	pdbDisruptions int64
+	rolloutReady   bool
+	applyCalls     atomic.Int32
+	watchBlocks    chan struct{}
+	onWatchPoll    func(poll int)
+	watchPolls     atomic.Int32
+}
+
+func newCLIHITLReader() *cliHITLReader {
+	return &cliHITLReader{
+		cliFakeReader: newCLIFixture(),
+		rv:            "42",
+		rolloutReady:  true,
+	}
+}
+
+func (r *cliHITLReader) Get(ctx context.Context, gvr engine.GVR, ns, name string) (*engine.ResourceDoc, error) {
+	r.mu.Lock()
+	rv := r.rv
+	ready := r.rolloutReady
+	blockCh := r.watchBlocks
+	onPoll := r.onWatchPoll
+	applied := r.applyCalls.Load() > 0
+	r.mu.Unlock()
+
+	if applied && gvr == engine.GVRDeployments {
+		n := int(r.watchPolls.Add(1))
+		if onPoll != nil {
+			onPoll(n)
+		}
+		if blockCh != nil {
+			select {
+			case <-blockCh:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+	if gvr == engine.GVRDeployments {
+		avail := int64(2)
+		if !ready {
+			avail = 0
+		}
+		return &engine.ResourceDoc{
+			APIVersion: "apps/v1",
+			Kind:       "Deployment",
+			Version:    rv,
+			Ref:        engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: ns, Name: name},
+			Labels:     map[string]string{"app": name},
+			Raw: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": name, "namespace": ns, "resourceVersion": rv, "generation": int64(2)},
+				"spec": map[string]any{
+					"replicas": int64(2),
+					"selector": map[string]any{"matchLabels": map[string]any{"app": name}},
+					"template": map[string]any{"metadata": map[string]any{"labels": map[string]any{"app": name}}},
+				},
+				"status": map[string]any{
+					"observedGeneration":  int64(2),
+					"replicas":            int64(2),
+					"updatedReplicas":     int64(2),
+					"readyReplicas":       avail,
+					"availableReplicas":   avail,
+					"unavailableReplicas": int64(2) - avail,
+				},
+			},
+		}, nil
+	}
+	return r.cliFakeReader.Get(ctx, gvr, ns, name)
+}
+
+func (r *cliHITLReader) List(ctx context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, error) {
+	if gvr == engine.GVRPodDisruptionBudgets {
+		r.mu.Lock()
+		hasPDB := r.hasPDB
+		disruptions := r.pdbDisruptions
+		r.mu.Unlock()
+		if !hasPDB {
+			return nil, nil
+		}
+		return []engine.ResourceDoc{{
+			Ref:  engine.ResourceRef{Group: "policy", Version: "v1", Resource: "poddisruptionbudgets", Namespace: opts.Namespace, Name: "checkout-pdb"},
+			Kind: "PodDisruptionBudget",
+			Raw: map[string]any{
+				"metadata": map[string]any{"name": "checkout-pdb", "namespace": opts.Namespace},
+				"spec":     map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "checkout-api"}}},
+				"status": map[string]any{
+					"disruptionsAllowed": disruptions,
+					"currentHealthy":     int64(2),
+					"desiredHealthy":     int64(2),
+					"expectedPods":       int64(2),
+				},
+			},
+		}}, nil
+	}
+	return r.cliFakeReader.List(ctx, gvr, opts)
+}
+
+func (r *cliHITLReader) ApplyPatch(_ context.Context, gvr engine.GVR, ns, name string, _ []byte, _ engine.PatchType) (*engine.ResourceDoc, error) {
+	r.applyCalls.Add(1)
+	r.mu.Lock()
+	r.rv = "43"
+	r.mu.Unlock()
+	return &engine.ResourceDoc{
+		APIVersion: "apps/v1",
+		Kind:       "Deployment",
+		Version:    "43",
+		Ref:        engine.ResourceRef{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource, Namespace: ns, Name: name},
+		Raw:        map[string]any{"metadata": map[string]any{"name": name, "namespace": ns, "resourceVersion": "43", "generation": int64(2)}},
+	}, nil
+}
+
+func newMockHITLOpenAI(t *testing.T) *httptest.Server {
+	t.Helper()
+	const patchArgsJSON = `{"namespace":"prod","resource":"deployments","name":"checkout-api","patchJson":"{\"spec\":{\"replicas\":4}}"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "chat-hitl",
+			"choices": []any{map[string]any{
+				"index":         0,
+				"finish_reason": "stop",
+				"message": map[string]any{
+					"role":    "assistant",
+					"content": "",
+					"tool_calls": []any{map[string]any{
+						"id":   "call_cli_patch_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "apply_resource_patch",
+							"arguments": patchArgsJSON,
+						},
+					}},
+				},
+			}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestCLIHITLFlagsScopeGuardPromptsSIGINTFormatAndExitCodes(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	patchSrv := newMockHITLOpenAI(t)
+	cfgDir := writeKaisYAML(t, filepath.Join(tmp, "cfg"), `apiVersion: kais.io/v1alpha1
+policy:
+  defaultMode: observe
+  contextOverrides:
+    staging-gke: propose
+ai:
+  system2Profile: local
+  profiles:
+    local:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: `+patchSrv.URL+`/v1
+`)
+
+	runHITL := func(
+		ctx context.Context,
+		rd *cliHITLReader,
+		in io.Reader,
+		tty bool,
+		stopFn func(),
+		args ...string,
+	) (string, string, error) {
+		var outBuf, errBuf bytes.Buffer
+		deps := cliDeps{
+			stdin:               in,
+			stdout:              &outBuf,
+			stderr:              &errBuf,
+			auditPath:           filepath.Join(tmp, fmt.Sprintf("audit-%d.jsonl", time.Now().UnixNano())),
+			sessionDir:          filepath.Join(tmp, fmt.Sprintf("sess-%d", time.Now().UnixNano())),
+			isTTY:               func() bool { return tty },
+			stopSignal:          stopFn,
+			rolloutWatchTimeout: 50 * time.Millisecond,
+			rolloutPollInterval: 5 * time.Millisecond,
+			contextManagerFactory: func(_, _ string) (engine.ContextManager, error) {
+				return k8s.NewStaticContextManager("staging-gke",
+					k8s.StaticContext{Name: "staging-gke", Cluster: "gke-staging", Reader: rd},
+					k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: rd},
+				), nil
+			},
+		}
+		err := runMain(ctx, deps, append([]string{"--config", cfgDir}, args...))
+		return outBuf.String(), errBuf.String(), err
+	}
+
+	// 1. Flag validation errors fail BEFORE invoking LLM or cluster.
+	badCombos := [][]string{
+		{"ask", "scale", "--yes", "--no"},
+		{"ask", "scale", "--force", "--no"},
+		{"ask", "scale", "--force"},
+		{"ask", "scale", "--yes", "--readonly"},
+		{"ask", "scale", "--format", "xml"},
+		{"diagnose", "deployment/checkout-api", "--yes"},
+		{"diagnose", "deployment/checkout-api", "--no"},
+		{"diagnose", "deployment/checkout-api", "--force"},
+	}
+	for _, args := range badCombos {
+		rd := newCLIHITLReader()
+		if _, _, err := runHITL(context.Background(), rd, nil, false, nil, args...); err == nil {
+			t.Errorf("expected validation error for args %v", args)
+		}
+		if rd.applyCalls.Load() != 0 {
+			t.Errorf("invalid args %v must execute 0 applies", args)
+		}
+	}
+
+	// 2. --no rejects cleanly and exits 0 with 0 ApplyPatch calls.
+	rdNo := newCLIHITLReader()
+	outNo, _, err := runHITL(context.Background(), rdNo, nil, false, nil, "ask", "scale checkout-api", "-n", "prod", "--no", "--format", "table")
+	if err != nil || rdNo.applyCalls.Load() != 0 || !strings.Contains(outNo, "rejected") {
+		t.Fatalf("--no failed: err=%v apply=%d out=%s", err, rdNo.applyCalls.Load(), outNo)
+	}
+
+	// 3. Non-TTY and --format json without --yes/--no fail closed with 0 writes and valid JSON stdout.
+	rdJSON := newCLIHITLReader()
+	outJSON, _, err := runHITL(context.Background(), rdJSON, nil, true, nil, "ask", "scale checkout-api", "-n", "prod", "--format", "json")
+	if err == nil || rdJSON.applyCalls.Load() != 0 {
+		t.Fatalf("--format json without --yes/--no must fail closed: err=%v apply=%d", err, rdJSON.applyCalls.Load())
+	}
+	var rejView engine.ViewSpec
+	if jErr := json.Unmarshal([]byte(outJSON), &rejView); jErr != nil || rejView.ConfirmOutcome != "rejected" {
+		t.Fatalf("--format json fail-closed must keep stdout pure ViewSpec JSON: jErr=%v view=%+v out=%s", jErr, rejView, outJSON)
+	}
+
+	// 4. --yes namespace scope guard: explicit -n other rejects target in prod; -n all allows!
+	rdScope := newCLIHITLReader()
+	if _, _, err := runHITL(context.Background(), rdScope, nil, false, nil, "ask", "scale checkout-api", "-n", "other", "--yes"); err == nil || rdScope.applyCalls.Load() != 0 {
+		t.Fatalf("--yes with mismatched -n must fail closed: err=%v apply=%d", err, rdScope.applyCalls.Load())
+	}
+	rdAll := newCLIHITLReader()
+	outAll, _, err := runHITL(context.Background(), rdAll, nil, false, nil, "ask", "scale checkout-api", "-n", "all", "--yes", "--format", "table")
+	if err != nil || rdAll.applyCalls.Load() != 1 || !strings.Contains(outAll, ":undo ") {
+		t.Fatalf("--yes with -n all failed: err=%v apply=%d out=%s", err, rdAll.applyCalls.Load(), outAll)
+	}
+
+	// 5. --yes refuses PDB blocker without --force, succeeds with --yes --force, and works on diagnose --deep!
+	rdPDB := newCLIHITLReader()
+	rdPDB.hasPDB = true
+	rdPDB.pdbDisruptions = 0
+	if _, _, err := runHITL(context.Background(), rdPDB, nil, false, nil, "ask", "scale checkout-api", "-n", "prod", "--yes"); err == nil || rdPDB.applyCalls.Load() != 0 {
+		t.Fatalf("--yes without --force must reject PDB blocker: err=%v apply=%d", err, rdPDB.applyCalls.Load())
+	}
+	outForce, _, err := runHITL(context.Background(), rdPDB, nil, false, nil, "diagnose", "deployment/checkout-api", "-n", "prod", "--deep", "--yes", "--force", "--format", "table")
+	if err != nil || rdPDB.applyCalls.Load() != 1 || !strings.Contains(outForce, "applied") {
+		t.Fatalf("diagnose --deep --yes --force failed: err=%v apply=%d out=%s", err, rdPDB.applyCalls.Load(), outForce)
+	}
+
+	// 6. Interactive TTY with PDB blocker: prompt [f/N] on stderr; plain "y" REJECTS! "f" approves!
+	rdTTYPDB := newCLIHITLReader()
+	rdTTYPDB.hasPDB = true
+	rdTTYPDB.pdbDisruptions = 0
+	outY, errY, err := runHITL(context.Background(), rdTTYPDB, strings.NewReader("y\n"), true, nil, "ask", "scale checkout-api", "-n", "prod", "--format", "table")
+	if err != nil || rdTTYPDB.applyCalls.Load() != 0 || !strings.Contains(errY, "[f/N]") || !strings.Contains(outY, "rejected") {
+		t.Fatalf("plain y on [f/N] must reject: err=%v apply=%d stderr=%s stdout=%s", err, rdTTYPDB.applyCalls.Load(), errY, outY)
+	}
+	outF, _, err := runHITL(context.Background(), rdTTYPDB, strings.NewReader("f\n"), true, nil, "ask", "scale checkout-api", "-n", "prod", "--format", "table")
+	if err != nil || rdTTYPDB.applyCalls.Load() != 1 || !strings.Contains(outF, "applied") {
+		t.Fatalf("f on [f/N] must apply: err=%v apply=%d stdout=%s", err, rdTTYPDB.applyCalls.Load(), outF)
+	}
+
+	// 7. Interactive TTY EOF fails closed (exits non-zero, 0 applies).
+	rdEOF := newCLIHITLReader()
+	if _, _, err := runHITL(context.Background(), rdEOF, strings.NewReader(""), true, nil, "ask", "scale checkout-api", "-n", "prod"); err == nil || rdEOF.applyCalls.Load() != 0 {
+		t.Fatalf("interactive EOF must fail closed: err=%v apply=%d", err, rdEOF.applyCalls.Load())
+	}
+
+	// 8. Interactive TTY 1st SIGINT at prompt rejects cleanly and exits non-zero (pipe closed in t.Cleanup).
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pr.Close()
+		_ = pw.Close()
+	})
+	promptCtx, promptCancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		promptCancel()
+	}()
+	rdSigPrompt := newCLIHITLReader()
+	if _, _, err := runHITL(promptCtx, rdSigPrompt, pr, true, nil, "ask", "scale checkout-api", "-n", "prod"); err == nil || rdSigPrompt.applyCalls.Load() != 0 {
+		t.Fatalf("SIGINT at prompt must reject & exit non-zero: err=%v apply=%d", err, rdSigPrompt.applyCalls.Load())
+	}
+
+	// 9. 1st SIGINT during rollout watch cancels ONLY watch, triggers stopSignal, prints AuditID + :undo hint, and exits 0!
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	var stopCalled atomic.Bool
+	rdWatchCancel := newCLIHITLReader()
+	rdWatchCancel.rolloutReady = false
+	rdWatchCancel.watchBlocks = make(chan struct{})
+	rdWatchCancel.onWatchPoll = func(poll int) {
+		if poll == 1 {
+			watchCancel()
+		}
+	}
+	outWC, _, err := runHITL(watchCtx, rdWatchCancel, nil, false, func() { stopCalled.Store(true) }, "ask", "scale checkout-api", "-n", "prod", "--yes", "--format", "table")
+	if err != nil || rdWatchCancel.applyCalls.Load() != 1 || !stopCalled.Load() || !strings.Contains(outWC, "cancelled") || !strings.Contains(outWC, ":undo ") {
+		t.Fatalf("1st SIGINT during watch must exit 0 with AuditID+:undo and call stopSignal: err=%v apply=%d stop=%v out=%s",
+			err, rdWatchCancel.applyCalls.Load(), stopCalled.Load(), outWC)
+	}
+
+	// 10. Timed-out rollout renders ViewSpec to stdout AND exits non-zero.
+	rdTO := newCLIHITLReader()
+	rdTO.rolloutReady = false
+	outTO, errTO, err := runHITL(context.Background(), rdTO, nil, false, nil, "ask", "scale checkout-api", "-n", "prod", "--yes", "--format", "table")
+	if err == nil || !strings.Contains(outTO, "timed-out") {
+		t.Fatalf("timed-out rollout must render ViewSpec and exit non-zero: err=%v out=%s", err, outTO)
+	}
+	if !strings.Contains(errTO, "rolling out deployment prod/checkout-api") {
+		t.Errorf("expected StreamDelta.Status rollout progress on stderr in table mode, got %q", errTO)
+	}
+	rdJSONApply := newCLIHITLReader()
+	outJSONApply, errJSONApply, err := runHITL(context.Background(), rdJSONApply, nil, false, nil, "ask", "scale checkout-api", "-n", "prod", "--yes", "--format", "json")
+	if err != nil || strings.Contains(errJSONApply, "rolling out") {
+		t.Fatalf("--yes --format json must succeed and suppress rollout status on stderr: err=%v stderr=%q", err, errJSONApply)
+	}
+	var appliedJSONView engine.ViewSpec
+	if jErr := json.Unmarshal([]byte(outJSONApply), &appliedJSONView); jErr != nil || appliedJSONView.ConfirmOutcome != "applied" || appliedJSONView.Rollout == nil || appliedJSONView.Rollout.State != "ready" {
+		t.Fatalf("--yes --format json stdout must be pure ViewSpec JSON: jErr=%v view=%+v", jErr, appliedJSONView)
+	}
+
+	// 11. Interactive TTY without PDB blocker: "y" approves and "n" rejects cleanly (exit 0).
+	rdTTYY := newCLIHITLReader()
+	outClearY, errClearY, err := runHITL(context.Background(), rdTTYY, strings.NewReader("y\n"), true, nil, "ask", "scale checkout-api", "-n", "prod", "--format", "table")
+	if err != nil || rdTTYY.applyCalls.Load() != 1 || !strings.Contains(errClearY, "[y/N]") || !strings.Contains(outClearY, "applied") {
+		t.Fatalf("interactive y when clear failed: err=%v apply=%d stderr=%s stdout=%s", err, rdTTYY.applyCalls.Load(), errClearY, outClearY)
+	}
+	rdTTYN := newCLIHITLReader()
+	outClearN, _, err := runHITL(context.Background(), rdTTYN, strings.NewReader("n\n"), true, nil, "ask", "scale checkout-api", "-n", "prod", "--format", "table")
+	if err != nil || rdTTYN.applyCalls.Load() != 0 || !strings.Contains(outClearN, "rejected") {
+		t.Fatalf("interactive n when clear failed: err=%v apply=%d stdout=%s", err, rdTTYN.applyCalls.Load(), outClearN)
+	}
+
+	// 12. Non-TTY in table format without --yes/--no fails closed with 0 applies.
+	rdNonTTY := newCLIHITLReader()
+	if _, _, err := runHITL(context.Background(), rdNonTTY, nil, false, nil, "ask", "scale checkout-api", "-n", "prod", "--format", "table"); err == nil || rdNonTTY.applyCalls.Load() != 0 {
+		t.Fatalf("non-TTY table without --yes/--no must fail closed: err=%v apply=%d", err, rdNonTTY.applyCalls.Load())
+	}
+
+	// 13. --yes starting-context guard: model switches context staging-gke -> prod-gke mid-turn then proposes patch -> --yes refuses!
+	var swCalls atomic.Int32
+	swSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		step := swCalls.Add(1)
+		if step == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "chat-sw-1",
+				"choices": []any{map[string]any{
+					"index": 0, "finish_reason": "stop",
+					"message": map[string]any{
+						"role": "assistant", "content": "",
+						"tool_calls": []any{map[string]any{
+							"id": "call_sw_1", "type": "function",
+							"function": map[string]any{"name": "switch_kube_context", "arguments": `{"context":"prod-gke"}`},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "chat-sw-2",
+			"choices": []any{map[string]any{
+				"index": 0, "finish_reason": "stop",
+				"message": map[string]any{
+					"role": "assistant", "content": "",
+					"tool_calls": []any{map[string]any{
+						"id": "call_sw_2", "type": "function",
+						"function": map[string]any{"name": "apply_resource_patch", "arguments": `{"namespace":"prod","resource":"deployments","name":"checkout-api","patchJson":"{\"spec\":{\"replicas\":4}}"}`},
+					}},
+				},
+			}},
+		})
+	}))
+	t.Cleanup(swSrv.Close)
+	swCfgDir := writeKaisYAML(t, filepath.Join(tmp, "cfg-sw"), `apiVersion: kais.io/v1alpha1
+policy:
+  defaultMode: observe
+  contextOverrides:
+    staging-gke: propose
+    prod-gke: propose
+ai:
+  system2Profile: local
+  profiles:
+    local:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: `+swSrv.URL+`/v1
+`)
+	rdSw := newCLIHITLReader()
+	var swOut, swErr bytes.Buffer
+	errSw := runMain(context.Background(), cliDeps{
+		stdout:     &swOut,
+		stderr:     &swErr,
+		auditPath:  filepath.Join(tmp, "audit-sw.jsonl"),
+		sessionDir: filepath.Join(tmp, "sess-sw"),
+		contextManagerFactory: func(_, _ string) (engine.ContextManager, error) {
+			return k8s.NewStaticContextManager("staging-gke",
+				k8s.StaticContext{Name: "staging-gke", Cluster: "gke-staging", Reader: rdSw},
+				k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: rdSw},
+			), nil
+		},
+	}, []string{"--config", swCfgDir, "ask", "switch and scale", "-n", "prod", "--yes", "--format", "table"})
+	if errSw == nil || rdSw.applyCalls.Load() != 0 || !strings.Contains(errSw.Error(), "starting context") {
+		t.Fatalf("--yes starting-context drift must refuse: err=%v apply=%d out=%s", errSw, rdSw.applyCalls.Load(), swOut.String())
+	}
+
+	// 14. sanitizeCLIStatus strips ANSI CSI/OSC escapes and control chars.
+	if got := sanitizeCLIStatus("\x1b[31mrollout\x1b[0m \x1b]0;evil\x07ok\tnow\r\n"); got != "rollout ok now" {
+		t.Errorf("sanitizeCLIStatus unexpected: %q", got)
+	}
+}
+
+func TestCLIFormatRendersRolloutPDBWarningsAndUndoHintAcrossFormats(t *testing.T) {
+	t.Parallel()
+
+	view := &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          "Patch APPLIED: prod/checkout-api",
+		Subtitle:       "Outcome=applied | audit=aud-fmt-1",
+		Tier:           engine.TierSystem2Deep,
+		RouterMode:     "gemini/gemini-3-flash",
+		AuditID:        "aud-fmt-1",
+		ConfirmOutcome: "applied",
+		DiffPreview: &engine.PatchPreview{
+			UnifiedDiff: "- replicas: 2\n+ replicas: 4\n",
+			PDBWarnings: []string{"PDB prod/checkout-pdb blocks disruptions (disruptionsAllowed=0)"},
+		},
+		Rollout: &engine.RolloutStatus{
+			State:             "ready",
+			Target:            engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+			DesiredReplicas:   4,
+			UpdatedReplicas:   4,
+			ReadyReplicas:     4,
+			AvailableReplicas: 4,
+			Generation:        3,
+			ObservedGen:       3,
+			ElapsedMs:         420,
+			Message:           "deployment prod/checkout-api ready (4/4 available)",
+		},
+		Chips: []engine.ActionChip{{
+			Hotkey:  "1",
+			Label:   "Undo Dry-Run",
+			Command: ":undo aud-fmt-1 --dry-run",
+			Tier:    engine.TierLocalFast,
+		}},
+	}
+
+	for _, format := range []string{"table", "md"} {
+		var buf bytes.Buffer
+		if err := renderViewSpec(&buf, view, format); err != nil {
+			t.Fatalf("renderViewSpec(%s): %v", format, err)
+		}
+		out := buf.String()
+		for _, want := range []string{"checkout-pdb", "disruptionsAllowed=0", "ready", "4/4", ":undo aud-fmt-1 --dry-run"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("%s format missing %q:\n%s", format, want, out)
+			}
+		}
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := renderViewSpec(&jsonBuf, view, "json"); err != nil {
+		t.Fatalf("renderViewSpec(json): %v", err)
+	}
+	var rt engine.ViewSpec
+	if err := json.Unmarshal(jsonBuf.Bytes(), &rt); err != nil || rt.Rollout == nil || rt.Rollout.State != "ready" {
+		t.Fatalf("json format must stay pure ViewSpec JSON: err=%v rt=%+v", err, rt)
 	}
 }

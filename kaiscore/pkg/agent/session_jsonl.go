@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
 
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
@@ -211,13 +212,29 @@ func (s *JSONLSessionService) sessionFilePath(appName, userID, sessionID string)
 }
 
 func scrubEventInPlace(ev *session.Event, scrubber *redact.Scrubber) {
-	if ev == nil || scrubber == nil || ev.Content == nil {
+	if ev == nil || scrubber == nil {
 		return
 	}
-	scrubContentInPlace(ev.Content, scrubber)
+	if ev.Content != nil {
+		scrubContentInPlace(ev.Content, scrubber)
+	}
+	scrubRequestedConfirmationsInPlace(&ev.Actions, scrubber)
+}
+
+func scrubRequestedConfirmationsInPlace(actions *session.EventActions, scrubber *redact.Scrubber) {
+	if actions == nil || scrubber == nil || len(actions.RequestedToolConfirmations) == 0 {
+		return
+	}
+	for fcID, tc := range actions.RequestedToolConfirmations {
+		tc.Hint = scrubTextFull(tc.Hint, scrubber)
+		tc.Payload = deepScrubValue(tc.Payload, scrubber, nil)
+		actions.RequestedToolConfirmations[fcID] = tc
+	}
 }
 
 // scrubContentInPlace scrubs text, function-call arguments, and function responses on a Content.
+// For adk_request_confirmation calls, originalFunctionCall.{id,name} are preserved verbatim and
+// mutated args are cloned so ADK's shared *genai.FunctionCall pointer is not corrupted.
 func scrubContentInPlace(c *genai.Content, scrubber *redact.Scrubber) {
 	if c == nil || scrubber == nil {
 		return
@@ -230,11 +247,75 @@ func scrubContentInPlace(c *genai.Content, scrubber *redact.Scrubber) {
 			part.Text = scrubber.ScrubText(part.Text)
 		}
 		if part.FunctionCall != nil && part.FunctionCall.Args != nil {
-			scrubMapInPlace(part.FunctionCall.Args, scrubber)
+			if part.FunctionCall.Name == toolconfirmation.FunctionCallName {
+				scrubConfirmationCallArgs(part.FunctionCall.Args, scrubber)
+			} else {
+				scrubMapInPlace(part.FunctionCall.Args, scrubber)
+			}
 		}
 		if part.FunctionResponse != nil && part.FunctionResponse.Response != nil {
 			scrubMapInPlace(part.FunctionResponse.Response, scrubber)
 		}
+	}
+}
+
+func scrubConfirmationCallArgs(args map[string]any, scrubber *redact.Scrubber) {
+	for k, v := range args {
+		switch k {
+		case "originalFunctionCall":
+			args[k] = scrubOriginalFunctionCall(v, scrubber)
+		case "toolConfirmation":
+			args[k] = scrubToolConfirmationValue(v, scrubber)
+		default:
+			args[k] = deepScrubValue(v, scrubber, nil)
+		}
+	}
+}
+
+func scrubOriginalFunctionCall(v any, scrubber *redact.Scrubber) any {
+	switch fc := v.(type) {
+	case *genai.FunctionCall:
+		if fc == nil {
+			return nil
+		}
+		cp := *fc
+		if fc.Args != nil {
+			if scrubbed, ok := deepScrubValue(fc.Args, scrubber, nil).(map[string]any); ok {
+				cp.Args = scrubbed
+			}
+		}
+		return &cp
+	case map[string]any:
+		out := make(map[string]any, len(fc))
+		for k, val := range fc {
+			if k == "id" || k == "name" {
+				out[k] = val
+				continue
+			}
+			out[k] = deepScrubValue(val, scrubber, nil)
+		}
+		return out
+	default:
+		return deepScrubValue(v, scrubber, nil)
+	}
+}
+
+func scrubToolConfirmationValue(v any, scrubber *redact.Scrubber) any {
+	switch tc := v.(type) {
+	case toolconfirmation.ToolConfirmation:
+		tc.Hint = scrubTextFull(tc.Hint, scrubber)
+		tc.Payload = deepScrubValue(tc.Payload, scrubber, nil)
+		return tc
+	case *toolconfirmation.ToolConfirmation:
+		if tc == nil {
+			return nil
+		}
+		cp := *tc
+		cp.Hint = scrubTextFull(cp.Hint, scrubber)
+		cp.Payload = deepScrubValue(cp.Payload, scrubber, nil)
+		return &cp
+	default:
+		return deepScrubValue(v, scrubber, nil)
 	}
 }
 

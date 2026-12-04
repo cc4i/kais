@@ -291,6 +291,118 @@
       "type": "directive",
       "targets": ["kaiscore/cmd/kais-cli/", "cmd/kais-tui/"],
       "must_contain": ["NotifyContext", "StartupWarnings", ".Close()"]
+    },
+    {
+      "id": "eval-phase4-3-engine-hitl",
+      "name": "Milestone 005.3 Additive Engine HITL, Rollout & ContextEpoch Contracts",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/engine/"],
+      "must_contain": [
+        "ActionConfirm",
+        "PendingConfirmation",
+        "ConfirmationDecision",
+        "RolloutStatus",
+        "ConfirmationAgent",
+        "ContextEpochProvider",
+        "json:\"confirm,omitempty\"",
+        "json:\"rollout,omitempty\"",
+        "json:\"status,omitempty\""
+      ]
+    },
+    {
+      "id": "eval-phase4-3-k8s-pdb-rollout",
+      "name": "Milestone 005.3 Lean K8s PDB Guards, Rollout Watch & ContextEpoch (Zero Umbrella Clientsets)",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/k8s/"],
+      "must_contain": [
+        "ContextEpoch",
+        "EvaluatePDBBlockers",
+        "WatchRolloutReadiness",
+        "RolloutWatchOptions",
+        "disruptionsAllowed"
+      ],
+      "must_not_contain": [
+        "\"k8s.io/client-go/kubernetes",
+        "\"k8s.io/client-go/discovery",
+        "\"k8s.io/client-go/dynamic/dynamicinformer"
+      ]
+    },
+    {
+      "id": "eval-phase4-3-policy-hitl",
+      "name": "Milestone 005.3 PolicyGate RecordDecision Allowlist, Inline-KV Scrub & RV Pinning",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/policy/"],
+      "must_contain": [
+        "RecordDecision",
+        "\"invalidated\"",
+        "InjectResourceVersion",
+        "ScrubInlineKV"
+      ]
+    },
+    {
+      "id": "eval-phase4-3-agent-hitl",
+      "name": "Milestone 005.3 ADK-Go v2.8.0 HITL Remediation Tool, WithoutCancel & SkipSummarization",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/agent/"],
+      "must_contain": [
+        "apply_resource_patch",
+        "ConfirmPending",
+        "InvalidatePending",
+        "InvalidatePendingIfStale",
+        "RequestConfirmation",
+        "WithoutCancel",
+        "SkipSummarization",
+        "RequestedToolConfirmations"
+      ],
+      "must_not_contain": [
+        "DeterministicRoute",
+        "\"github.com/cc4i/kais/kaiscore/pkg/orchestrator\""
+      ]
+    },
+    {
+      "id": "eval-phase4-3-orchestrator-hitl",
+      "name": "Milestone 005.3 Orchestrator ActionConfirm Dispatch, Selective Invalidation & Diff Promotion",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/orchestrator/"],
+      "must_contain": [
+        "ActionConfirm",
+        "ConfirmationAgent",
+        "ContextEpochProvider",
+        "InvalidatePendingIfStale",
+        "apply_resource_patch"
+      ]
+    },
+    {
+      "id": "eval-phase4-3-cli-hitl",
+      "name": "Milestone 005.3 Headless kais-cli HITL Approval Flags, PDB Force Guard & Rollout Format",
+      "type": "directive",
+      "targets": ["kaiscore/cmd/kais-cli/"],
+      "must_contain": [
+        "ActionConfirm",
+        "PendingConfirmation",
+        "HasPDBBlocker",
+        "--force",
+        "Rollout"
+      ]
+    },
+    {
+      "id": "eval-phase4-3-tui-hitl",
+      "name": "Milestone 005.3 TUI Contextual Approval Keys, Rollout Watch Card & Firewall Compliance",
+      "type": "directive",
+      "targets": ["internal/tui/"],
+      "must_contain": [
+        "ActionConfirm",
+        "PendingConfirmation",
+        "HasPDBBlocker",
+        "Rollout",
+        "ROLLOUT WATCH"
+      ],
+      "must_not_contain": [
+        "\"google.golang.org/adk",
+        "\"k8s.io/api",
+        "\"github.com/cc4i/kais/kaiscore/pkg/agent\"",
+        "\"github.com/cc4i/kais/kaiscore/pkg/k8s\""
+      ]
     }
   ]
 }

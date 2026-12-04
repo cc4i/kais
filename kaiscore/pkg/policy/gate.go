@@ -104,14 +104,35 @@ func scrubPolicyError(err error, scrubber *redact.Scrubber) error {
 	}
 }
 
-func validateIncomingPatch(gvr engine.GVR, patch []byte, scrubber *redact.Scrubber) error {
+func validateIncomingPatch(gvr engine.GVR, ns, name string, patch []byte, scrubber *redact.Scrubber, forbidRV bool) error {
 	obj, err := decodeJSONObject(patch)
 	if err != nil {
 		return err
 	}
 	if rawMeta, exists := obj["metadata"]; exists {
-		if _, ok := rawMeta.(map[string]any); !ok {
+		meta, ok := rawMeta.(map[string]any)
+		if !ok {
 			return errors.New("patch metadata must be a JSON object")
+		}
+		if _, hasUID := meta["uid"]; hasUID {
+			return errors.New("patch must not set metadata.uid")
+		}
+		if forbidRV {
+			if _, hasRV := meta["resourceVersion"]; hasRV {
+				return errors.New("patch must not set metadata.resourceVersion")
+			}
+		}
+		if rawNS, hasNS := meta["namespace"]; hasNS {
+			metaNS, ok := rawNS.(string)
+			if !ok || strings.TrimSpace(metaNS) != strings.TrimSpace(ns) {
+				return errors.New("patch metadata.namespace does not match target namespace")
+			}
+		}
+		if rawName, hasName := meta["name"]; hasName {
+			metaName, ok := rawName.(string)
+			if !ok || strings.TrimSpace(metaName) != strings.TrimSpace(name) {
+				return errors.New("patch metadata.name does not match target name")
+			}
 		}
 	}
 	if JSONContainsRedacted(patch) {
@@ -222,7 +243,7 @@ func (g *Gate) ProposePatch(
 	if err := g.CheckMutation(clusterContext, "patch"); err != nil {
 		return nil, nil, err
 	}
-	if err := validateIncomingPatch(gvr, patch, scrubber); err != nil {
+	if err := validateIncomingPatch(gvr, ns, name, patch, scrubber, true); err != nil {
 		return nil, nil, scrubPolicyError(err, scrubber)
 	}
 	if reader == nil {
@@ -294,7 +315,7 @@ func (g *Gate) ApplyApprovedPatch(
 	if err := g.CheckMutation(clusterContext, "apply-patch"); err != nil {
 		return nil, nil, err
 	}
-	if err := validateIncomingPatch(gvr, patch, scrubber); err != nil {
+	if err := validateIncomingPatch(gvr, ns, name, patch, scrubber, false); err != nil {
 		return nil, nil, scrubPolicyError(err, scrubber)
 	}
 	if reader == nil {
@@ -347,6 +368,49 @@ func (g *Gate) ApplyApprovedPatch(
 		return nil, nil, err
 	}
 	return doc, &rec, nil
+}
+
+// RecordDecision appends a scrubbed non-approved HITL audit decision ("rejected", "invalidated", or "denied").
+func (g *Gate) RecordDecision(
+	clusterContext string,
+	gvr engine.GVR,
+	ns, name string,
+	patch []byte,
+	patchType engine.PatchType,
+	rv, model, decision, reason string,
+) (*AuditRecord, error) {
+	switch decision {
+	case "rejected", "invalidated", "denied":
+	default:
+		return nil, fmt.Errorf("unsupported audit decision %q", decision)
+	}
+	scrubber := g.activeScrubber()
+	appliedPatch := ""
+	if len(bytes.TrimSpace(patch)) > 0 {
+		appliedPatch = ScrubPatchForAudit(gvr, patch, scrubber)
+	}
+	cleanReason := scrubber.ScrubText(scrubber.ScrubInlineKV(reason))
+	rec := AuditRecord{
+		APIVersion:      AuditAPIVersion,
+		ID:              newAuditID(),
+		Timestamp:       time.Now().UTC(),
+		Context:         clusterContext,
+		PolicyMode:      g.EffectiveMode(clusterContext),
+		Action:          "patch",
+		Target:          engine.ResourceRef{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource, Namespace: ns, Name: name},
+		PatchType:       patchType,
+		AppliedPatch:    appliedPatch,
+		ResourceVersion: strings.TrimSpace(rv),
+		Model:           model,
+		Decision:        decision,
+		Approved:        false,
+		DryRunPassed:    false,
+		Error:           cleanReason,
+	}
+	if err := g.store.Append(rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
 }
 
 // ListUndoable inspects audit.jsonl via ListWithWarnings, excludes non-mutation noise

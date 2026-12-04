@@ -367,3 +367,187 @@ func TestPhase42WarningsJSONSerialization(t *testing.T) {
 		t.Errorf("ViewSpec JSON should omit empty warnings: %s", string(evRaw))
 	}
 }
+
+func TestActionConfirmValidateAllowsEmptyInputAndRejectsInvalidDecision(t *testing.T) {
+	t.Parallel()
+
+	if !engine.ActionConfirm.Valid() {
+		t.Fatalf("expected ActionConfirm to be valid")
+	}
+
+	validCases := []struct {
+		name string
+		act  engine.Action
+	}{
+		{
+			name: "approve with empty input",
+			act: engine.Action{
+				Kind:    engine.ActionConfirm,
+				Confirm: &engine.ConfirmationDecision{ConfirmationID: "conf-1", Approved: true},
+			},
+		},
+		{
+			name: "force approve with empty input",
+			act: engine.Action{
+				Kind:    engine.ActionConfirm,
+				Confirm: &engine.ConfirmationDecision{ConfirmationID: "conf-2", Approved: true, Force: true, Reason: "override pdb"},
+			},
+		},
+		{
+			name: "reject with empty input",
+			act: engine.Action{
+				Kind:    engine.ActionConfirm,
+				Confirm: &engine.ConfirmationDecision{ConfirmationID: "conf-3", Approved: false, Reason: "user rejected"},
+			},
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := tc.act.Validate(); err != nil {
+				t.Errorf("expected valid ActionConfirm, got %v", err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		act  engine.Action
+	}{
+		{
+			name: "nil confirm decision",
+			act:  engine.Action{Kind: engine.ActionConfirm},
+		},
+		{
+			name: "blank confirmation ID",
+			act: engine.Action{
+				Kind:    engine.ActionConfirm,
+				Confirm: &engine.ConfirmationDecision{ConfirmationID: "   ", Approved: true},
+			},
+		},
+		{
+			name: "force without approve",
+			act: engine.Action{
+				Kind:    engine.ActionConfirm,
+				Confirm: &engine.ConfirmationDecision{ConfirmationID: "conf-4", Approved: false, Force: true},
+			},
+		},
+		{
+			name: "non-confirm kinds still require input",
+			act:  engine.Action{Kind: engine.ActionCLI, Input: "   "},
+		},
+		{
+			name: "undo still requires input",
+			act:  engine.Action{Kind: engine.ActionUndo, Input: ""},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := tc.act.Validate(); err == nil {
+				t.Errorf("expected Action.Validate() error for %s", tc.name)
+			}
+		})
+	}
+
+	// Verify JSON round-trip and omitempty behavior for additive HITL and Rollout contracts.
+	ts := time.Date(2026, 12, 4, 10, 30, 0, 0, time.UTC)
+	pending := &engine.PendingConfirmation{
+		ID:              "conf-123",
+		SessionID:       "sess-1",
+		Context:         "staging-gke",
+		Target:          engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "api"},
+		ResourceVersion: "101",
+		HasPDBBlocker:   true,
+		PDBWarnings:     []string{"PDB api-pdb has disruptionsAllowed=0"},
+		Hint:            "Scale deployment prod/api to 4 replicas",
+		AuditPreviewID:  "aud-prev-1",
+		CreatedAt:       ts,
+	}
+	rollout := &engine.RolloutStatus{
+		State:             "ready",
+		Target:            pending.Target,
+		DesiredReplicas:   4,
+		UpdatedReplicas:   4,
+		ReadyReplicas:     4,
+		AvailableReplicas: 4,
+		Generation:        3,
+		ObservedGen:       3,
+		ElapsedMs:         1250,
+		Message:           "Deployment prod/api ready (4/4)",
+	}
+
+	actRaw, err := json.Marshal(engine.Action{
+		Kind:    engine.ActionConfirm,
+		Confirm: &engine.ConfirmationDecision{ConfirmationID: "conf-123", Approved: true, Force: true},
+	})
+	if err != nil {
+		t.Fatalf("marshal ActionConfirm: %v", err)
+	}
+	if !strings.Contains(string(actRaw), `"confirm":{"confirmationId":"conf-123","approved":true,"force":true}`) {
+		t.Errorf("unexpected ActionConfirm JSON: %s", string(actRaw))
+	}
+
+	deltaRaw, err := json.Marshal(engine.StreamDelta{Status: "Waiting for rollout 2/4 ready"})
+	if err != nil {
+		t.Fatalf("marshal StreamDelta: %v", err)
+	}
+	if !strings.Contains(string(deltaRaw), `"status":"Waiting for rollout 2/4 ready"`) {
+		t.Errorf("unexpected StreamDelta JSON: %s", string(deltaRaw))
+	}
+	emptyDeltaRaw, _ := json.Marshal(engine.StreamDelta{Text: "hi"})
+	if strings.Contains(string(emptyDeltaRaw), `"status"`) {
+		t.Errorf("StreamDelta should omit empty status: %s", string(emptyDeltaRaw))
+	}
+
+	deep := engine.DeepAnalysisResult{
+		Narrative:           "Applied",
+		Provider:            "gemini",
+		Model:               "gemini-3-flash",
+		PendingConfirmation: pending,
+		Rollout:             rollout,
+		ConfirmOutcome:      "applied",
+	}
+	deepRaw, err := json.Marshal(deep)
+	if err != nil {
+		t.Fatalf("marshal DeepAnalysisResult: %v", err)
+	}
+	var rtDeep engine.DeepAnalysisResult
+	if err := json.Unmarshal(deepRaw, &rtDeep); err != nil {
+		t.Fatalf("unmarshal DeepAnalysisResult: %v", err)
+	}
+	if rtDeep.ConfirmOutcome != "applied" || rtDeep.PendingConfirmation == nil || rtDeep.PendingConfirmation.ID != "conf-123" || rtDeep.Rollout == nil || rtDeep.Rollout.State != "ready" {
+		t.Fatalf("DeepAnalysisResult round-trip mismatch: %+v", rtDeep)
+	}
+
+	view := engine.ViewSpec{
+		Kind:                engine.ViewDiffConfirmation,
+		Title:               "Patch Applied",
+		Tier:                engine.TierSystem2Deep,
+		PendingConfirmation: pending,
+		Rollout:             rollout,
+		AuditID:             "aud-1",
+		ConfirmOutcome:      "applied",
+	}
+	if err := view.Validate(); err != nil {
+		t.Fatalf("ViewSpec.Validate(): %v", err)
+	}
+	viewRaw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal ViewSpec: %v", err)
+	}
+	var rtView engine.ViewSpec
+	if err := json.Unmarshal(viewRaw, &rtView); err != nil {
+		t.Fatalf("unmarshal ViewSpec: %v", err)
+	}
+	if rtView.PendingConfirmation == nil || !rtView.PendingConfirmation.HasPDBBlocker || rtView.Rollout == nil || rtView.Rollout.ObservedGen != 3 {
+		t.Fatalf("ViewSpec round-trip mismatch: %+v", rtView)
+	}
+
+	emptyViewRaw, _ := json.Marshal(engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Pods", Tier: engine.TierLocalFast})
+	for _, omit := range []string{`"pendingConfirmation"`, `"rollout"`} {
+		if strings.Contains(string(emptyViewRaw), omit) {
+			t.Errorf("ViewSpec should omit empty %s: %s", omit, string(emptyViewRaw))
+		}
+	}
+}

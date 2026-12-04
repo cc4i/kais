@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -34,9 +35,13 @@ type KubeContextManager struct {
 	reader  engine.ClusterReader
 	build   readerBuildFunc
 	closed  bool
+	epoch   atomic.Uint64
 }
 
-var _ engine.ContextManager = (*KubeContextManager)(nil)
+var (
+	_ engine.ContextManager       = (*KubeContextManager)(nil)
+	_ engine.ContextEpochProvider = (*KubeContextManager)(nil)
+)
 
 // NewKubeContextManager snapshots local kubeconfig (explicit path or default loading rules).
 // A non-empty initialContext must exist in kubeconfig; an empty one defaults to current-context,
@@ -123,6 +128,12 @@ func (m *KubeContextManager) ListContexts() ([]engine.ContextInfo, error) {
 	return out, nil
 }
 
+// ContextEpoch returns the monotonically increasing switch counter (increments only when
+// SwitchContext transitions to a different context name).
+func (m *KubeContextManager) ContextEpoch() uint64 {
+	return m.epoch.Load()
+}
+
 // SwitchContext validates name against local kubeconfig, builds the new reader first, and only
 // then swaps state and closes the previous reader. Failures leave the active context untouched.
 func (m *KubeContextManager) SwitchContext(name string) (engine.ClusterReader, error) {
@@ -145,9 +156,13 @@ func (m *KubeContextManager) SwitchContext(name string) (engine.ClusterReader, e
 	if err != nil {
 		return nil, fmt.Errorf("build reader for context %q: %w", name, err)
 	}
+	changed := name != m.current
 	prev := m.reader
 	m.reader = next
 	m.current = name
+	if changed {
+		m.epoch.Add(1)
+	}
 	if prev != nil {
 		prev.Close()
 	}
@@ -197,9 +212,13 @@ type StaticContextManager struct {
 	current  string
 	closed   bool
 	closeAll sync.Once
+	epoch    atomic.Uint64
 }
 
-var _ engine.ContextManager = (*StaticContextManager)(nil)
+var (
+	_ engine.ContextManager       = (*StaticContextManager)(nil)
+	_ engine.ContextEpochProvider = (*StaticContextManager)(nil)
+)
 
 // NewStaticContextManager builds a StaticContextManager with current as the active context.
 func NewStaticContextManager(current string, entries ...StaticContext) *StaticContextManager {
@@ -250,6 +269,11 @@ func (m *StaticContextManager) ListContexts() ([]engine.ContextInfo, error) {
 	return out, nil
 }
 
+// ContextEpoch returns the monotonically increasing switch counter.
+func (m *StaticContextManager) ContextEpoch() uint64 {
+	return m.epoch.Load()
+}
+
 // SwitchContext switches among fixture contexts with the same allowlist semantics as KubeContextManager.
 func (m *StaticContextManager) SwitchContext(name string) (engine.ClusterReader, error) {
 	name = strings.TrimSpace(name)
@@ -264,6 +288,9 @@ func (m *StaticContextManager) SwitchContext(name string) (engine.ClusterReader,
 	e, ok := m.entries[name]
 	if !ok {
 		return nil, unknownContextError(name, m.names)
+	}
+	if name != m.current {
+		m.epoch.Add(1)
 	}
 	m.current = name
 	return e.Reader, nil

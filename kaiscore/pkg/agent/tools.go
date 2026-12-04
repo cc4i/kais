@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -34,12 +33,20 @@ type sessionContext struct {
 	// toolMu serializes intra-turn tool execution (ADK runs parallel calls concurrently).
 	toolMu sync.Mutex
 
-	mu         sync.Mutex
-	ctxMgr     engine.ContextManager
-	reader     engine.ClusterReader
-	clusterCtx string
-	defaultNS  string
-	captured   *engine.ViewSpec
+	mu           sync.Mutex
+	ctxMgr       engine.ContextManager
+	reader       engine.ClusterReader
+	clusterCtx   string
+	defaultNS    string
+	captured     *engine.ViewSpec
+	patchLatched bool
+}
+
+func (s *sessionContext) ContextEpoch() uint64 {
+	if ep, ok := s.ctxMgr.(engine.ContextEpochProvider); ok {
+		return ep.ContextEpoch()
+	}
+	return 0
 }
 
 func (s *sessionContext) Current() (string, engine.ClusterReader, error) {
@@ -63,11 +70,24 @@ func (s *sessionContext) ClusterContext() string {
 	return s.clusterCtx
 }
 
-func (s *sessionContext) resetTurn(ns string) {
+func (s *sessionContext) resetTurn(ns string, allowPatch bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.defaultNS = ns
 	s.captured = nil
+	s.patchLatched = allowPatch
+}
+
+func (s *sessionContext) setPatchLatched(allow bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.patchLatched = allow
+}
+
+func (s *sessionContext) patchToolsLatched() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.patchLatched
 }
 
 func (s *sessionContext) namespace() string {
@@ -100,6 +120,7 @@ type toolDeps struct {
 	sc       *sessionContext
 	scrubber *redact.Scrubber
 	gate     *policy.Gate
+	hitl     *hitlBridge
 }
 
 func (d toolDeps) policyFor(ctxName string) engine.PolicyMode {
@@ -110,6 +131,9 @@ func (d toolDeps) policyFor(ctxName string) engine.PolicyMode {
 }
 
 func (d toolDeps) capture(v *engine.ViewSpec) {
+	if d.hitl != nil && d.hitl.hasPending() {
+		return
+	}
 	scrubViewSpec(v, d.scrubber)
 	d.sc.capture(v)
 }
@@ -205,9 +229,10 @@ func resourceTitle(gvr engine.GVR, ns, ctxName string) string {
 	}
 }
 
-// buildTools constructs the ADK function tools. propose_resource_patch is registered only when
-// registerPatch is true (PolicyGate present and the initial context is not in observe mode).
-func buildTools(d toolDeps, registerPatch bool) ([]tool.Tool, error) {
+// buildTools constructs the static read-only and context-switching ADK function tools.
+// Patch tools (propose_resource_patch and apply_resource_patch) are exposed dynamically
+// by policyPatchToolset.
+func buildTools(d toolDeps) ([]tool.Tool, error) {
 	var tools []tool.Tool
 	add := func(t tool.Tool, err error) error {
 		if err != nil {
@@ -256,6 +281,9 @@ func buildTools(d toolDeps, registerPatch bool) ([]tool.Tool, error) {
 		}
 		if _, err := d.sc.ctxMgr.SwitchContext(args.Context); err != nil {
 			return nil, err
+		}
+		if d.hitl != nil {
+			d.hitl.invalidate("context-switched")
 		}
 		name := d.sc.ctxMgr.CurrentContext()
 		d.sc.setNamespace("")
@@ -493,46 +521,5 @@ func buildTools(d toolDeps, registerPatch bool) ([]tool.Tool, error) {
 		return nil, fmt.Errorf("build run_upgrade_check tool: %w", err)
 	}
 
-	if registerPatch {
-		if err := add(functiontool.New(functiontool.Config{
-			Name:        "propose_resource_patch",
-			Description: "Preview a JSON merge patch with Server-Side DryRunAll (read-only; nothing is applied). Blocked in observe mode.",
-		}, func(ctx agent.Context, args patchToolArgs) (map[string]any, error) {
-			d.sc.toolMu.Lock()
-			defer d.sc.toolMu.Unlock()
-			if d.gate == nil {
-				return nil, errors.New("policy gate not configured")
-			}
-			if !json.Valid([]byte(args.PatchJSON)) {
-				return nil, errors.New("patchJson must be a valid JSON merge patch document")
-			}
-			ctxName, reader, err := d.sc.Current()
-			if err != nil {
-				return nil, err
-			}
-			gvr, err := reader.ResolveGVR(ctx, args.Resource)
-			if err != nil {
-				return nil, err
-			}
-			ns, err := d.scopedNamespace(gvr, args.Namespace, true)
-			if err != nil {
-				return nil, err
-			}
-			preview, rec, err := d.gate.ProposePatch(ctx, reader, ctxName, gvr, ns, args.Name, []byte(args.PatchJSON), engine.PatchMerge, "system2")
-			if err != nil {
-				return nil, err
-			}
-			d.capture(&engine.ViewSpec{
-				Kind:        engine.ViewDiffConfirmation,
-				Title:       fmt.Sprintf("Dry-Run Patch Preview: %s", preview.Target.FQN()),
-				Subtitle:    fmt.Sprintf("DryRunPassed=%v | audit=%s | read-only preview, nothing applied", preview.DryRunPassed, rec.ID),
-				Tier:        engine.TierSystem2Deep,
-				DiffPreview: preview,
-			})
-			return map[string]any{"auditId": rec.ID, "dryRunPassed": preview.DryRunPassed, "unifiedDiff": preview.UnifiedDiff}, nil
-		})); err != nil {
-			return nil, fmt.Errorf("build propose_resource_patch tool: %w", err)
-		}
-	}
 	return tools, nil
 }

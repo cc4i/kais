@@ -3,7 +3,7 @@
   "datasets": [
     {
       "path": "evals/eval-config.json",
-      "sha256": "c4b05ae2817b0fb6fdf3ff7c149da7a8443b9ce715e081cf5c2d2c2b9006cdd7",
+      "sha256": "1c486c18774deafd01ea5756104aba763cb1051f248a05e172fa5281497b0679",
       "split": "core",
       "description": "Continuous kais SDLC & architectural firewall regression eval config"
     }

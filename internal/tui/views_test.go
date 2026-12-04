@@ -1008,3 +1008,128 @@ func TestRenderDiffConfirmationRollbackPreviewVsApplied(t *testing.T) {
 	}
 	assertRenderBoundsAndClean(t, "injected-outcome", injRes.Content, 100, 22)
 }
+
+func TestRenderDiffConfirmationHITLOutcomesAndRolloutCard(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	attack := "\x1b[2J\x1b]52;c;cHduZWQ=\x07"
+	target := engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"}
+
+	// 1. Pending clear -> shows [a] Approve and [x / Esc] Reject.
+	pendingClear := &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          "Pending Patch: prod/checkout-api",
+		Tier:           engine.TierSystem2Deep,
+		ConfirmOutcome: "pending",
+		DiffPreview: &engine.PatchPreview{
+			Target:          target,
+			PatchType:       engine.PatchStrategicMerge,
+			ResourceVersion: "42",
+			UnifiedDiff:     "- replicas: 2\n+ replicas: 4\n",
+			DryRunPassed:    true,
+		},
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:        "conf-clear-1",
+			SessionID: "sess-1",
+			Context:   "staging-gke",
+			Target:    target,
+			Hint:      "Scale checkout-api" + attack,
+		},
+	}
+	resClear := tui.RenderCanvas(pendingClear, tui.CanvasState{PolicyMode: engine.PolicyPropose}, theme, 100, 26)
+	if strings.Contains(resClear.Content, "\x1b[2J") || strings.Contains(resClear.Content, "\x1b]52;") {
+		t.Fatalf("pending clear leaked raw escape sequence: %q", resClear.Content)
+	}
+	plainClear := tui.SanitizeMultiline(resClear.Content)
+	for _, want := range []string{"PENDING", "[a]", "[x / Esc]", "Scale checkout-api"} {
+		if !strings.Contains(plainClear, want) {
+			t.Errorf("pending clear missing %q in:\n%s", want, plainClear)
+		}
+	}
+	assertRenderBoundsAndClean(t, "hitl-pending-clear", resClear.Content, 100, 26)
+
+	// 2. Pending with PDB blocker & PendingConfirmation.PDBWarnings fallback (DiffPreview.PDBWarnings empty).
+	pendingPDB := &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          "Pending Patch: prod/checkout-api",
+		Tier:           engine.TierSystem2Deep,
+		ConfirmOutcome: "pending",
+		DiffPreview: &engine.PatchPreview{
+			Target:          target,
+			PatchType:       engine.PatchStrategicMerge,
+			ResourceVersion: "42",
+			UnifiedDiff:     "- replicas: 2\n+ replicas: 0\n",
+			DryRunPassed:    true,
+		},
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:            "conf-pdb-1",
+			SessionID:     "sess-1",
+			Context:       "staging-gke",
+			Target:        target,
+			HasPDBBlocker: true,
+			PDBWarnings:   []string{"PDB prod/checkout-pdb blocks disruptions (disruptionsAllowed=0)" + attack},
+		},
+	}
+	resPDB := tui.RenderCanvas(pendingPDB, tui.CanvasState{PolicyMode: engine.PolicyPropose}, theme, 100, 28)
+	if strings.Contains(resPDB.Content, "\x1b[2J") || strings.Contains(resPDB.Content, "\x1b]52;") {
+		t.Fatalf("pending PDB leaked raw escape sequence: %q", resPDB.Content)
+	}
+	plainPDB := tui.SanitizeMultiline(resPDB.Content)
+	for _, want := range []string{"PDB BLOCKER", "checkout-pdb", "[f]", "[x / Esc]"} {
+		if !strings.Contains(plainPDB, want) {
+			t.Errorf("pending PDB missing %q in:\n%s", want, plainPDB)
+		}
+	}
+	assertRenderBoundsAndClean(t, "hitl-pending-pdb", resPDB.Content, 100, 28)
+
+	// 3. Applied with RolloutStatus card — EVEN when DiffPreview is nil — and sanitized Rollout.Message.
+	appliedNilDiff := &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          "Patch APPLIED: prod/checkout-api",
+		Tier:           engine.TierSystem2Deep,
+		AuditID:        "aud-hitl-42",
+		ConfirmOutcome: "applied",
+		Rollout: &engine.RolloutStatus{
+			State:             "ready",
+			Target:            target,
+			DesiredReplicas:   4,
+			UpdatedReplicas:   4,
+			ReadyReplicas:     4,
+			AvailableReplicas: 4,
+			Generation:        3,
+			ObservedGen:       3,
+			ElapsedMs:         1250,
+			Message:           "deployment prod/checkout-api ready" + attack,
+		},
+	}
+	resRollout := tui.RenderCanvas(appliedNilDiff, tui.CanvasState{PolicyMode: engine.PolicyPropose}, theme, 100, 26)
+	if strings.Contains(resRollout.Content, "\x1b[2J") || strings.Contains(resRollout.Content, "\x1b]52;") {
+		t.Fatalf("applied rollout leaked raw escape sequence: %q", resRollout.Content)
+	}
+	plainRollout := tui.SanitizeMultiline(resRollout.Content)
+	for _, want := range []string{"ROLLOUT WATCH", "READY", "4/4", "aud-hitl-42", ":undo aud-hitl-42 --dry-run", "deployment prod/checkout-api ready"} {
+		if !strings.Contains(plainRollout, want) {
+			t.Errorf("applied rollout (nil DiffPreview) missing %q in:\n%s", want, plainRollout)
+		}
+	}
+	assertRenderBoundsAndClean(t, "hitl-rollout-nil-diff", resRollout.Content, 100, 26)
+
+	// 4. All terminal outcomes render distinct outcome-specific banners & footers safely.
+	for _, outcome := range []string{"rejected", "invalidated", "conflict", "denied"} {
+		v := &engine.ViewSpec{
+			Kind:           engine.ViewDiffConfirmation,
+			Title:          "Patch " + strings.ToUpper(outcome),
+			Tier:           engine.TierSystem2Deep,
+			AuditID:        "aud-" + outcome,
+			ConfirmOutcome: outcome,
+			DiffPreview:    pendingClear.DiffPreview,
+		}
+		res := tui.RenderCanvas(v, tui.CanvasState{PolicyMode: engine.PolicyPropose}, theme, 100, 24)
+		plain := tui.SanitizeMultiline(res.Content)
+		if !strings.Contains(plain, strings.ToUpper(outcome)) || !strings.Contains(plain, "aud-"+outcome) {
+			t.Errorf("outcome %s missing label/audit in:\n%s", outcome, plain)
+		}
+		assertRenderBoundsAndClean(t, "hitl-outcome-"+outcome, res.Content, 100, 24)
+	}
+}

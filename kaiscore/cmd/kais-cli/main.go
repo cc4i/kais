@@ -32,8 +32,10 @@ func main() {
 	defer stop()
 
 	if err := runMain(ctx, cliDeps{
+		stdin:                 os.Stdin,
 		stdout:                os.Stdout,
 		stderr:                os.Stderr,
+		stopSignal:            stop,
 		readerFactory:         k8s.NewDirectReaderFromKubeconfig,
 		contextManagerFactory: newLocalContextManager,
 	}, nil); err != nil {

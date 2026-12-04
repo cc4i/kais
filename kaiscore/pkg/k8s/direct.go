@@ -219,10 +219,27 @@ func (d *DirectReader) Metrics(ctx context.Context, ns string) (*engine.MetricsS
 	return snap, nil
 }
 
-// CanI checks RBAC permissions using SelfSubjectAccessReview with a 5-minute TTL cache.
+func isMutatingVerb(verb string) bool {
+	switch strings.ToLower(strings.TrimSpace(verb)) {
+	case "patch", "update", "create", "delete", "deletecollection":
+		return true
+	default:
+		return false
+	}
+}
+
+// CanI checks RBAC permissions using SelfSubjectAccessReview. Mutating verbs bypass the
+// cache so live RBAC revocations take effect immediately; read-only verbs use a 5-minute TTL cache.
 func (d *DirectReader) CanI(ctx context.Context, ns string, gvr engine.GVR, name, verb string) (bool, error) {
 	if d.helper == nil {
 		return true, nil
+	}
+	if isMutatingVerb(verb) {
+		allowed, err := d.helper.CheckAccess(ctx, ns, gvr, name, verb)
+		if err != nil {
+			return false, wrapK8sError(err)
+		}
+		return allowed, nil
 	}
 	key := fmt.Sprintf("%s|%s|%s|%s", ns, gvr.String(), name, verb)
 	now := time.Now()

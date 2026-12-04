@@ -333,8 +333,11 @@ func (g *CallbackGuard) BeforeToolCallback() llmagent.BeforeToolCallback {
 }
 
 // AfterToolCallback scrubs tool output and returned errors and appends an audit entry classifying the outcome.
+// For apply_resource_patch, Turn-1 confirmation pauses suppress spurious tool-read audits, and all
+// Turn-2 confirmation executions enforce SkipSummarization=true while preserving tool-denied audits
+// for *policy.DeniedError and suppressing duplicate tool-read/tool-error noise.
 func (g *CallbackGuard) AfterToolCallback() llmagent.AfterToolCallback {
-	return func(_ agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
+	return func(toolCtx agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
 		tName := "unknown"
 		if t != nil {
 			tName = t.Name()
@@ -365,7 +368,24 @@ func (g *CallbackGuard) AfterToolCallback() llmagent.AfterToolCallback {
 			}
 		}
 
-		if g.gate != nil && g.gate.Store() != nil {
+		suppressAudit := false
+		if tName == applyResourcePatchToolName && toolCtx != nil {
+			isTurn2 := toolCtx.ToolConfirmation() != nil
+			isTurn1Pause := toolCtx.Actions() != nil && len(toolCtx.Actions().RequestedToolConfirmations) > 0
+			if isTurn2 {
+				if actions := toolCtx.Actions(); actions != nil {
+					actions.SkipSummarization = true
+				}
+				var denied *policy.DeniedError
+				if toolErr == nil || !errors.As(toolErr, &denied) {
+					suppressAudit = true
+				}
+			} else if isTurn1Pause {
+				suppressAudit = true
+			}
+		}
+
+		if !suppressAudit && g.gate != nil && g.gate.Store() != nil {
 			live := g.liveContext()
 			decision, approved := "tool-read", true
 			if toolErr != nil {
@@ -437,6 +457,18 @@ func scrubViewSpec(v *engine.ViewSpec, s *redact.Scrubber) {
 		d.PostApplyYAML = s.ScrubText(d.PostApplyYAML)
 		d.UnifiedDiff = s.ScrubText(d.UnifiedDiff)
 		d.AppliedPatch = s.ScrubText(d.AppliedPatch)
+		for i := range d.PDBWarnings {
+			d.PDBWarnings[i] = scrubTextFull(d.PDBWarnings[i], s)
+		}
+	}
+	if pc := v.PendingConfirmation; pc != nil {
+		pc.Hint = scrubTextFull(pc.Hint, s)
+		for i := range pc.PDBWarnings {
+			pc.PDBWarnings[i] = scrubTextFull(pc.PDBWarnings[i], s)
+		}
+	}
+	if r := v.Rollout; r != nil {
+		r.Message = scrubTextFull(r.Message, s)
 	}
 	for i := range v.Warnings {
 		v.Warnings[i] = scrubTextFull(v.Warnings[i], s)

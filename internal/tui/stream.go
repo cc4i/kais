@@ -101,7 +101,7 @@ func startAIStreamCmd(
 		defer close(ch)
 
 		view, err := disp.Dispatch(reqCtx, act, func(d engine.StreamDelta) {
-			if d.Text == "" && d.Thought == "" && d.ToolName == "" && !d.ToolDone {
+			if d.Text == "" && d.Thought == "" && d.ToolName == "" && !d.ToolDone && d.Status == "" {
 				return
 			}
 			select {
@@ -116,12 +116,15 @@ func startAIStreamCmd(
 			err:         err,
 			prevCluster: prevCluster,
 		}
-		select {
-		case ch <- done:
-		case <-reqCtx.Done():
+		for {
 			select {
 			case ch <- done:
+				return
 			default:
+				select {
+				case <-ch:
+				default:
+				}
 			}
 		}
 	}()

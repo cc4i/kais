@@ -1487,78 +1487,186 @@ func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 
 func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
 	headerLines := renderViewHeader(view, theme, width)
-	body := make([]string, 0, 24)
+	body := make([]string, 0, 28)
 	pal := theme.Palette()
 
-	banner, bannerColor := diffPolicyBanner(state.PolicyMode, view.ConfirmOutcome, theme)
+	banner, bannerColor := diffPolicyBanner(state.PolicyMode, view.ConfirmOutcome, view.PendingConfirmation, theme)
 	body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(bannerColor)).Bold(true).Render(banner))
 
 	if outcomeLine := formatDiffOutcomeLine(view, theme); outcomeLine != "" {
 		body = append(body, outcomeLine)
 	}
 
+	if pending := view.PendingConfirmation; pending != nil {
+		if hint := strings.TrimSpace(SanitizeInline(pending.Hint)); hint != "" {
+			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Render("Summary: "+hint))
+		}
+		if pending.HasPDBBlocker {
+			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(
+				"Actions: [f] Force Approve (override PDB)   [x / Esc] Reject   ('a' blocked by PDB)",
+			))
+		} else {
+			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
+				"Actions: [a] Approve & Apply   [x / Esc] Reject",
+			))
+		}
+	}
+
 	dp := view.DiffPreview
+	pdbWarnings := diffPDBWarnings(view)
 	if dp == nil {
-		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Diff preview unavailable (nil patch preview)."))
-		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
-	}
-
-	targetLines := []string{
-		fmt.Sprintf("Target: %s", SanitizeInline(dp.Target.FQN())),
-		fmt.Sprintf("ResourceVersion: %s", nonEmpty(SanitizeInline(dp.ResourceVersion), "unset")),
-		fmt.Sprintf("PatchType: %s | DryRunPassed: %t", SanitizeInline(string(dp.PatchType)), dp.DryRunPassed),
-	}
-	pdbLines := make([]string, 0, max(len(dp.PDBWarnings), 1))
-	pdbBorder := theme.StatusAdd
-	if len(dp.PDBWarnings) > 0 {
-		pdbBorder = theme.StatusError
-		for _, w := range dp.PDBWarnings {
-			pdbLines = append(pdbLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render("! "+SanitizeInline(w)))
-		}
-	} else {
-		pdbLines = append(pdbLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusAdd)).Render("No active PDB blockers detected"))
-	}
-
-	if width >= 68 {
-		const cardGap = 2
-		leftW := (width - cardGap) / 2
-		rightW := width - cardGap - leftW
-		body = append(body, joinCardsSideBySide(
-			renderBoxCard("TARGET & DRY-RUN", targetLines, bannerColor, theme, leftW),
-			renderBoxCard("PDB & BLAST GUARD", pdbLines, pdbBorder, theme, rightW),
-		)...)
-	} else {
-		body = append(body, targetLines...)
-		if len(dp.PDBWarnings) > 0 {
+		if view.Rollout == nil && view.PendingConfirmation == nil {
+			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Diff preview unavailable (nil patch preview)."))
+		} else if len(pdbWarnings) > 0 {
 			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render("PDB Warnings:"))
-			body = append(body, pdbLines...)
+			for _, w := range pdbWarnings {
+				body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render("! "+SanitizeInline(w)))
+			}
+		}
+	} else {
+		targetLines := []string{
+			fmt.Sprintf("Target: %s", SanitizeInline(dp.Target.FQN())),
+			fmt.Sprintf("ResourceVersion: %s", nonEmpty(SanitizeInline(dp.ResourceVersion), "unset")),
+			fmt.Sprintf("PatchType: %s | DryRunPassed: %t", SanitizeInline(string(dp.PatchType)), dp.DryRunPassed),
+		}
+		pdbLines := make([]string, 0, max(len(pdbWarnings), 1))
+		pdbBorder := theme.StatusAdd
+		if len(pdbWarnings) > 0 {
+			pdbBorder = theme.StatusError
+			for _, w := range pdbWarnings {
+				pdbLines = append(pdbLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render("! "+SanitizeInline(w)))
+			}
+		} else {
+			pdbLines = append(pdbLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusAdd)).Render("No active PDB blockers detected"))
+		}
+
+		if width >= 68 {
+			const cardGap = 2
+			leftW := (width - cardGap) / 2
+			rightW := width - cardGap - leftW
+			body = append(body, joinCardsSideBySide(
+				renderBoxCard("TARGET & DRY-RUN", targetLines, bannerColor, theme, leftW),
+				renderBoxCard("PDB & BLAST GUARD", pdbLines, pdbBorder, theme, rightW),
+			)...)
+		} else {
+			body = append(body, targetLines...)
+			if len(pdbWarnings) > 0 {
+				body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render("PDB Warnings:"))
+				body = append(body, pdbLines...)
+			}
+		}
+
+		if diffText := strings.TrimRight(SanitizeMultiline(dp.UnifiedDiff), "\n"); diffText != "" {
+			body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Unified Diff:"))
+			for _, line := range strings.Split(diffText, "\n") {
+				body = append(body, styleDiffLine(line, theme))
+			}
 		}
 	}
 
-	if diffText := strings.TrimRight(SanitizeMultiline(dp.UnifiedDiff), "\n"); diffText != "" {
-		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Unified Diff:"))
-		for _, line := range strings.Split(diffText, "\n") {
-			body = append(body, styleDiffLine(line, theme))
-		}
+	if view.Rollout != nil {
+		body = append(body, "")
+		body = append(body, renderRolloutWatchCard(view.Rollout, theme, width)...)
 	}
-	footer := "Dry-run preview (zero cluster mutations executed) | Press Esc to dismiss"
-	switch strings.TrimSpace(SanitizeInline(view.ConfirmOutcome)) {
-	case "rollback-applied":
-		if aid := SanitizeInline(view.AuditID); aid != "" {
-			footer = fmt.Sprintf("Rollback applied to cluster | Audit ID: %s | Press Esc to dismiss", aid)
-		} else {
-			footer = "Rollback applied to cluster | Press Esc to dismiss"
-		}
-	case "rollback-preview":
-		if aid := SanitizeInline(view.AuditID); aid != "" {
-			footer = fmt.Sprintf("Rollback dry-run preview (zero cluster mutations executed) | Run :undo %s --yes to apply | Press Esc to dismiss", aid)
-		} else {
-			footer = "Rollback dry-run preview (zero cluster mutations executed) | Pass --yes to apply | Press Esc to dismiss"
-		}
+
+	if dp != nil || view.Rollout != nil || view.PendingConfirmation != nil || strings.TrimSpace(view.ConfirmOutcome) != "" {
+		footer := diffOutcomeFooter(view)
+		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(footer))
 	}
-	body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(footer))
 
 	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+}
+
+func diffPDBWarnings(view *engine.ViewSpec) []string {
+	if view == nil {
+		return nil
+	}
+	if view.DiffPreview != nil && len(view.DiffPreview.PDBWarnings) > 0 {
+		return view.DiffPreview.PDBWarnings
+	}
+	if view.PendingConfirmation != nil && len(view.PendingConfirmation.PDBWarnings) > 0 {
+		return view.PendingConfirmation.PDBWarnings
+	}
+	return nil
+}
+
+func renderRolloutWatchCard(r *engine.RolloutStatus, theme Theme, width int) []string {
+	stateLabel := strings.ToUpper(nonEmpty(SanitizeInline(r.State), "unknown"))
+	borderColor := theme.BorderFocus
+	stateColor := theme.BorderFocus
+	switch strings.ToLower(strings.TrimSpace(SanitizeInline(r.State))) {
+	case "ready", "not-applicable":
+		borderColor = theme.StatusAdd
+		stateColor = theme.StatusAdd
+	case "degraded", "timed-out":
+		borderColor = theme.StatusError
+		stateColor = theme.StatusError
+	case "cancelled":
+		borderColor = theme.StatusHighlight
+		stateColor = theme.StatusHighlight
+	}
+
+	stateLine := "State: " + stateLabel
+	if r.ElapsedMs > 0 {
+		stateLine = fmt.Sprintf("%s (%dms)", stateLine, r.ElapsedMs)
+	}
+	lines := []string{
+		lipgloss.NewStyle().Foreground(lipgloss.Color(stateColor)).Bold(true).Render(stateLine),
+	}
+	if r.Target.Name != "" {
+		lines = append(lines, "Target: "+SanitizeInline(r.Target.FQN()))
+	}
+	if r.DesiredReplicas > 0 || r.ReadyReplicas > 0 || r.AvailableReplicas > 0 {
+		lines = append(lines, fmt.Sprintf("Replicas: %d/%d ready, %d/%d available (updated %d)",
+			r.ReadyReplicas, r.DesiredReplicas, r.AvailableReplicas, r.DesiredReplicas, r.UpdatedReplicas))
+	}
+	if r.Generation > 0 || r.ObservedGen > 0 {
+		lines = append(lines, fmt.Sprintf("Generation: %d / %d", r.ObservedGen, r.Generation))
+	}
+	if msg := strings.TrimSpace(SanitizeInline(r.Message)); msg != "" {
+		lines = append(lines, "Detail: "+msg)
+	}
+	return renderBoxCard("ROLLOUT WATCH", lines, borderColor, theme, width)
+}
+
+func diffOutcomeFooter(view *engine.ViewSpec) string {
+	outcome := strings.TrimSpace(SanitizeInline(view.ConfirmOutcome))
+	aid := strings.TrimSpace(SanitizeInline(view.AuditID))
+	if view.PendingConfirmation != nil && (outcome == "" || outcome == "pending") {
+		if view.PendingConfirmation.HasPDBBlocker {
+			return "Pending confirmation (PDB blocker active) | Press 'f' to force apply or 'x'/Esc to reject"
+		}
+		return "Pending confirmation | Press 'a' to approve & apply or 'x'/Esc to reject"
+	}
+	switch outcome {
+	case "pending":
+		return "Pending confirmation | Press 'a' to approve & apply or 'x'/Esc to reject"
+	case "applied":
+		if aid != "" {
+			return fmt.Sprintf("Patch applied to cluster | Audit ID: %s | Run :undo %s --dry-run to rollback | Press Esc to dismiss", aid, aid)
+		}
+		return "Patch applied to cluster | Press Esc to dismiss"
+	case "rejected":
+		return "Patch rejected (zero cluster mutations executed) | Press Esc to dismiss"
+	case "invalidated":
+		return "Pending confirmation invalidated (zero cluster mutations executed) | Press Esc to dismiss"
+	case "conflict":
+		return "Patch not applied: resourceVersion conflict (zero cluster mutations executed) | Press Esc to dismiss"
+	case "denied":
+		return "Patch denied by policy or PDB guard (zero cluster mutations executed) | Press Esc to dismiss"
+	case "rollback-applied":
+		if aid != "" {
+			return fmt.Sprintf("Rollback applied to cluster | Audit ID: %s | Press Esc to dismiss", aid)
+		}
+		return "Rollback applied to cluster | Press Esc to dismiss"
+	case "rollback-preview":
+		if aid != "" {
+			return fmt.Sprintf("Rollback dry-run preview (zero cluster mutations executed) | Run :undo %s --yes to apply | Press Esc to dismiss", aid)
+		}
+		return "Rollback dry-run preview (zero cluster mutations executed) | Pass --yes to apply | Press Esc to dismiss"
+	default:
+		return "Dry-run preview (zero cluster mutations executed) | Press Esc to dismiss"
+	}
 }
 
 func formatDiffOutcomeLine(view *engine.ViewSpec, theme Theme) string {
@@ -1566,6 +1674,9 @@ func formatDiffOutcomeLine(view *engine.ViewSpec, theme Theme) string {
 		return ""
 	}
 	outcome := strings.TrimSpace(SanitizeInline(view.ConfirmOutcome))
+	if outcome == "" && view.PendingConfirmation != nil {
+		outcome = "pending"
+	}
 	aid := strings.TrimSpace(SanitizeInline(view.AuditID))
 	if outcome == "" && aid == "" {
 		return ""
@@ -1573,10 +1684,12 @@ func formatDiffOutcomeLine(view *engine.ViewSpec, theme Theme) string {
 	label := strings.ToUpper(strings.ReplaceAll(outcome, "-", " "))
 	color := theme.StatusHighlight
 	switch outcome {
-	case "rollback-applied":
+	case "rollback-applied", "applied":
 		color = theme.StatusAdd
-	case "rollback-preview":
+	case "rollback-preview", "pending":
 		color = theme.StatusModify
+	case "conflict", "denied":
+		color = theme.StatusError
 	}
 	parts := make([]string, 0, 2)
 	if label != "" {
@@ -1672,13 +1785,33 @@ func fitANSICell(s string, width int) string {
 	return c
 }
 
-func diffPolicyBanner(mode engine.PolicyMode, outcome string, theme Theme) (string, string) {
-	if strings.TrimSpace(SanitizeInline(outcome)) == "rollback-applied" {
-		modeLabel := string(mode)
-		if modeLabel == "" {
-			modeLabel = string(engine.PolicyPropose)
-		}
+func diffPolicyBanner(mode engine.PolicyMode, outcome string, pending *engine.PendingConfirmation, theme Theme) (string, string) {
+	modeLabel := string(mode)
+	if modeLabel == "" {
+		modeLabel = string(engine.PolicyPropose)
+	}
+	cleanOutcome := strings.TrimSpace(SanitizeInline(outcome))
+	if cleanOutcome == "" && pending != nil {
+		cleanOutcome = "pending"
+	}
+	switch cleanOutcome {
+	case "rollback-applied":
 		return fmt.Sprintf("Policy: %s — rollback applied to cluster (Esc dismiss)", modeLabel), theme.StatusAdd
+	case "pending":
+		if pending != nil && pending.HasPDBBlocker {
+			return fmt.Sprintf("Policy: %s — PENDING CONFIRMATION (PDB BLOCKER: press 'f' to force or 'x'/Esc to reject)", modeLabel), theme.StatusError
+		}
+		return fmt.Sprintf("Policy: %s — PENDING CONFIRMATION (press 'a' to approve or 'x'/Esc to reject)", modeLabel), theme.StatusHighlight
+	case "applied":
+		return fmt.Sprintf("Policy: %s — patch applied to cluster (Esc dismiss)", modeLabel), theme.StatusAdd
+	case "rejected":
+		return fmt.Sprintf("Policy: %s — patch rejected by operator, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusHighlight
+	case "invalidated":
+		return fmt.Sprintf("Policy: %s — confirmation invalidated, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusHighlight
+	case "conflict":
+		return fmt.Sprintf("Policy: %s — resourceVersion conflict, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusError
+	case "denied":
+		return fmt.Sprintf("Policy: %s — mutation denied by policy/PDB guard, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusError
 	}
 	switch mode {
 	case engine.PolicyPropose:

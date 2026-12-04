@@ -577,3 +577,132 @@ func TestPolicyGateListUndoableReasonsNoiseExclusionAndFullRFC7396Undo(t *testin
 		t.Fatalf("equal-state undo must not call ApplyPatch")
 	}
 }
+
+func TestPolicyGateProposeRejectsCallerRVWhileApplyApprovedAcceptsInjectedRV(t *testing.T) {
+	t.Parallel()
+
+	store := policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl"))
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, store)
+	reader := &stubReader{canIAllowed: true, preYAML: "spec:\n  replicas: 2\n"}
+
+	proposeRejected := []struct {
+		name  string
+		patch string
+	}{
+		{name: "caller resourceVersion", patch: `{"metadata":{"resourceVersion":"42"},"spec":{"replicas":4}}`},
+		{name: "caller empty resourceVersion", patch: `{"metadata":{"resourceVersion":""},"spec":{"replicas":4}}`},
+		{name: "caller null resourceVersion", patch: `{"metadata":{"resourceVersion":null},"spec":{"replicas":4}}`},
+		{name: "caller uid", patch: `{"metadata":{"uid":"abc-123"},"spec":{"replicas":4}}`},
+		{name: "mismatched namespace", patch: `{"metadata":{"namespace":"other"},"spec":{"replicas":4}}`},
+		{name: "mismatched name", patch: `{"metadata":{"name":"other-api"},"spec":{"replicas":4}}`},
+		{name: "non-string namespace", patch: `{"metadata":{"namespace":123},"spec":{"replicas":4}}`},
+		{name: "non-string name", patch: `{"metadata":{"name":null},"spec":{"replicas":4}}`},
+	}
+	for _, tc := range proposeRejected {
+		if _, _, err := gate.ProposePatch(context.Background(), reader, "staging", engine.GVRDeployments, "staging", "checkout-api", []byte(tc.patch), engine.PatchMerge, "m"); err == nil {
+			t.Errorf("ProposePatch should reject %s: %s", tc.name, tc.patch)
+		}
+	}
+	if reader.dryRunCalls != 0 {
+		t.Fatalf("rejected proposals must not call DryRunPatch, got %d", reader.dryRunCalls)
+	}
+
+	// Matching metadata.namespace and metadata.name without resourceVersion/uid is allowed.
+	matchingPatch := []byte(`{"metadata":{"namespace":"staging","name":"checkout-api"},"spec":{"replicas":4}}`)
+	preview, _, err := gate.ProposePatch(context.Background(), reader, "staging", engine.GVRDeployments, "staging", "checkout-api", matchingPatch, engine.PatchMerge, "m")
+	if err != nil {
+		t.Fatalf("ProposePatch with matching target metadata failed: %v", err)
+	}
+	if reader.dryRunCalls != 1 {
+		t.Fatalf("expected 1 DryRunPatch call, got %d", reader.dryRunCalls)
+	}
+
+	// ApplyApprovedPatch must still reject uid and mismatched namespace/name.
+	applyRejected := []string{
+		`{"metadata":{"uid":"abc-123"},"spec":{"replicas":4}}`,
+		`{"metadata":{"namespace":"other"},"spec":{"replicas":4}}`,
+		`{"metadata":{"name":"other-api"},"spec":{"replicas":4}}`,
+	}
+	for _, bp := range applyRejected {
+		if _, _, err := gate.ApplyApprovedPatch(context.Background(), reader, "staging", engine.GVRDeployments, "staging", "checkout-api", []byte(bp), engine.PatchMerge, preview, "m"); err == nil {
+			t.Errorf("ApplyApprovedPatch should reject %s", bp)
+		}
+	}
+	if reader.applyCalls != 0 {
+		t.Fatalf("rejected apply patches must not call ApplyPatch, got %d", reader.applyCalls)
+	}
+
+	// ApplyApprovedPatch MUST accept metadata.resourceVersion injected via policy.InjectResourceVersion.
+	injected, err := policy.InjectResourceVersion(matchingPatch, preview.ResourceVersion)
+	if err != nil {
+		t.Fatalf("InjectResourceVersion: %v", err)
+	}
+	doc, appliedRec, err := gate.ApplyApprovedPatch(context.Background(), reader, "staging", engine.GVRDeployments, "staging", "checkout-api", injected, engine.PatchMerge, preview, "m")
+	if err != nil {
+		t.Fatalf("ApplyApprovedPatch with injected resourceVersion failed: %v", err)
+	}
+	if doc == nil || appliedRec == nil || reader.applyCalls != 1 {
+		t.Fatalf("expected successful live apply with injected RV, got doc=%v rec=%v applyCalls=%d", doc, appliedRec, reader.applyCalls)
+	}
+	if !strings.Contains(string(reader.lastPatch), `"resourceVersion":"42"`) {
+		t.Errorf("expected injected resourceVersion in applied patch, got %s", string(reader.lastPatch))
+	}
+}
+
+func TestPolicyGateRecordDecisionAllowlistAndInlineKVScrub(t *testing.T) {
+	t.Parallel()
+
+	store := policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl"))
+	scrubber, err := redact.NewScrubber(redact.Options{CustomPatterns: []string{`CORP_SECRET_[0-9]{4}`}})
+	if err != nil {
+		t.Fatalf("NewScrubber: %v", err)
+	}
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, store).WithScrubber(scrubber)
+
+	for _, bad := range []string{"", "applied", "rollback", "proposed", "tool-read", "unknown"} {
+		if _, err := gate.RecordDecision("staging", engine.GVRDeployments, "prod", "api", []byte(`{"spec":{"replicas":3}}`), engine.PatchMerge, "42", "m", bad, "reason"); err == nil {
+			t.Errorf("RecordDecision should reject disallowed decision %q", bad)
+		}
+	}
+	if recs, _ := store.List(); len(recs) != 0 {
+		t.Fatalf("disallowed decisions must not append audit records, got %d", len(recs))
+	}
+
+	rawPatch := []byte(`{"data":{"DB_PASSWORD":"raw-db-secret","note":"CORP_SECRET_9876"}}`)
+	rawReason := "operator rejected: password=hunter2-inline token=ghp_1234567890abcdefghij1234567890ab CORP_SECRET_9876"
+
+	for _, dec := range []string{"rejected", "invalidated", "denied"} {
+		rec, err := gate.RecordDecision("staging", engine.GVRConfigMaps, "prod", "cfg", rawPatch, engine.PatchMerge, "42", "gemini-3-flash", dec, rawReason)
+		if err != nil {
+			t.Fatalf("RecordDecision(%q) failed: %v", dec, err)
+		}
+		if rec.Decision != dec {
+			t.Errorf("rec.Decision = %q, want %q", rec.Decision, dec)
+		}
+		if rec.Approved {
+			t.Errorf("RecordDecision(%q) must force Approved=false", dec)
+		}
+		if rec.ID == "" || rec.Context != "staging" || rec.Target.Name != "cfg" {
+			t.Errorf("unexpected RecordDecision metadata: %+v", rec)
+		}
+		for _, leak := range []string{"raw-db-secret", "hunter2-inline", "ghp_1234567890", "CORP_SECRET_9876"} {
+			if strings.Contains(rec.AppliedPatch, leak) || strings.Contains(rec.Error, leak) {
+				t.Errorf("RecordDecision(%q) leaked %q: patch=%q err=%q", dec, leak, rec.AppliedPatch, rec.Error)
+			}
+		}
+	}
+
+	rawFile, err := os.ReadFile(store.Path())
+	if err != nil {
+		t.Fatalf("ReadFile(audit.jsonl): %v", err)
+	}
+	for _, leak := range []string{"raw-db-secret", "hunter2-inline", "ghp_1234567890", "CORP_SECRET_9876"} {
+		if strings.Contains(string(rawFile), leak) {
+			t.Fatalf("audit.jsonl on disk leaked %q:\n%s", leak, string(rawFile))
+		}
+	}
+	recs, err := store.List()
+	if err != nil || len(recs) != 3 {
+		t.Fatalf("expected 3 persisted records, got len=%d err=%v", len(recs), err)
+	}
+}

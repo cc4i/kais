@@ -1797,3 +1797,297 @@ func TestOrchestratorForwardsAndScrubsDeepWarnings(t *testing.T) {
 		}
 	}
 }
+
+type stubConfirmationAgent struct {
+	mu               sync.Mutex
+	analyzeFn        func(req engine.DeepAnalysisRequest) (*engine.DeepAnalysisResult, error)
+	confirmFn        func(sessionID string, dec engine.ConfirmationDecision) (*engine.DeepAnalysisResult, error)
+	pendingCtx       string
+	pendingEpoch     uint64
+	hasPending       bool
+	invalidatedCount int
+	lastConfirmSess  string
+	lastConfirmDec   engine.ConfirmationDecision
+}
+
+func (s *stubConfirmationAgent) Analyze(_ context.Context, req engine.DeepAnalysisRequest, _ func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
+	if s.analyzeFn != nil {
+		return s.analyzeFn(req)
+	}
+	return &engine.DeepAnalysisResult{Narrative: "ok", Provider: "gemini", Model: "gemini-3-flash"}, nil
+}
+func (s *stubConfirmationAgent) CheckModels(context.Context) ([]engine.ModelHealth, error) {
+	return nil, nil
+}
+func (s *stubConfirmationAgent) LastOutboundPayload() string { return "" }
+func (s *stubConfirmationAgent) ConfirmPending(_ context.Context, sessionID string, dec engine.ConfirmationDecision, _ func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
+	s.mu.Lock()
+	s.lastConfirmSess = sessionID
+	s.lastConfirmDec = dec
+	fn := s.confirmFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(sessionID, dec)
+	}
+	return &engine.DeepAnalysisResult{ConfirmOutcome: "applied", AuditID: "aud-1", Narrative: "applied", Provider: "gemini", Model: "gemini-3-flash"}, nil
+}
+func (s *stubConfirmationAgent) InvalidatePending(_ string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasPending {
+		return false
+	}
+	s.hasPending = false
+	s.invalidatedCount++
+	return true
+}
+func (s *stubConfirmationAgent) InvalidatePendingIfStale(liveContext string, liveEpoch uint64, _ string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasPending || (s.pendingCtx == liveContext && s.pendingEpoch == liveEpoch) {
+		return false
+	}
+	s.hasPending = false
+	s.invalidatedCount++
+	return true
+}
+
+type epochFakeCtxMgr struct {
+	mu      sync.Mutex
+	current string
+	epoch   uint64
+	readers map[string]engine.ClusterReader
+}
+
+func (m *epochFakeCtxMgr) CurrentContext() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.current
+}
+func (m *epochFakeCtxMgr) CurrentReader() (engine.ClusterReader, error) {
+	_, r, err := m.Current()
+	return r, err
+}
+func (m *epochFakeCtxMgr) Current() (string, engine.ClusterReader, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.current, m.readers[m.current], nil
+}
+func (m *epochFakeCtxMgr) ListContexts() ([]engine.ContextInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []engine.ContextInfo
+	for k := range m.readers {
+		out = append(out, engine.ContextInfo{Name: k, Active: k == m.current})
+	}
+	return out, nil
+}
+func (m *epochFakeCtxMgr) SwitchContext(name string) (engine.ClusterReader, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.readers[name]
+	if !ok {
+		return nil, fmt.Errorf("unknown context %q", name)
+	}
+	if name != m.current {
+		m.epoch++
+		m.current = name
+	}
+	return r, nil
+}
+func (m *epochFakeCtxMgr) Close() {}
+func (m *epochFakeCtxMgr) ContextEpoch() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.epoch
+}
+
+func TestOrchestratorHITLDispatchDiagnosePromotionAndSelectiveInvalidation(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	devReader := newTestFixtureReader("prod")
+	prodReader := newTestFixtureReader("prod")
+	mgr := &epochFakeCtxMgr{
+		current: "dev-gke",
+		readers: map[string]engine.ClusterReader{"dev-gke": devReader, "prod-gke": prodReader},
+	}
+	gate, _ := devProdGate(t)
+	s2 := &stubConfirmationAgent{}
+	s1 := &stubDecisionRouter{}
+
+	orch := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: mgr,
+		DecisionRouter: s1,
+		DeepAgent:      s2,
+		PolicyGate:     gate,
+		Scrubber:       redact.DefaultScrubber(),
+		Namespace:      "prod",
+	})
+
+	// 1. diagnose --deep promotes ViewDiffConfirmation when DeepAnalysisResult carries PendingConfirmation,
+	//    preserving 005.2 Warnings, DiffPreview, AuditID, ConfirmOutcome, and SuggestedChips.
+	pending := &engine.PendingConfirmation{
+		ID:        "conf-diag-1",
+		SessionID: "sess-diag-1",
+		Context:   "dev-gke",
+		Target:    engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+	}
+	s2.analyzeFn = func(engine.DeepAnalysisRequest) (*engine.DeepAnalysisResult, error) {
+		s2.mu.Lock()
+		s2.hasPending = true
+		s2.pendingCtx = "dev-gke"
+		s2.pendingEpoch = 0
+		s2.mu.Unlock()
+		return &engine.DeepAnalysisResult{
+			Narrative:           "Proposed patch for checkout-api",
+			Provider:            "gemini",
+			Model:               "gemini-3-flash",
+			AuditID:             "aud-prev-diag",
+			ConfirmOutcome:      "pending",
+			PendingConfirmation: pending,
+			Warnings:            []string{"MCP prom degraded"},
+			CapturedView: &engine.ViewSpec{
+				Kind:        engine.ViewDiffConfirmation,
+				Title:       "Confirm Patch: prod/checkout-api",
+				Tier:        engine.TierSystem2Deep,
+				DiffPreview: &engine.PatchPreview{UnifiedDiff: "- replicas: 2\n+ replicas: 4\n"},
+			},
+		}, nil
+	}
+	diagView, err := orch.Dispatch(ctx, engine.Action{
+		Kind:      engine.ActionCLI,
+		Input:     "diagnose deployment/checkout-api",
+		Namespace: "prod",
+		Deep:      true,
+		SessionID: "sess-diag-1",
+	}, nil)
+	if err != nil {
+		t.Fatalf("diagnose --deep HITL: %v", err)
+	}
+	if diagView.Kind != engine.ViewDiffConfirmation || diagView.PendingConfirmation == nil || diagView.PendingConfirmation.ID != "conf-diag-1" || diagView.DiffPreview == nil || len(diagView.Warnings) != 1 {
+		t.Fatalf("diagnose --deep did not promote ViewDiffConfirmation cleanly: %+v", diagView)
+	}
+
+	// 2. ActionConfirm preserves non-empty caller act.SessionID (even if Workspace.SessionID differs!)
+	//    and returns Rollout, AuditID, ConfirmOutcome, and :undo chip.
+	s2.confirmFn = func(sessID string, dec engine.ConfirmationDecision) (*engine.DeepAnalysisResult, error) {
+		return &engine.DeepAnalysisResult{
+			Narrative:      "Applied cleanly",
+			Provider:       "gemini",
+			Model:          "gemini-3-flash",
+			AuditID:        "aud-app-1",
+			ConfirmOutcome: "applied",
+			Rollout:        &engine.RolloutStatus{State: "ready", Message: "ready 4/4"},
+			SuggestedChips: []engine.ActionChip{{Hotkey: "1", Label: "Undo Dry-Run", Command: ":undo aud-app-1 --dry-run", Tier: engine.TierLocalFast}},
+		}, nil
+	}
+	confView, err := orch.Dispatch(ctx, engine.Action{
+		Kind:      engine.ActionConfirm,
+		SessionID: "explicit-caller-sess",
+		Confirm:   &engine.ConfirmationDecision{ConfirmationID: "conf-diag-1", Approved: true},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ActionConfirm: %v", err)
+	}
+	if s2.lastConfirmSess != "explicit-caller-sess" {
+		t.Fatalf("ActionConfirm overrode caller SessionID: got %q, want explicit-caller-sess", s2.lastConfirmSess)
+	}
+	if s2.lastConfirmDec.ConfirmationID != "conf-diag-1" || !s2.lastConfirmDec.Approved || s2.lastConfirmDec.Force {
+		t.Fatalf("ActionConfirm forwarded unexpected ConfirmationDecision: %+v", s2.lastConfirmDec)
+	}
+	if confView.ConfirmOutcome != "applied" || confView.AuditID != "aud-app-1" || confView.Rollout == nil || confView.Rollout.State != "ready" || len(confView.Chips) == 0 {
+		t.Fatalf("ActionConfirm ViewSpec mismatch: %+v", confView)
+	}
+
+	// 3. Mid-turn switch_kube_context -> apply_resource_patch survives post-Analyze syncContext because
+	//    pinned (contextName, contextEpoch) matches live state!
+	s2.analyzeFn = func(engine.DeepAnalysisRequest) (*engine.DeepAnalysisResult, error) {
+		_, _ = mgr.SwitchContext("prod-gke")
+		_, _ = mgr.SwitchContext("dev-gke") // epoch is now 2, live ctx is dev-gke
+		s2.mu.Lock()
+		s2.hasPending = true
+		s2.pendingCtx = "dev-gke"
+		s2.pendingEpoch = mgr.ContextEpoch()
+		s2.mu.Unlock()
+		return &engine.DeepAnalysisResult{
+			Narrative:           "Staged after mid-turn switch",
+			Provider:            "gemini",
+			Model:               "gemini-3-flash",
+			ConfirmOutcome:      "pending",
+			PendingConfirmation: &engine.PendingConfirmation{ID: "conf-mid-1", SessionID: "sess-mid", Context: "dev-gke"},
+		}, nil
+	}
+	midView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "switch and patch", SessionID: "sess-mid"}, nil)
+	if err != nil {
+		t.Fatalf("mid-turn switch+apply NL: %v", err)
+	}
+	if midView.Kind != engine.ViewDiffConfirmation || midView.PendingConfirmation == nil || !s2.hasPending {
+		t.Fatalf("mid-turn switch->apply confirmation was falsely invalidated: view=%+v hasPending=%v", midView, s2.hasPending)
+	}
+
+	// 4. External A -> B -> A round-trip switch (epoch drift!) invalidates pending via syncContext.
+	_, _ = mgr.SwitchContext("prod-gke")
+	_, _ = mgr.SwitchContext("dev-gke") // same name dev-gke, higher epoch!
+	if _, err := orch.Dispatch(ctx, engine.Action{
+		Kind:      engine.ActionConfirm,
+		SessionID: "sess-mid",
+		Confirm:   &engine.ConfirmationDecision{ConfirmationID: "conf-mid-1", Approved: true},
+	}, nil); err != nil {
+		t.Fatalf("ActionConfirm after A->B->A: %v", err)
+	}
+	if s2.hasPending || s2.invalidatedCount == 0 {
+		t.Fatalf("A->B->A epoch drift must invalidate pending confirmation: hasPending=%v inv=%d", s2.hasPending, s2.invalidatedCount)
+	}
+
+	// 5. System-1 MutationIntent early denial invalidates prior pending BEFORE Analyze runs.
+	s2.mu.Lock()
+	s2.hasPending = true
+	s2.pendingCtx = "prod-gke"
+	s2.pendingEpoch = mgr.ContextEpoch()
+	invBefore := s2.invalidatedCount
+	s2.mu.Unlock()
+	_, _ = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":ctx prod-gke"}, nil) // switch to observe
+	s2.mu.Lock()
+	s2.hasPending = true // re-arm to isolate S1 MutationIntent invalidation specifically
+	s2.pendingCtx = "prod-gke"
+	s2.pendingEpoch = mgr.ContextEpoch()
+	invBefore = s2.invalidatedCount
+	s2.mu.Unlock()
+	s1.result = &engine.DecisionResult{MutationIntent: true}
+	var denied *policy.DeniedError
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "scale prod"}, nil); !errors.As(err, &denied) {
+		t.Fatalf("expected S1 MutationIntent DeniedError on observe context, got %v", err)
+	}
+	if s2.hasPending || s2.invalidatedCount <= invBefore {
+		t.Fatalf("S1 MutationIntent early denial must invalidate pending confirmation")
+	}
+
+	// 6. Direct ActionConfirm(Approved=true) on observe context fails closed via PolicyGate.CheckMutation.
+	if _, err := orch.Dispatch(ctx, engine.Action{
+		Kind:      engine.ActionConfirm,
+		SessionID: "sess-obs",
+		Confirm:   &engine.ConfirmationDecision{ConfirmationID: "conf-obs", Approved: true},
+	}, nil); !errors.As(err, &denied) {
+		t.Fatalf("direct ActionConfirm(Approved=true) in observe context must return *policy.DeniedError, got %v", err)
+	}
+
+	// 7. :audit maps "invalidated" decision to SeverityWarning.
+	_ = gate.Store().Append(policy.AuditRecord{
+		ID: "aud-inv-1", Context: "prod-gke", Action: "patch", Decision: "invalidated",
+		Target: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "api"},
+	})
+	auditView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":audit"}, nil)
+	if err != nil {
+		t.Fatalf(":audit: %v", err)
+	}
+	var sawInvWarn bool
+	for _, row := range auditView.Rows {
+		if row.ID == "aud-inv-1" && row.Severity == engine.SeverityWarning {
+			sawInvWarn = true
+		}
+	}
+	if !sawInvWarn {
+		t.Fatalf(":audit did not map invalidated decision to SeverityWarning: %+v", auditView.Rows)
+	}
+}

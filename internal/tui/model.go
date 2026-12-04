@@ -129,10 +129,12 @@ type Model struct {
 	tier0Loading bool
 	tier0Cancel  context.CancelFunc
 
-	aiReqID     uint64
-	aiStreaming bool
-	aiCancel    context.CancelFunc
-	aiCh        <-chan tea.Msg
+	aiReqID                uint64
+	aiStreaming            bool
+	aiCancel               context.CancelFunc
+	aiCh                   <-chan tea.Msg
+	confirmInFlight        bool
+	confirmCancelRequested bool
 
 	enrichReqID  uint64
 	enrichGen    uint64
@@ -571,6 +573,9 @@ func (m *Model) handleAIDelta(msg aiDeltaMsg) (tea.Model, tea.Cmd) {
 	if msg.delta.Text != "" {
 		m.streamingText += msg.delta.Text
 	}
+	if status := strings.TrimSpace(SanitizeInline(msg.delta.Status)); status != "" {
+		m.statusMsg = status
+	}
 	return m, waitAIMsg(msg.reqID, m.aiCh)
 }
 
@@ -612,9 +617,15 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 	if msg.reqID != m.aiReqID {
 		return m, nil
 	}
+	wasConfirm := m.confirmInFlight
+	m.confirmInFlight = false
+	m.confirmCancelRequested = false
 	m.aiStreaming = false
 	m.aiCancel = nil
 	m.aiCh = nil
+	if wasConfirm {
+		m.scrubPendingConfirmations()
+	}
 
 	clusterChanged := m.disp != nil && m.disp.Workspace().ClusterContext != msg.prevCluster
 	if clusterChanged {
@@ -641,7 +652,11 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 			})
 			m.statusMsg = "Kopilot unconfigured (use Tier-0 commands)"
 		case errors.Is(msg.err, context.Canceled):
-			m.statusMsg = "AI stream cancelled"
+			if wasConfirm {
+				m.statusMsg = "Patch confirmation cancelled"
+			} else {
+				m.statusMsg = "AI stream cancelled"
+			}
 		default:
 			errMsg := SanitizeInline(msg.err.Error())
 			if partial != "" {
@@ -714,7 +729,18 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	m.applyView(msg.view, !clusterChanged, "", nil)
+	pushHistory := !clusterChanged && !wasConfirm
+	m.applyView(msg.view, pushHistory, "", nil)
+	if wasConfirm && msg.view.Kind == engine.ViewDiffConfirmation {
+		m.scrollOffset = 0
+	}
+	if msg.view.Kind == engine.ViewDiffConfirmation && msg.view.PendingConfirmation != nil {
+		if m.overlay == OverlayNone {
+			m.setFocus(FocusCanvas)
+		} else {
+			m.priorFocus = FocusCanvas
+		}
+	}
 	if warnNotice != "" {
 		m.statusMsg = warnNotice
 	} else {
@@ -726,6 +752,12 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 func (m *Model) handleAIClosed(msg aiClosedMsg) (tea.Model, tea.Cmd) {
 	if msg.reqID != m.aiReqID {
 		return m, nil
+	}
+	wasConfirm := m.confirmInFlight
+	m.confirmInFlight = false
+	m.confirmCancelRequested = false
+	if wasConfirm {
+		m.scrubPendingConfirmations()
 	}
 	if m.aiStreaming {
 		m.aiStreaming = false
@@ -759,11 +791,37 @@ func (m *Model) appendChatEntry(e chatEntry) {
 }
 
 func (m *Model) onClusterSwitched() {
+	m.scrubPendingConfirmations()
 	m.viewHistory = nil
 	m.clearFilterState()
 	m.clearEnrichState()
 	m.liveTickSeq++
 	m.rotateSessionID()
+}
+
+func (m *Model) hasPendingConfirmation() bool {
+	return m.currentView != nil &&
+		m.currentView.Kind == engine.ViewDiffConfirmation &&
+		m.currentView.PendingConfirmation != nil
+}
+
+func clearViewPending(v *engine.ViewSpec) *engine.ViewSpec {
+	if v == nil || v.PendingConfirmation == nil {
+		return v
+	}
+	cp := *v
+	cp.PendingConfirmation = nil
+	if cp.ConfirmOutcome == "" || cp.ConfirmOutcome == "pending" {
+		cp.ConfirmOutcome = "invalidated"
+	}
+	return &cp
+}
+
+func (m *Model) scrubPendingConfirmations() {
+	m.currentView = clearViewPending(m.currentView)
+	for i := range m.viewHistory {
+		m.viewHistory[i].View = clearViewPending(m.viewHistory[i].View)
+	}
 }
 
 func (m *Model) clearStaleCanvas() {
@@ -961,8 +1019,6 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	action := ResolveKey(m.overlay, m.focus, msg, m.keyMap)
 
 	switch action {
-	case ActionIgnore:
-		return m, nil
 	case ActionCtrlC:
 		return m.handleCtrlC()
 	case ActionOverlayPayload:
@@ -977,7 +1033,20 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.overlay != OverlayNone {
+		if action == ActionIgnore {
+			return m, nil
+		}
 		m.scrollOverlay(action)
+		return m, nil
+	}
+
+	if m.focus == FocusCanvas {
+		if handled, next, cmd := m.handlePendingConfirmKey(action, msg); handled {
+			return next, cmd
+		}
+	}
+
+	if action == ActionIgnore {
 		return m, nil
 	}
 
@@ -995,7 +1064,84 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 }
 
+func (m *Model) handlePendingConfirmKey(action KeyAction, msg tea.KeyPressMsg) (bool, tea.Model, tea.Cmd) {
+	k := msg.String()
+	if m.confirmInFlight {
+		if k == "a" || k == "f" || k == "x" || action == ActionCanvasEsc {
+			return true, m, nil
+		}
+		return false, m, nil
+	}
+	if !m.hasPendingConfirmation() {
+		return false, m, nil
+	}
+	switch {
+	case k == "a":
+		if m.currentView.PendingConfirmation.HasPDBBlocker {
+			m.statusMsg = "PDB blocker active — press 'f' to force apply or 'x'/Esc to reject"
+			return true, m, nil
+		}
+		next, cmd := m.dispatchConfirm(true, false, "approved in TUI")
+		return true, next, cmd
+	case k == "f":
+		if !m.currentView.PendingConfirmation.HasPDBBlocker {
+			return true, m, nil
+		}
+		next, cmd := m.dispatchConfirm(true, true, "force-approved in TUI")
+		return true, next, cmd
+	case k == "x":
+		next, cmd := m.dispatchConfirm(false, false, "rejected in TUI")
+		return true, next, cmd
+	case action == ActionCanvasEsc:
+		if m.activeFilter != "" {
+			m.clearFilterState()
+			m.cursor = 0
+			m.syncActiveResourceForView(m.currentView)
+			m.statusMsg = "Filter cleared"
+			return true, m, nil
+		}
+		next, cmd := m.dispatchConfirm(false, false, "rejected in TUI")
+		return true, next, cmd
+	default:
+		return false, m, nil
+	}
+}
+
+func (m *Model) dispatchConfirm(approved, force bool, reason string) (tea.Model, tea.Cmd) {
+	if !m.hasPendingConfirmation() {
+		return m, nil
+	}
+	pending := m.currentView.PendingConfirmation
+	sessID := strings.TrimSpace(pending.SessionID)
+	if sessID == "" {
+		sessID = m.sessionID
+	}
+	return m.dispatchAI(engine.Action{
+		Kind:      engine.ActionConfirm,
+		SessionID: sessID,
+		Confirm: &engine.ConfirmationDecision{
+			ConfirmationID: pending.ID,
+			Approved:       approved,
+			Force:          force,
+			Reason:         reason,
+		},
+	})
+}
+
 func (m *Model) handleCtrlC() (tea.Model, tea.Cmd) {
+	if m.confirmInFlight && m.aiStreaming {
+		if !m.confirmCancelRequested {
+			m.confirmCancelRequested = true
+			if m.aiCancel != nil {
+				m.aiCancel()
+			}
+			m.statusMsg = "Cancelling rollout watch (press Ctrl-C again to force escape)..."
+			return m, nil
+		}
+		m.cancelBothLanes(false)
+		m.statusMsg = "Confirmation cancelled (press Ctrl-C again to quit)"
+		return m, nil
+	}
 	hadActive := m.aiStreaming || m.tier0Loading
 	if !hadActive {
 		m.cancelBothLanes(false)
@@ -1019,6 +1165,12 @@ func (m *Model) cancelBothLanes(appendChatCancel bool) {
 }
 
 func (m *Model) cancelAI(appendChatNote bool) {
+	wasConfirm := m.confirmInFlight
+	m.confirmInFlight = false
+	m.confirmCancelRequested = false
+	if wasConfirm {
+		m.scrubPendingConfirmations()
+	}
 	if !m.aiStreaming && m.aiCancel == nil {
 		return
 	}
@@ -1598,7 +1750,20 @@ func (m *Model) dispatchAI(act engine.Action) (tea.Model, tea.Cmd) {
 	reqCtx, cancel := context.WithCancel(m.baseCtx)
 	m.aiCancel = cancel
 	prevCluster := m.disp.Workspace().ClusterContext
-	m.statusMsg = "Kopilot streaming..."
+	if act.Kind == engine.ActionConfirm {
+		m.confirmInFlight = true
+		m.confirmCancelRequested = false
+		if act.Confirm != nil && act.Confirm.Approved {
+			m.statusMsg = "Applying approved patch & watching rollout..."
+		} else {
+			m.statusMsg = "Rejecting pending patch..."
+		}
+	} else {
+		m.confirmInFlight = false
+		m.confirmCancelRequested = false
+		m.scrubPendingConfirmations()
+		m.statusMsg = "Kopilot streaming..."
+	}
 
 	ch, cmd := startAIStreamCmd(reqCtx, cancel, reqID, m.disp, act, prevCluster)
 	m.aiCh = ch

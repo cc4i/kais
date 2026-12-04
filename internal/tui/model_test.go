@@ -1795,3 +1795,439 @@ func TestTUINarrativeOnlyAITurnSurfacesSanitizedWarnings(t *testing.T) {
 		t.Fatalf("narrative-only AI turn must surface sanitized warning in TUI view:\n%s", plain)
 	}
 }
+
+func makePendingDiffView(id, sessID, ctxName string, hasPDB bool) *engine.ViewSpec {
+	target := engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"}
+	var pdbWarnings []string
+	if hasPDB {
+		pdbWarnings = []string{"PDB prod/checkout-pdb blocks disruptions (disruptionsAllowed=0)"}
+	}
+	return &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          "Pending Patch: prod/checkout-api",
+		Tier:           engine.TierSystem2Deep,
+		ConfirmOutcome: "pending",
+		DiffPreview: &engine.PatchPreview{
+			Target:          target,
+			PatchType:       engine.PatchStrategicMerge,
+			ResourceVersion: "42",
+			PDBWarnings:     pdbWarnings,
+			UnifiedDiff:     "- replicas: 2\n+ replicas: 4\n",
+			DryRunPassed:    true,
+		},
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:              id,
+			SessionID:       sessID,
+			Context:         ctxName,
+			Target:          target,
+			ResourceVersion: "42",
+			HasPDBBlocker:   hasPDB,
+			PDBWarnings:     pdbWarnings,
+			Hint:            "Apply patch to prod/checkout-api",
+		},
+	}
+}
+
+func TestModelConfirmInPlaceHistoryScrubOverlayFocusAndMidTurnSwitchSessionID(t *testing.T) {
+	t.Parallel()
+
+	t.Run("PDB guard blocks plain a, f forces in-place without zombie Esc history", func(t *testing.T) {
+		t.Parallel()
+		disp := newFakeDispatcher("dev-gke", "prod")
+		disp.ws.PolicyMode = engine.PolicyPropose
+		pendingView := makePendingDiffView("conf-pdb-1", "sess-orig-1", "dev-gke", true)
+
+		disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			switch act.Kind {
+			case engine.ActionNaturalLanguage:
+				return pendingView, nil
+			case engine.ActionConfirm:
+				return &engine.ViewSpec{
+					Kind:           engine.ViewDiffConfirmation,
+					Title:          "Patch APPLIED: prod/checkout-api",
+					Tier:           engine.TierSystem2Deep,
+					AuditID:        "aud-force-1",
+					ConfirmOutcome: "applied",
+					DiffPreview:    pendingView.DiffPreview,
+					Rollout: &engine.RolloutStatus{
+						State:           "ready",
+						Target:          pendingView.DiffPreview.Target,
+						DesiredReplicas: 4, ReadyReplicas: 4, AvailableReplicas: 4,
+					},
+					Chips: []engine.ActionChip{{Hotkey: "1", Label: "Undo Dry-Run", Command: ":undo aud-force-1 --dry-run", Tier: engine.TierLocalFast}},
+				}, nil
+			default:
+				return samplePodsTable(engine.TableRow{ID: "p0", Cells: []string{"prod", "p0", "Running"}, Ref: samplePodRef("prod", "p0")}), nil
+			}
+		}
+
+		m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+		initAndResize(t, m, 140, 36)
+
+		// Ask from FocusChat -> pending view arrives and moves focus to FocusCanvas automatically.
+		sendAndDrain(t, m, keyMsg("i"))
+		typeChatAndSubmit(t, m, "scale checkout-api")
+		if m.Focus() != tui.FocusCanvas {
+			t.Fatalf("pending confirmation arrival must move focus to FocusCanvas, got %v", m.Focus())
+		}
+		histBeforeConfirm := m.HistoryLen()
+
+		// Pressing plain "a" on PDB-blocked pending view must NOT dispatch and must warn in statusMsg.
+		dispatchesBeforeA := len(disp.snapshotDispatches())
+		sendAndDrain(t, m, keyMsg("a"))
+		if len(disp.snapshotDispatches()) != dispatchesBeforeA {
+			t.Fatalf("plain 'a' must be blocked locally when HasPDBBlocker=true")
+		}
+		if !strings.Contains(strings.ToLower(m.StatusMessage()), "f") {
+			t.Errorf("expected statusMsg instructing 'f' force override, got %q", m.StatusMessage())
+		}
+
+		// Pressing "f" dispatches ActionConfirm{Approved: true, Force: true, SessionID: "sess-orig-1"} and replaces in-place!
+		sendAndDrain(t, m, keyMsg("f"))
+		allDisps := disp.snapshotDispatches()
+		last := allDisps[len(allDisps)-1].act
+		if last.Kind != engine.ActionConfirm || last.Confirm == nil || !last.Confirm.Approved || !last.Confirm.Force || last.SessionID != "sess-orig-1" {
+			t.Fatalf("unexpected ActionConfirm from 'f': %+v", last)
+		}
+		if m.HistoryLen() != histBeforeConfirm {
+			t.Fatalf("ActionConfirm must replace pending view in-place (pushHistory=false): before=%d after=%d", histBeforeConfirm, m.HistoryLen())
+		}
+		if m.ActiveView() == nil || m.ActiveView().ConfirmOutcome != "applied" || m.ActiveView().PendingConfirmation != nil {
+			t.Fatalf("expected applied view without PendingConfirmation, got %+v", m.ActiveView())
+		}
+
+		// Pressing Esc pops cleanly back to :po — zero zombie pending confirmation restored!
+		sendAndDrain(t, m, keyMsg("esc"))
+		if m.ActiveView() == nil || m.ActiveView().Kind != engine.ViewDynamicTable || m.ActiveView().PendingConfirmation != nil {
+			t.Fatalf("Esc must pop to :po without restoring zombie pending confirmation: %+v", m.ActiveView())
+		}
+	})
+
+	t.Run("overlay open sets priorFocus=FocusCanvas; mid-turn switch propagates PendingConfirmation.SessionID; new prompt scrubs history", func(t *testing.T) {
+		t.Parallel()
+		disp := newFakeDispatcher("dev-gke", "prod")
+		disp.ws.PolicyMode = engine.PolicyPropose
+		started := make(chan struct{})
+		release := make(chan struct{})
+		sharedPending := makePendingDiffView("conf-sw-1", "sess-before-switch", "prod-gke", false)
+
+		disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			switch act.Kind {
+			case engine.ActionNaturalLanguage:
+				if strings.Contains(act.Input, "second") {
+					return &engine.ViewSpec{
+						Kind:      engine.ViewDynamicTable,
+						Title:     "kais AI Response",
+						Tier:      engine.TierSystem2Deep,
+						Narrative: "Second prompt completed.",
+					}, nil
+				}
+				close(started)
+				<-release
+				// Simulate mid-turn switch_kube_context dev-gke -> prod-gke before returning pending view.
+				disp.mu.Lock()
+				disp.ws.ClusterContext = "prod-gke"
+				disp.mu.Unlock()
+				return sharedPending, nil
+			case engine.ActionConfirm:
+				return &engine.ViewSpec{
+					Kind:           engine.ViewDiffConfirmation,
+					Title:          "Patch REJECTED: prod/checkout-api",
+					Tier:           engine.TierSystem2Deep,
+					AuditID:        "aud-rej-1",
+					ConfirmOutcome: "rejected",
+					DiffPreview:    sharedPending.DiffPreview,
+				}, nil
+			default:
+				return samplePodsTable(engine.TableRow{ID: "p0", Cells: []string{"prod", "p0", "Running"}, Ref: samplePodRef("prod", "p0")}), nil
+			}
+		}
+
+		m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+		initAndResize(t, m, 140, 36)
+
+		// Start AI turn from FocusChat, then open OverlayPayload while AI is in flight!
+		sendAndDrain(t, m, keyMsg("i"))
+		for _, r := range "switch and scale" {
+			sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		_, aiCmd := m.Update(keyMsg("enter"))
+		<-started
+		sendAndDrain(t, m, keyMsg("ctrl+v"))
+		if m.Overlay() != tui.OverlayPayload {
+			t.Fatalf("expected OverlayPayload open")
+		}
+
+		// Complete Turn 1 while overlay is open -> overlay remains open, priorFocus updated to FocusCanvas.
+		close(release)
+		for _, msg := range execCmd(t, aiCmd) {
+			sendAndDrain(t, m, msg)
+		}
+		if m.Overlay() != tui.OverlayPayload {
+			t.Fatalf("pending arrival must not forcefully dismiss open overlay")
+		}
+		// Close overlay -> lands in FocusCanvas!
+		sendAndDrain(t, m, keyMsg("esc"))
+		if m.Focus() != tui.FocusCanvas {
+			t.Fatalf("closing overlay after pending arrival must land in FocusCanvas, got %v", m.Focus())
+		}
+		// Notice m.SessionID() rotated due to dev-gke -> prod-gke, yet "f" does nothing when !HasPDBBlocker, and "x" sends PendingConfirmation.SessionID!
+		if m.SessionID() == "sess-before-switch" {
+			t.Fatalf("expected m.SessionID() to rotate after mid-turn cluster switch")
+		}
+		beforeF := len(disp.snapshotDispatches())
+		sendAndDrain(t, m, keyMsg("f"))
+		if len(disp.snapshotDispatches()) != beforeF {
+			t.Fatalf("'f' must NOT dispatch when HasPDBBlocker=false")
+		}
+		sendAndDrain(t, m, keyMsg("x"))
+		allDisps := disp.snapshotDispatches()
+		last := allDisps[len(allDisps)-1].act
+		if last.Kind != engine.ActionConfirm || last.Confirm == nil || last.Confirm.Approved || last.SessionID != "sess-before-switch" {
+			t.Fatalf("expected 'x' rejection carrying PendingConfirmation.SessionID, got %+v", last)
+		}
+
+		// Verify Esc rejects pending confirmation when active and new prompt scrubs pending confirmation in currentView & viewHistory without mutating caller pointer.
+		disp2 := newFakeDispatcher("dev-gke", "prod")
+		origPending := makePendingDiffView("conf-hist-1", "sess-hist", "dev-gke", false)
+		disp2.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			switch act.Kind {
+			case engine.ActionNaturalLanguage:
+				if strings.Contains(act.Input, "second") {
+					return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "AI", Tier: engine.TierSystem2Deep, Narrative: "done"}, nil
+				}
+				return origPending, nil
+			case engine.ActionConfirm:
+				return &engine.ViewSpec{
+					Kind:           engine.ViewDiffConfirmation,
+					Title:          "Patch REJECTED: prod/checkout-api",
+					Tier:           engine.TierSystem2Deep,
+					AuditID:        "aud-esc-rej",
+					ConfirmOutcome: "rejected",
+					DiffPreview:    origPending.DiffPreview,
+				}, nil
+			default:
+				return samplePodsTable(engine.TableRow{ID: "p0", Cells: []string{"prod", "p0", "Running"}, Ref: samplePodRef("prod", "p0")}), nil
+			}
+		}
+		m3 := tui.NewModel(tui.Options{Dispatcher: disp2, InitialView: ":po"})
+		initAndResize(t, m3, 140, 36)
+		sendAndDrain(t, m3, keyMsg("i"))
+		typeChatAndSubmit(t, m3, "first pending")
+		typeCommand(t, m3, "po") // pushes pending view onto viewHistory
+		sendAndDrain(t, m3, keyMsg("i"))
+		typeChatAndSubmit(t, m3, "second prompt")
+		// Pop back to old diff view -> PendingConfirmation must be scrubbed (nil), while origPending was NOT mutated!
+		sendAndDrain(t, m3, keyMsg("esc")) // blur chat to canvas
+		sendAndDrain(t, m3, keyMsg("esc")) // pop :po back to old diff view
+		if m3.ActiveView() == nil || m3.ActiveView().PendingConfirmation != nil {
+			t.Fatalf("viewHistory pending snapshot was NOT scrubbed on new prompt: %+v", m3.ActiveView())
+		}
+		if origPending.PendingConfirmation == nil {
+			t.Fatalf("scrubPendingConfirmations must clone ViewSpec and never mutate caller's original pointer")
+		}
+		// Trigger a fresh pending view and reject via Esc directly.
+		sendAndDrain(t, m3, keyMsg("i"))
+		typeChatAndSubmit(t, m3, "third pending")
+		sendAndDrain(t, m3, keyMsg("esc"))
+		if m3.ActiveView() == nil || m3.ActiveView().ConfirmOutcome != "rejected" || m3.ActiveView().AuditID != "aud-esc-rej" {
+			t.Fatalf("Esc on pending view must dispatch rejection in-place, got %+v", m3.ActiveView())
+		}
+	})
+}
+
+func TestModelConfirmCtrlCWatchCancelPreservesAuditIDAndSecondEscapes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("1st Ctrl-C during >64-delta rollout watch delivers AuditID, Rollout cancelled, and :undo chip; in-flight keys ignored", func(t *testing.T) {
+		t.Parallel()
+		disp := newFakeDispatcher("dev-gke", "prod")
+		disp.ws.PolicyMode = engine.PolicyPropose
+		pendingView := makePendingDiffView("conf-watch-1", "sess-watch", "dev-gke", false)
+		confirmStarted := make(chan struct{})
+		floodDone := make(chan struct{})
+
+		disp.dispatchFunc = func(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			switch act.Kind {
+			case engine.ActionNaturalLanguage:
+				return pendingView, nil
+			case engine.ActionConfirm:
+				close(confirmStarted)
+				// Flood >64 StreamDelta.Status messages (with ANSI injection) to exercise bounded eviction!
+				for i := range 96 {
+					if onDelta != nil {
+						onDelta(engine.StreamDelta{Status: fmt.Sprintf("rolling out \x1b[31mstep %d\x1b[0m", i)})
+					}
+					if ctx.Err() != nil {
+						break
+					}
+				}
+				close(floodDone)
+				<-ctx.Done()
+				return &engine.ViewSpec{
+					Kind:           engine.ViewDiffConfirmation,
+					Title:          "Patch APPLIED: prod/checkout-api",
+					Tier:           engine.TierSystem2Deep,
+					AuditID:        "aud-ctrlc-1",
+					ConfirmOutcome: "applied",
+					DiffPreview:    pendingView.DiffPreview,
+					Rollout: &engine.RolloutStatus{
+						State:   "cancelled",
+						Target:  pendingView.DiffPreview.Target,
+						Message: "rollout watch cancelled; patch remains applied",
+					},
+					Chips: []engine.ActionChip{{
+						Hotkey:  "1",
+						Label:   "Undo Dry-Run",
+						Command: ":undo aud-ctrlc-1 --dry-run",
+						Tier:    engine.TierLocalFast,
+					}},
+				}, nil
+			default:
+				return samplePodsTable(engine.TableRow{ID: "p0", Cells: []string{"prod", "p0", "Running"}, Ref: samplePodRef("prod", "p0")}), nil
+			}
+		}
+
+		m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+		initAndResize(t, m, 140, 36)
+
+		sendAndDrain(t, m, keyMsg("i"))
+		typeChatAndSubmit(t, m, "scale checkout-api")
+		if m.Focus() != tui.FocusCanvas {
+			t.Fatalf("expected FocusCanvas, got %v", m.Focus())
+		}
+
+		// Press "a" to start ActionConfirm without draining to completion yet.
+		_, confirmCmd := m.Update(keyMsg("a"))
+		<-confirmStarted
+
+		// While ActionConfirm is in-flight, a/f/x/Esc MUST be ignored.
+		countDuring := len(disp.snapshotDispatches())
+		for _, k := range []string{"a", "f", "x", "esc"} {
+			if sendAndDrain(t, m, keyMsg(k)) {
+				t.Fatalf("key %q during in-flight confirm must not quit", k)
+			}
+		}
+		if len(disp.snapshotDispatches()) != countDuring {
+			t.Fatalf("a/f/x/Esc during in-flight confirm must not trigger extra dispatches")
+		}
+
+		// Pump one delta so StreamDelta.Status updates sanitized statusMsg (zero ANSI leak).
+		deltaMsgs := execCmd(t, confirmCmd)
+		var nextCmd tea.Cmd
+		for _, dm := range deltaMsgs {
+			_, nextCmd = m.Update(dm)
+		}
+		if strings.Contains(m.StatusMessage(), "\x1b") {
+			t.Fatalf("StreamDelta.Status leaked raw ANSI into statusMsg: %q", m.StatusMessage())
+		}
+
+		// 1st Ctrl-C cancels reqCtx WITHOUT bumping aiReqID or quitting!
+		if sendAndDrain(t, m, keyMsg("ctrl+c")) {
+			t.Fatalf("1st Ctrl-C during confirm must NOT quit")
+		}
+		<-floodDone
+
+		// Drain remaining stream messages until aiDoneMsg arrives!
+		queue := execCmd(t, nextCmd)
+		for steps := 0; len(queue) > 0 && steps < 256; steps++ {
+			cur := queue[0]
+			queue = queue[1:]
+			_, cmd := m.Update(cur)
+			if cmd != nil {
+				queue = append(queue, execCmd(t, cmd)...)
+			}
+		}
+
+		if m.AIStreaming() {
+			t.Fatalf("expected AIStreaming=false after watch-cancelled aiDoneMsg")
+		}
+		av := m.ActiveView()
+		if av == nil || av.ConfirmOutcome != "applied" || av.AuditID != "aud-ctrlc-1" || av.Rollout == nil || av.Rollout.State != "cancelled" {
+			t.Fatalf("1st Ctrl-C must preserve applied AuditID + cancelled RolloutStatus, got %+v", av)
+		}
+		if len(av.Chips) == 0 || av.Chips[0].Command != ":undo aud-ctrlc-1 --dry-run" {
+			t.Fatalf("missing :undo chip after watch-cancelled confirm: %+v", av.Chips)
+		}
+
+		// Now idle -> single Ctrl-C quits cleanly!
+		_, quitCmd := m.Update(keyMsg("ctrl+c"))
+		quitMsgs := execCmd(t, quitCmd)
+		if len(quitMsgs) == 0 {
+			t.Fatalf("idle Ctrl-C must return tea.Quit")
+		}
+		if _, isQuit := quitMsgs[0].(tea.QuitMsg); !isQuit {
+			t.Fatalf("idle Ctrl-C returned %T, want tea.QuitMsg", quitMsgs[0])
+		}
+	})
+
+	t.Run("pre-apply msg.err scrubs PendingConfirmation and 2nd Ctrl-C escapes hung drain", func(t *testing.T) {
+		t.Parallel()
+		// A. Pre-apply context.Canceled returns msg.err != nil -> must still scrub PendingConfirmation!
+		dispErr := newFakeDispatcher("dev-gke", "prod")
+		dispErr.ws.PolicyMode = engine.PolicyPropose
+		pendingErr := makePendingDiffView("conf-err-1", "sess-err", "dev-gke", false)
+		dispErr.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			switch act.Kind {
+			case engine.ActionNaturalLanguage:
+				return pendingErr, nil
+			case engine.ActionConfirm:
+				return nil, context.Canceled
+			default:
+				return samplePodsTable(), nil
+			}
+		}
+		mErr := tui.NewModel(tui.Options{Dispatcher: dispErr, InitialView: ":po"})
+		initAndResize(t, mErr, 120, 36)
+		sendAndDrain(t, mErr, keyMsg("i"))
+		typeChatAndSubmit(t, mErr, "propose")
+		sendAndDrain(t, mErr, keyMsg("a"))
+		if mErr.ActiveView() == nil || mErr.ActiveView().PendingConfirmation != nil {
+			t.Fatalf("pre-apply msg.err != nil must scrub PendingConfirmation before early return: %+v", mErr.ActiveView())
+		}
+		beforeExtra := len(dispErr.snapshotDispatches())
+		sendAndDrain(t, mErr, keyMsg("a"))
+		if len(dispErr.snapshotDispatches()) != beforeExtra {
+			t.Fatalf("subsequent 'a' after pre-apply cancel must not re-dispatch")
+		}
+
+		// B. 2nd Ctrl-C while still draining hung confirm escapes cleanly!
+		hungRelease := make(chan struct{})
+		t.Cleanup(func() { close(hungRelease) })
+		hungStarted := make(chan struct{})
+		dispHung := newFakeDispatcher("dev-gke", "prod")
+		dispHung.ws.PolicyMode = engine.PolicyPropose
+		dispHung.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			switch act.Kind {
+			case engine.ActionNaturalLanguage:
+				return makePendingDiffView("conf-hung-1", "sess-hung", "dev-gke", false), nil
+			case engine.ActionConfirm:
+				close(hungStarted)
+				<-hungRelease
+				return nil, context.Canceled
+			default:
+				return samplePodsTable(), nil
+			}
+		}
+		mHung := tui.NewModel(tui.Options{Dispatcher: dispHung, InitialView: ":po"})
+		initAndResize(t, mHung, 120, 36)
+		sendAndDrain(t, mHung, keyMsg("i"))
+		typeChatAndSubmit(t, mHung, "propose hung")
+		_, _ = mHung.Update(keyMsg("a"))
+		<-hungStarted
+
+		// 1st Ctrl-C enters draining state (AIStreaming remains true).
+		sendAndDrain(t, mHung, keyMsg("ctrl+c"))
+		if !mHung.AIStreaming() {
+			t.Fatalf("1st Ctrl-C while draining should stay streaming until aiDoneMsg or 2nd Ctrl-C")
+		}
+		// 2nd Ctrl-C escapes via cancelAI!
+		sendAndDrain(t, mHung, keyMsg("ctrl+c"))
+		if mHung.AIStreaming() {
+			t.Fatalf("2nd Ctrl-C while draining must escape and clear AIStreaming")
+		}
+		if mHung.ActiveView() == nil || mHung.ActiveView().PendingConfirmation != nil {
+			t.Fatalf("2nd Ctrl-C escape must scrub PendingConfirmation: %+v", mHung.ActiveView())
+		}
+	})
+}

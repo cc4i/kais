@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -28,12 +30,23 @@ type readerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.Clus
 type contextManagerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.ContextManager, error)
 
 type cliDeps struct {
+	stdin                 io.Reader
 	stdout                io.Writer
 	stderr                io.Writer
 	auditPath             string
 	sessionDir            string
+	isTTY                 func() bool
+	stopSignal            func()
+	rolloutWatchTimeout   time.Duration
+	rolloutPollInterval   time.Duration
 	readerFactory         readerFactoryFunc
 	contextManagerFactory contextManagerFactoryFunc
+}
+
+type hitlFlags struct {
+	yes   bool
+	no    bool
+	force bool
 }
 
 type globalFlags struct {
@@ -64,6 +77,9 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		Short:         "kais — AI-native, model-agnostic Kubernetes SRE engine (headless CLI)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
+			return validateFormat(flags.format)
+		},
 	}
 
 	root.PersistentFlags().StringVarP(&flags.namespace, "namespace", "n", "", "Kubernetes namespace scope (empty for all namespaces)")
@@ -148,16 +164,18 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 				userSkills = filepath.Join(filepath.Dir(cfg.SourceFile), "skills")
 			}
 			rt, rErr := agent.NewRuntime(ctx, agent.RuntimeConfig{
-				AIConfig:       cfg.AI,
-				MCPConfig:      cfg.MCP,
-				Airgapped:      cfg.Airgapped,
-				ContextManager: mgr,
-				Reader:         reader,
-				PolicyGate:     gate,
-				Scrubber:       scrubber,
-				ClusterContext: ctxName,
-				SessionDir:     sessDir,
-				UserSkillsDir:  userSkills,
+				AIConfig:            cfg.AI,
+				MCPConfig:           cfg.MCP,
+				Airgapped:           cfg.Airgapped,
+				ContextManager:      mgr,
+				Reader:              reader,
+				PolicyGate:          gate,
+				Scrubber:            scrubber,
+				ClusterContext:      ctxName,
+				SessionDir:          sessDir,
+				UserSkillsDir:       userSkills,
+				RolloutWatchTimeout: deps.rolloutWatchTimeout,
+				RolloutPollInterval: deps.rolloutPollInterval,
 			})
 			if rErr != nil {
 				cleanup()
@@ -198,6 +216,37 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		act.Namespace = flags.namespace
 		act.Format = flags.format
 		return orch.Dispatch(cmd.Context(), act, nil)
+	}
+	dispatchWithHITL := func(cmd *cobra.Command, opts buildOptions, act engine.Action, hf hitlFlags) error {
+		orch, cleanup, err := buildOrch(cmd.Context(), opts)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		startCtx := orch.Workspace().ClusterContext
+		act.Namespace = flags.namespace
+		act.Format = flags.format
+
+		isJSON := strings.EqualFold(strings.TrimSpace(flags.format), "json")
+		var onDelta func(engine.StreamDelta)
+		if !isJSON && deps.stderr != nil {
+			onDelta = func(d engine.StreamDelta) {
+				if status := sanitizeCLIStatus(d.Status); status != "" {
+					_, _ = fmt.Fprintln(deps.stderr, status)
+				}
+			}
+		}
+
+		view, err := orch.Dispatch(cmd.Context(), act, onDelta)
+		if err != nil {
+			return err
+		}
+		if view == nil || view.PendingConfirmation == nil {
+			return renderViewSpec(deps.stdout, view, flags.format)
+		}
+
+		return handleCLIPendingConfirmation(cmd.Context(), orch, deps, flags, startCtx, view, hf, isJSON, onDelta)
 	}
 	tier0 := buildOptions{allowInClusterFallback: true}
 
@@ -248,40 +297,46 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 
 	// 4. diagnose
 	var deepFlag bool
+	var diagHITL hitlFlags
 	diagnoseCmd := &cobra.Command{
 		Use:   "diagnose <kind/name>",
 		Short: "Correlate health, deep perf signals, blast-radius graph, and optional System 2 RCA",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			view, err := dispatch(cmd, buildOptions{needDeep: deepFlag, allowInClusterFallback: true},
-				engine.Action{Kind: engine.ActionCLI, Input: "diagnose " + args[0], Deep: deepFlag})
-			if err != nil {
+			if err := validateHITLFlags(diagHITL, flags.readOnly, deepFlag, true); err != nil {
 				return err
 			}
-			return renderViewSpec(deps.stdout, view, flags.format)
+			return dispatchWithHITL(cmd, buildOptions{needDeep: deepFlag, allowInClusterFallback: true},
+				engine.Action{Kind: engine.ActionCLI, Input: "diagnose " + args[0], Deep: deepFlag}, diagHITL)
 		},
 	}
 	diagnoseCmd.Flags().BoolVar(&deepFlag, "deep", false, "escalate to System 2 ADK-Go v2 deep reasoning")
+	diagnoseCmd.Flags().BoolVar(&diagHITL.yes, "yes", false, "approve a pending remediation patch proposed by --deep")
+	diagnoseCmd.Flags().BoolVar(&diagHITL.no, "no", false, "reject any pending remediation patch proposed by --deep")
+	diagnoseCmd.Flags().BoolVar(&diagHITL.force, "force", false, "override PDB blockers when combined with --yes")
 
 	// 5. ask (natural language -> LLM only)
 	var sessionID string
+	var askHITL hitlFlags
 	askCmd := &cobra.Command{
 		Use:   "ask <query>",
 		Short: "Answer a natural-language request with the configured System 2 model and structured cluster tools",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			view, err := dispatch(cmd, buildOptions{needDeep: true, allowInClusterFallback: true}, engine.Action{
+			if err := validateHITLFlags(askHITL, flags.readOnly, true, false); err != nil {
+				return err
+			}
+			return dispatchWithHITL(cmd, buildOptions{needDeep: true, allowInClusterFallback: true}, engine.Action{
 				Kind:      engine.ActionNaturalLanguage,
 				Input:     strings.Join(args, " "),
 				SessionID: sessionID,
-			})
-			if err != nil {
-				return err
-			}
-			return renderViewSpec(deps.stdout, view, flags.format)
+			}, askHITL)
 		},
 	}
 	askCmd.Flags().StringVar(&sessionID, "session", "", "optional JSONL session ID to continue")
+	askCmd.Flags().BoolVar(&askHITL.yes, "yes", false, "approve a pending remediation patch")
+	askCmd.Flags().BoolVar(&askHITL.no, "no", false, "reject any pending remediation patch")
+	askCmd.Flags().BoolVar(&askHITL.force, "force", false, "override PDB blockers when combined with --yes")
 
 	// 6. ctx (local kubeconfig contexts only)
 	ctxCmd := &cobra.Command{
@@ -415,4 +470,276 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 
 	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, auditCmd, undoCmd, dashCmd)
 	return root
+}
+
+func validateHITLFlags(hf hitlFlags, readOnly, needDeep, isDiagnose bool) error {
+	if isDiagnose && !needDeep && (hf.yes || hf.no || hf.force) {
+		return errors.New("--yes, --no, and --force on diagnose require --deep")
+	}
+	if hf.yes && hf.no {
+		return errors.New("--yes and --no are mutually exclusive")
+	}
+	if hf.force && hf.no {
+		return errors.New("--force and --no are mutually exclusive")
+	}
+	if hf.force && !hf.yes {
+		return errors.New("--force requires --yes")
+	}
+	if hf.yes && readOnly {
+		return errors.New("--yes cannot be combined with --readonly (observe mode forbids mutations)")
+	}
+	return nil
+}
+
+func normalizeCLINamespace(ns string) string {
+	trimmed := strings.TrimSpace(ns)
+	if strings.EqualFold(trimmed, "all") || trimmed == "-" {
+		return ""
+	}
+	return trimmed
+}
+
+func isStdinTTY(deps cliDeps) bool {
+	if deps.isTTY != nil {
+		return deps.isTTY()
+	}
+	f, ok := deps.stdin.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (info.Mode() & os.ModeCharDevice) != 0
+}
+
+type promptLineResult struct {
+	line string
+	err  error
+}
+
+func readPromptLine(ctx context.Context, r io.Reader) (string, bool, error) {
+	if r == nil {
+		return "", false, io.EOF
+	}
+	ch := make(chan promptLineResult, 1)
+	go func() {
+		br := bufio.NewReader(r)
+		line, err := br.ReadString('\n')
+		ch <- promptLineResult{line: line, err: err}
+	}()
+	select {
+	case res := <-ch:
+		return res.line, false, res.err
+	case <-ctx.Done():
+		return "", true, ctx.Err()
+	}
+}
+
+func handleCLIPendingConfirmation(
+	ctx context.Context,
+	orch *orchestrator.Orchestrator,
+	deps cliDeps,
+	flags globalFlags,
+	startCtx string,
+	pendingView *engine.ViewSpec,
+	hf hitlFlags,
+	isJSON bool,
+	onDelta func(engine.StreamDelta),
+) error {
+	pending := pendingView.PendingConfirmation
+	confirmSessionID := strings.TrimSpace(pending.SessionID)
+	if confirmSessionID == "" {
+		confirmSessionID = orch.Workspace().SessionID
+	}
+
+	rejectAndRender := func(reason string, exitErr error) error {
+		rejCtx, rejCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer rejCancel()
+		rejView, rErr := orch.Dispatch(rejCtx, engine.Action{
+			Kind:      engine.ActionConfirm,
+			SessionID: confirmSessionID,
+			Namespace: flags.namespace,
+			Format:    flags.format,
+			Confirm: &engine.ConfirmationDecision{
+				ConfirmationID: pending.ID,
+				Approved:       false,
+				Reason:         reason,
+			},
+		}, nil)
+		if rErr != nil {
+			return rErr
+		}
+		if wErr := renderViewSpec(deps.stdout, rejView, flags.format); wErr != nil {
+			return wErr
+		}
+		if exitErr != nil {
+			return exitErr
+		}
+		return checkConfirmExitError(rejView, false)
+	}
+
+	approveAndRender := func(force bool, reason string) error {
+		if deps.stopSignal != nil {
+			stopHook := context.AfterFunc(ctx, deps.stopSignal)
+			defer stopHook()
+		}
+		resView, aErr := orch.Dispatch(ctx, engine.Action{
+			Kind:      engine.ActionConfirm,
+			SessionID: confirmSessionID,
+			Namespace: flags.namespace,
+			Format:    flags.format,
+			Confirm: &engine.ConfirmationDecision{
+				ConfirmationID: pending.ID,
+				Approved:       true,
+				Force:          force,
+				Reason:         reason,
+			},
+		}, onDelta)
+		if aErr != nil {
+			return aErr
+		}
+		if wErr := renderViewSpec(deps.stdout, resView, flags.format); wErr != nil {
+			return wErr
+		}
+		return checkConfirmExitError(resView, true)
+	}
+
+	if hf.no {
+		return rejectAndRender("rejected via --no", nil)
+	}
+
+	if hf.yes {
+		if startCtx != "" && pending.Context != startCtx {
+			return rejectAndRender("context changed mid-turn under --yes",
+				fmt.Errorf("refusing --yes: pending context %q differs from starting context %q", pending.Context, startCtx))
+		}
+		if normNS := normalizeCLINamespace(flags.namespace); normNS != "" && pending.Target.Namespace != normNS {
+			return rejectAndRender("target namespace outside -n scope under --yes",
+				fmt.Errorf("refusing --yes: target %s is outside requested namespace %q", pending.Target.FQN(), normNS))
+		}
+		if pending.HasPDBBlocker && !hf.force {
+			return rejectAndRender("PDB blocker requires --force under --yes",
+				fmt.Errorf("refusing --yes: PDB blocker active on %s (re-run with --yes --force to override)", pending.Target.FQN()))
+		}
+		return approveAndRender(hf.force, "approved via --yes")
+	}
+
+	if isJSON || !isStdinTTY(deps) {
+		return rejectAndRender("non-interactive confirmation refused",
+			errors.New("refusing pending patch: non-interactive stdin or --format json requires --yes or --no"))
+	}
+
+	writeCLIPrompt(deps.stderr, pendingView)
+	line, interrupted, rErr := readPromptLine(ctx, deps.stdin)
+	if interrupted {
+		if deps.stopSignal != nil {
+			deps.stopSignal()
+		}
+		return rejectAndRender("interrupted at confirmation prompt", fmt.Errorf("confirmation interrupted: %w", rErr))
+	}
+	if rErr != nil && strings.TrimSpace(line) == "" {
+		return rejectAndRender("stdin EOF at confirmation prompt", errors.New("confirmation aborted: unexpected EOF on stdin"))
+	}
+
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if pending.HasPDBBlocker {
+		if ans == "f" || ans == "force" {
+			return approveAndRender(true, "force-approved via interactive prompt")
+		}
+		return rejectAndRender("rejected at interactive PDB prompt", nil)
+	}
+	if ans == "y" || ans == "yes" {
+		return approveAndRender(false, "approved via interactive prompt")
+	}
+	return rejectAndRender("rejected at interactive prompt", nil)
+}
+
+func writeCLIPrompt(w io.Writer, view *engine.ViewSpec) {
+	if w == nil || view == nil || view.PendingConfirmation == nil {
+		return
+	}
+	pending := view.PendingConfirmation
+	fmt.Fprintf(w, "\nPending Patch Confirmation: %s (context=%s)\n", pending.Target.FQN(), pending.Context)
+	if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
+		fmt.Fprintf(w, "%s\n", view.DiffPreview.UnifiedDiff)
+	}
+	if warnings := viewPDBWarnings(view); len(warnings) > 0 {
+		fmt.Fprintln(w, "PDB Warnings:")
+		for _, warn := range warnings {
+			fmt.Fprintf(w, "- %s\n", sanitizeCLIStatus(warn))
+		}
+	}
+	if pending.HasPDBBlocker {
+		fmt.Fprintf(w, "PDB blocker active! Plain 'y' rejects. Force-apply patch to %s? [f/N]: ", pending.Target.FQN())
+		return
+	}
+	fmt.Fprintf(w, "Apply patch to %s? [y/N]: ", pending.Target.FQN())
+}
+
+func checkConfirmExitError(view *engine.ViewSpec, approved bool) error {
+	if view == nil {
+		return nil
+	}
+	switch view.ConfirmOutcome {
+	case "conflict":
+		return fmt.Errorf("patch not applied: resourceVersion conflict (audit=%s)", view.AuditID)
+	case "denied":
+		return fmt.Errorf("patch denied by policy or PDB guard (audit=%s)", view.AuditID)
+	case "invalidated":
+		return fmt.Errorf("pending confirmation invalidated (audit=%s)", view.AuditID)
+	case "applied":
+		if view.Rollout != nil && (view.Rollout.State == "degraded" || view.Rollout.State == "timed-out") {
+			return fmt.Errorf("patch applied (audit=%s) but rollout %s: %s", view.AuditID, view.Rollout.State, view.Rollout.Message)
+		}
+		return nil
+	case "rejected":
+		if approved {
+			return fmt.Errorf("patch rejected (audit=%s)", view.AuditID)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+func sanitizeCLIStatus(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == 0x1b {
+			if i+1 < len(s) && s[i+1] == '[' {
+				i += 2
+				for i < len(s) && (s[i] < 0x40 || s[i] > 0x7e) {
+					i++
+				}
+				continue
+			}
+			if i+1 < len(s) && s[i+1] == ']' {
+				i += 2
+				for i < len(s) {
+					if s[i] == 0x07 {
+						break
+					}
+					if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+			continue
+		}
+		if c < 0x20 || c == 0x7f {
+			if c == '\t' {
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(b.String())
 }

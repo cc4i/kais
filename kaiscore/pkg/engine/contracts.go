@@ -374,33 +374,83 @@ const (
 	ActionCLI             ActionKind = "cli"
 	ActionNaturalLanguage ActionKind = "natural-language"
 	ActionUndo            ActionKind = "undo"
+	ActionConfirm         ActionKind = "confirm"
 )
 
 // Valid reports whether k is a recognized ActionKind.
 func (k ActionKind) Valid() bool {
 	switch k {
-	case ActionShortcut, ActionChipClick, ActionCLI, ActionNaturalLanguage, ActionUndo:
+	case ActionShortcut, ActionChipClick, ActionCLI, ActionNaturalLanguage, ActionUndo, ActionConfirm:
 		return true
 	default:
 		return false
 	}
 }
 
-// Action is the single typed input event shared by shortcuts, chips, CLI, and chat.
-type Action struct {
-	Kind      ActionKind   `json:"kind"`
-	Input     string       `json:"input"`
-	Namespace string       `json:"namespace,omitempty"`
-	Target    *ResourceRef `json:"target,omitempty"`
-	Format    string       `json:"format,omitempty"`
-	Deep      bool         `json:"deep,omitempty"`
-	SessionID string       `json:"sessionId,omitempty"`
+// ConfirmationDecision carries an explicit human approval or rejection for a pending patch.
+type ConfirmationDecision struct {
+	ConfirmationID string `json:"confirmationId"`
+	Approved       bool   `json:"approved"`
+	Force          bool   `json:"force,omitempty"`
+	Reason         string `json:"reason,omitempty"`
 }
 
-// Validate checks that Kind is valid and Input is non-empty.
+// PendingConfirmation represents an active, single-use, in-process HITL confirmation request.
+type PendingConfirmation struct {
+	ID              string      `json:"id"`
+	SessionID       string      `json:"sessionId,omitempty"`
+	Context         string      `json:"context"`
+	Target          ResourceRef `json:"target"`
+	ResourceVersion string      `json:"resourceVersion,omitempty"`
+	HasPDBBlocker   bool        `json:"hasPDBBlocker,omitempty"`
+	PDBWarnings     []string    `json:"pdbWarnings,omitempty"`
+	Hint            string      `json:"hint,omitempty"`
+	AuditPreviewID  string      `json:"auditPreviewId,omitempty"`
+	CreatedAt       time.Time   `json:"createdAt,omitempty"`
+}
+
+// RolloutStatus reports bounded post-apply workload rollout readiness state.
+type RolloutStatus struct {
+	State             string      `json:"state"` // ready | degraded | timed-out | cancelled | not-applicable
+	Target            ResourceRef `json:"target"`
+	DesiredReplicas   int32       `json:"desiredReplicas,omitempty"`
+	UpdatedReplicas   int32       `json:"updatedReplicas,omitempty"`
+	ReadyReplicas     int32       `json:"readyReplicas,omitempty"`
+	AvailableReplicas int32       `json:"availableReplicas,omitempty"`
+	Generation        int64       `json:"generation,omitempty"`
+	ObservedGen       int64       `json:"observedGen,omitempty"`
+	ElapsedMs         int64       `json:"elapsedMs,omitempty"`
+	Message           string      `json:"message,omitempty"`
+}
+
+// Action is the single typed input event shared by shortcuts, chips, CLI, and chat.
+type Action struct {
+	Kind      ActionKind            `json:"kind"`
+	Input     string                `json:"input"`
+	Namespace string                `json:"namespace,omitempty"`
+	Target    *ResourceRef          `json:"target,omitempty"`
+	Format    string                `json:"format,omitempty"`
+	Deep      bool                  `json:"deep,omitempty"`
+	SessionID string                `json:"sessionId,omitempty"`
+	Confirm   *ConfirmationDecision `json:"confirm,omitempty"`
+}
+
+// Validate checks that Kind is valid and Input (or Confirm for ActionConfirm) is well-formed.
 func (a Action) Validate() error {
 	if !a.Kind.Valid() {
 		return fmt.Errorf("invalid action kind %q", a.Kind)
+	}
+	if a.Kind == ActionConfirm {
+		if a.Confirm == nil {
+			return errors.New("confirm action requires confirmation decision")
+		}
+		if strings.TrimSpace(a.Confirm.ConfirmationID) == "" {
+			return errors.New("confirm action requires non-empty confirmation ID")
+		}
+		if a.Confirm.Force && !a.Confirm.Approved {
+			return errors.New("confirm action cannot set force without approved")
+		}
+		return nil
 	}
 	if strings.TrimSpace(a.Input) == "" {
 		return errors.New("action input must not be empty")
@@ -470,24 +520,26 @@ type AuditSummaryRow struct {
 
 // ViewSpec is the typed generative view emitted by pkg/orchestrator to CLI and TUI shells.
 type ViewSpec struct {
-	Kind           ViewKind              `json:"kind"`
-	Title          string                `json:"title"`
-	Subtitle       string                `json:"subtitle,omitempty"`
-	Tier           RoutingTier           `json:"tier"`
-	RouterMode     string                `json:"routerMode,omitempty"`
-	Columns        []TableColumn         `json:"columns,omitempty"`
-	Rows           []TableRow            `json:"rows,omitempty"`
-	Performance    *AppPerformanceReport `json:"performance,omitempty"`
-	Health         *HealthReport         `json:"health,omitempty"`
-	Graph          *BlastRadiusView      `json:"graph,omitempty"`
-	LogAnomalies   *LogAnomalyReport     `json:"logAnomalies,omitempty"`
-	DiffPreview    *PatchPreview         `json:"diffPreview,omitempty"`
-	Cockpit        *CockpitSummary       `json:"cockpit,omitempty"`
-	Narrative      string                `json:"narrative,omitempty"`
-	Chips          []ActionChip          `json:"chips,omitempty"`
-	AuditID        string                `json:"auditId,omitempty"`
-	ConfirmOutcome string                `json:"confirmOutcome,omitempty"`
-	Warnings       []string              `json:"warnings,omitempty"`
+	Kind                ViewKind              `json:"kind"`
+	Title               string                `json:"title"`
+	Subtitle            string                `json:"subtitle,omitempty"`
+	Tier                RoutingTier           `json:"tier"`
+	RouterMode          string                `json:"routerMode,omitempty"`
+	Columns             []TableColumn         `json:"columns,omitempty"`
+	Rows                []TableRow            `json:"rows,omitempty"`
+	Performance         *AppPerformanceReport `json:"performance,omitempty"`
+	Health              *HealthReport         `json:"health,omitempty"`
+	Graph               *BlastRadiusView      `json:"graph,omitempty"`
+	LogAnomalies        *LogAnomalyReport     `json:"logAnomalies,omitempty"`
+	DiffPreview         *PatchPreview         `json:"diffPreview,omitempty"`
+	PendingConfirmation *PendingConfirmation  `json:"pendingConfirmation,omitempty"`
+	Rollout             *RolloutStatus        `json:"rollout,omitempty"`
+	Cockpit             *CockpitSummary       `json:"cockpit,omitempty"`
+	Narrative           string                `json:"narrative,omitempty"`
+	Chips               []ActionChip          `json:"chips,omitempty"`
+	AuditID             string                `json:"auditId,omitempty"`
+	ConfirmOutcome      string                `json:"confirmOutcome,omitempty"`
+	Warnings            []string              `json:"warnings,omitempty"`
 }
 
 // Validate checks ViewSpec invariants, including bounded [1..4] ActionChips and Cockpit KPIs.
@@ -584,13 +636,14 @@ type DecisionRouter interface {
 	Mode() string
 }
 
-// StreamDelta streams incremental System 2 reasoning, tool execution, and answer chunks.
+// StreamDelta streams incremental System 2 reasoning, tool execution, rollout status, and answer chunks.
 type StreamDelta struct {
 	Thought  string `json:"thought,omitempty"`
 	Text     string `json:"text,omitempty"`
 	ToolName string `json:"toolName,omitempty"`
 	ToolArgs string `json:"toolArgs,omitempty"`
 	ToolDone bool   `json:"toolDone,omitempty"`
+	Status   string `json:"status,omitempty"`
 	Done     bool   `json:"done,omitempty"`
 }
 
@@ -636,21 +689,30 @@ type ContextManager interface {
 	Close()
 }
 
+// ContextEpochProvider optionally reports a monotonically increasing epoch that
+// increments on every kube context switch (including A -> B -> A round-trips).
+type ContextEpochProvider interface {
+	ContextEpoch() uint64
+}
+
 // DeepAnalysisResult captures the completed System 2 SRE analysis and audit metadata.
 type DeepAnalysisResult struct {
-	Thoughts        string       `json:"thoughts,omitempty"`
-	Narrative       string       `json:"narrative"`
-	Provider        string       `json:"provider"`
-	Model           string       `json:"model"`
-	UsedSkills      []string     `json:"usedSkills,omitempty"`
-	ToolCalls       []string     `json:"toolCalls,omitempty"`
-	SuggestedChips  []ActionChip `json:"suggestedChips,omitempty"`
-	OutboundPayload string       `json:"outboundPayload,omitempty"`
-	AuditID         string       `json:"auditId,omitempty"`
-	CapturedView    *ViewSpec    `json:"capturedView,omitempty"`
-	ActiveContext   string       `json:"activeContext,omitempty"`
-	ActivePolicy    PolicyMode   `json:"activePolicy,omitempty"`
-	Warnings        []string     `json:"warnings,omitempty"`
+	Thoughts            string               `json:"thoughts,omitempty"`
+	Narrative           string               `json:"narrative"`
+	Provider            string               `json:"provider"`
+	Model               string               `json:"model"`
+	UsedSkills          []string             `json:"usedSkills,omitempty"`
+	ToolCalls           []string             `json:"toolCalls,omitempty"`
+	SuggestedChips      []ActionChip         `json:"suggestedChips,omitempty"`
+	OutboundPayload     string               `json:"outboundPayload,omitempty"`
+	AuditID             string               `json:"auditId,omitempty"`
+	CapturedView        *ViewSpec            `json:"capturedView,omitempty"`
+	ActiveContext       string               `json:"activeContext,omitempty"`
+	ActivePolicy        PolicyMode           `json:"activePolicy,omitempty"`
+	Warnings            []string             `json:"warnings,omitempty"`
+	PendingConfirmation *PendingConfirmation `json:"pendingConfirmation,omitempty"`
+	Rollout             *RolloutStatus       `json:"rollout,omitempty"`
+	ConfirmOutcome      string               `json:"confirmOutcome,omitempty"`
 }
 
 // ModelHealth summarizes reachability and airgap policy compliance for a configured profile.
@@ -670,4 +732,11 @@ type DeepAgent interface {
 	Analyze(ctx context.Context, req DeepAnalysisRequest, onDelta func(StreamDelta)) (*DeepAnalysisResult, error)
 	CheckModels(ctx context.Context) ([]ModelHealth, error)
 	LastOutboundPayload() string
+}
+
+// ConfirmationAgent optionally supports resuming or invalidating in-process HITL confirmations.
+type ConfirmationAgent interface {
+	ConfirmPending(ctx context.Context, sessionID string, decision ConfirmationDecision, onDelta func(StreamDelta)) (*DeepAnalysisResult, error)
+	InvalidatePending(reason string) bool
+	InvalidatePendingIfStale(liveContext string, liveEpoch uint64, reason string) bool
 }

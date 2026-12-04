@@ -129,6 +129,38 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 	if view.AuditID != "" {
 		fmt.Fprintf(w, "Audit ID: %s\n", view.AuditID)
 	}
+	if undoCmd := viewUndoCommand(view); undoCmd != "" {
+		fmt.Fprintf(w, "Rollback Hint: %s\n", undoCmd)
+	}
+	if pdbWarnings := viewPDBWarnings(view); len(pdbWarnings) > 0 {
+		fmt.Fprintln(w, "\nPDB Warnings:")
+		for _, warn := range pdbWarnings {
+			fmt.Fprintf(w, "- %s\n", warn)
+		}
+	}
+	if r := view.Rollout; r != nil {
+		fmt.Fprintln(w, "\nRollout Status:")
+		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "FIELD\tVALUE")
+		fmt.Fprintf(tw, "State\t%s\n", r.State)
+		if r.Target.Name != "" {
+			fmt.Fprintf(tw, "Target\t%s\n", r.Target.FQN())
+		}
+		if r.DesiredReplicas > 0 || r.ReadyReplicas > 0 || r.AvailableReplicas > 0 {
+			fmt.Fprintf(tw, "Replicas\t%d/%d ready, %d/%d available (updated %d)\n",
+				r.ReadyReplicas, r.DesiredReplicas, r.AvailableReplicas, r.DesiredReplicas, r.UpdatedReplicas)
+		}
+		if r.Generation > 0 || r.ObservedGen > 0 {
+			fmt.Fprintf(tw, "Generation\t%d / %d\n", r.ObservedGen, r.Generation)
+		}
+		if r.ElapsedMs > 0 {
+			fmt.Fprintf(tw, "Elapsed\t%dms\n", r.ElapsedMs)
+		}
+		if r.Message != "" {
+			fmt.Fprintf(tw, "Message\t%s\n", r.Message)
+		}
+		_ = tw.Flush()
+	}
 	if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
 		fmt.Fprintf(w, "\nDiff Preview:\n%s\n", view.DiffPreview.UnifiedDiff)
 	}
@@ -228,6 +260,41 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 	if view.AuditID != "" {
 		fmt.Fprintf(w, "**Audit ID**: `%s`\n\n", view.AuditID)
 	}
+	if undoCmd := viewUndoCommand(view); undoCmd != "" {
+		fmt.Fprintf(w, "**Rollback Hint**: `%s`\n\n", undoCmd)
+	}
+	if pdbWarnings := viewPDBWarnings(view); len(pdbWarnings) > 0 {
+		fmt.Fprintln(w, "## PDB Warnings")
+		fmt.Fprintln(w)
+		for _, warn := range pdbWarnings {
+			fmt.Fprintf(w, "- %s\n", warn)
+		}
+		fmt.Fprintln(w)
+	}
+	if r := view.Rollout; r != nil {
+		fmt.Fprintln(w, "## Rollout Status")
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "| Field | Value |")
+		fmt.Fprintln(w, "| :--- | :--- |")
+		fmt.Fprintf(w, "| State | `%s` |\n", r.State)
+		if r.Target.Name != "" {
+			fmt.Fprintf(w, "| Target | `%s` |\n", r.Target.FQN())
+		}
+		if r.DesiredReplicas > 0 || r.ReadyReplicas > 0 || r.AvailableReplicas > 0 {
+			fmt.Fprintf(w, "| Replicas | %d/%d ready, %d/%d available (updated %d) |\n",
+				r.ReadyReplicas, r.DesiredReplicas, r.AvailableReplicas, r.DesiredReplicas, r.UpdatedReplicas)
+		}
+		if r.Generation > 0 || r.ObservedGen > 0 {
+			fmt.Fprintf(w, "| Generation | %d / %d |\n", r.ObservedGen, r.Generation)
+		}
+		if r.ElapsedMs > 0 {
+			fmt.Fprintf(w, "| Elapsed | %dms |\n", r.ElapsedMs)
+		}
+		if r.Message != "" {
+			fmt.Fprintf(w, "| Message | %s |\n", r.Message)
+		}
+		fmt.Fprintln(w)
+	}
 	if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
 		fmt.Fprintf(w, "## Diff Preview\n\n```diff\n%s```\n\n", view.DiffPreview.UnifiedDiff)
 	}
@@ -262,4 +329,41 @@ func renderModelHealth(w io.Writer, models []engine.ModelHealth, format string) 
 	default:
 		return fmt.Errorf("unsupported output format %q", format)
 	}
+}
+
+func validateFormat(format string) error {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "table", "json", "md", "markdown":
+		return nil
+	default:
+		return fmt.Errorf("unsupported output format %q (expected table, json, or md)", format)
+	}
+}
+
+func viewPDBWarnings(view *engine.ViewSpec) []string {
+	if view == nil {
+		return nil
+	}
+	if view.DiffPreview != nil && len(view.DiffPreview.PDBWarnings) > 0 {
+		return view.DiffPreview.PDBWarnings
+	}
+	if view.PendingConfirmation != nil && len(view.PendingConfirmation.PDBWarnings) > 0 {
+		return view.PendingConfirmation.PDBWarnings
+	}
+	return nil
+}
+
+func viewUndoCommand(view *engine.ViewSpec) string {
+	if view == nil {
+		return ""
+	}
+	for _, ch := range view.Chips {
+		if cmd := strings.TrimSpace(ch.Command); strings.HasPrefix(cmd, ":undo ") {
+			return cmd
+		}
+	}
+	if view.ConfirmOutcome == "applied" && strings.TrimSpace(view.AuditID) != "" {
+		return fmt.Sprintf(":undo %s --dry-run", strings.TrimSpace(view.AuditID))
+	}
+	return ""
 }

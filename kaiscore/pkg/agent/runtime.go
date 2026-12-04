@@ -17,10 +17,12 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
 
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
@@ -33,24 +35,28 @@ type RuntimeConfig struct {
 	APIKeys   map[string]string
 	// ContextManager is the single owner of the active kube context and reader. When set,
 	// Reader and ClusterContext are ignored in favour of the manager's live state.
-	ContextManager engine.ContextManager
-	Reader         engine.ClusterReader
-	PolicyGate     *policy.Gate
-	Scrubber       *redact.Scrubber
-	ClusterContext string
-	SessionDir     string
-	UserSkillsDir  string
-	HTTPClient     *http.Client
+	ContextManager      engine.ContextManager
+	Reader              engine.ClusterReader
+	PolicyGate          *policy.Gate
+	Scrubber            *redact.Scrubber
+	ClusterContext      string
+	SessionDir          string
+	UserSkillsDir       string
+	HTTPClient          *http.Client
+	RolloutWatchTimeout time.Duration
+	RolloutPollInterval time.Duration
 }
 
-// Runtime implements engine.DeepAgent on top of encapsulated ADK-Go v2 primitives.
+// Runtime implements engine.DeepAgent and engine.ConfirmationAgent on top of encapsulated ADK-Go v2 primitives.
 type Runtime struct {
 	cfg             RuntimeConfig
 	activeProfile   engine.ModelProfile
 	llm             model.LLM
 	runner          *runner.Runner
+	sessSvc         *JSONLSessionService
 	guard           *CallbackGuard
 	session         *sessionContext
+	hitl            *hitlBridge
 	skillNames      []string
 	mcpClosers      []mcpToolsetCloser
 	startupWarnings []string
@@ -69,7 +75,8 @@ const baseAgentInstruction = `You are Kopilot, kais's AI Kubernetes SRE and Goog
   - To inspect one object call get_resource. For logs call get_pod_logs. For performance call get_workload_perf.
   - For overall health call get_cluster_health; for dependencies call get_blast_radius; for upgrades call run_upgrade_check.
   - Context switching is limited to contexts already configured in the user's local kubeconfig: call list_kube_contexts, then switch_kube_context with an exact name. Never accept URLs, tokens, or unknown names.
-  - propose_resource_patch is a read-only dry-run preview and is refused in observe mode; report the refusal instead of retrying.`
+  - propose_resource_patch is a read-only dry-run preview and is refused in observe mode; report the refusal instead of retrying.
+  - apply_resource_patch previews a JSON merge patch with Server-Side DryRunAll and PDB checks, pauses for explicit human confirmation, applies with optimistic-concurrency resourceVersion pinning, and watches rollout readiness. It is blocked in observe mode and on v1/secrets. Never set metadata.resourceVersion or metadata.uid in patchJson.`
 
 func buildAgentInstruction(hasDevKnowledge bool, userHints []mcpServerHint, hasGoogleSearch bool) string {
 	var b strings.Builder
@@ -159,12 +166,28 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	}
 	combinedLLM := NewFallbackModel(primaryLLM, fallbackLLM)
 
+	rt := &Runtime{
+		cfg:           cfg,
+		activeProfile: profile,
+		llm:           combinedLLM,
+	}
+
 	sc := &sessionContext{ctxMgr: cfg.ContextManager, reader: cfg.Reader, clusterCtx: cfg.ClusterContext}
 	guard := newCallbackGuard(cfg.Scrubber, cfg.PolicyGate, sc)
-	registerPatch := cfg.PolicyGate != nil && cfg.PolicyGate.EffectiveMode(cfg.ClusterContext) != engine.PolicyObserve
-	tools, err := buildTools(toolDeps{sc: sc, scrubber: cfg.Scrubber, gate: cfg.PolicyGate}, registerPatch)
+	hitl := newHITLBridge(cfg.PolicyGate, profile.Model, func() k8s.RolloutWatchOptions {
+		return k8s.RolloutWatchOptions{
+			Timeout:      rt.cfg.RolloutWatchTimeout,
+			PollInterval: rt.cfg.RolloutPollInterval,
+		}
+	})
+	deps := toolDeps{sc: sc, scrubber: cfg.Scrubber, gate: cfg.PolicyGate, hitl: hitl}
+	tools, err := buildTools(deps)
 	if err != nil {
 		return nil, err
+	}
+	patchTS, err := newPolicyPatchToolset(deps)
+	if err != nil {
+		return nil, fmt.Errorf("initialize policy patch toolset: %w", err)
 	}
 
 	skillTS, skillNames, err := NewSkillsToolset(ctx, cfg.UserSkillsDir)
@@ -178,7 +201,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		hasSearch = true
 	}
 	mcpBuilt := buildMCPToolsets(cfg, profile)
-	toolsets := []tool.Toolset{skillTS}
+	toolsets := []tool.Toolset{patchTS, skillTS}
 	toolsets = append(toolsets, mcpBuilt.toolsets...)
 
 	var genCfg *genai.GenerateContentConfig
@@ -225,28 +248,29 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		return nil, fmt.Errorf("create ADK runner: %w", err)
 	}
 
-	return &Runtime{
-		cfg:             cfg,
-		activeProfile:   profile,
-		llm:             combinedLLM,
-		runner:          r,
-		guard:           guard,
-		session:         sc,
-		skillNames:      skillNames,
-		mcpClosers:      mcpBuilt.closers,
-		startupWarnings: mcpBuilt.startupWarnings,
-	}, nil
+	rt.runner = r
+	rt.sessSvc = sessSvc
+	rt.guard = guard
+	rt.session = sc
+	rt.hitl = hitl
+	rt.skillNames = skillNames
+	rt.mcpClosers = mcpBuilt.closers
+	rt.startupWarnings = mcpBuilt.startupWarnings
+	return rt, nil
 }
 
 // Analyze runs one System 2 turn. Turns are serialized; per-turn captured views, tool calls,
-// and default namespace are reset at the start. Exhausting the LLM-call budget is not an error:
-// any captured view (or a step-limit notice) is returned.
+// and default namespace are reset at the start, and any prior pending confirmation is invalidated.
+// Exhausting the LLM-call budget is not an error: any captured view (or a step-limit notice) is returned.
 func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, onDelta func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
 	r.runMu.Lock()
 	defer r.runMu.Unlock()
 
+	r.hitl.invalidate("superseded-by-new-prompt")
 	r.guard.ResetTurn()
-	r.session.resetTurn(req.Workspace.Namespace)
+	startCtx := r.session.ClusterContext()
+	allowPatch := r.cfg.PolicyGate != nil && !r.cfg.PolicyGate.ReadOnly() && r.cfg.PolicyGate.EffectiveMode(startCtx) != engine.PolicyObserve
+	r.session.resetTurn(req.Workspace.Namespace, allowPatch)
 
 	sessionID := req.Workspace.SessionID
 	if sessionID == "" {
@@ -303,13 +327,17 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 			if part == nil {
 				continue
 			}
-			if part.FunctionCall != nil && onDelta != nil {
-				onDelta(engine.StreamDelta{
-					ToolName: part.FunctionCall.Name,
-					ToolArgs: formatCompactToolArgs(part.FunctionCall.Args, r.cfg.Scrubber),
-				})
+			if part.FunctionCall != nil {
+				if part.FunctionCall.Name == toolconfirmation.FunctionCallName {
+					r.hitl.bindADKConfirmation(part.FunctionCall)
+				} else if onDelta != nil {
+					onDelta(engine.StreamDelta{
+						ToolName: part.FunctionCall.Name,
+						ToolArgs: formatCompactToolArgs(part.FunctionCall.Args, r.cfg.Scrubber),
+					})
+				}
 			}
-			if part.FunctionResponse != nil && onDelta != nil {
+			if part.FunctionResponse != nil && onDelta != nil && part.FunctionResponse.Name != toolconfirmation.FunctionCallName {
 				onDelta(engine.StreamDelta{
 					ToolName: part.FunctionResponse.Name,
 					ToolDone: true,
@@ -371,18 +399,42 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 		activePolicy = r.cfg.PolicyGate.EffectiveMode(activeCtx)
 	}
 
+	pending, authoritativeView := r.hitl.activePendingForSession(sessionID, r.cfg.Scrubber)
+	confirmOutcome := ""
+	auditID := ""
+	if pending != nil {
+		confirmOutcome = "pending"
+		auditID = pending.AuditPreviewID
+		if captured == nil || captured.Kind != engine.ViewDiffConfirmation ||
+			captured.PendingConfirmation == nil || captured.PendingConfirmation.ID != pending.ID {
+			captured = authoritativeView
+		}
+		if captured != nil {
+			captured.PendingConfirmation = pending
+			captured.ConfirmOutcome = "pending"
+			captured.AuditID = auditID
+			scrubViewSpec(captured, r.cfg.Scrubber)
+		}
+		if text == "" {
+			text = scrubTextFull(fmt.Sprintf("Dry-run preview ready for %s in %s (RV %s). Awaiting explicit human confirmation.", pending.Target.FQN(), pending.Context, pending.ResourceVersion), r.cfg.Scrubber)
+		}
+	}
+
 	return &engine.DeepAnalysisResult{
-		Thoughts:        strings.TrimSpace(thoughts.String()),
-		Narrative:       text,
-		Provider:        r.activeProfile.Provider,
-		Model:           r.activeProfile.Model,
-		UsedSkills:      append([]string(nil), r.skillNames...),
-		ToolCalls:       r.guard.ToolCalls(),
-		OutboundPayload: r.guard.LastOutboundPayload(),
-		CapturedView:    captured,
-		ActiveContext:   activeCtx,
-		ActivePolicy:    activePolicy,
-		Warnings:        r.MCPWarnings(),
+		Thoughts:            strings.TrimSpace(thoughts.String()),
+		Narrative:           text,
+		Provider:            r.activeProfile.Provider,
+		Model:               r.activeProfile.Model,
+		UsedSkills:          append([]string(nil), r.skillNames...),
+		ToolCalls:           r.guard.ToolCalls(),
+		OutboundPayload:     r.guard.LastOutboundPayload(),
+		AuditID:             auditID,
+		CapturedView:        captured,
+		ActiveContext:       activeCtx,
+		ActivePolicy:        activePolicy,
+		Warnings:            r.MCPWarnings(),
+		PendingConfirmation: pending,
+		ConfirmOutcome:      confirmOutcome,
 	}, nil
 }
 

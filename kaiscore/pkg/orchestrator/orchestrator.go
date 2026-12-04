@@ -31,7 +31,8 @@ type outboundReader interface {
 // system2ToolNames advertises the System 2 tool surface to the optional System 1 router.
 var system2ToolNames = []string{
 	"list_kube_contexts", "switch_kube_context", "list_resources", "get_resource", "get_pod_logs",
-	"get_workload_perf", "get_cluster_health", "get_blast_radius", "run_upgrade_check", "propose_resource_patch",
+	"get_workload_perf", "get_cluster_health", "get_blast_radius", "run_upgrade_check",
+	"propose_resource_patch", "apply_resource_patch",
 }
 
 // AINotConfiguredError is returned for natural-language requests (and diagnose --deep) when no
@@ -67,6 +68,7 @@ type Orchestrator struct {
 
 	mu             sync.RWMutex
 	workspace      engine.WorkspaceState
+	contextEpoch   uint64
 	nextTurnID     uint64
 	inFlightTurnID uint64
 	inFlightCtx    string
@@ -86,6 +88,7 @@ func New(deps Dependencies) *Orchestrator {
 	if deps.ContextManager != nil {
 		ctxName = deps.ContextManager.CurrentContext()
 	}
+	o.contextEpoch = o.liveContextEpoch()
 	o.workspace = engine.WorkspaceState{
 		ClusterContext: ctxName,
 		Namespace:      deps.Namespace,
@@ -170,13 +173,33 @@ func (o *Orchestrator) liveContext() string {
 	return o.workspace.ClusterContext
 }
 
+func (o *Orchestrator) liveContextEpoch() uint64 {
+	if ep, ok := o.deps.ContextManager.(engine.ContextEpochProvider); ok && ep != nil {
+		return ep.ContextEpoch()
+	}
+	return 0
+}
+
 func (o *Orchestrator) resetAgentOutbound() {
 	if r, ok := o.deps.DeepAgent.(payloadResetter); ok && r != nil {
 		r.ResetOutboundPayload()
 	}
 }
 
+func (o *Orchestrator) invalidatePending() {
+	if ca, ok := o.deps.DeepAgent.(engine.ConfirmationAgent); ok && ca != nil {
+		ca.InvalidatePending("superseded-by-new-prompt")
+	}
+}
+
+func (o *Orchestrator) invalidatePendingIfStale(liveCtx string, liveEpoch uint64) {
+	if ca, ok := o.deps.DeepAgent.(engine.ConfirmationAgent); ok && ca != nil {
+		ca.InvalidatePendingIfStale(liveCtx, liveEpoch, "context-switched")
+	}
+}
+
 func (o *Orchestrator) beginAITurn(sessionID string) (uint64, string) {
+	o.invalidatePending()
 	startedCtx := o.liveContext()
 	o.mu.Lock()
 	o.workspace.LastPayload = ""
@@ -227,18 +250,21 @@ func (o *Orchestrator) active() (string, engine.ClusterReader, error) {
 	return o.deps.ClusterContext, o.deps.Reader, nil
 }
 
-// syncContext re-reads the live context from ContextManager and re-binds workspace policy.
-// A context change clears namespace, active resource, view stack, active view, payload, and session.
+// syncContext re-reads the live context and monotonic epoch from ContextManager and re-binds
+// workspace policy. A context or epoch change clears namespace, active resource, view stack,
+// active view, payload, and session, and selectively invalidates stale pending confirmations.
 func (o *Orchestrator) syncContext() bool {
 	if o.deps.ContextManager == nil {
 		return false
 	}
 	name := o.deps.ContextManager.CurrentContext()
+	epoch := o.liveContextEpoch()
 	mode := o.policyFor(name)
 	o.mu.Lock()
-	changed := name != o.workspace.ClusterContext
+	changed := name != o.workspace.ClusterContext || epoch != o.contextEpoch
 	if changed {
 		o.workspace.ClusterContext = name
+		o.contextEpoch = epoch
 		o.workspace.Namespace = ""
 		o.workspace.ActiveResource = nil
 		o.workspace.ViewStack = nil
@@ -252,11 +278,12 @@ func (o *Orchestrator) syncContext() bool {
 	o.mu.Unlock()
 	if changed {
 		o.resetAgentOutbound()
+		o.invalidatePendingIfStale(name, epoch)
 	}
 	return changed
 }
 
-// Dispatch processes every shortcut, chip click, CLI command, undo, or natural-language query.
+// Dispatch processes every shortcut, chip click, CLI command, undo, confirm, or natural-language query.
 func (o *Orchestrator) Dispatch(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 	if err := act.Validate(); err != nil {
 		return nil, err
@@ -266,6 +293,8 @@ func (o *Orchestrator) Dispatch(ctx context.Context, act engine.Action, onDelta 
 		ns = o.Workspace().Namespace
 	}
 	switch act.Kind {
+	case engine.ActionConfirm:
+		return o.handleConfirm(ctx, act, onDelta)
 	case engine.ActionUndo:
 		return o.handleUndo(ctx, act)
 	case engine.ActionChipClick:
@@ -280,6 +309,76 @@ func (o *Orchestrator) Dispatch(ctx context.Context, act engine.Action, onDelta 
 	default:
 		return nil, fmt.Errorf("unsupported action kind %q", act.Kind)
 	}
+}
+
+func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+	o.syncContext()
+	confAgent, ok := o.deps.DeepAgent.(engine.ConfirmationAgent)
+	if !ok || confAgent == nil {
+		return nil, errors.New("HITL confirmation unavailable: active AI agent does not support confirmations")
+	}
+	liveCtx := o.liveContext()
+	if act.Confirm.Approved {
+		if o.deps.PolicyGate == nil {
+			return nil, &policy.DeniedError{
+				Context: liveCtx,
+				Mode:    engine.PolicyObserve,
+				Action:  "confirm-patch",
+				Reason:  "no policy gate configured; mutations fail closed",
+			}
+		}
+		if err := o.deps.PolicyGate.CheckMutation(liveCtx, "confirm-patch"); err != nil {
+			return nil, err
+		}
+	}
+
+	sessID := strings.TrimSpace(act.SessionID)
+	if sessID == "" {
+		sessID = strings.TrimSpace(o.Workspace().SessionID)
+	}
+
+	res, err := confAgent.ConfirmPending(ctx, sessID, *act.Confirm, onDelta)
+	o.syncContext()
+	if err != nil {
+		if errors.Is(err, context.Canceled) || res == nil || res.ConfirmOutcome == "" {
+			return nil, err
+		}
+	}
+	if res == nil {
+		return nil, errors.New("confirmation agent returned empty result")
+	}
+
+	var view *engine.ViewSpec
+	if res.CapturedView != nil {
+		cp := *res.CapturedView
+		view = &cp
+	} else {
+		title := "Patch Confirmation"
+		if res.ConfirmOutcome != "" {
+			title = fmt.Sprintf("Patch %s", strings.ToUpper(res.ConfirmOutcome))
+		}
+		view = &engine.ViewSpec{Kind: engine.ViewDiffConfirmation, Title: title}
+	}
+	view.Kind = engine.ViewDiffConfirmation
+	view.Tier = engine.TierSystem2Deep
+	view.RouterMode = formatRouterMode(res.Provider, res.Model)
+	if res.Narrative != "" {
+		view.Narrative = res.Narrative
+	}
+	view.PendingConfirmation = res.PendingConfirmation
+	if res.Rollout != nil {
+		view.Rollout = res.Rollout
+	}
+	if res.AuditID != "" {
+		view.AuditID = res.AuditID
+	}
+	if res.ConfirmOutcome != "" {
+		view.ConfirmOutcome = res.ConfirmOutcome
+	}
+	view.Chips = mergeChips(res.SuggestedChips, view.Chips)
+	view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, view.Warnings, res.Warnings)
+	o.syncWorkspaceView(view)
+	return view, nil
 }
 
 func (o *Orchestrator) handleUndo(ctx context.Context, act engine.Action) (*engine.ViewSpec, error) {
@@ -365,7 +464,7 @@ func (o *Orchestrator) handleAuditList() (*engine.ViewSpec, error) {
 					Tier:    engine.TierLocalFast,
 				})
 			}
-		} else if r.Decision == "denied" || r.Decision == "tool-denied" || r.Decision == "rejected" {
+		} else if r.Decision == "denied" || r.Decision == "tool-denied" || r.Decision == "rejected" || r.Decision == "invalidated" {
 			sev = engine.SeverityWarning
 		}
 		tableRows = append(tableRows, engine.TableRow{
@@ -633,10 +732,39 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 	if changed {
 		activeRef = nil
 	}
+	if deepRes.PendingConfirmation != nil || (deepRes.CapturedView != nil && deepRes.CapturedView.Kind == engine.ViewDiffConfirmation) {
+		prevWarnings := view.Warnings
+		if deepRes.CapturedView != nil && deepRes.CapturedView.Kind == engine.ViewDiffConfirmation {
+			cp := *deepRes.CapturedView
+			view = &cp
+		} else {
+			view.Kind = engine.ViewDiffConfirmation
+			if deepRes.CapturedView != nil && deepRes.CapturedView.DiffPreview != nil {
+				view.DiffPreview = deepRes.CapturedView.DiffPreview
+			}
+		}
+		view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, prevWarnings, view.Warnings, deepRes.Warnings)
+	} else {
+		view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, view.Warnings, deepRes.Warnings)
+	}
 	view.Tier = engine.TierSystem2Deep
 	view.RouterMode = formatRouterMode(deepRes.Provider, deepRes.Model)
-	view.Narrative = deepRes.Narrative
-	view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, view.Warnings, deepRes.Warnings)
+	if deepRes.Narrative != "" {
+		view.Narrative = deepRes.Narrative
+	}
+	if deepRes.PendingConfirmation != nil {
+		view.PendingConfirmation = deepRes.PendingConfirmation
+	}
+	if deepRes.Rollout != nil {
+		view.Rollout = deepRes.Rollout
+	}
+	if deepRes.AuditID != "" {
+		view.AuditID = deepRes.AuditID
+	}
+	if deepRes.ConfirmOutcome != "" {
+		view.ConfirmOutcome = deepRes.ConfirmOutcome
+	}
+	view.Chips = mergeChips(deepRes.SuggestedChips, view.Chips)
 	o.updateWorkspace(view, activeRef)
 	return view, nil
 }
@@ -704,13 +832,34 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 	} else {
 		view = &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "kais AI Response"}
 	}
+	if deepRes.PendingConfirmation != nil {
+		view.Kind = engine.ViewDiffConfirmation
+		if view.Title == "kais AI Response" {
+			view.Title = fmt.Sprintf("Confirm Patch: %s", deepRes.PendingConfirmation.Target.FQN())
+		}
+		updateView = view
+	}
 	var decChips []engine.ActionChip
 	if dec != nil {
 		decChips = dec.Chips
 	}
 	view.Tier = engine.TierSystem2Deep
 	view.RouterMode = formatRouterMode(deepRes.Provider, deepRes.Model)
-	view.Narrative = deepRes.Narrative
+	if deepRes.Narrative != "" {
+		view.Narrative = deepRes.Narrative
+	}
+	if deepRes.PendingConfirmation != nil {
+		view.PendingConfirmation = deepRes.PendingConfirmation
+	}
+	if deepRes.Rollout != nil {
+		view.Rollout = deepRes.Rollout
+	}
+	if deepRes.AuditID != "" {
+		view.AuditID = deepRes.AuditID
+	}
+	if deepRes.ConfirmOutcome != "" {
+		view.ConfirmOutcome = deepRes.ConfirmOutcome
+	}
 	view.Chips = mergeChips(deepRes.SuggestedChips, decChips, view.Chips)
 	view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, view.Warnings, deepRes.Warnings)
 
@@ -836,6 +985,14 @@ func activeRefForView(v *engine.ViewSpec) (*engine.ResourceRef, bool) {
 	case engine.ViewDiffConfirmation:
 		if v.DiffPreview != nil && v.DiffPreview.Target.Name != "" {
 			cp := v.DiffPreview.Target
+			return &cp, true
+		}
+		if v.PendingConfirmation != nil && v.PendingConfirmation.Target.Name != "" {
+			cp := v.PendingConfirmation.Target
+			return &cp, true
+		}
+		if v.Rollout != nil && v.Rollout.Target.Name != "" {
+			cp := v.Rollout.Target
 			return &cp, true
 		}
 	case engine.ViewDynamicTable:

@@ -331,6 +331,7 @@ func HelpSections(km KeyMap) []HelpSection {
 			Bindings: []key.Binding{
 				km.FocusChat, km.ToggleDrawer, km.SwitchFocus,
 				km.Enter, km.InsertNewline, km.ChatEsc,
+				key.NewBinding(key.WithKeys("a", "f", "x", "esc"), key.WithHelp("a/f/x,esc", "diff: approve / force / reject")),
 			},
 		},
 		{
