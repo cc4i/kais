@@ -1,7 +1,8 @@
 ---
 slug: release-pipeline-docs-audit-tidy
 kind: plan
-status: in-progress
+status: shipped
+shipped: 5d2b42a
 parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 ---
 
@@ -12,7 +13,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 **Plan Validation Report**: [`docs/reviews/2026-12-04-release-pipeline-docs-audit-tidy-plan-validation.md`](../reviews/2026-12-04-release-pipeline-docs-audit-tidy-plan-validation.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-04  
-**Status**: In Progress (Approved)
+**Status**: Shipped (`5d2b42a`)
 
 ---
 
@@ -122,7 +123,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 
 ### Execution Group 5: Independent Verifier Audit & Two-Commit Ship on `feat/007`
 - [x] **Step 5.1 (Independent Read-Only Verifier Audit)**: Invoke a fresh read-only verifier (`.agents/agents/verifier.md`) to audit the full `feat/007` diff against Spec Scenarios 1.1–4.1, §3.3–§3.4, `CO-1`..`CO-10` (including `gosec`/`errcheck` hygiene in `cmd/kais-tui/release_pipeline_test.go`), and immutability proofs; fix any confirmed Blocker/Important and re-run `GOPROXY=off make verify && GOPROXY=off make eval && make check-bands`.
-- [ ] **Step 5.2 (Two-Commit Ship on `feat/007-release-pipeline-docs-audit-tidy`)**:
+- [x] **Step 5.2 (Two-Commit Ship on `feat/007-release-pipeline-docs-audit-tidy`)**:
   - *Commit 1* (`feat(release): add release-please, GoReleaser v2 Homebrew Cask, SLSA, version wiring, and docs audit`): keep Step 5.2 unticked `- [ ]` in `docs/plans/2026-12-04-release-pipeline-docs-audit-tidy-plan.md` (at `status: in-progress` so `check_docs_chain.py:478-492` passes) and stage explicit paths only: all created/modified files from Groups 1–4, `.claude/skills`, `.claude/agents`, untouched backlog `docs/intent/2026-12-04-kopilot-live-voice-steering-intent.md`, `docs/intent/2026-12-04-release-pipeline-docs-audit-tidy-intent.md`, `docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md`, `docs/plans/2026-12-04-release-pipeline-docs-audit-tidy-plan.md`, and `docs/reviews/2026-12-04-release-pipeline-docs-audit-tidy-{spec-validation,plan-validation}.md` (never `git add -A`/`.`). Verify `git ls-files -s -- .claude/skills .claude/agents` reports mode `120000` for both and `git show --name-only HEAD` includes the `in-progress` plan and both validation reports. Record `<commit1-sha>`.
   - *Commit 2* (`docs(release): stamp Milestone 007 shipped against <commit1-sha>`): tick all Section 3, Section 5, and Section 6 checkboxes in this plan, stamp YAML `status: shipped` + `shipped: <commit1-sha>`, update `docs/FEATURE-MAP.md` `Verified against` stamp to `<commit1-sha>`, mark Milestone `007` `COMPLETED` with `<commit1-sha>` in `docs/plans/00-ROADMAP.md`, save `docs/reviews/2026-12-04-release-pipeline-docs-audit-tidy-review.md`, run `make docs-index`, verify `GOPROXY=off make verify && GOPROXY=off make eval && make check-bands`, and commit explicit paths.
 
@@ -145,12 +146,12 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Full Verification Harness**: `GOPROXY=off make verify` exits `0` (docs chain, `docs/INDEX.md`, `check_agents_md.py` incl. `GEMINI.md`, `check_feature_map.py`, bash/Python syntax, Go format/vet/`-race` tests across both modules including `CO-1`..`CO-10`, zero `TODO:`/`FIXME:`).
-- [ ] **Continuous Evals & Integrity**: `GOPROXY=off make eval` exits `0` (`47/47 PASS`, `evals/manifest.json` SHA-256 lock verified, `2/2` reference cases, `3/3` planted-fault mutants caught) and `make check-bands` exits `0`.
-- [ ] **Binary Injection & Size Proof**: `GOPROXY=off make build VERSION=v0.2.0 && GOPROXY=off make build-cli VERSION=v0.2.0` passes `< 35 MiB` budget, `[ "$(./bin/kais --version)" = "kais version v0.2.0" ]` and `[ "$(./bin/kais-cli --version)" = "kais-cli version v0.2.0" ]` both exit `0`, followed by `make clean`.
-- [ ] **CI Home-Path Regex, Symlink & Immutability Proof**: `git grep -I -nE "/(Users|home)/[A-Za-z0-9_][A-Za-z0-9._-]*" -- .claude .gemini .agents docs` returns `0` matches (exit `1`; use `--untracked` before Commit 1), `git ls-files -s -- .claude/skills .claude/agents` shows mode `120000` for both, `git diff a90122d --` returns empty output across all `61` previously tracked immutable historical files (`11` intents + `10` specs + `12` plans + `28` reviews), and newly tracked file #62 (`docs/intent/2026-12-04-kopilot-live-voice-steering-intent.md`) matches baseline SHA-256 `9c540e04829faf20d25d3695d9902882b4be928bdaf840cce3e5f561371ed24f`.
-- [ ] **Optional Local GoReleaser Check**: If `goreleaser` is installed on `PATH`, `goreleaser check` exits `0` (otherwise explicitly recorded as skipped offline in the verifier report; `.goreleaser.yaml` schema and `sh -c` size guard are parsed and executed offline by `CO-2`).
-- [ ] **Branch Traceability & Commit 1 Self-Containment Gate**: `python3 -B .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits `0` on `feat/007`, and `git ls-tree -r --name-only <commit1-sha>` includes the Milestone `007` intent, spec, `in-progress` plan, both validation reports, untouched `kopilot` intent, and `.claude/{skills,agents}`.
+- [x] **Full Verification Harness**: `GOPROXY=off make verify` exits `0` (docs chain, `docs/INDEX.md`, `check_agents_md.py` incl. `GEMINI.md`, `check_feature_map.py`, bash/Python syntax, Go format/vet/`-race` tests across both modules including `CO-1`..`CO-10`, zero `TODO:`/`FIXME:`).
+- [x] **Continuous Evals & Integrity**: `GOPROXY=off make eval` exits `0` (`47/47 PASS`, `evals/manifest.json` SHA-256 lock verified, `2/2` reference cases, `3/3` planted-fault mutants caught) and `make check-bands` exits `0`.
+- [x] **Binary Injection & Size Proof**: `GOPROXY=off make build VERSION=v0.2.0 && GOPROXY=off make build-cli VERSION=v0.2.0` passes `< 35 MiB` budget, `[ "$(./bin/kais --version)" = "kais version v0.2.0" ]` and `[ "$(./bin/kais-cli --version)" = "kais-cli version v0.2.0" ]` both exit `0`, followed by `make clean`.
+- [x] **CI Home-Path Regex, Symlink & Immutability Proof**: `git grep -I -nE "/(Users|home)/[A-Za-z0-9_][A-Za-z0-9._-]*" -- .claude .gemini .agents docs` returns `0` matches (exit `1`; use `--untracked` before Commit 1), `git ls-files -s -- .claude/skills .claude/agents` shows mode `120000` for both, `git diff a90122d --` returns empty output across all `61` previously tracked immutable historical files (`11` intents + `10` specs + `12` plans + `28` reviews), and newly tracked file #62 (`docs/intent/2026-12-04-kopilot-live-voice-steering-intent.md`) matches baseline SHA-256 `9c540e04829faf20d25d3695d9902882b4be928bdaf840cce3e5f561371ed24f`.
+- [x] **Optional Local GoReleaser Check**: If `goreleaser` is installed on `PATH`, `goreleaser check` exits `0` (otherwise explicitly recorded as skipped offline in the verifier report; `.goreleaser.yaml` schema and `sh -c` size guard are parsed and executed offline by `CO-2`).
+- [x] **Branch Traceability & Commit 1 Self-Containment Gate**: `python3 -B .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits `0` on `feat/007`, and `git ls-tree -r --name-only <commit1-sha>` includes the Milestone `007` intent, spec, `in-progress` plan, both validation reports, untouched `kopilot` intent, and `.claude/{skills,agents}`.
 
 ---
 

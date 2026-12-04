@@ -1,6 +1,6 @@
 # `kais` Feature & Governance Surface Map
 
-**Verified against `872c1c0` (2026-12-04).**
+**Verified against `5d2b42a` (2026-12-04).**
 
 Authoritative inventory of `kais` user-facing and developer-facing surfaces. `.sdlc/scripts/check_feature_map.py` enforces that branches modifying triggered paths in `.sdlc/surface.json` update this map or supply a `Feature-map: none - <reason>` git commit trailer.
 
@@ -95,7 +95,7 @@ Authoritative inventory of `kais` user-facing and developer-facing surfaces. `.s
   - `kaiscore/pkg/policy`: Added RWMutex-synchronized `EffectiveMode` and session-scoped `(*Gate).SetContextMode` (`--readonly` hard-block).
   - `kaiscore/pkg/agent`: Hardened `isLocalURL`/`airgapCheck` via `http`/`https` + `config.IsAllowedAirgappedHost`, added `sanitizeEndpointURL` and `(*Runtime).IsBusy()`, and implemented `ModelManager` (`manager.go`) with allowlist-only atomic build-then-swap, MCP cleanup, and `ErrMissingAPIKey`/Router degradation.
   - `kaiscore/pkg/orchestrator`: Added `Dependencies.ModelManager` with lock-free local snapshotting (`deepAgent`/`decisionRouter`) and `confirmInFlight` busy guard, offline `:models`/`:model [kopilot|router] <p|off>` and `:policy`/`:mode [mode]` handlers, Kopilot-only `LastPayload`/`SessionID` reset vs policy `invalidatePending("policy-changed")`, offline `:ctx` with lazy `ServerVersion` caching guarded by `(ctx, epoch)` parity, live `Workspace()` model labels, and in-memory `CachedPaletteData()`.
-- **In Progress (Milestone 007 — Automated Release Pipeline, Version Wiring & Docs Audit)**:
+- **Shipped (Milestone 007 — Automated Release Pipeline, Version Wiring & Docs Audit)**:
   - `kaiscore/cmd/kais-cli`: Added standalone `var version = "v0.2.0-dev"` (`--version` flag via Cobra `Version: version`, zero `internal/tui` import) and deterministic `root.SetOut(deps.stdout)` / `root.SetErr(deps.stderr)` wiring.
 
 ## 4. Generative Terminal UI Shell (Bubble Tea Path D)
@@ -115,5 +115,5 @@ Authoritative inventory of `kais` user-facing and developer-facing surfaces. `.s
   - `internal/tui`: Added bounded non-blocking `aiDoneMsg` eviction and `StreamDelta.Status` forwarding in `stream.go`; documented `a/f/x,esc` via 1 compact Help entry in `keymap.go` without global `FocusCanvas` collisions; upgraded `renderDiffConfirmation` with outcome-specific banners/footers, PDB warning fallback, contextual `[a]`/`[f]`/`[x/Esc]` action bars, and ANSI-sanitized `ROLLOUT WATCH` cards; wired contextual `a`/`f`/`x`/`Esc` approval handling in `model.go` (in-place replacement, overlay `priorFocus`, `PendingConfirmation.SessionID` propagation, cloned `currentView`/`viewHistory` pending scrub on completion/error/cancel/new prompt/context switch, 1st `Ctrl-C` watch cancel preserving `AuditID`/`:undo` chip, and 2nd `Ctrl-C` escape).
 - **Shipped (Milestone 005b / Phase 4b — TUI Dynamic Resize, Tidy 3-Row Header, Live Pickers & 2-Stage Command Palette)**:
   - `cmd/kais-tui` & `internal/tui`: Added `--mouse` flag (`ui.mouse` precedence, default `false`), wired `agent.NewModelManager` with unconditional `modelMgr.Close()` cleanup and `ErrMissingAPIKey` Tier-0 recovery, replaced raw static header with pure shared `HeaderLayout` 3-row aligned grid (`Context`, `K8s Rev`, `Path` + fixed-cap `Policy · Privacy`, `Kopilot`, `Router`), suppressed silent nominal `SeverityInfo` enrichment banners, deduplicated framed canvas titles (`CanvasState.Framed`) and normalized human-readable `FormatPaneTitle` labels, fixed narrow framed right-corner clipping, added dynamic pane split resizing (`Alt+←/→`, `[`/`]`/`=`, `:split`, mouse drag with `View.ReportFocus` + `BlurMsg` cancellation) and top-bar click dispatch, added `TableSubMode{Model,Policy}List` pickers (preserving `originCmd`, role dispatch, pending scrub, Kopilot `SessionID` rotation & live `"● Ready"` recovery), and introduced single-registry 2-stage `:` command palette (`commands.go`: prefix-first/fuzzy matching, `StripNonSGR` dim ghost text, 3-token `:model` role filtering, bounded 6-row popup, 50-entry session `CommandHistory`, `Tab`/`Right` completion, and categorized Help `Commands (:)` companion layout preserving `Overlays` visibility down to `96x12`).
-- **In Progress (Milestone 007 — Runtime Version Wiring & Offline Release Regression Suite)**:
+- **Shipped (Milestone 007 — Runtime Version Wiring & Offline Release Regression Suite)**:
   - `internal/tui` & `cmd/kais-tui`: Exported `RenderHelpOverlayWithVersion` passing injected `m.version` into all 3 `?` Help overlay logo branches (retaining `RenderHelpOverlay` `DefaultVersion` wrapper) and added hermetic offline release/workflow/docs regression tests in `cmd/kais-tui/release_pipeline_test.go`.
