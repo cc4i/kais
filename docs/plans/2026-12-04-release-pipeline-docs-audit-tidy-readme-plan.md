@@ -1,7 +1,8 @@
 ---
 slug: release-pipeline-docs-audit-tidy
 kind: plan
-status: in-progress
+status: shipped
+shipped: e40dab8
 parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 **Linked Spec**: [`docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md`](../specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-04  
-**Status**: In Progress
+**Status**: Shipped (`e40dab8`)
 
 ---
 
@@ -24,4 +25,4 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 - [x] Rewrite README.md with hero image, Quick Install, Configure, and Build from Source
 - [x] Update docs/FEATURE-MAP.md - DROPPED: README.md and docs/assets/kais-hero.png are outside .sdlc/surface.json triggers
 - [x] Run make docs-index, GOPROXY=off make verify, and GOPROXY=off make eval
-- [ ] Ship Commit 1 and stamp Commit 2 shipped, then consolidate via --ff-only onto main
+- [x] Ship Commit 1 and stamp Commit 2 shipped, then consolidate via --ff-only onto main
