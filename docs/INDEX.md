@@ -63,7 +63,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 |---|---|---|---|
 | [2026-12-03-phase4-1-audit-undo-intent.md](intent/2026-12-03-phase4-1-audit-undo-intent.md) | intent | accepted | - |
 | [2026-12-03-phase4-1-audit-undo-design.md](specs/2026-12-03-phase4-1-audit-undo-design.md) | spec | approved | - |
-| [2026-12-03-phase4-1-audit-undo-plan.md](plans/2026-12-03-phase4-1-audit-undo-plan.md) | plan | in-progress | - |
+| [2026-12-03-phase4-1-audit-undo-plan.md](plans/2026-12-03-phase4-1-audit-undo-plan.md) | plan | shipped | a6f13b5 |
 
 ## phase4-2-mcp-connectors
 

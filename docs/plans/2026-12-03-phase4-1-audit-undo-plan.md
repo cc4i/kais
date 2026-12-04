@@ -1,7 +1,8 @@
 ---
 slug: phase4-1-audit-undo
 kind: plan
-status: in-progress
+status: shipped
+shipped: a6f13b5
 parent: docs/specs/2026-12-03-phase4-1-audit-undo-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-03-phase4-1-audit-undo-design.md
 **Linked Spec**: [`docs/specs/2026-12-03-phase4-1-audit-undo-design.md`](../specs/2026-12-03-phase4-1-audit-undo-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-03  
-**Status**: In Progress
+**Status**: Completed
 
 ---
 
@@ -94,7 +95,7 @@ parent: docs/specs/2026-12-03-phase4-1-audit-undo-design.md
 
 ### Execution Group 5: Evals, Surface Map, Full Proof & Two-Commit Ship
 - [x] **Step 5.1 (Evals, Surface Map & Proof)**: Add Phase 4.1 directive invariants to `evals/eval-config.json`, run `python3 .sdlc/scripts/audit_eval_integrity.py --update-manifest`, update `docs/FEATURE-MAP.md` (keeping a valid existing ancestor SHA stamp for Commit 1), run `make docs-index`, confirm `git diff go.mod kaiscore/go.mod` is empty, and run all commands in Section 5 below.
-- [ ] **Step 5.2 (Read-Only Audit & Two-Commit Ship)**:
+- [x] **Step 5.2 (Read-Only Audit & Two-Commit Ship)**:
   - Invoke independent read-only verifier (`.agents/agents/verifier.md`) and resolve any findings.
   - **Commit 1 (`status: in-progress`)**: Keep Step 5.2 unticked, Spec `status: approved`, Plan `status: in-progress`; explicitly stage all code, tests, `.sdlc/` migration changes (including deleted legacy `scripts/*`, `REVIEW.md`, `bands.yaml`, `sdlc-*.json`, `.gemini/*`), `.github/workflows/artifact-integrity.yml`, `evals/`, Phase 4.1 `docs/{intent,specs,plans,reviews}/`, `docs/REVIEW.md`, `docs/FEATURE-MAP.md`, and `docs/INDEX.md`, and commit to `feat/005-phase4-hitl-remediation-mcp`.
   - **Commit 2 (`status: shipped`)**: Keep Spec `status: approved`; stamp Plan `status: shipped` with `shipped: <commit1-sha>`, refresh `docs/FEATURE-MAP.md` stamp to `<commit1-sha>`, update Milestone `005.1` in `docs/plans/00-ROADMAP.md` to `COMPLETED`, tick final boxes, run `make docs-index && GOPROXY=off make verify && GOPROXY=off make eval`, and create Commit 2.
