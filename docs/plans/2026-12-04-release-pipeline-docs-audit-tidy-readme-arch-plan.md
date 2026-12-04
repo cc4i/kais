@@ -1,7 +1,8 @@
 ---
 slug: release-pipeline-docs-audit-tidy
 kind: plan
-status: in-progress
+status: shipped
+shipped: a80c3c6
 parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 **Linked Spec**: [`docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md`](../specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-04  
-**Status**: In Progress
+**Status**: Shipped (`a80c3c6`)
 
 ---
 
@@ -38,4 +39,4 @@ flowchart TD
 - [x] Update README.md: remove Repository Layout and internal SDLC contributor clutter, replace Architecture with high-level Mermaid diagram and concise description
 - [x] Update docs/FEATURE-MAP.md - DROPPED: README.md is outside .sdlc/surface.json triggers
 - [x] Run make docs-index, GOPROXY=off go test -race -count=1 ./cmd/kais-tui, GOPROXY=off make verify, and GOPROXY=off make eval
-- [ ] Ship Commit 1 and stamp Commit 2 shipped, then consolidate via --ff-only onto main
+- [x] Ship Commit 1 and stamp Commit 2 shipped, then consolidate via --ff-only onto main
