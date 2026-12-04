@@ -100,6 +100,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-04-release-pipeline-docs-audit-tidy-intent.md](intent/2026-12-04-release-pipeline-docs-audit-tidy-intent.md) | intent | accepted | - |
 | [2026-12-04-release-pipeline-docs-audit-tidy-design.md](specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md) | spec | approved | - |
 | [2026-12-04-release-pipeline-docs-audit-tidy-plan.md](plans/2026-12-04-release-pipeline-docs-audit-tidy-plan.md) | plan | shipped | 5d2b42a |
+| [2026-12-04-release-pipeline-docs-audit-tidy-readme-plan.md](plans/2026-12-04-release-pipeline-docs-audit-tidy-readme-plan.md) | plan | in-progress | - |
 
 ## tui-ux-resize-header-models-palette
 
