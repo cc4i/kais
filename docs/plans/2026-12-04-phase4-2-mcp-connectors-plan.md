@@ -1,7 +1,8 @@
 ---
 slug: phase4-2-mcp-connectors
 kind: plan
-status: in-progress
+status: shipped
+shipped: cce86ed
 parent: docs/specs/2026-12-04-phase4-2-mcp-connectors-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-04-phase4-2-mcp-connectors-design.md
 **Linked Spec**: [`docs/specs/2026-12-04-phase4-2-mcp-connectors-design.md`](../specs/2026-12-04-phase4-2-mcp-connectors-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-04  
-**Status**: In Progress
+**Status**: Shipped (`cce86ed`)
 
 ---
 
@@ -93,7 +94,7 @@ parent: docs/specs/2026-12-04-phase4-2-mcp-connectors-design.md
   - `eval-phase4-2-tui-warnings` (`targets: ["internal/tui/"]`: `view.Warnings`).
   - `eval-phase4-2-cli-tui-signals` (`targets: ["kaiscore/cmd/kais-cli/", "cmd/kais-tui/"]`: `NotifyContext`, `StartupWarnings`, `.Close()`).
   Run `python3 .sdlc/scripts/audit_eval_integrity.py --update-manifest`, update `docs/FEATURE-MAP.md` (keeping existing ancestor SHA `a6f13b5` for Commit 1 and updating eval check count to `26 checks`), run `make docs-index`, confirm `git diff go.mod kaiscore/go.mod` is empty, and run all commands in Section 5 below.
-- [ ] **Step 5.2 (Read-Only Audit & Two-Commit Ship)**:
+- [x] **Step 5.2 (Read-Only Audit & Two-Commit Ship)**:
   - Invoke independent read-only verifier (`.agents/agents/verifier.md`), resolve any findings, and save report to `docs/reviews/2026-12-04-phase4-2-mcp-connectors-review.md`.
   - **Commit 1 (`status: in-progress`)**: Keep Step 5.2 unticked, Spec `status: approved`, Plan `status: in-progress`; explicitly stage all Phase 4.2 code, tests, schema, evals, `docs/FEATURE-MAP.md`, `docs/INDEX.md`, `docs/plans/00-ROADMAP.md`, `docs/specs/2026-12-04-phase4-2-mcp-connectors-design.md`, `docs/plans/2026-12-04-phase4-2-mcp-connectors-plan.md`, and `docs/reviews/2026-12-04-phase4-2-mcp-connectors-{spec-validation,plan-validation,review}.md`, and commit to `feat/005-phase4-hitl-remediation-mcp`.
   - **Commit 2 (`status: shipped`)**: Keep Spec `status: approved`; stamp Plan `status: shipped` with `shipped: <commit1-sha>`, update `docs/FEATURE-MAP.md` stamp to `<commit1-sha>`, update Milestone `005.2` in `docs/plans/00-ROADMAP.md` to `COMPLETED`, tick final boxes, run `make docs-index && GOPROXY=off make verify && GOPROXY=off make eval`, and create Commit 2.

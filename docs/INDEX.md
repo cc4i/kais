@@ -71,7 +71,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 |---|---|---|---|
 | [2026-12-03-phase4-2-mcp-connectors-intent.md](intent/2026-12-03-phase4-2-mcp-connectors-intent.md) | intent | accepted | - |
 | [2026-12-04-phase4-2-mcp-connectors-design.md](specs/2026-12-04-phase4-2-mcp-connectors-design.md) | spec | approved | - |
-| [2026-12-04-phase4-2-mcp-connectors-plan.md](plans/2026-12-04-phase4-2-mcp-connectors-plan.md) | plan | in-progress | - |
+| [2026-12-04-phase4-2-mcp-connectors-plan.md](plans/2026-12-04-phase4-2-mcp-connectors-plan.md) | plan | shipped | cce86ed |
 
 ## phase4-3-hitl-remediation
 
