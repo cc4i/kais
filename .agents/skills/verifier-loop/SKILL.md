@@ -8,7 +8,7 @@ description: Establish and run the inner verification feedback loop (make verify
 Give Antigravity a deterministic way to evaluate and prove its own work before a human reviews it.
 
 ## 🎯 Process
-1. **Never Report Done Without Running Verification**: Always execute `make verify` (or `./scripts/verify.sh`).
+1. **Never Report Done Without Running Verification**: Always execute `make verify` (or `./.sdlc/scripts/verify.sh`).
 2. **Handle Failures Internally**:
    - If tests fail, diagnose the root cause in the implementation code.
    - **DO NOT modify the test assertions** to make a failing test pass unless the test was proven to contradict `spec.md`.

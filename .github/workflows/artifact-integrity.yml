@@ -68,10 +68,13 @@ jobs:
           python-version: '3.12'
 
       - name: Install golangci-lint
-        uses: golangci/golangci-lint-action@v7
+        uses: golangci/golangci-lint-action@v9
         with:
           version: v2.13.2
-          skip-build: true
+          install-only: true
+
+      - name: Verify golangci-lint on PATH
+        run: command -v golangci-lint
 
       - name: Run Single-Command Verification Harness
         run: make verify

@@ -14,7 +14,7 @@
 
 ### ⚠️ Tier 2: Important (Requires Resolution or Documented Exception)
 - Unhandled RBAC `403`, missing API/GVR (`Skipped (API unavailable)`), timeout, or cancellation edge cases.
-- Significant deviation from approved `docs/plans/NNN-*.md`.
+- Significant deviation from approved `docs/plans/YYYY-MM-DD-*.md`.
 - Anti-shortcuts (`TODO:`, `FIXME:`, placeholder stubs in production code).
 
 ### 💡 Tier 3: Nit / Suggestion (Optional, Non-Blocking)
@@ -24,7 +24,7 @@
 
 ## 🚦 Governance & Gates
 - Every PR must pass `make verify`, `make eval`, and `make check-bands`.
-- PR audit reports are stored in `docs/reviews/NNN-slug.md` using `docs/templates/review.template.md`.
+- PR audit reports are stored in `docs/reviews/YYYY-MM-DD-<slug>-review.md` using `docs/templates/review.template.md`.
 - Human Code Owner approves all Tier 1 Blocker resolutions and merges.
 
 ---

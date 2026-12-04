@@ -10,7 +10,7 @@ In early-stage projects (under 20 files), AI coding agents easily discover code 
 
 However, as repositories grow past **25+ files or 2,500+ lines of code**, agents face three critical failure modes:
 
-1. **Context Blindness & Broken Callers**: An agent modifies a function signature in `src/models/` without knowing that five callers across `src/cli.py`, `src/agent/`, and external consumers depend on the old signature.
+1. **Context Blindness & Broken Callers**: An agent modifies a function signature in `kaiscore/pkg/engine/` without knowing that five callers across `kaiscore/pkg/orchestrator/`, `kaiscore/cmd/kais-cli/`, and `internal/tui/` depend on the old signature.
 2. **Token Bloat & Discovery Drag**: The agent spends 60–80% of its token budget running repetitive `grep` and `find` calls, re-reading entire files to reconstruct dependency paths from scratch.
 3. **Slow Regression Testing**: Running full test suites on every micro-step degrades developer velocity.
 
@@ -73,8 +73,8 @@ This creates `.codegraph/` and generates the cross-file symbol index. The native
 ## 4. How AI Agents Leverage CodeGraph Across the SDLC
 
 ### Stage 2 (Design) & Stage 3 (Build): Blast Radius Sizing
-When writing `docs/plans/NNN-title.md`, the `architect` and `engineer` agents query `codegraph_explore`:
-> *"What calls `ReviewAgent.review_files` and what are all dependent types?"*
+When writing `docs/plans/YYYY-MM-DD-<slug>-plan.md`, the `architect` and `engineer` agents query `codegraph_explore`:
+> *"What calls `(*Orchestrator).Dispatch` and what are all dependent types?"*
 
 CodeGraph returns the exact symbol hierarchy, callers, and test files. This prevents unexpected regressions before a single line of code is written.
 
@@ -88,7 +88,7 @@ The autonomous `ReviewAgent` cross-checks diffs against caller signatures in `.c
 
 ## 5. Repository Scalability Growth Triggers
 
-Our verification harness ([`scripts/verify.sh`](../../scripts/verify.sh)) automatically counts tracked source files and lines of code.
+Our verification harness ([`.sdlc/scripts/verify.sh`](../../.sdlc/scripts/verify.sh)) automatically counts tracked source files and lines of code.
 
 When your codebase exceeds **25 source files or 2,500 LOC** and `.codegraph/` is not present, `make verify` surfaces an advisory notice:
 ```

@@ -2,7 +2,7 @@
 
 Post-mortems and empirical measurements worth preserving across sessions.
 
-Root agent directives (`AGENTS.md` plus the thin `CLAUDE.md` and `DSH.md` adapters) stay concise and navigable. Route knowledge to the container that fits its lifecycle:
+Root agent directives (`AGENTS.md` plus the thin `CLAUDE.md` and `GEMINI.md` adapters) stay concise and navigable. Route knowledge to the container that fits its lifecycle:
 
 | Knowledge Kind | Where It Belongs |
 |---|---|

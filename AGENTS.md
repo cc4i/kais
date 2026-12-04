@@ -23,14 +23,14 @@ All coding agents (Antigravity, Claude Code, DeepSeek Harness, OpenAI Codex, Cur
    - Update `docs/FEATURE-MAP.md` whenever modifying paths listed in `.sdlc/surface.json` (or include a `Feature-map: none - <reason>` commit trailer).
    - Route post-mortems and measured failure forensics to `docs/references/lessons.md`, keeping root directives concise.
 5. **Read-Only Upstream Reference**:
-   - `reference/k9s/` is a gitignored, read-only upstream `derailed/k9s` checkout used for reference and Path C spike evaluation. Never commit files under `reference/k9s/`.
+   - `reference/k9s/` is a gitignored, read-only upstream `derailed/k9s` checkout kept for architectural reference only. Never commit files under `reference/k9s/`.
 
 ---
 
 ## 🏗️ Non-Negotiable `kais` Architectural Firewalls
 
 Enforced by `.golangci.yml` `depguard` and `evals/run_evals.py`:
-1. **Rule 1 (`kaiscore` isolation)**: Zero `github.com/derailed/k9s/...`, `tview`, `tcell`, or `charmbracelet` imports inside `kaiscore/**`.
+1. **Rule 1 (`kaiscore` isolation)**: Zero `github.com/derailed/k9s/...`, `tview`, `tcell`, `charmbracelet`, or `charm.land` imports inside `kaiscore/**`.
 2. **Rule 2 (`k8s.io/*` boundary)**: Inside `kaiscore/pkg/**`, only `pkg/k8s` and `pkg/remote` import `k8s.io/api/...` or `k8s.io/client-go/...`.
 3. **Rule 3 (`adk/v2` & `genai` encapsulation)**: Across the entire repository, only `kaiscore/pkg/agent/**` imports `google.golang.org/adk/...` or `google.golang.org/genai/...`.
 4. **Safety & Privacy Defaults**: `SafeProjection` allowlist is mandatory before LLM transmission; `observe` (read-only) is the mandatory default mode; zero hardcoded model IDs or deprecated model slugs.

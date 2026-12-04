@@ -2,11 +2,14 @@ name: Continuous AI Evals
 
 on:
   pull_request:
-    paths: ['AGENTS.md', 'GEMINI.md', 'CLAUDE.md', 'REVIEW.md', '.gemini/**', '.agents/**', 'docs/**', 'evals/**']
+    paths: ['AGENTS.md', 'GEMINI.md', 'CLAUDE.md', 'docs/REVIEW.md', '.agents/**', 'docs/**', 'evals/**']
   push:
     branches: [main]
   schedule:
     - cron: '0 2 * * *'
+
+permissions:
+  contents: read
 
 jobs:
   evals:

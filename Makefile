@@ -12,7 +12,7 @@ GO_TAGS         ?= netgo
 CGO_ENABLED     ?= 0
 GIT_REV         ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 
-.PHONY: default all help init install-hooks verify test lint format build build-cli cover eval check-bands new-intent docs-index audit release release-push clean
+.PHONY: default all help init install-hooks verify test lint format build build-cli cover eval check-bands new-intent docs-index audit release release-push release-snapshot clean
 
 default: help
 
@@ -37,12 +37,13 @@ help:
 	@echo "  make audit          - Run docs-chain, index, directive, and feature-map governance gates"
 	@echo "  make release        - Cut and tag a semantic release locally (VERSION=vX.Y.Z)"
 	@echo "  make release-push   - Cut, tag, and push release tag (VERSION=vX.Y.Z)"
+	@echo "  make release-snapshot - Build local GoReleaser snapshot (requires goreleaser >= v2.19; skips SBOM if syft absent)"
 	@echo "  make clean          - Remove build outputs and temporary caches"
 
 init: install-hooks
 	@echo "🚀 Initializing kais AI-Native SDLC workspace..."
-	@mkdir -p docs/intent docs/specs docs/plans docs/reviews docs/templates docs/references docs/architecture evals scripts .githooks .gemini/skills .gemini/agents .agents/skills .claude/commands .claude/agents .cursor/rules
-	@chmod +x scripts/*.sh evals/*.py scripts/*.py .githooks/* 2>/dev/null || true
+	@mkdir -p docs/intent docs/specs docs/plans docs/reviews docs/templates docs/references docs/architecture evals scripts .githooks .agents/skills .agents/agents
+	@chmod +x .sdlc/scripts/*.sh .sdlc/scripts/*.py scripts/*.sh evals/*.py .githooks/* 2>/dev/null || true
 	@echo "✅ Initialization complete. Review AGENTS.md, GEMINI.md, docs/INDEX.md, and docs/plans/00-ROADMAP.md."
 
 install-hooks:
@@ -94,7 +95,7 @@ build-cli:
 		exit 1; \
 	fi
 	@mkdir -p "$(dir $(CLI_BIN))"
-	@(cd kaiscore && GOWORK=off CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -tags=$(GO_TAGS) -ldflags "-w -s" -o "../$(CLI_BIN)" ./cmd/kais-cli)
+	@(cd kaiscore && GOWORK=off CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -trimpath -tags=$(GO_TAGS) -ldflags "-w -s -X main.version=$(VERSION)" -o "../$(CLI_BIN)" ./cmd/kais-cli)
 	@bytes=$$(wc -c < "$(CLI_BIN)" | tr -d ' '); \
 	mb=$$(( bytes / 1048576 )); \
 	max_bytes=$$(( $(CLI_MAX_MB) * 1048576 )); \
@@ -110,7 +111,7 @@ build:
 		exit 1; \
 	fi
 	@mkdir -p "$(dir $(OUTPUT_BIN))"
-	@CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -tags=$(GO_TAGS) -ldflags "-w -s -X main.version=$(VERSION)" -o "$(OUTPUT_BIN)" ./cmd/kais-tui
+	@CGO_ENABLED=$(CGO_ENABLED) go build $(GO_FLAGS) -trimpath -tags=$(GO_TAGS) -ldflags "-w -s -X main.version=$(VERSION)" -o "$(OUTPUT_BIN)" ./cmd/kais-tui
 	@echo "✓ Built $(OUTPUT_BIN)"
 
 cover:
@@ -164,6 +165,19 @@ release-push:
 	fi
 	@bash ./scripts/release.sh "$(VERSION)" --push
 
+release-snapshot:
+	@if ! command -v goreleaser >/dev/null 2>&1; then \
+		echo "❌ goreleaser not found on PATH. Install GoReleaser >= v2.19 (e.g., brew install goreleaser) and retry."; \
+		exit 1; \
+	fi
+	@if command -v syft >/dev/null 2>&1; then \
+		goreleaser release --snapshot --clean; \
+	else \
+		echo "ℹ️  syft not found on PATH; running GoReleaser snapshot with --skip=sbom (install syft to include SPDX SBOMs)."; \
+		goreleaser release --snapshot --clean --skip=sbom; \
+	fi
+
 clean:
 	@echo "🧹 Cleaning build outputs and caches..."
 	@rm -rf bin execs dist cov.out cov-root.out coverage.html .pytest_cache .uv_cache __pycache__ *.pyc
+	@find .sdlc scripts evals -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true

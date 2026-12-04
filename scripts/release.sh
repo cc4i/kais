@@ -80,7 +80,7 @@ fi
 # 3. Run verification harness
 if [ "$SKIP_VERIFY" = false ]; then
     echo -e "${BLUE}🧪 Running full verification loop before release...${RESET}"
-    bash ./scripts/verify.sh
+    bash ./.sdlc/scripts/verify.sh
 fi
 
 # 4. Create Annotated Git Tag
@@ -91,10 +91,11 @@ echo -e "${GREEN}${BOLD}✅ Release tag '$VERSION' created successfully!${RESET}
 if [ "$PUSH" = true ]; then
     echo -e "${BLUE}🚀 Pushing tag '$VERSION' to origin...${RESET}"
     git push origin "$VERSION"
-    echo -e "${GREEN}${BOLD}✅ Tag '$VERSION' pushed to GitHub! Release workflow triggered.${RESET}"
+    echo -e "${GREEN}${BOLD}✅ Tag '$VERSION' pushed to origin. Automated GitHub Releases and Homebrew Cask updates are driven by release-please on main (.github/workflows/release.yml).${RESET}"
 else
     echo ""
-    echo "To publish this release to GitHub and trigger release workflow, run:"
+    echo "Note: Automated GitHub Releases, SBOMs, SLSA attestations, and Homebrew Cask updates are driven by release-please on main (.github/workflows/release.yml)."
+    echo "To push this local tag directly to origin, run:"
     echo -e "  git push origin $VERSION"
     echo "Or run with --push: bash scripts/release.sh $VERSION --push"
 fi

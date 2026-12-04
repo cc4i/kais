@@ -9,7 +9,7 @@ Checks:
    (prevents macOS case-insensitivity bugs from breaking Linux CI).
 4. Each primary directive stays below `WORD_CEILING` so deep knowledge lives in
    skills and post-mortems live in `docs/references/lessons.md`.
-5. Thin harness adapters (`CLAUDE.md`, `DSH.md`) reference `AGENTS.md`, the single rulebook.
+5. Thin harness adapters (`CLAUDE.md`, `GEMINI.md`, `DSH.md`) reference `AGENTS.md`, the single rulebook.
 
 Exit codes: 0 clean, 1 claims no longer hold.
 """
@@ -34,9 +34,9 @@ def _resolve_repo_root(script_file: str | pathlib.Path) -> pathlib.Path:
 REPO = _resolve_repo_root(__file__)
 DEFAULT_WORD_CEILING = 2500
 
-PRIMARY_DIRECTIVES = ("AGENTS.md", "CLAUDE.md", "DSH.md")
+PRIMARY_DIRECTIVES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "DSH.md")
 # Thin harness adapters must defer to AGENTS.md, the single rulebook.
-ADAPTER_DIRECTIVES = ("CLAUDE.md", "DSH.md")
+ADAPTER_DIRECTIVES = ("CLAUDE.md", "GEMINI.md", "DSH.md")
 
 _PATH = re.compile(
     r"`([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+/?"

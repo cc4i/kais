@@ -32,8 +32,8 @@ __pycache__/
 .claude/*
 !.claude/settings.json
 !.claude/hooks/
-!.claude/skills/
-!.claude/agents/
+!.claude/skills
+!.claude/agents
 !.claude/commands/
 
 # Verification screenshots & temporary CI credentials

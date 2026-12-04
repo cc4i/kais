@@ -80,6 +80,12 @@ func RenderPayloadOverlay(data PayloadOverlayData, theme Theme, width, height in
 
 // RenderHelpOverlay renders the "?" categorized keybinding cheat sheet modal.
 func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height int) RenderResult {
+	return RenderHelpOverlayWithVersion(km, scrollOffset, DefaultVersion, theme, width, height)
+}
+
+// RenderHelpOverlayWithVersion renders the "?" categorized keybinding cheat sheet modal
+// using the supplied release version label in the KAIS logo card.
+func RenderHelpOverlayWithVersion(km KeyMap, scrollOffset int, version string, theme Theme, width, height int) RenderResult {
 	if width <= 0 || height <= 0 {
 		return RenderResult{}
 	}
@@ -106,7 +112,7 @@ func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height i
 		leftW := innerW - rightW - 2
 		var rightLines []string
 		if height >= 18 {
-			rightLines = append(rightLines, renderKaisLogo(theme, DefaultVersion, min(rightW, 38))...)
+			rightLines = append(rightLines, renderKaisLogo(theme, version, min(rightW, 38))...)
 			rightLines = append(rightLines, "")
 		}
 		cmdBudget := max(len(bodyLines)-len(rightLines), 0)
@@ -124,7 +130,7 @@ func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height i
 		}
 	} else {
 		if height >= 18 && innerW >= 78 && len(bodyLines) >= 5 {
-			logo := renderKaisLogo(theme, DefaultVersion, 38)
+			logo := renderKaisLogo(theme, version, 38)
 			if len(logo) > 0 && len(logo) <= len(bodyLines) {
 				leftW := innerW - 40
 				for i, lLine := range logo {
@@ -132,7 +138,7 @@ func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height i
 				}
 			}
 		} else if height >= 18 && innerW >= 74 && len(bodyLines) >= 5 {
-			logo := renderKaisLogo(theme, DefaultVersion, 32)
+			logo := renderKaisLogo(theme, version, 32)
 			if len(logo) > 0 && len(logo) <= len(bodyLines) {
 				leftW := innerW - 34
 				for i, lLine := range logo {

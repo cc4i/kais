@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archived Historical Baseline (Superseded)**: This v1 `k9s`-coupled roadmap analysis is preserved read-only for its line-by-line audit of `derailed/k9s` `v0.51.0` (`263322f6`) internals. The authoritative, shipped `kais` architecture (standalone `kaiscore` + Bubble Tea v2 Path D TUI) lives in [`kais_master_design_plan.md`](kais_master_design_plan.md) and [`docs/adr/001-kaiscore-architecture.md`](../adr/001-kaiscore-architecture.md).
+
 # Deep Codebase Analysis & Engineering Roadmap: Building `kais` (AI-Powered, Model-Agnostic Kubernetes Terminal & SRE Platform on `k9s`)
 
 > [!IMPORTANT]

@@ -1410,3 +1410,43 @@ func TestCLIFormatRendersRolloutPDBWarningsAndUndoHintAcrossFormats(t *testing.T
 		t.Fatalf("json format must stay pure ViewSpec JSON: err=%v rt=%+v", err, rt)
 	}
 }
+
+func TestCLIVersionFlagAndDepsStdout(t *testing.T) {
+	origVersion := version
+	t.Cleanup(func() { version = origVersion })
+
+	for _, tc := range []struct {
+		name string
+		ver  string
+		want string
+	}{
+		{name: "default dev version", ver: origVersion, want: "kais-cli version v0.2.0-dev\n"},
+		{name: "injected release version", ver: "v0.2.0", want: "kais-cli version v0.2.0\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			version = tc.ver
+			var stdout, stderr bytes.Buffer
+			err := runMain(context.Background(), cliDeps{
+				stdout: &stdout,
+				stderr: &stderr,
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					t.Fatal("contextManagerFactory must not run on --version")
+					return nil, nil
+				},
+				readerFactory: func(string, string) (engine.ClusterReader, string, error) {
+					t.Fatal("readerFactory must not run on --version")
+					return nil, "", nil
+				},
+			}, []string{"--version"})
+			if err != nil {
+				t.Fatalf("--version returned error: %v", err)
+			}
+			if stdout.String() != tc.want {
+				t.Fatalf("stdout = %q, want %q", stdout.String(), tc.want)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("unexpected stderr: %q", stderr.String())
+			}
+		})
+	}
+}

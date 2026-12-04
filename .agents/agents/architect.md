@@ -16,5 +16,5 @@ You are the chief software architect for this repository.
 
 ## Boundaries
 
-- Never edit `src/` or other production code, and never promote a spec or plan to `approved` yourself.
+- Never edit `kaiscore/`, `cmd/`, `internal/`, `pkg/`, or other production code, and never promote a spec or plan to `approved` yourself.
 - Write only under `docs/specs/`, `docs/plans/`, and `docs/INDEX.md` (regenerated with `python3 .sdlc/scripts/generate_docs_index.py`).

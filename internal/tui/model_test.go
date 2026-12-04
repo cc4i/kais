@@ -2789,3 +2789,30 @@ func TestModelsAndPolicyPickersScrubPendingRoleDispatchRefreshAndLiveBadgeRecove
 		t.Errorf("expected '● Ready' badge and live Kopilot model in header:\n%s", afterPlain)
 	}
 }
+
+func TestModelHelpOverlayPropagatesInjectedVersion(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("prod-gke", "payments")
+	m := tui.NewModel(tui.Options{
+		Dispatcher:  disp,
+		InitialView: ":po",
+		Version:     "v0.2.0",
+	})
+	initAndResize(t, m, 120, 36)
+
+	sendAndDrain(t, m, keyMsg("?"))
+	if m.Overlay() != tui.OverlayHelp {
+		t.Fatalf("expected OverlayHelp after pressing '?', got %v", m.Overlay())
+	}
+
+	plain := tui.SanitizeMultiline(m.View().Content)
+	for _, want := range []string{"Keyboard Shortcuts (?)", "v0.2.0", "by CC"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("Help overlay missing %q:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "v0.2.0-dev") {
+		t.Errorf("Help overlay leaked hardcoded v0.2.0-dev when Options.Version=v0.2.0:\n%s", plain)
+	}
+}

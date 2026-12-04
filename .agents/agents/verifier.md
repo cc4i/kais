@@ -26,7 +26,6 @@ make eval
 python3 .sdlc/scripts/check_docs_chain.py
 python3 .sdlc/scripts/generate_docs_index.py --check
 python3 .sdlc/scripts/check_agents_md.py
-python3 .sdlc/scripts/agent_surfaces.py check
 ```
 
 For a spec or plan review, follow the `adversarial-review` skill. For PRs, follow

@@ -15,5 +15,5 @@ Use this skill when a user or team member brings an idea, problem, or feature re
    - What are the hard security, latency, or compliance constraints?
    - What is explicitly OUT of scope for this iteration?
 2. **Synthesize**: Format findings into a draft adhering strictly to `docs/templates/intent.template.md`.
-3. **Save**: Save to `docs/intent/NNN-[feature-slug].md`.
+3. **Save**: Save to `docs/intent/YYYY-MM-DD-[feature-slug]-intent.md`.
 4. **Handoff**: Prompt the user to review and correct any assumptions before marking approved.

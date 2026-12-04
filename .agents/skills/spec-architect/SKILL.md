@@ -5,7 +5,7 @@ description: Transform an approved intent.md into an unambiguous, testable techn
 
 # Spec Architect Skill
 
-Use this skill to convert `docs/intent/NNN-title.md` into a formal `docs/specs/NNN-title.md`.
+Use this skill to convert `docs/intent/YYYY-MM-DD-[feature-slug]-intent.md` into a formal `docs/specs/YYYY-MM-DD-[feature-slug]-design.md`.
 
 ## 🎯 Process
 1. **Read Intent**: Parse problem, constraints, and open questions from the linked intent artifact.
@@ -20,4 +20,4 @@ Use this skill to convert `docs/intent/NNN-title.md` into a formal `docs/specs/N
    - Unauthorized / forbidden access flow.
    - Malformed input / boundary condition flow.
    - Downstream failure / timeout flow.
-5. **Format & Commit**: Format using `docs/templates/spec.template.md` and save to `docs/specs/NNN-[feature-slug].md`.
+5. **Format & Commit**: Format using `docs/templates/spec.template.md` and save to `docs/specs/YYYY-MM-DD-[feature-slug]-design.md`.

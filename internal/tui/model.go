@@ -2314,7 +2314,7 @@ func (m *Model) View() tea.View {
 		}, m.theme, m.width, bodyH)
 		middleLines = strings.Split(res.Content, "\n")
 	} else if m.overlay == OverlayHelp {
-		res := RenderHelpOverlay(m.keyMap, m.overlayScroll, m.theme, m.width, bodyH)
+		res := RenderHelpOverlayWithVersion(m.keyMap, m.overlayScroll, m.version, m.theme, m.width, bodyH)
 		middleLines = strings.Split(res.Content, "\n")
 	} else {
 		middleLines = m.renderWorkspaceBody(ws, bodyH)

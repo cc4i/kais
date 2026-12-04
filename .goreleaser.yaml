@@ -1,0 +1,106 @@
+version: 2
+project_name: kais
+
+release:
+  github:
+    owner: cc4i
+    name: kais
+  mode: keep-existing
+  replace_existing_artifacts: true
+
+changelog:
+  disable: true
+
+builds:
+  - id: kais
+    dir: .
+    main: ./cmd/kais-tui
+    binary: kais
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    tags:
+      - netgo
+    ldflags:
+      - -s -w -X main.version=v{{.Version}}
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+  - id: kais-cli
+    dir: kaiscore
+    main: ./cmd/kais-cli
+    binary: kais-cli
+    env:
+      - CGO_ENABLED=0
+      - GOWORK=off
+    flags:
+      - -trimpath
+    tags:
+      - netgo
+    ldflags:
+      - -s -w -X main.version=v{{.Version}}
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    hooks:
+      post:
+        - cmd: >-
+            sh -c 'size=$(wc -c < "$1" | tr -d " "); test "$size" -lt 36700160 || { echo "kais-cli ($size bytes) >= 35 MiB budget" >&2; exit 1; }' _ "{{ .Path }}"
+
+archives:
+  - id: default
+    ids:
+      - kais
+      - kais-cli
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+
+sboms:
+  - id: archive-sbom
+    artifacts: archive
+    cmd: syft
+    args:
+      - "$artifact"
+      - "--output"
+      - "spdx-json=$document"
+    documents:
+      - "${artifact}.spdx.json"
+
+homebrew_casks:
+  - name: kais
+    ids:
+      - default
+    binaries:
+      - kais
+      - kais-cli
+    homepage: https://github.com/cc4i/kais
+    description: "AI-powered, model-agnostic Kubernetes SRE terminal and headless engine"
+    license: Apache-2.0
+    directory: Casks
+    repository:
+      owner: cc4i
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/kais"]
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/kais-cli"]
+          end

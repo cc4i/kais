@@ -7,6 +7,12 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 
 ---
 
+## kopilot-live-voice-steering
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-04-kopilot-live-voice-steering-intent.md](intent/2026-12-04-kopilot-live-voice-steering-intent.md) | intent | proposed | - |
+
 ## llm-only-nl-local-kubectx
 
 | Artifact | Kind | Status | Shipped |
@@ -86,6 +92,14 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | Artifact | Kind | Status | Shipped |
 |---|---|---|---|
 | [2026-12-03-phase4-hitl-remediation-mcp-intent.md](intent/2026-12-03-phase4-hitl-remediation-mcp-intent.md) | intent | superseded | - |
+
+## release-pipeline-docs-audit-tidy
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-04-release-pipeline-docs-audit-tidy-intent.md](intent/2026-12-04-release-pipeline-docs-audit-tidy-intent.md) | intent | accepted | - |
+| [2026-12-04-release-pipeline-docs-audit-tidy-design.md](specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md) | spec | approved | - |
+| [2026-12-04-release-pipeline-docs-audit-tidy-plan.md](plans/2026-12-04-release-pipeline-docs-audit-tidy-plan.md) | plan | in-progress | - |
 
 ## tui-ux-resize-header-models-palette
 

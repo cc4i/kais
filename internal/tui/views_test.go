@@ -1381,3 +1381,66 @@ func TestFormatCanvasPaneTitleNormalizationAndNamespaceOverride(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderHelpOverlayWithVersionAndSanitization(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+	km := tui.DefaultKeyMap()
+
+	for _, vp := range []struct {
+		name          string
+		width, height int
+	}{
+		{name: "wide-96x44", width: 96, height: 44},
+		{name: "medium-80x24", width: 80, height: 24},
+		{name: "narrow-logo-76x24", width: 76, height: 24},
+	} {
+		t.Run(vp.name, func(t *testing.T) {
+			t.Parallel()
+			res := tui.RenderHelpOverlayWithVersion(km, 0, "v0.2.0", theme, vp.width, vp.height)
+			assertRenderBoundsAndClean(t, vp.name, res.Content, vp.width, vp.height)
+			plain := tui.SanitizeMultiline(res.Content)
+			if !strings.Contains(plain, "v0.2.0") {
+				t.Errorf("%s missing injected version v0.2.0:\n%s", vp.name, plain)
+			}
+			if !strings.Contains(plain, "by CC") {
+				t.Errorf("%s missing brand credit 'by CC':\n%s", vp.name, plain)
+			}
+			if strings.Contains(plain, "v0.2.0-dev") {
+				t.Errorf("%s leaked hardcoded v0.2.0-dev:\n%s", vp.name, plain)
+			}
+		})
+	}
+
+	t.Run("empty and control-only versions fall back to DefaultVersion", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{"", "   ", "\x1b[31m\x1b[0m\r\n\x00\x7f"} {
+			res := tui.RenderHelpOverlayWithVersion(km, 0, raw, theme, 96, 44)
+			assertRenderBoundsAndClean(t, "fallback", res.Content, 96, 44)
+			plain := tui.SanitizeMultiline(res.Content)
+			if !strings.Contains(plain, tui.DefaultVersion) {
+				t.Errorf("version %q expected fallback %q in:\n%s", raw, tui.DefaultVersion, plain)
+			}
+		}
+	})
+
+	t.Run("ANSI and control bytes in version are neutralized", func(t *testing.T) {
+		t.Parallel()
+		injected := "\x1b[2J\x1b]0;pwn\x07v0.2.0\x1b[31m\x7f\r"
+		res := tui.RenderHelpOverlayWithVersion(km, 0, injected, theme, 96, 44)
+		assertRenderBoundsAndClean(t, "sanitized-version", res.Content, 96, 44)
+		plain := tui.SanitizeMultiline(res.Content)
+		if !strings.Contains(plain, "v0.2.0") || strings.Contains(plain, "pwn") || strings.Contains(plain, "v0.2.0-dev") {
+			t.Errorf("sanitized version rendered unexpectedly:\n%s", plain)
+		}
+	})
+
+	t.Run("existing RenderHelpOverlay retains DefaultVersion fallback", func(t *testing.T) {
+		t.Parallel()
+		res := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
+		assertRenderBoundsAndClean(t, "default-wrapper", res.Content, 96, 44)
+		if !strings.Contains(tui.SanitizeMultiline(res.Content), tui.DefaultVersion) {
+			t.Errorf("RenderHelpOverlay missing DefaultVersion %q", tui.DefaultVersion)
+		}
+	})
+}

@@ -1,11 +1,11 @@
 ---
 name: drift-report
-description: "Stage 6 (Maintain). Audit checked-in docs/specs/ specifications against src/ and scripts/ implementation code to surface semantic drift, missing features, incomplete models, and logic shortcuts. Invoke as /drift-report."
+description: "Stage 6 (Maintain). Audit checked-in docs/specs/ specifications against kaiscore/, cmd/, internal/, pkg/, and scripts/ implementation code to surface semantic drift, missing features, incomplete models, and logic shortcuts. Invoke as /drift-report."
 ---
 
 # Spec-to-Code Drift Audit Skill
 
-Use this skill in Stage 5/6 or after refactors to detect semantic drift between approved `docs/specs/*.md` and live code in `src/` and `scripts/` (never report guesses without direct file reads). Invoke it as `/drift-report` in Claude Code or Cursor, or delegate it to the `verifier` subagent.
+Use this skill in Stage 5/6 or after refactors to detect semantic drift between approved `docs/specs/*.md` and live code in `kaiscore/`, `cmd/`, `internal/`, `pkg/`, and `scripts/` (never report guesses without direct file reads). Invoke it as `/drift-report` in Claude Code or Cursor, or delegate it to the `verifier` subagent.
 
 ## 🔍 Audit Categories
 

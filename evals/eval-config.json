@@ -520,6 +520,109 @@
         "\"github.com/cc4i/kais/kaiscore/pkg/agent\"",
         "\"github.com/cc4i/kais/kaiscore/pkg/k8s\""
       ]
+    },
+    {
+      "id": "eval-release-goreleaser",
+      "name": "Milestone 007 GoReleaser v2 Static Builds, Size Guard, SBOM & Homebrew Cask",
+      "type": "directive",
+      "targets": [".goreleaser.yaml"],
+      "must_contain": [
+        "version: 2",
+        "homebrew_casks",
+        "keep-existing",
+        "replace_existing_artifacts: true",
+        "CGO_ENABLED=0",
+        "GOWORK=off",
+        "kais-cli",
+        "36700160",
+        "Apache-2.0",
+        "com.apple.quarantine",
+        "spdx-json"
+      ]
+    },
+    {
+      "id": "eval-release-please",
+      "name": "Milestone 007 release-please v4 Go Manifest Configuration",
+      "type": "directive",
+      "targets": ["release-please-config.json"],
+      "must_contain": [
+        "\"release-type\": \"go\"",
+        "bump-minor-pre-major",
+        "CHANGELOG.md"
+      ]
+    },
+    {
+      "id": "eval-release-workflows",
+      "name": "Milestone 007 Unified Release Pipeline, App Token Guard, Syft & SLSA Attestation",
+      "type": "directive",
+      "targets": [".github/workflows/release.yml"],
+      "must_contain": [
+        "googleapis/release-please-action@v4",
+        "goreleaser/goreleaser-action@v6",
+        "golangci/golangci-lint-action@v9",
+        "install-only: true",
+        "actions/attest-build-provenance@v2",
+        "actions/create-github-app-token@v2",
+        "GITHUB_PATH",
+        "github.repository == 'cc4i/kais'",
+        "make verify",
+        "make eval",
+        "make check-bands"
+      ],
+      "must_not_contain": [
+        "skip-build",
+        "|| github.token"
+      ]
+    },
+    {
+      "id": "eval-release-commit-lint",
+      "name": "Milestone 007 Conventional Commits PR Title Gate",
+      "type": "directive",
+      "targets": [".github/workflows/commit-lint.yml"],
+      "must_contain": [
+        "amannn/action-semantic-pull-request@v6",
+        "Semantic PR Title",
+        "GITHUB_TOKEN",
+        "pull-requests: read"
+      ],
+      "must_not_contain": [
+        "pull_request_target"
+      ]
+    },
+    {
+      "id": "eval-release-version-wiring",
+      "name": "Milestone 007 kais-cli Version Injection & Deterministic Output Wiring",
+      "type": "directive",
+      "targets": ["kaiscore/cmd/kais-cli/root.go"],
+      "must_contain": [
+        "Version:",
+        "var version",
+        "SetOut(deps.stdout)"
+      ]
+    },
+    {
+      "id": "eval-release-docs-hygiene",
+      "name": "Milestone 007 Anchored Active Docs & Skills Pre-.sdlc Drift Guard",
+      "type": "directive",
+      "targets": [
+        "GEMINI.md",
+        "README.md",
+        "docs/architecture/SCALING_AND_CODEGRAPH.md",
+        ".agents/skills/verifier-loop/SKILL.md",
+        ".agents/skills/pr-review/SKILL.md"
+      ],
+      "must_contain": [],
+      "must_not_contain": [
+        "`scripts/agent_guard.py`",
+        "`scripts/check_agents_md.py`",
+        "`scripts/generate_docs_index.py`",
+        "./scripts/verify.sh",
+        "../../scripts/verify.sh",
+        "sdlc-guard.json",
+        ".gemini/skills/",
+        "make review-pr",
+        "src.cli"
+      ]
     }
   ]
 }

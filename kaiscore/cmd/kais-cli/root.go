@@ -23,6 +23,8 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
+var version = "v0.2.0-dev"
+
 // readerFactoryFunc builds a single reader (used for in-cluster access when no local kubeconfig exists).
 type readerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.ClusterReader, string, error)
 
@@ -74,12 +76,19 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 
 	root := &cobra.Command{
 		Use:           "kais-cli",
+		Version:       version,
 		Short:         "kais — AI-native, model-agnostic Kubernetes SRE engine (headless CLI)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
 			return validateFormat(flags.format)
 		},
+	}
+	if deps.stdout != nil {
+		root.SetOut(deps.stdout)
+	}
+	if deps.stderr != nil {
+		root.SetErr(deps.stderr)
 	}
 
 	root.PersistentFlags().StringVarP(&flags.namespace, "namespace", "n", "", "Kubernetes namespace scope (empty for all namespaces)")

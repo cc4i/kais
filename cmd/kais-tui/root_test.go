@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1453,4 +1454,82 @@ func TestTUIRootMouseFlagAndUIMouseConfigPrecedence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTUIRootVersionFlagAndOverlayPropagation(t *testing.T) {
+	isolateTUIEnv(t)
+
+	origVersion := version
+	t.Cleanup(func() { version = origVersion })
+	version = "v0.2.0"
+
+	t.Run("version flag prints exact version with zero cluster or TUI startup", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		cmd := newRootCmd(tuiDeps{
+			stdout: &stdout,
+			stderr: &stderr,
+			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+				t.Fatal("contextManagerFactory must not run on --version")
+				return nil, nil
+			},
+			readerFactory: func(string, string) (engine.ClusterReader, string, error) {
+				t.Fatal("readerFactory must not run on --version")
+				return nil, "", nil
+			},
+			runProgram: func(tea.Model) error {
+				t.Fatal("runProgram must not run on --version")
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"--version"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("--version failed: %v", err)
+		}
+		if got, want := stdout.String(), "kais version v0.2.0\n"; got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %q", stderr.String())
+		}
+	})
+
+	t.Run("injected version propagates to header and help overlay", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "cfg")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		rd := newFakeTUIReader()
+		mgr := &countingContextManager{
+			ContextManager: k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd}),
+		}
+
+		var headerView, helpView string
+		cmd := newRootCmd(tuiDeps{
+			stdout:     io.Discard,
+			stderr:     io.Discard,
+			auditPath:  filepath.Join(tmp, "audit.jsonl"),
+			sessionDir: filepath.Join(tmp, "sessions"),
+			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+				return mgr, nil
+			},
+			runProgram: func(model tea.Model) error {
+				m, _ := driveModel(t, model.(*tui.Model), 120, 36)
+				headerView = tui.SanitizeMultiline(m.View().Content)
+				m, _ = driveModel(t, m, 120, 36, tea.KeyPressMsg{Code: '?', Text: "?"})
+				helpView = tui.SanitizeMultiline(m.View().Content)
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"--config", cfgDir, "--readonly", "--view", ":po"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if !strings.Contains(headerView, "v0.2.0") || strings.Contains(headerView, "v0.2.0-dev") {
+			t.Errorf("header did not reflect injected v0.2.0:\n%s", headerView)
+		}
+		if !strings.Contains(helpView, "Keyboard Shortcuts (?)") || !strings.Contains(helpView, "v0.2.0") || !strings.Contains(helpView, "by CC") || strings.Contains(helpView, "v0.2.0-dev") {
+			t.Errorf("help overlay did not reflect injected v0.2.0:\n%s", helpView)
+		}
+	})
 }
