@@ -79,7 +79,7 @@ func (r *trackingReader) Capabilities(_ ctxT) (*engine.ServerCapabilities, error
 	return &engine.ServerCapabilities{}, nil
 }
 func (r *trackingReader) ResolveGVR(_ ctxT, _ string) (engine.GVR, error) { return engine.GVRPods, nil }
-func (r *trackingReader) PreferredGVR(_ ctxT, c ...engine.GVR) (engine.GVR, bool, error) {
+func (r *trackingReader) PreferredGVR(_ ctxT, _ ...engine.GVR) (engine.GVR, bool, error) {
 	return engine.GVR{}, false, nil
 }
 func (r *trackingReader) Get(_ ctxT, _ engine.GVR, _, _ string) (*engine.ResourceDoc, error) {

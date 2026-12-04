@@ -48,7 +48,7 @@ func NewDirectReaderFromKubeconfig(kubeconfigPath, contextOverride string) (engi
 	if err != nil {
 		inCluster, inErr := rest.InClusterConfig()
 		if inErr != nil {
-			return nil, ctxName, fmt.Errorf("load kubeconfig (%v) and in-cluster config (%v)", err, inErr)
+			return nil, ctxName, fmt.Errorf("load kubeconfig (%w) and in-cluster config (%w)", err, inErr)
 		}
 		restCfg = inCluster
 		if ctxName == "" {

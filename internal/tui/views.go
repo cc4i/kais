@@ -585,10 +585,10 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		return pick(st.muted, st.selMuted)
 	case roleReady:
 		if a, b, ok := parseReadyPair(trim); ok && b > 0 {
-			switch {
-			case a == b:
+			switch a {
+			case b:
 				return pick(st.ok, st.selOK)
-			case a == 0:
+			case 0:
 				return pick(st.crit, st.selCrit)
 			default:
 				return pick(st.warn, st.selWarn)
@@ -1877,18 +1877,18 @@ func FormatPaneTitle(v *engine.ViewSpec, ws engine.WorkspaceState) string {
 	}
 
 	lowerRaw := strings.ToLower(raw)
-	switch {
-	case lowerRaw == "kube contexts":
+	switch lowerRaw {
+	case "kube contexts":
 		return "Contexts"
-	case lowerRaw == "ai models":
+	case "ai models":
 		return "AI Models"
-	case lowerRaw == "policy modes":
+	case "policy modes":
 		return "Policy Modes"
-	case lowerRaw == "audit log":
+	case "audit log":
 		return "Audit Log"
-	case lowerRaw == "cluster health report":
+	case "cluster health report":
 		return "Cluster Health"
-	case lowerRaw == "kubernetes upgrade readiness":
+	case "kubernetes upgrade readiness":
 		return "Upgrade Check"
 	}
 

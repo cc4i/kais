@@ -42,7 +42,7 @@ func TestSafeProjectionStripsSensitiveFieldsByDefault(t *testing.T) {
 			"data": map[string]any{
 				"password": base64.StdEncoding.EncodeToString([]byte(rawSecretVal)),
 			},
-			"stringData": map[string]any{
+			"stringData": map[string]any{ //nolint:gosec // synthetic Secret fixture for redaction test
 				"dsn": "postgres://admin:topsecret@db.internal:5432/app",
 			},
 		},
@@ -290,7 +290,7 @@ func TestDeepScrubbedModeWorkloadsAndValidationErrors(t *testing.T) {
 		Finalizers: []string{"example.io/keep"},
 		OwnerRefs:  []engine.OwnerRef{{Kind: "Deployment", Name: "web"}},
 		Raw: map[string]any{
-			"data": map[string]any{
+			"data": map[string]any{ //nolint:gosec // synthetic ConfigMap fixture for redaction test
 				"api_key":  "secret-key-val",
 				"app.conf": "endpoint=https://svc.internal url=postgres://u:pw99@db:5432/x",
 			},

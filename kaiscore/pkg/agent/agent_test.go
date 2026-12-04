@@ -190,7 +190,7 @@ func TestJSONLSessionServicePersistsRedactedEventsAndReloads(t *testing.T) {
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "*.jsonl"))
 	for _, f := range files {
-		raw, _ := os.ReadFile(f)
+		raw, _ := os.ReadFile(f) //nolint:gosec // test reads temp session jsonl file
 		for _, secret := range []string{"super_secret_args_tok_112233", "super_secret_rows_tok_445566", "changeme"} {
 			if strings.Contains(string(raw), secret) {
 				t.Fatalf("session file %s leaked %q", filepath.Base(f), secret)
@@ -775,7 +775,7 @@ func TestToolArgsResponsesAndPayloadAreRedactedEndToEnd(t *testing.T) {
 		t.Fatalf("expected persisted session files")
 	}
 	for _, f := range files {
-		raw, _ := os.ReadFile(f)
+		raw, _ := os.ReadFile(f) //nolint:gosec // test reads temp session jsonl file
 		if strings.Contains(string(raw), "super_secret_args_tok_999") || strings.Contains(string(raw), "super_secret_log_tok_777") {
 			t.Fatalf("session file leaked secret: %s", filepath.Base(f))
 		}
@@ -1210,7 +1210,9 @@ func TestCallbackGuardResetTurnAndTurnGenRace(t *testing.T) {
 		turn2Done <- res
 	}()
 	close(release)
-	<-turn1Done
+	if err := <-turn1Done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Logf("cancelled turn 1 exited with: %v", err)
+	}
 	res2 := <-turn2Done
 	if res2 == nil || !strings.Contains(res2.OutboundPayload, "clean-turn2-marker") || strings.Contains(res2.OutboundPayload, "slow-turn1-marker") {
 		t.Fatalf("Turn 2 OutboundPayload contaminated or missing: %+v", res2)
@@ -1312,7 +1314,7 @@ func TestDecisionRouterOutboundPayloadCaptureAndEarlyClear(t *testing.T) {
 		}),
 	}
 	rNonLocal := agent.NewDecisionRouter(agent.DecisionConfig{
-		Profile:    engine.ModelProfile{Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", APIKeyEnv: "KAIS_TEST_S1_DYN_KEY", BaseURL: "https://decision.example.com/decide"},
+		Profile:    engine.ModelProfile{Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", APIKeyEnv: "KAIS_TEST_S1_DYN_KEY", BaseURL: "https://decision.example.com/decide"}, //nolint:gosec // synthetic env var name fixture
 		HTTPClient: nonLocalClient,
 		Scrubber:   redact.DefaultScrubber(),
 	})
@@ -1754,7 +1756,7 @@ func TestNaturalKopilotGoogleSearchAndDevKnowledgeMCP(t *testing.T) {
 	}))
 	defer gemSrv.Close()
 
-	buildRT := func(googleSearch bool, mcpCfg config.MCPConfig, airgapped bool, keys map[string]string) (*agent.Runtime, string) {
+	buildRT := func(googleSearch bool, mcpCfg config.MCPConfig, airgapped bool, keys map[string]string) *agent.Runtime {
 		t.Helper()
 		auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 		gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, policy.NewAuditStore(auditPath))
@@ -1782,7 +1784,7 @@ func TestNaturalKopilotGoogleSearchAndDevKnowledgeMCP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRuntime: %v", err)
 		}
-		return rt, auditPath
+		return rt
 	}
 
 	mcpEnabled := config.MCPConfig{
@@ -1802,7 +1804,7 @@ func TestNaturalKopilotGoogleSearchAndDevKnowledgeMCP(t *testing.T) {
 	mode = "natural"
 	gemBodies = nil
 	gemMu.Unlock()
-	rt, _ := buildRT(true, mcpEnabled, false, keys)
+	rt := buildRT(true, mcpEnabled, false, keys)
 	natRes, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
 		Query:     "What is the difference between a Deployment and a StatefulSet?",
 		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod", PolicyMode: engine.PolicyObserve, SessionID: "nat-1"},
@@ -1920,7 +1922,7 @@ func TestNaturalKopilotGoogleSearchAndDevKnowledgeMCP(t *testing.T) {
 	mode = "natural"
 	gemBodies = nil
 	gemMu.Unlock()
-	rtDegraded, _ := buildRT(false, config.MCPConfig{
+	rtDegraded := buildRT(false, config.MCPConfig{
 		DeveloperKnowledge: config.DeveloperKnowledgeConfig{Enabled: true, Endpoint: errMCPSrv.URL, APIKeyEnv: "GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY"},
 	}, false, keys)
 	if _, err := rtDegraded.Analyze(context.Background(), engine.DeepAnalysisRequest{

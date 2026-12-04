@@ -286,7 +286,7 @@ func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []ca
 	if len(prevArgs) > 0 {
 		last := prevArgs[len(prevArgs)-1]
 		if last == "-n" || last == "--namespace" {
-			return stringPoolSeeds(cache.Namespaces, CategoryResources, "Namespace scope", false)
+			return stringPoolSeeds(cache.Namespaces, CategoryResources, "Namespace scope")
 		}
 	}
 
@@ -304,14 +304,14 @@ func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []ca
 				{text: "kopilot", desc: "Switch System-2 Kopilot profile", category: sp.Category, needsSpace: true},
 				{text: "router", desc: "Switch System-1 Router profile or off", category: sp.Category, needsSpace: true},
 			}
-			seeds = append(seeds, stringPoolSeeds(cache.KopilotProfiles, sp.Category, "Kopilot profile", false)...)
+			seeds = append(seeds, stringPoolSeeds(cache.KopilotProfiles, sp.Category, "Kopilot profile")...)
 			return seeds
 		case 1:
 			switch strings.ToLower(posArgs[0]) {
 			case "kopilot":
-				return stringPoolSeeds(cache.KopilotProfiles, sp.Category, "Kopilot profile", false)
+				return stringPoolSeeds(cache.KopilotProfiles, sp.Category, "Kopilot profile")
 			case "router":
-				seeds := stringPoolSeeds(cache.RouterProfiles, sp.Category, "Router profile", false)
+				seeds := stringPoolSeeds(cache.RouterProfiles, sp.Category, "Router profile")
 				seeds = append(seeds, candidateSeed{text: "off", desc: "Disable System-1 Router", category: sp.Category})
 				return seeds
 			}
@@ -319,27 +319,27 @@ func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []ca
 		return nil
 	case ArgStatic:
 		if len(posArgs) == 0 {
-			return stringPoolSeeds(sp.StaticArgs, sp.Category, sp.Summary, false)
+			return stringPoolSeeds(sp.StaticArgs, sp.Category, sp.Summary)
 		}
 		if sp.Verb == "dash" && len(posArgs) == 1 && strings.EqualFold(posArgs[0], "topo") {
-			return stringPoolSeeds(cache.Targets, CategoryInspection, "Topology target", false)
+			return stringPoolSeeds(cache.Targets, CategoryInspection, "Topology target")
 		}
 		return nil
 	case ArgCtx:
 		if len(posArgs) == 0 {
-			return stringPoolSeeds(cache.Contexts, sp.Category, "Kubeconfig context", false)
+			return stringPoolSeeds(cache.Contexts, sp.Category, "Kubeconfig context")
 		}
 	case ArgNS:
 		if len(posArgs) == 0 {
-			return stringPoolSeeds(cache.Namespaces, sp.Category, "Cluster namespace", false)
+			return stringPoolSeeds(cache.Namespaces, sp.Category, "Cluster namespace")
 		}
 	case ArgTarget:
 		if len(posArgs) == 0 {
-			return stringPoolSeeds(cache.Targets, sp.Category, "Target resource", false)
+			return stringPoolSeeds(cache.Targets, sp.Category, "Target resource")
 		}
 	case ArgUndo:
 		if len(posArgs) == 0 {
-			return stringPoolSeeds(sp.StaticArgs, sp.Category, "List undoable records", false)
+			return stringPoolSeeds(sp.StaticArgs, sp.Category, "List undoable records")
 		}
 	}
 	return nil
@@ -380,7 +380,7 @@ func filterPositionalArgs(prevArgs []string) []string {
 	return pos
 }
 
-func stringPoolSeeds(items []string, cat CommandCategory, desc string, needsSpace bool) []candidateSeed {
+func stringPoolSeeds(items []string, cat CommandCategory, desc string) []candidateSeed {
 	seen := make(map[string]bool, len(items))
 	out := make([]candidateSeed, 0, len(items))
 	for _, raw := range items {
@@ -390,10 +390,9 @@ func stringPoolSeeds(items []string, cat CommandCategory, desc string, needsSpac
 		}
 		seen[clean] = true
 		out = append(out, candidateSeed{
-			text:       clean,
-			desc:       desc,
-			category:   cat,
-			needsSpace: needsSpace,
+			text:     clean,
+			desc:     desc,
+			category: cat,
 		})
 	}
 	return out

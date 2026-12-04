@@ -347,7 +347,7 @@ ai:
 `,
 			wantToken: "CUSTOM_TEST_GEMINI_KEY",
 		},
-		{
+		{ //nolint:gosec // synthetic test config asserting default APIKeyEnv resolution
 			name: "provider default GEMINI_API_KEY",
 			yaml: `apiVersion: kais.io/v1alpha1
 ai:
@@ -1014,7 +1014,7 @@ func TestHelperTUIMCPStdioServer(_ *testing.T) {
 		}
 	}
 	if pidFile != "" {
-		_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600)
+		_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600) //nolint:gosec // test helper writes pid file from explicit test arg
 	}
 
 	writeJSON := func(v any) {
@@ -1059,7 +1059,7 @@ func TestTUIClosesStdioMCPSubprocessOnExit(t *testing.T) {
 	tmp := t.TempDir()
 	pidFile := filepath.Join(tmp, "tui-mcp.pid")
 	t.Cleanup(func() {
-		if raw, err := os.ReadFile(pidFile); err == nil {
+		if raw, err := os.ReadFile(pidFile); err == nil { //nolint:gosec // test cleans up helper pid file
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
 				if p, err := os.FindProcess(pid); err == nil {
 					_ = p.Kill()
@@ -1134,7 +1134,7 @@ mcp:
 		t.Fatalf("expected cluster manager Close called once, got %d", mgr.closeCalls.Load())
 	}
 
-	rawPID, err := os.ReadFile(pidFile)
+	rawPID, err := os.ReadFile(pidFile) //nolint:gosec // test reads temp helper pid file
 	if err != nil {
 		t.Fatalf("expected AI turn inside TUI runProgram to lazily spawn stdio MCP helper (%s): %v", pidFile, err)
 	}
@@ -1254,7 +1254,7 @@ func TestModelManagerDegradedKopilotLabelsAndRecoveryToLocalProfile(t *testing.T
 	tmp := t.TempDir()
 	pidFile := filepath.Join(tmp, "degraded-recover-mcp.pid")
 	t.Cleanup(func() {
-		if raw, err := os.ReadFile(pidFile); err == nil {
+		if raw, err := os.ReadFile(pidFile); err == nil { //nolint:gosec // test cleans up helper pid file
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
 				if p, err := os.FindProcess(pid); err == nil {
 					_ = p.Kill()
@@ -1358,7 +1358,7 @@ mcp:
 		t.Errorf("expected AI turn response from recovered runtime:\n%s", chatPlain)
 	}
 
-	rawPID, err := os.ReadFile(pidFile)
+	rawPID, err := os.ReadFile(pidFile) //nolint:gosec // test reads temp helper pid file
 	if err != nil {
 		t.Fatalf("recovered AI turn failed to spawn stdio MCP helper (%s): %v", pidFile, err)
 	}

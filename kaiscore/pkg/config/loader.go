@@ -122,7 +122,7 @@ func Load(opts LoadOptions) (*Config, error) {
 	cfgDir := resolveKaisConfigDir(opts.ConfigDir)
 	cfgPath := filepath.Join(cfgDir, "kais.yaml")
 
-	data, err := os.ReadFile(cfgPath)
+	data, err := os.ReadFile(cfgPath) //nolint:gosec // cfgPath resolves locally via resolveKaisConfigDir
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("read %s: %w", cfgPath, err)

@@ -389,7 +389,7 @@ func TestLoadReadOnlyK9sFallbackDiscoveryDoesNotMutateMtimes(t *testing.T) {
 	k9sDir := t.TempDir()
 
 	skinsDir := filepath.Join(k9sDir, "skins")
-	if err := os.Mkdir(skinsDir, 0o755); err != nil {
+	if err := os.Mkdir(skinsDir, 0o750); err != nil {
 		t.Fatalf("mkdir skins: %v", err)
 	}
 	pluginsPath := filepath.Join(k9sDir, "plugins.yaml")
@@ -1271,7 +1271,7 @@ func TestLoadUIMouseAndInvalidAirgapURLSanitization(t *testing.T) {
 			name:    "empty host baseURL strips userinfo query and fragment",
 			baseURL: "http://alice:pw_secret_1@/v1?api_key=query_secret_1#frag_secret_1",
 		},
-		{
+		{ //nolint:gosec // synthetic credential URL fixture for redaction test
 			name:    "public host baseURL strips userinfo query and fragment",
 			baseURL: "https://bob:pw_secret_2@api.openai.com/v1?token=query_secret_2#frag_secret_2",
 		},

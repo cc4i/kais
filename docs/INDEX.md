@@ -102,6 +102,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-04-release-pipeline-docs-audit-tidy-plan.md](plans/2026-12-04-release-pipeline-docs-audit-tidy-plan.md) | plan | shipped | 5d2b42a |
 | [2026-12-04-release-pipeline-docs-audit-tidy-readme-arch-plan.md](plans/2026-12-04-release-pipeline-docs-audit-tidy-readme-arch-plan.md) | plan | shipped | a80c3c6 |
 | [2026-12-04-release-pipeline-docs-audit-tidy-readme-plan.md](plans/2026-12-04-release-pipeline-docs-audit-tidy-readme-plan.md) | plan | shipped | e40dab8 |
+| [2026-12-05-release-pipeline-docs-audit-tidy-lint-plan.md](plans/2026-12-05-release-pipeline-docs-audit-tidy-lint-plan.md) | plan | shipped | 2de8794 |
 
 ## tui-log-wrap-mouse-resize-chat-scroll
 

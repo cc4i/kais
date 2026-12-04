@@ -348,7 +348,7 @@ func TestConfirmPendingSkipSummarizationAndAfterToolAuditHygieneAcrossOutcomes(t
 	// Compile-time check that *Runtime implements engine.ConfirmationAgent.
 	var _ engine.ConfirmationAgent = (*Runtime)(nil)
 
-	runOutcome := func(t *testing.T, setup func(r *hitlClusterReader), decisionFn func(pc *engine.PendingConfirmation) engine.ConfirmationDecision) (*engine.DeepAnalysisResult, error, []policy.AuditRecord, int, *hitlClusterReader, []engine.StreamDelta) {
+	runOutcome := func(t *testing.T, setup func(r *hitlClusterReader), decisionFn func(pc *engine.PendingConfirmation) engine.ConfirmationDecision) (*engine.DeepAnalysisResult, []policy.AuditRecord, int, *hitlClusterReader, error) {
 		t.Helper()
 		oa := newHITLOpenAIServer(t, func(n int, _ map[string]any) map[string]any {
 			if n == 1 {
@@ -393,11 +393,11 @@ func TestConfirmPendingSkipSummarizationAndAfterToolAuditHygieneAcrossOutcomes(t
 		if lErr != nil {
 			t.Fatalf("audit list: %v", lErr)
 		}
-		return res2, err2, recs, oa.callCount(), reader, deltas
+		return res2, recs, oa.callCount(), reader, err2
 	}
 
 	// 1. Applied outcome: 1 LLM call total, no spurious tool-read/tool-error, applied audit + :undo chip.
-	res, err, recs, llmCalls, reader, _ := runOutcome(t, nil, func(pc *engine.PendingConfirmation) engine.ConfirmationDecision {
+	res, recs, llmCalls, reader, err := runOutcome(t, nil, func(pc *engine.PendingConfirmation) engine.ConfirmationDecision {
 		return engine.ConfirmationDecision{ConfirmationID: pc.ID, Approved: true}
 	})
 	if err != nil || res.ConfirmOutcome != "applied" || res.AuditID == "" || res.Rollout == nil || res.Rollout.State != "ready" {
@@ -416,7 +416,7 @@ func TestConfirmPendingSkipSummarizationAndAfterToolAuditHygieneAcrossOutcomes(t
 	}
 
 	// 2. Rejected outcome: 0 ApplyPatch, 1 LLM call, "rejected" audit, no spurious tool-error.
-	res, err, recs, llmCalls, reader, _ = runOutcome(t, nil, func(pc *engine.PendingConfirmation) engine.ConfirmationDecision {
+	res, recs, llmCalls, reader, err = runOutcome(t, nil, func(pc *engine.PendingConfirmation) engine.ConfirmationDecision {
 		return engine.ConfirmationDecision{ConfirmationID: pc.ID, Approved: false, Reason: "not now"}
 	})
 	if err != nil || res.ConfirmOutcome != "rejected" || res.AuditID == "" || reader.applyCalls.Load() != 0 || llmCalls != 1 {
@@ -436,7 +436,7 @@ func TestConfirmPendingSkipSummarizationAndAfterToolAuditHygieneAcrossOutcomes(t
 	}
 
 	// 3. Server 409 Conflict outcome: wrapped ErrConflict, 1 LLM call, "invalidated" audit, no spurious tool-error.
-	res, err, recs, llmCalls, _, _ = runOutcome(t, func(r *hitlClusterReader) {
+	res, recs, llmCalls, _, err = runOutcome(t, func(r *hitlClusterReader) {
 		r.applyErr = fmt.Errorf("%w: object modified on server", engine.ErrConflict)
 	}, func(pc *engine.PendingConfirmation) engine.ConfirmationDecision {
 		return engine.ConfirmationDecision{ConfirmationID: pc.ID, Approved: true}

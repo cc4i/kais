@@ -670,21 +670,21 @@ func writeCLIPrompt(w io.Writer, view *engine.ViewSpec) {
 		return
 	}
 	pending := view.PendingConfirmation
-	fmt.Fprintf(w, "\nPending Patch Confirmation: %s (context=%s)\n", pending.Target.FQN(), pending.Context)
+	_, _ = fmt.Fprintf(w, "\nPending Patch Confirmation: %s (context=%s)\n", pending.Target.FQN(), pending.Context)
 	if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
-		fmt.Fprintf(w, "%s\n", view.DiffPreview.UnifiedDiff)
+		_, _ = fmt.Fprintf(w, "%s\n", view.DiffPreview.UnifiedDiff)
 	}
 	if warnings := viewPDBWarnings(view); len(warnings) > 0 {
-		fmt.Fprintln(w, "PDB Warnings:")
+		_, _ = fmt.Fprintln(w, "PDB Warnings:")
 		for _, warn := range warnings {
-			fmt.Fprintf(w, "- %s\n", sanitizeCLIStatus(warn))
+			_, _ = fmt.Fprintf(w, "- %s\n", sanitizeCLIStatus(warn))
 		}
 	}
 	if pending.HasPDBBlocker {
-		fmt.Fprintf(w, "PDB blocker active! Plain 'y' rejects. Force-apply patch to %s? [f/N]: ", pending.Target.FQN())
+		_, _ = fmt.Fprintf(w, "PDB blocker active! Plain 'y' rejects. Force-apply patch to %s? [f/N]: ", pending.Target.FQN())
 		return
 	}
-	fmt.Fprintf(w, "Apply patch to %s? [y/N]: ", pending.Target.FQN())
+	_, _ = fmt.Fprintf(w, "Apply patch to %s? [y/N]: ", pending.Target.FQN())
 }
 
 func checkConfirmExitError(view *engine.ViewSpec, approved bool) error {

@@ -245,7 +245,7 @@ func FormatPolicyView(title, subtitle, activeCtx string, activeMode PolicyMode, 
 	}
 }
 
-func severityCount(findings []EngineSeverityCarrier) (crit, warn int) {
+func severityCount(findings []severityCarrier) (crit, warn int) {
 	for _, f := range findings {
 		switch f.Sev {
 		case SeverityCritical:
@@ -257,13 +257,13 @@ func severityCount(findings []EngineSeverityCarrier) (crit, warn int) {
 	return crit, warn
 }
 
-// EngineSeverityCarrier avoids allocating full finding slices when summarizing counts.
-type EngineSeverityCarrier struct {
+// severityCarrier avoids allocating full finding slices when summarizing counts.
+type severityCarrier struct {
 	Sev Severity
 }
 
 func countFindingSeverities(findings []Finding) (crit, warn int) {
-	carriers := make([]EngineSeverityCarrier, len(findings))
+	carriers := make([]severityCarrier, len(findings))
 	for i, f := range findings {
 		carriers[i].Sev = f.Severity
 	}

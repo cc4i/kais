@@ -132,19 +132,6 @@ func (f *fakeDispatcher) snapshotDispatches() []recordedDispatch {
 	return append([]recordedDispatch(nil), f.dispatches...)
 }
 
-func (f *fakeDispatcher) snapshotActiveCalls() []*engine.ResourceRef {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	out := make([]*engine.ResourceRef, len(f.activeCalls))
-	for i, ref := range f.activeCalls {
-		if ref != nil {
-			cp := *ref
-			out[i] = &cp
-		}
-	}
-	return out
-}
-
 func (f *fakeDispatcher) popCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -215,33 +202,33 @@ func initAndResize(t *testing.T, m *tui.Model, w, h int) {
 	}
 }
 
-func typeCommand(t *testing.T, m *tui.Model, cmdText string) bool {
+func typeCommand(t *testing.T, m *tui.Model, cmdText string) {
 	t.Helper()
 	if sendAndDrain(t, m, keyMsg(":")) {
-		return true
+		return
 	}
 	for _, r := range cmdText {
 		if sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)}) {
-			return true
+			return
 		}
 	}
-	return sendAndDrain(t, m, keyMsg("enter"))
+	sendAndDrain(t, m, keyMsg("enter"))
 }
 
-func typeChatAndSubmit(t *testing.T, m *tui.Model, text string) bool {
+func typeChatAndSubmit(t *testing.T, m *tui.Model, text string) {
 	t.Helper()
 	for _, r := range text {
 		if r == '\n' {
 			if sendAndDrain(t, m, keyMsg("shift+enter")) {
-				return true
+				return
 			}
 			continue
 		}
 		if sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)}) {
-			return true
+			return
 		}
 	}
-	return sendAndDrain(t, m, keyMsg("enter"))
+	sendAndDrain(t, m, keyMsg("enter"))
 }
 
 func samplePodsTable(rows ...engine.TableRow) *engine.ViewSpec {
@@ -1682,7 +1669,7 @@ func TestEnrichViewAndTUIModelPreserveAuditUndoChips(t *testing.T) {
 	t.Parallel()
 
 	disp := newFakeDispatcher("dev-gke", "dev")
-	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 		return &engine.ViewSpec{
 			Kind:  engine.ViewDynamicTable,
 			Title: "Audit Log",
@@ -1730,7 +1717,7 @@ func TestAuditTableRowCursorDoesNotPolluteActiveResourceAcrossContexts(t *testin
 	t.Parallel()
 
 	disp := newFakeDispatcher("dev-gke", "dev")
-	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 		return &engine.ViewSpec{
 			Kind:  engine.ViewDynamicTable,
 			Title: "Audit Log",
