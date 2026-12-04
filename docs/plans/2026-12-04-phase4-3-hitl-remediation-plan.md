@@ -1,7 +1,8 @@
 ---
 slug: phase4-3-hitl-remediation
 kind: plan
-status: in-progress
+status: shipped
+shipped: 6b7e876
 parent: docs/specs/2026-12-04-phase4-3-hitl-remediation-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-04-phase4-3-hitl-remediation-design.md
 **Linked Spec**: [`docs/specs/2026-12-04-phase4-3-hitl-remediation-design.md`](../specs/2026-12-04-phase4-3-hitl-remediation-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-04  
-**Status**: In Progress
+**Status**: Shipped (`6b7e876`)
 
 ---
 
@@ -104,7 +105,7 @@ parent: docs/specs/2026-12-04-phase4-3-hitl-remediation-design.md
   - `eval-phase4-3-cli-hitl` (`targets: ["kaiscore/cmd/kais-cli/"]`: `ActionConfirm`, `PendingConfirmation`, `HasPDBBlocker`, `--force`, `Rollout`).
   - `eval-phase4-3-tui-hitl` (`targets: ["internal/tui/"]`: `ActionConfirm`, `PendingConfirmation`, `HasPDBBlocker`, `Rollout`, `ROLLOUT WATCH`; `must_not_contain`: `"google.golang.org/adk`, `"k8s.io/api`, `"github.com/cc4i/kais/kaiscore/pkg/agent"`, `"github.com/cc4i/kais/kaiscore/pkg/k8s"`).
   Run `python3 .sdlc/scripts/audit_eval_integrity.py --update-manifest`, update `docs/FEATURE-MAP.md` (keeping existing ancestor SHA `cce86ed` for Commit 1 and updating eval check count to `33 checks`), run `make docs-index`, confirm `git diff go.mod kaiscore/go.mod` is empty, and run all commands in Section 5 below.
-- [ ] **Step 5.2 (Read-Only Audit & Two-Commit Ship)**:
+- [x] **Step 5.2 (Read-Only Audit & Two-Commit Ship)**:
   - Invoke independent read-only verifier (`.agents/agents/verifier.md`), resolve any findings, and save report to `docs/reviews/2026-12-04-phase4-3-hitl-remediation-review.md` (zero raw file-URI links or workstation home paths).
   - Run `make docs-index && GOPROXY=off make verify && GOPROXY=off make eval` after writing the review report to verify zero hygiene leaks before Commit 1.
   - **Commit 1 (`status: in-progress`)**: Keep Step 5.2 unticked, Spec `status: approved`, Plan `status: in-progress`; explicitly stage all Phase 4.3 code, tests, evals, `docs/FEATURE-MAP.md` (still referencing ancestor SHA `cce86ed`), `docs/INDEX.md`, `docs/plans/00-ROADMAP.md`, `docs/specs/2026-12-04-phase4-3-hitl-remediation-design.md`, `docs/plans/2026-12-04-phase4-3-hitl-remediation-plan.md`, and `docs/reviews/2026-12-04-phase4-3-hitl-remediation-{spec-validation,plan-validation,review}.md`, and commit to `feat/005-phase4-hitl-remediation-mcp`.
