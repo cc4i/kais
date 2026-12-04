@@ -37,6 +37,7 @@ Active Release: **v0.2-generative-tui-and-sre (Phase 2–5 Generative Bubble Tea
 | :--- | :--- | :--- | :--- |
 | **006: Private Remote Transport, Native Exec/Debug & Auto-PF** | Phase 5 (Wk 15–16) | PROPOSED | SSH `ProxyJump`/SOCKS5 in `rest.Config.Dial`, IAP/SSM/Tailscale hooks, native `remotecommand` (`SPDYOverWebSocket`), `v1.EphemeralContainer` (`Shift-B`), auto-reconnecting PF. |
 | **008: Kopilot Live Voice Steering & Async Text-Subagent Delegation** | Post-v0.2 / Voice UX | PROPOSED (Backlog) | Native Speech-to-Speech `gemini-4-live` steering via direct `google.golang.org/genai` behind `engine.VoiceSession` (extensible to other live models), `NON_BLOCKING` `delegate_sre_task` into unchanged `ADK-Go v2` text path, 3-layer heavy-task routing, keyboard-only HITL lock, and `CGO_ENABLED=0` `internal/audio` (`purego` macOS `VoiceProcessingIO` / Linux `oto`+PipeWire / optional SSH `AudioWorklet` bridge) ([intent](../intent/2026-12-04-kopilot-live-voice-steering-intent.md)). |
+| **009: TUI Log Line Wrapping, Mouse Divider Resize & Kopilot Transcript Scrolling** | v0.2 / TUI UX Polish | PROPOSED (Backlog) | Width-aware log line wrapping in left canvas, mouse divider drag precision & default/discoverability review, `MouseWheelMsg` + macOS `Up`/`Down` Kopilot transcript scrolling, and clamped `chatScrollBack`/`scrollOffset`/`overlayScroll` bounds ([intent](../intent/2026-12-04-tui-log-wrap-mouse-resize-chat-scroll-intent.md)). |
 
 ---
 
