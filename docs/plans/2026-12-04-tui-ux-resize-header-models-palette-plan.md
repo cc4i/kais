@@ -1,7 +1,8 @@
 ---
 slug: tui-ux-resize-header-models-palette
 kind: plan
-status: in-progress
+status: shipped
+shipped: 872c1c0
 parent: docs/specs/2026-12-04-tui-ux-resize-header-models-palette-design.md
 ---
 
@@ -11,7 +12,7 @@ parent: docs/specs/2026-12-04-tui-ux-resize-header-models-palette-design.md
 **Spec Validation Report**: [`docs/reviews/2026-12-04-tui-ux-resize-header-models-palette-spec-validation.md`](../reviews/2026-12-04-tui-ux-resize-header-models-palette-spec-validation.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-04  
-**Status**: In Progress
+**Status**: Shipped (`872c1c0`)
 
 ---
 
@@ -121,7 +122,7 @@ parent: docs/specs/2026-12-04-tui-ux-resize-header-models-palette-design.md
   - `eval-phase4b-cmd-tui-wiring` (`targets: ["cmd/kais-tui/"]`: `NewModelManager`, `MouseEnabled`, `ErrMissingAPIKey`, `StartupWarnings`, `.Close()`).
   - `eval-phase4b-tui-ux-palette` (`targets: ["internal/tui/"]`: `MouseModeCellMotion`, `MouseClickMsg`, `ActionResizeLeft`, `ActionCommandComplete`, `TableSubModeModelList`, `TableSubModePolicyList`, `PaletteCacheProvider`, `K8s Rev:`; `must_not_contain`: `"google.golang.org/adk`, `"k8s.io/api`, `"github.com/cc4i/kais/kaiscore/pkg/agent"`, `"github.com/cc4i/kais/kaiscore/pkg/k8s"`).
   Run `python3 .sdlc/scripts/audit_eval_integrity.py --update-manifest`, finalize Milestone `005b` and `41 checks` in `docs/FEATURE-MAP.md` (keeping ancestor SHA `6b7e876` for Commit 1), run `make docs-index`, confirm `git diff go.mod go.sum kaiscore/go.mod kaiscore/go.sum` is empty, and execute every verification command in Section 5 below.
-- [ ] **Step 5.2 (Read-Only Audit & Two-Commit Ship)**:
+- [x] **Step 5.2 (Read-Only Audit & Two-Commit Ship)**:
   - Invoke independent read-only verifier (`.agents/agents/verifier.md`), resolve any findings, and save report to `docs/reviews/2026-12-04-tui-ux-resize-header-models-palette-review.md` (zero raw file-URI links or workstation home paths).
   - Run `make docs-index && GOPROXY=off make verify && GOPROXY=off make eval` after writing the review report to verify zero hygiene leaks before Commit 1.
   - **Commit 1 (`status: in-progress`)**: Keep Step 5.2 unticked, Spec `status: approved`, Plan `status: in-progress`; explicitly stage all Milestone `005b` code, tests, evals, `docs/FEATURE-MAP.md` (still referencing ancestor SHA `6b7e876`), `docs/INDEX.md`, `docs/plans/00-ROADMAP.md`, `docs/specs/2026-12-04-tui-ux-resize-header-models-palette-design.md`, `docs/plans/2026-12-04-tui-ux-resize-header-models-palette-plan.md`, and `docs/reviews/2026-12-04-tui-ux-resize-header-models-palette-{spec-validation,plan-validation,review}.md`, and commit to `feat/005b-tui-ux-resize-header-models-palette`.
@@ -147,13 +148,13 @@ parent: docs/specs/2026-12-04-tui-ux-resize-header-models-palette-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Zero New Dependencies**: `git diff go.mod go.sum kaiscore/go.mod kaiscore/go.sum` produces empty output.
-- [ ] **Docs Chain & Code Traceability**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits `0`.
-- [ ] **Full Verification Loop**: `GOPROXY=off make verify` exits `0` (docs chain, index, directives, feature map, shell/Python syntax, `gofmt`, `go vet`, `golangci-lint` 3-rule `depguard`, Go `-race` tests, zero `TODO:`/`FIXME:`).
-- [ ] **Cross-Platform Vet**: `(cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./pkg/config ./pkg/engine ./pkg/policy ./pkg/agent ./pkg/orchestrator ./cmd/kais-cli)` and `GOPROXY=off GOOS=windows go vet ./cmd/kais-tui ./internal/tui` exit `0`.
-- [ ] **AI Evals & Integrity**: `GOPROXY=off make eval` exits `0` (`41/41` checks, dataset SHA-256 lock + 100% mutant catch rate).
-- [ ] **Control Bands & Binary Budget**: `GOPROXY=off make check-bands && GOPROXY=off make build && GOPROXY=off make build-cli` exits `0` (`bin/kais-cli < 35 MB`).
-- [ ] **Coverage Target**: `GOPROXY=off make cover` runs cleanly and the emitted `go test -race -coverprofile` stdout reports `coverage: >= 80.0%` on every modified package (`pkg/config`, `pkg/engine`, `pkg/policy`, `pkg/agent`, `pkg/orchestrator`, `cmd/kais-tui`, `internal/tui` — baselines at `51ffd2d`: `87.9%`, `88.0%`, `85.8%`, `84.6%`, `85.5%`, `81.9%`, `87.5%`).
+- [x] **Zero New Dependencies**: `git diff go.mod go.sum kaiscore/go.mod kaiscore/go.sum` produces empty output.
+- [x] **Docs Chain & Code Traceability**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits `0`.
+- [x] **Full Verification Loop**: `GOPROXY=off make verify` exits `0` (docs chain, index, directives, feature map, shell/Python syntax, `gofmt`, `go vet`, `golangci-lint` 3-rule `depguard`, Go `-race` tests, zero `TODO:`/`FIXME:`).
+- [x] **Cross-Platform Vet**: `(cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./pkg/config ./pkg/engine ./pkg/policy ./pkg/agent ./pkg/orchestrator ./cmd/kais-cli)` and `GOPROXY=off GOOS=windows go vet ./cmd/kais-tui ./internal/tui` exit `0`.
+- [x] **AI Evals & Integrity**: `GOPROXY=off make eval` exits `0` (`41/41` checks, dataset SHA-256 lock + 100% mutant catch rate).
+- [x] **Control Bands & Binary Budget**: `GOPROXY=off make check-bands && GOPROXY=off make build && GOPROXY=off make build-cli` exits `0` (`bin/kais-cli < 35 MB`).
+- [x] **Coverage Target**: `GOPROXY=off make cover` runs cleanly and the emitted `go test -race -coverprofile` stdout reports `coverage: >= 80.0%` on every modified package (`pkg/config`, `pkg/engine`, `pkg/policy`, `pkg/agent`, `pkg/orchestrator`, `cmd/kais-tui`, `internal/tui` — baselines at `51ffd2d`: `87.9%`, `88.0%`, `85.8%`, `84.6%`, `85.5%`, `81.9%`, `87.5%`).
 
 ---
 

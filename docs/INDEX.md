@@ -93,4 +93,4 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 |---|---|---|---|
 | [2026-12-03-tui-ux-resize-header-models-palette-intent.md](intent/2026-12-03-tui-ux-resize-header-models-palette-intent.md) | intent | accepted | - |
 | [2026-12-04-tui-ux-resize-header-models-palette-design.md](specs/2026-12-04-tui-ux-resize-header-models-palette-design.md) | spec | approved | - |
-| [2026-12-04-tui-ux-resize-header-models-palette-plan.md](plans/2026-12-04-tui-ux-resize-header-models-palette-plan.md) | plan | in-progress | - |
+| [2026-12-04-tui-ux-resize-header-models-palette-plan.md](plans/2026-12-04-tui-ux-resize-header-models-palette-plan.md) | plan | shipped | 872c1c0 |
