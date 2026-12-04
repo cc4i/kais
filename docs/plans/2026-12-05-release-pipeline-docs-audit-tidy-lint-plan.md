@@ -1,7 +1,8 @@
 ---
 slug: release-pipeline-docs-audit-tidy
 kind: plan
-status: in-progress
+status: shipped
+shipped: 2de8794
 parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 **Linked Spec**: [`docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md`](../specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-05  
-**Status**: In Progress
+**Status**: Shipped
 
 ---
 
@@ -42,4 +43,4 @@ Linux CI (`SDLC Artifact Chain & Go Quality Gate`, run `47373869716` on PR #7) r
 - [x] Fix all 20 root module (`cmd/`, `internal/`) `golangci-lint` issues (`gosec`, `revive`, `staticcheck`, `unparam`, `unused`)
 - [x] Update `docs/FEATURE-MAP.md` for modified Go surface paths (retain `5d2b42a` for Commit 1; stamp `<commit1-sha>` in Commit 2)
 - [x] Verify `golangci-lint run` exits `0` across both modules, `GOPROXY=off make verify` exits `0`, `GOPROXY=off make eval` (`47/47`), `make check-bands`, and `GOOS=windows go vet ./...` exit `0`
-- [ ] Ship Commit 1 + Commit 2 on `docs/add-009-backlog-intent` (PR #7), verify all GitHub Actions checks on PR #7 pass, merge PR #7 (`--merge`), sync local `main`, and verify `chore(main): release 0.2.0` Release PR CI passes
+- [x] Ship Commit 1 + Commit 2 on `docs/add-009-backlog-intent` (PR #7), verify all GitHub Actions checks on PR #7 pass, merge PR #7 (`--merge`), sync local `main`, and verify `chore(main): release 0.2.0` Release PR CI passes
