@@ -214,7 +214,16 @@ func (h *restHelper) CheckAccess(ctx context.Context, ns string, gvr engine.GVR,
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return false, fmt.Errorf("selfsubjectaccessreview HTTP %d", resp.StatusCode)
+		switch resp.StatusCode {
+		case http.StatusForbidden:
+			return false, fmt.Errorf("%w: selfsubjectaccessreview HTTP %d", engine.ErrForbidden, resp.StatusCode)
+		case http.StatusNotFound:
+			return false, fmt.Errorf("%w: selfsubjectaccessreview HTTP %d", engine.ErrNotFound, resp.StatusCode)
+		case http.StatusConflict:
+			return false, fmt.Errorf("%w: selfsubjectaccessreview HTTP %d", engine.ErrConflict, resp.StatusCode)
+		default:
+			return false, fmt.Errorf("selfsubjectaccessreview HTTP %d", resp.StatusCode)
+		}
 	}
 	var out struct {
 		Status struct {

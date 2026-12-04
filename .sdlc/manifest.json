@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "layout": "tidy",
+  "bootstrap_version": "2.0.0",
+  "project_name": "`kais` \u2014 AI-Powered, Model-Agnostic Kubernetes Terminal & SRE Engine",
+  "stack": "go",
+  "with_live_gate": false,
+  "with_eval_integrity": true,
+  "tools": [
+    "antigravity",
+    "claude"
+  ],
+  "updated_at": "2026-12-03T14:41:02Z",
+  "files": {
+    ".agents/agents/architect.md": {
+      "sha256": "c507e5e528da50b0d59ff0ff63c665fe5942c0110d11a924963073627fa54f50",
+      "ownership": "managed"
+    },
+    ".agents/agents/engineer.md": {
+      "sha256": "52cd546fd9e82513fa0b62923e0b68eb9df8174292be9f7193ed6a3d61e859b9",
+      "ownership": "managed"
+    },
+    ".agents/agents/product-owner.md": {
+      "sha256": "491239595a428bf640d838e779d324ef7721b265a622324948f340cd56b94c3f",
+      "ownership": "managed"
+    },
+    ".agents/agents/verifier.md": {
+      "sha256": "c680de03059ee5ba5a843a837f32a2459aa1381e664308dea87d3f30117bbed5",
+      "ownership": "managed"
+    },
+    ".agents/hooks.json": {
+      "sha256": "99b56e78a3a68018fe44173288b3557c4a7dfa913420bdd8fe90e57224862f0f",
+      "ownership": "user-owned"
+    },
+    ".agents/skills/drift-report/SKILL.md": {
+      "sha256": "0b51ccde531b69f2958e2d3ff8710a6d60d96cff0f9c5526c830b85457d3194b",
+      "ownership": "managed"
+    },
+    ".agents/skills/plan-author/SKILL.md": {
+      "sha256": "e1da3b036b89f6226fe9b7658972977b932b39853078221673cf9597a260168a",
+      "ownership": "managed"
+    },
+    ".agents/skills/pr-review/SKILL.md": {
+      "sha256": "f5911e141ed9aa15199766db55f8ea119084d72639e62f9910cfe5d2cadaf144",
+      "ownership": "managed"
+    },
+    ".agents/skills/tdd/SKILL.md": {
+      "sha256": "85b829a1c32162a7edd4ebca48645eaee9fb1202da7c82616b7bd3158e2bd43b",
+      "ownership": "managed"
+    },
+    ".agents/skills/tdd/mocking.md": {
+      "sha256": "52c0802f77447b8a2a9441b6d505927f42d9797f5f79a9f094b71a1c4e69ff47",
+      "ownership": "managed"
+    },
+    ".agents/skills/tdd/tests.md": {
+      "sha256": "ca66edc9976cd8d8840318dac92754a0dc0dc73904cb6ab3738c63b62d519c9d",
+      "ownership": "managed"
+    },
+    ".claude/agents": {
+      "ownership": "managed",
+      "symlink_target": "../.agents/agents"
+    },
+    ".claude/settings.json": {
+      "sha256": "b7d61c81fcfe24a4225c9f39433a3c7c8e7c652f93b4b462fbf8e5fdd5ff7233",
+      "ownership": "user-owned"
+    },
+    ".claude/skills": {
+      "ownership": "managed",
+      "symlink_target": "../.agents/skills"
+    },
+    ".github/dependabot.yml": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    ".gitignore": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    ".sdlc/bands.yaml": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    ".sdlc/boundaries.json": {
+      "sha256": "8734a112c7e37b6bccfdee72800b4b91914884a7ece2a6d47c27722e62ccf91b",
+      "ownership": "user-owned"
+    },
+    ".sdlc/guard.json": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    ".sdlc/scripts/agent_guard.py": {
+      "sha256": "5fef79f2c70c23ab1ac1c22f369d09181204d2e8afe97e8f74eb9ed44f82d9f5",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/agent_surfaces.py": {
+      "sha256": "bbb31a0eead11c0ada0eb58f99f048eb378c5166e279d2c598f83b44f58a3788",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/audit_eval_integrity.py": {
+      "sha256": "06953d7966f8cf1908221075d9f7d23b0c854a5a7d4c5de65de3b4a779fca195",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check_affected_tests.py": {
+      "sha256": "ca2dc0b786cc6e1bb1e73297dff6560d98b7b5eef1c040f7db67b5005055925c",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check_agents_md.py": {
+      "sha256": "7455e39d18b670a347dd970e187df40b638e2989e4720daea795b954d0530745",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check_boundaries.py": {
+      "sha256": "41babd87f084e41c26915fede6b7d12181102a8d0aae50b64185d881687128de",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/check_docs_chain.py": {
+      "sha256": "617f4d14b2ad8866ce735239700758deeb1317be5f45b9e8f350e50f78db77f0",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/mypy_ratchet.py": {
+      "sha256": "0ec3fc882fa1948a0a928fd02dd474c75803b34e5a91595cc3d08f79f078837d",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/new-intent.sh": {
+      "sha256": "373c8254c7744e0cdffae5d285e64c4dce77768d6078e27623b531508660d16d",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/update-sdlc.sh": {
+      "sha256": "8d3fe236db23d7ee5e66ca67539f07dd7f0be5e852660402e7d4b0ce7a3dee69",
+      "ownership": "managed"
+    },
+    ".sdlc/scripts/validate_eval_graders.py": {
+      "sha256": "b85a46fb511474647e47bcd141e5f396db83ea707a3457b4c4377bf42790997d",
+      "ownership": "managed"
+    },
+    ".sdlc/surface.json": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "AGENTS.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "CLAUDE.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "DSH.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "Makefile": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "README.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "docs/FEATURE-MAP.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "docs/REVIEW.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "docs/plans/00-ROADMAP.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "docs/plans/README.md": {
+      "sha256": "a60c7c36a440047b5cc2d57c593e5f85e0f324dbce49c1cba6bc82adeefc5c5a",
+      "ownership": "managed"
+    },
+    "docs/references/companion-plugins.md": {
+      "sha256": "6a22b028af2e12c893fe123486ad7f3cb35c824165101f96f1efcd6925deb081",
+      "ownership": "managed"
+    },
+    "docs/references/lessons.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "docs/references/operational-recipes.md": {
+      "sha256": null,
+      "ownership": "user-owned"
+    },
+    "docs/templates/incident-intent.template.md": {
+      "sha256": "d0fe7f0f76a67662413cbff03304e7d42bfbfe679e9380cc708ef21e3c341b15",
+      "ownership": "managed"
+    }
+  }
+}

@@ -1490,8 +1490,12 @@ func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Them
 	body := make([]string, 0, 24)
 	pal := theme.Palette()
 
-	banner, bannerColor := diffPolicyBanner(state.PolicyMode, theme)
+	banner, bannerColor := diffPolicyBanner(state.PolicyMode, view.ConfirmOutcome, theme)
 	body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(bannerColor)).Bold(true).Render(banner))
+
+	if outcomeLine := formatDiffOutcomeLine(view, theme); outcomeLine != "" {
+		body = append(body, outcomeLine)
+	}
 
 	dp := view.DiffPreview
 	if dp == nil {
@@ -1537,9 +1541,51 @@ func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Them
 			body = append(body, styleDiffLine(line, theme))
 		}
 	}
-	body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("Phase 2 read-only preview (zero cluster mutations executed) | Press Esc to dismiss"))
+	footer := "Dry-run preview (zero cluster mutations executed) | Press Esc to dismiss"
+	switch strings.TrimSpace(SanitizeInline(view.ConfirmOutcome)) {
+	case "rollback-applied":
+		if aid := SanitizeInline(view.AuditID); aid != "" {
+			footer = fmt.Sprintf("Rollback applied to cluster | Audit ID: %s | Press Esc to dismiss", aid)
+		} else {
+			footer = "Rollback applied to cluster | Press Esc to dismiss"
+		}
+	case "rollback-preview":
+		if aid := SanitizeInline(view.AuditID); aid != "" {
+			footer = fmt.Sprintf("Rollback dry-run preview (zero cluster mutations executed) | Run :undo %s --yes to apply | Press Esc to dismiss", aid)
+		} else {
+			footer = "Rollback dry-run preview (zero cluster mutations executed) | Pass --yes to apply | Press Esc to dismiss"
+		}
+	}
+	body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(footer))
 
 	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+}
+
+func formatDiffOutcomeLine(view *engine.ViewSpec, theme Theme) string {
+	if view == nil {
+		return ""
+	}
+	outcome := strings.TrimSpace(SanitizeInline(view.ConfirmOutcome))
+	aid := strings.TrimSpace(SanitizeInline(view.AuditID))
+	if outcome == "" && aid == "" {
+		return ""
+	}
+	label := strings.ToUpper(strings.ReplaceAll(outcome, "-", " "))
+	color := theme.StatusHighlight
+	switch outcome {
+	case "rollback-applied":
+		color = theme.StatusAdd
+	case "rollback-preview":
+		color = theme.StatusModify
+	}
+	parts := make([]string, 0, 2)
+	if label != "" {
+		parts = append(parts, "Outcome: "+label)
+	}
+	if aid != "" {
+		parts = append(parts, "Audit ID: "+aid)
+	}
+	return lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Bold(true).Render(strings.Join(parts, " | "))
 }
 
 func renderBoxCard(title string, bodyLines []string, borderColor string, theme Theme, width int) []string {
@@ -1626,12 +1672,19 @@ func fitANSICell(s string, width int) string {
 	return c
 }
 
-func diffPolicyBanner(mode engine.PolicyMode, theme Theme) (string, string) {
+func diffPolicyBanner(mode engine.PolicyMode, outcome string, theme Theme) (string, string) {
+	if strings.TrimSpace(SanitizeInline(outcome)) == "rollback-applied" {
+		modeLabel := string(mode)
+		if modeLabel == "" {
+			modeLabel = string(engine.PolicyPropose)
+		}
+		return fmt.Sprintf("Policy: %s — rollback applied to cluster (Esc dismiss)", modeLabel), theme.StatusAdd
+	}
 	switch mode {
 	case engine.PolicyPropose:
 		return "Policy: propose (DryRunAll) — server-side dry-run preview (Esc dismiss)", theme.StatusHighlight
 	case engine.PolicyAutoSafe:
-		return "Policy: auto-safe — bounded dry-run preview only in Phase 2 (Esc dismiss)", theme.StatusModify
+		return "Policy: auto-safe — explicit confirmation required before live mutation (Esc dismiss)", theme.StatusModify
 	default:
 		return "Policy: observe (RO) — read-only preview, cluster mutation blocked (Esc dismiss)", theme.StatusAdd
 	}

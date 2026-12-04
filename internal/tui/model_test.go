@@ -1677,3 +1677,79 @@ func TestPersistentKaisHeaderLogoVersionAndCredit(t *testing.T) {
 	initAndResize(t, mDef, 120, 36)
 	assertPersistentTokens(t, "default-ver-120", mDef.View().Content, 120, 36, "v0.2.0-dev")
 }
+
+func TestEnrichViewAndTUIModelPreserveAuditUndoChips(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "dev")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return &engine.ViewSpec{
+			Kind:  engine.ViewDynamicTable,
+			Title: "Audit Log",
+			Tier:  engine.TierLocalFast,
+			Columns: []engine.TableColumn{
+				{Name: "TIME", Key: "time"}, {Name: "ID", Key: "id"}, {Name: "CONTEXT", Key: "context"},
+				{Name: "ACTION", Key: "action"}, {Name: "TARGET", Key: "target"}, {Name: "DECISION", Key: "decision"},
+				{Name: "MODEL", Key: "model"}, {Name: "UNDO", Key: "undo"},
+			},
+			Rows: []engine.TableRow{{ID: "aud-1", Cells: []string{"10:00", "aud-1", "dev-gke", "patch", "dev/api", "applied", "s2", "ready"}, Ref: nil}},
+			Chips: []engine.ActionChip{
+				{Hotkey: "1", Label: "Undo aud-1", Command: ":undo aud-1 --dry-run", Tier: engine.TierLocalFast},
+			},
+		}, nil
+	}
+	disp.enrichFunc = func(_ context.Context, _ *engine.ViewSpec) (*engine.EnrichmentResult, error) {
+		return &engine.EnrichmentResult{
+			ClusterContext: "dev-gke",
+			ViewKind:       engine.ViewDynamicTable,
+			RouterMode:     "gemini-decision",
+			SourceTier:     engine.TierSystem1Fast,
+			Chips: []engine.ActionChip{
+				{Hotkey: "1", Label: "C1", Command: ":health", Tier: engine.TierLocalFast},
+				{Hotkey: "2", Label: "C2", Command: ":dash sre", Tier: engine.TierLocalFast},
+				{Hotkey: "3", Label: "C3", Command: ":dash compute", Tier: engine.TierLocalFast},
+				{Hotkey: "4", Label: "C4", Command: ":dash net", Tier: engine.TierLocalFast},
+			},
+		}, nil
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:      disp,
+		InitialView:     ":audit",
+		AsyncEnrichment: true,
+	})
+	initAndResize(t, m, 120, 36)
+
+	plain := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(plain, "Undo aud-1") {
+		t.Fatalf("async enrichment evicted :audit Undo chip:\n%s", plain)
+	}
+}
+
+func TestAuditTableRowCursorDoesNotPolluteActiveResourceAcrossContexts(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "dev")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return &engine.ViewSpec{
+			Kind:  engine.ViewDynamicTable,
+			Title: "Audit Log",
+			Tier:  engine.TierLocalFast,
+			Columns: []engine.TableColumn{
+				{Name: "TIME", Key: "time"}, {Name: "ID", Key: "id"}, {Name: "CONTEXT", Key: "context"},
+				{Name: "ACTION", Key: "action"}, {Name: "TARGET", Key: "target"}, {Name: "DECISION", Key: "decision"},
+				{Name: "MODEL", Key: "model"}, {Name: "UNDO", Key: "undo"},
+			},
+			Rows: []engine.TableRow{
+				{ID: "aud-prod-1", Cells: []string{"10:00", "aud-prod-1", "prod-gke", "patch", "prod/db-creds", "denied", "s2", "context-mismatch"}, Ref: nil},
+				{ID: "aud-prod-2", Cells: []string{"10:01", "aud-prod-2", "prod-gke", "patch", "prod/other", "denied", "s2", "context-mismatch"}, Ref: nil},
+			},
+		}, nil
+	}
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":audit"})
+	initAndResize(t, m, 120, 36)
+	sendAndDrain(t, m, keyMsg("j"))
+	if ws := disp.Workspace(); ws.ActiveResource != nil {
+		t.Fatalf("cursoring over :audit rows must leave ActiveResource nil, got %+v", ws.ActiveResource)
+	}
+}

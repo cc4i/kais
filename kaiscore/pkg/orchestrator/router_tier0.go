@@ -84,3 +84,71 @@ func parseCommand(input, defaultNS string) parsedCommand {
 	}
 	return cmd
 }
+
+type undoArgs struct {
+	list    bool
+	dryRun  bool
+	yes     bool
+	auditID string
+}
+
+func firstNormalizedToken(input string) string {
+	fields := strings.Fields(strings.TrimSpace(input))
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimPrefix(fields[0], ":"))
+}
+
+func parseAuditArgs(input string) error {
+	fields := strings.Fields(strings.TrimSpace(input))
+	if len(fields) > 1 {
+		return fmt.Errorf("audit accepts no extra arguments or flags (got %q)", strings.Join(fields[1:], " "))
+	}
+	return nil
+}
+
+func parseUndoArgs(input string, defaultDryRun bool) (undoArgs, error) {
+	fields := strings.Fields(strings.TrimSpace(input))
+	var out undoArgs
+	idx := 0
+	if len(fields) > 0 && strings.ToLower(strings.TrimPrefix(fields[0], ":")) == "undo" {
+		idx = 1
+	}
+	for ; idx < len(fields); idx++ {
+		tok := fields[idx]
+		switch tok {
+		case "--list":
+			out.list = true
+		case "--dry-run":
+			out.dryRun = true
+		case "--yes":
+			out.yes = true
+		default:
+			if strings.HasPrefix(tok, "-") {
+				return out, fmt.Errorf("unknown undo flag %q", tok)
+			}
+			if out.auditID != "" {
+				return out, fmt.Errorf("undo accepts at most one audit ID (unexpected %q)", tok)
+			}
+			out.auditID = tok
+		}
+	}
+	if out.list && (out.auditID != "" || out.dryRun || out.yes) {
+		return out, fmt.Errorf("--list cannot be combined with an audit ID, --dry-run, or --yes")
+	}
+	if out.dryRun && out.yes {
+		return out, fmt.Errorf("--dry-run and --yes are mutually exclusive")
+	}
+	if !out.list && out.auditID == "" {
+		if defaultDryRun {
+			out.list = true
+		} else {
+			return out, fmt.Errorf("undo requires an audit ID or --list")
+		}
+	}
+	if !out.list && !out.dryRun && !out.yes && defaultDryRun {
+		out.dryRun = true
+	}
+	return out, nil
+}

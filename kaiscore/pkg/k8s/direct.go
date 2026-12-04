@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -93,7 +94,7 @@ func (d *DirectReader) Get(ctx context.Context, gvr engine.GVR, ns, name string)
 	ri := d.resourceClient(gvr, ns)
 	u, err := ri.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return nil, err
+		return nil, wrapK8sError(err)
 	}
 	doc := unstructuredToDoc(gvr, u)
 	return &doc, nil
@@ -120,7 +121,7 @@ func (d *DirectReader) List(ctx context.Context, gvr engine.GVR, opts engine.Lis
 			Continue:      cont,
 		})
 		if err != nil {
-			return nil, err
+			return nil, wrapK8sError(err)
 		}
 		for i := range list.Items {
 			docs = append(docs, unstructuredToDoc(gvr, &list.Items[i]))
@@ -234,7 +235,7 @@ func (d *DirectReader) CanI(ctx context.Context, ns string, gvr engine.GVR, name
 
 	allowed, err := d.helper.CheckAccess(ctx, ns, gvr, name, verb)
 	if err != nil {
-		return false, err
+		return false, wrapK8sError(err)
 	}
 
 	d.canIMu.Lock()
@@ -254,7 +255,7 @@ func (d *DirectReader) DryRunPatch(ctx context.Context, gvr engine.GVR, ns, name
 	ri := d.resourceClient(gvr, ns)
 	before, err := ri.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("fetch pre-apply object: %w", err)
+		return nil, fmt.Errorf("fetch pre-apply object: %w", wrapK8sError(err))
 	}
 	stripManagedFields(before)
 	preYAMLBytes, err := yaml.Marshal(before.Object)
@@ -266,7 +267,7 @@ func (d *DirectReader) DryRunPatch(ctx context.Context, gvr engine.GVR, ns, name
 		DryRun: []string{metav1.DryRunAll},
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapK8sError(err)
 	}
 	stripManagedFields(after)
 	postYAMLBytes, err := yaml.Marshal(after.Object)
@@ -300,10 +301,26 @@ func (d *DirectReader) ApplyPatch(ctx context.Context, gvr engine.GVR, ns, name 
 	ri := d.resourceClient(gvr, ns)
 	updated, err := ri.Patch(ctx, name, toK8sPatchType(patchType), patch, metav1.PatchOptions{})
 	if err != nil {
-		return nil, err
+		return nil, wrapK8sError(err)
 	}
 	doc := unstructuredToDoc(gvr, updated)
 	return &doc, nil
+}
+
+func wrapK8sError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case apierrors.IsConflict(err):
+		return fmt.Errorf("%w: %w", engine.ErrConflict, err)
+	case apierrors.IsForbidden(err):
+		return fmt.Errorf("%w: %w", engine.ErrForbidden, err)
+	case apierrors.IsNotFound(err):
+		return fmt.Errorf("%w: %w", engine.ErrNotFound, err)
+	default:
+		return err
+	}
 }
 
 // Close releases idle HTTP connections held by the DirectReader. It is safe to call repeatedly.

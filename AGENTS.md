@@ -11,16 +11,16 @@ All coding agents (Antigravity, Claude Code, DeepSeek Harness, OpenAI Codex, Cur
 
 1. **Artifact Chain & Hard Pause Before Code**:
    - Never write non-trivial Go code under `kaiscore/`, `cmd/`, `internal/`, or `pkg/` while any YAML plan sits at `status: draft` or without an active (`approved` / `in-progress`) plan in `docs/plans/`.
-   - Every new artifact uses dated naming (`YYYY-MM-DD-<slug>-<kind>.md`) and YAML front matter (`slug`, `kind`, `status`, plus `parent` on plans), validated by `scripts/check_docs_chain.py` and indexed in `docs/INDEX.md`.
-   - `scripts/agent_guard.py` (`sdlc-guard.json`) and `.githooks/pre-commit` enforce branch-first development, explicit staging, merge-commit preservation (`gh pr merge --merge`), and the hard pause before implementation.
+   - Every new artifact uses dated naming (`YYYY-MM-DD-<slug>-<kind>.md`) and YAML front matter (`slug`, `kind`, `status`, plus `parent` on plans), validated by `.sdlc/scripts/check_docs_chain.py` and indexed in `docs/INDEX.md`.
+   - `.sdlc/scripts/agent_guard.py` (`.sdlc/guard.json`) and `.githooks/pre-commit` enforce branch-first development, explicit staging, merge-commit preservation (`gh pr merge --merge`), and the hard pause before implementation.
 2. **Behavioral Test-Driven Development (TDD)**:
    - Follow `.agents/skills/tdd/SKILL.md`: vertical slices testing public seams (`Red -> Green -> Refactor -> make verify`), boundary-only mocking, zero tautological assertions.
    - Never weaken or skip failing tests.
 3. **Single-Command Verification & Read-Only Audit**:
    - Run `make verify` and `make eval` before completing any task. Zero test failures, zero race conditions, zero formatting drift, zero anti-shortcuts (`TODO:` / `FIXME:`).
-   - Run independent read-only verification (`.claude/agents/verifier.md` or `.gemini/agents/auditor.md`) before PR creation.
+   - Run independent read-only verification (`.agents/agents/verifier.md`) before PR creation.
 4. **Surface Map & Knowledge Routing**:
-   - Update `docs/FEATURE-MAP.md` whenever modifying paths listed in `sdlc-surface.json` (or include a `Feature-map: none - <reason>` commit trailer).
+   - Update `docs/FEATURE-MAP.md` whenever modifying paths listed in `.sdlc/surface.json` (or include a `Feature-map: none - <reason>` commit trailer).
    - Route post-mortems and measured failure forensics to `docs/references/lessons.md`, keeping root directives concise.
 5. **Read-Only Upstream Reference**:
    - `reference/k9s/` is a gitignored, read-only upstream `derailed/k9s` checkout used for reference and Path C spike evaluation. Never commit files under `reference/k9s/`.
@@ -47,7 +47,7 @@ make format       # Run gofmt -s -w across kais Go packages
 make eval         # Run AI SDLC evals + Tier 3 SHA-256 dataset lock & planted-mutant grader checks
 make docs-index   # Regenerate docs/INDEX.md from YAML front matter
 make audit        # Run docs-chain, index, directive, and feature-map gates
-make check-bands  # Validate Stage 6 control bands (bands.yaml)
+make check-bands  # Validate Stage 6 control bands (.sdlc/bands.yaml)
 ```
 
 ---
@@ -56,7 +56,7 @@ make check-bands  # Validate Stage 6 control bands (bands.yaml)
 
 - `docs/references/`: Kick-off architecture plan (`docs/references/kais_master_design_plan.md`), TUI prototype (`docs/references/kais_tui_mockup.html`), v1 `k9s` baseline (`docs/references/kais_architecture_and_roadmap_report.md`), `docs/references/lessons.md`, and `docs/references/operational-recipes.md`.
 - `reference/k9s/`: Untouched local `derailed/k9s` `v0.51.0` reference checkout (gitignored).
-- `docs/INDEX.md`: Auto-generated artifact index (`scripts/generate_docs_index.py`).
-- `docs/FEATURE-MAP.md`: Feature & governance surface map (`sdlc-surface.json`).
+- `docs/INDEX.md`: Auto-generated artifact index (`.sdlc/scripts/generate_docs_index.py`).
+- `docs/FEATURE-MAP.md`: Feature & governance surface map (`.sdlc/surface.json`).
 - `docs/plans/00-ROADMAP.md`: Release milestones and phase roadmap.
-- `REVIEW.md`: PR review severity ladder (`Blocker` / `Important` / `Nit`).
+- `docs/REVIEW.md`: PR review severity ladder (`Blocker` / `Important` / `Nit`).

@@ -3,6 +3,7 @@ package policy_test
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -98,5 +99,77 @@ func TestUndoForContextMatchingContextPreviewsAndAppliesWithPolicyCheck(t *testi
 	var denied *policy.DeniedError
 	if !errors.As(err, &denied) {
 		t.Fatalf("expected DeniedError under --readonly, got %v", err)
+	}
+}
+
+func TestUndoForContextPreDiffRedactedSecretAndCorruptLogFailClosed(t *testing.T) {
+	t.Parallel()
+
+	gate, store := newUndoFixture(t)
+	ctx := context.Background()
+
+	// Seed a ConfigMap snapshot whose DB_PASSWORD was redacted to <REDACTED> while LOG_LEVEL also changed.
+	// Symmetric diffing would cancel <REDACTED>==<REDACTED> and silently half-rollback LOG_LEVEL unless blocked pre-diff.
+	_ = store.Append(policy.AuditRecord{
+		ID:           "aud-cm-redacted",
+		Context:      "dev-gke",
+		Decision:     "applied",
+		Target:       engine.ResourceRef{Version: "v1", Resource: "configmaps", Namespace: "dev", Name: "app-cm"},
+		PreApplyYAML: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-cm\n  namespace: dev\ndata:\n  DB_PASSWORD: \"<REDACTED>\"\n  LOG_LEVEL: info\n",
+	})
+	cmReader := &stubReader{
+		canIAllowed: true,
+		liveDoc: &engine.ResourceDoc{
+			APIVersion: "v1", Kind: "ConfigMap", Version: "10",
+			Ref: engine.ResourceRef{Version: "v1", Resource: "configmaps", Namespace: "dev", Name: "app-cm"},
+			Raw: map[string]any{
+				"apiVersion": "v1", "kind": "ConfigMap",
+				"metadata": map[string]any{"name": "app-cm", "namespace": "dev", "resourceVersion": "10"},
+				"data":     map[string]any{"DB_PASSWORD": "new-secret", "LOG_LEVEL": "debug"},
+			},
+		},
+	}
+	if _, _, err := gate.UndoForContext(ctx, cmReader, "dev-gke", "aud-cm-redacted", false); err == nil {
+		t.Fatalf("redacted PreApplyYAML must fail closed before diffing")
+	}
+	if cmReader.dryRunCalls != 0 || cmReader.applyCalls != 0 {
+		t.Fatalf("redacted PreApplyYAML must execute zero cluster calls, got dryRun=%d apply=%d", cmReader.dryRunCalls, cmReader.applyCalls)
+	}
+
+	// Canonical v1/secrets undo returns *policy.DeniedError even on dryRunOnly=true.
+	_ = store.Append(policy.AuditRecord{
+		ID:           "aud-sec-1",
+		Context:      "dev-gke",
+		Decision:     "applied",
+		Target:       engine.ResourceRef{Version: "v1", Resource: "secrets", Namespace: "dev", Name: "creds"},
+		PreApplyYAML: "apiVersion: v1\nkind: Secret\nmetadata:\n  name: creds\ndata:\n  k: dmFs\n",
+	})
+	var denied *policy.DeniedError
+	if _, _, err := gate.UndoForContext(ctx, cmReader, "dev-gke", "aud-sec-1", true); !errors.As(err, &denied) {
+		t.Fatalf("v1/secrets undo err = %v, want *policy.DeniedError", err)
+	}
+
+	// Preview allowed in observe / --readonly mode for valid active-context applied record.
+	roGate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, true, store)
+	if _, _, err := roGate.UndoForContext(ctx, &stubReader{canIAllowed: false, preYAML: "spec:\n  replicas: 2\n"}, "dev-gke", "aud-dev-1", true); err != nil {
+		t.Fatalf("dry-run preview under observe/--readonly should succeed, got %v", err)
+	}
+	// Live apply checks CanI("patch") and returns *policy.DeniedError when RBAC denies.
+	if _, _, err := gate.UndoForContext(ctx, &stubReader{canIAllowed: false}, "dev-gke", "aud-dev-1", false); !errors.As(err, &denied) {
+		t.Fatalf("RBAC denied live undo err = %v, want *policy.DeniedError", err)
+	}
+
+	// Corrupt audit.jsonl fails closed on both preview and live undo.
+	f, err := os.OpenFile(store.Path(), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("open audit: %v", err)
+	}
+	_, _ = f.WriteString("{broken-line\n")
+	_ = f.Close()
+	if _, _, err := gate.UndoForContext(ctx, cmReader, "dev-gke", "aud-dev-1", true); err == nil {
+		t.Errorf("corrupt audit.jsonl must fail closed on preview")
+	}
+	if _, _, err := gate.UndoForContext(ctx, cmReader, "dev-gke", "aud-dev-1", false); err == nil {
+		t.Errorf("corrupt audit.jsonl must fail closed on live undo")
 	}
 }

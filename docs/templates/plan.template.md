@@ -68,3 +68,13 @@ parent: docs/specs/[YYYY-MM-DD]-[feature-slug]-design.md
 - [ ] **Unit Tests**: [N] new tests passing in `tests/unit/`.
 - [ ] **Integration Tests**: [M] new tests passing in `tests/integration/`.
 - [ ] **Zero Anti-Shortcuts**: No `TODO`, `FIXME`, or mocked implementations remaining.
+
+---
+
+## 6. Validation Carry-Over (Confirmed Importants → Tests)
+
+Per `REVIEW.md` Pre-Implementation Validation Gate. Every confirmed Important from spec/plan validation maps to a named test that must pass before `status: shipped`.
+
+| Finding ID | Review Round | Step | Test Name | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `example-finding-id` | R1 | Step 1.2 | `TestExampleEdgeCase` | [ ] |

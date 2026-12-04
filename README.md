@@ -54,7 +54,7 @@ make new-intent TITLE="My Feature Name"
 - `docs/plans/`: Stage 3 dated YAML TDD plans (`YYYY-MM-DD-<slug>-phase-N.md`) and `docs/plans/00-ROADMAP.md`.
 - `docs/reviews/`: Stage 5 PR review audit reports.
 - `docs/references/`: Kick-off architecture plan, UI mockup, v1 baseline, `lessons.md`, and `operational-recipes.md`.
-- `sdlc-guard.json` & `sdlc-surface.json`: Declarative PreToolUse guard & feature-map trigger configs.
+- `.sdlc/guard.json` & `.sdlc/surface.json`: Declarative PreToolUse guard & feature-map trigger configs.
 - `evals/`: Continuous AI SDLC evals + Tier 3 `evals/manifest.json` integrity lock & mutant grader checks.
-- `bands.yaml`: Stage 6 operational, safety, and cost control bands.
+- `.sdlc/bands.yaml`: Stage 6 operational, safety, and cost control bands.
 - `kaiscore/` *(Phase 0+)*: Standalone zero-`k9s` Go module (`github.com/cc4i/kais/kaiscore`).

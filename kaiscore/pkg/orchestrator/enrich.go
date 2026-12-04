@@ -41,7 +41,12 @@ func (o *Orchestrator) EnrichView(ctx context.Context, view *engine.ViewSpec) (*
 			EscalateThreshold: o.deps.EscalateThreshold,
 		})
 		if err == nil && dec != nil {
-			chips := mergeChips(dec.Chips, candidates, view.Chips)
+			var chips []engine.ActionChip
+			if hasAuditUndoChips(view) {
+				chips = mergeChips(view.Chips, dec.Chips, candidates)
+			} else {
+				chips = mergeChips(dec.Chips, candidates, view.Chips)
+			}
 			sev := inferViewSeverity(view, crit, warn)
 			banner := buildTriageBanner(view, crit, warn, dec.EscalateSystem2)
 			return &engine.EnrichmentResult{
@@ -64,6 +69,18 @@ func (o *Orchestrator) EnrichView(ctx context.Context, view *engine.ViewSpec) (*
 	}
 
 	return buildLocalEnrichment(ws, view, candidates, crit, warn, o.deps.Scrubber), nil
+}
+
+func hasAuditUndoChips(view *engine.ViewSpec) bool {
+	if view == nil {
+		return false
+	}
+	for _, c := range view.Chips {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Command)), ":undo ") {
+			return true
+		}
+	}
+	return false
 }
 
 func candidateChipsForView(view *engine.ViewSpec, ws engine.WorkspaceState) []engine.ActionChip {

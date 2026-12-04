@@ -941,3 +941,70 @@ func TestCockpitKPIStripLive2DGraphAndKaisLogo(t *testing.T) {
 		assertRenderBoundsAndClean(t, fmt.Sprintf("dash-net-%d", w), nr.Content, w, 30)
 	}
 }
+
+func TestRenderDiffConfirmationRollbackPreviewVsApplied(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	previewView := &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          "Undo Rollback Preview: aud-1",
+		Tier:           engine.TierLocalFast,
+		AuditID:        "aud-1",
+		ConfirmOutcome: "rollback-preview",
+		DiffPreview: &engine.PatchPreview{
+			Target:          engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "api"},
+			PatchType:       engine.PatchMerge,
+			ResourceVersion: "42",
+			UnifiedDiff:     "- replicas: 4\n+ replicas: 2\n",
+			DryRunPassed:    true,
+		},
+	}
+	prevRes := tui.RenderCanvas(previewView, tui.CanvasState{PolicyMode: engine.PolicyPropose}, theme, 100, 22)
+	prevPlain := tui.SanitizeMultiline(prevRes.Content)
+	if !strings.Contains(prevPlain, "ROLLBACK PREVIEW") || !strings.Contains(prevPlain, "aud-1") || !strings.Contains(prevPlain, "--yes") {
+		t.Fatalf("rollback preview missing expected outcome/auditId/apply hint:\n%s", prevPlain)
+	}
+	assertRenderBoundsAndClean(t, "rollback-preview", prevRes.Content, 100, 22)
+
+	appliedView := &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          "Undo Rollback Applied: aud-1",
+		Tier:           engine.TierLocalFast,
+		AuditID:        "aud-rb-99\x1b[2J\x1b]52;c;ZGF0YQ==\x07",
+		ConfirmOutcome: "rollback-applied",
+		DiffPreview: &engine.PatchPreview{
+			Target:          engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "api"},
+			PatchType:       engine.PatchMerge,
+			ResourceVersion: "43",
+			UnifiedDiff:     "- replicas: 4\n+ replicas: 2\n",
+			DryRunPassed:    true,
+		},
+	}
+	appRes := tui.RenderCanvas(appliedView, tui.CanvasState{PolicyMode: engine.PolicyPropose}, theme, 100, 22)
+	if strings.Contains(appRes.Content, "\x1b[2J") || strings.Contains(appRes.Content, "\x1b]52;") {
+		t.Fatalf("raw rendered content leaked non-SGR escape sequence from AuditID:\n%q", appRes.Content)
+	}
+	appPlain := tui.SanitizeMultiline(appRes.Content)
+	if !strings.Contains(appPlain, "ROLLBACK APPLIED") || !strings.Contains(appPlain, "aud-rb-99") {
+		t.Fatalf("rollback applied missing ROLLBACK APPLIED or sanitized AuditID:\n%s", appPlain)
+	}
+	if strings.Contains(appPlain, "zero cluster mutations executed") || strings.Contains(appPlain, "Phase 2") || strings.Contains(appPlain, "server-side dry-run preview") {
+		t.Fatalf("applied rollback must not display preview or Phase 2 copy:\n%s", appPlain)
+	}
+	assertRenderBoundsAndClean(t, "rollback-applied", appRes.Content, 100, 22)
+
+	// ConfirmOutcome non-SGR escape injection must also be neutralized in raw rendered content.
+	injectedOutcome := &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          "Custom Outcome",
+		Tier:           engine.TierLocalFast,
+		ConfirmOutcome: "custom\x1b[2J\x1b]52;c;ZGF0YQ==\x07-state",
+		DiffPreview:    appliedView.DiffPreview,
+	}
+	injRes := tui.RenderCanvas(injectedOutcome, tui.CanvasState{PolicyMode: engine.PolicyPropose}, theme, 100, 22)
+	if strings.Contains(injRes.Content, "\x1b[2J") || strings.Contains(injRes.Content, "\x1b]52;") {
+		t.Fatalf("raw rendered content leaked non-SGR escape sequence from ConfirmOutcome:\n%q", injRes.Content)
+	}
+	assertRenderBoundsAndClean(t, "injected-outcome", injRes.Content, 100, 22)
+}

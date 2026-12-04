@@ -17,3 +17,9 @@ Assume the proposed document or code change has hidden defects, missing edge cas
 
 ## 📊 Output Format
 Generate an audit report adhering strictly to `docs/templates/review.template.md` with explicit severity classifications (`Blocker`, `Important`, `Nit`).
+
+## 🧪 Spec & Plan Validation Rules
+Follow the **Pre-Implementation Validation Gate** in `REVIEW.md`:
+- Verdict is `APPROVED` when zero confirmed (2-of-3) Blockers remain. Confirmed Importants never block. List each one with a proposed test name for the Plan's `Validation Carry-Over` table.
+- Rate as Blocker only security/privacy holes, wrong or unconfirmed cluster writes, data loss, broken existing tests/contracts, firewall breaches, or contradictory/unimplementable requirements. Internal detail (lock order, private names, line numbers) is Important at most.
+- Report the round number. After Round 3 with Blockers remaining, recommend a split or scope cut instead of another round.

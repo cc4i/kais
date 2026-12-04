@@ -455,23 +455,38 @@ type EnrichmentResult struct {
 	OutboundPayload     string       `json:"outboundPayload,omitempty"`
 }
 
+// AuditSummaryRow is a summarized audit.jsonl entry evaluated for rollbackability in the active context.
+type AuditSummaryRow struct {
+	ID           string      `json:"id"`
+	Timestamp    time.Time   `json:"timestamp"`
+	Context      string      `json:"context"`
+	Action       string      `json:"action"`
+	Target       ResourceRef `json:"target"`
+	Decision     string      `json:"decision"`
+	Model        string      `json:"model,omitempty"`
+	Rollbackable bool        `json:"rollbackable"`
+	Reason       string      `json:"reason,omitempty"`
+}
+
 // ViewSpec is the typed generative view emitted by pkg/orchestrator to CLI and TUI shells.
 type ViewSpec struct {
-	Kind         ViewKind              `json:"kind"`
-	Title        string                `json:"title"`
-	Subtitle     string                `json:"subtitle,omitempty"`
-	Tier         RoutingTier           `json:"tier"`
-	RouterMode   string                `json:"routerMode,omitempty"`
-	Columns      []TableColumn         `json:"columns,omitempty"`
-	Rows         []TableRow            `json:"rows,omitempty"`
-	Performance  *AppPerformanceReport `json:"performance,omitempty"`
-	Health       *HealthReport         `json:"health,omitempty"`
-	Graph        *BlastRadiusView      `json:"graph,omitempty"`
-	LogAnomalies *LogAnomalyReport     `json:"logAnomalies,omitempty"`
-	DiffPreview  *PatchPreview         `json:"diffPreview,omitempty"`
-	Cockpit      *CockpitSummary       `json:"cockpit,omitempty"`
-	Narrative    string                `json:"narrative,omitempty"`
-	Chips        []ActionChip          `json:"chips,omitempty"`
+	Kind           ViewKind              `json:"kind"`
+	Title          string                `json:"title"`
+	Subtitle       string                `json:"subtitle,omitempty"`
+	Tier           RoutingTier           `json:"tier"`
+	RouterMode     string                `json:"routerMode,omitempty"`
+	Columns        []TableColumn         `json:"columns,omitempty"`
+	Rows           []TableRow            `json:"rows,omitempty"`
+	Performance    *AppPerformanceReport `json:"performance,omitempty"`
+	Health         *HealthReport         `json:"health,omitempty"`
+	Graph          *BlastRadiusView      `json:"graph,omitempty"`
+	LogAnomalies   *LogAnomalyReport     `json:"logAnomalies,omitempty"`
+	DiffPreview    *PatchPreview         `json:"diffPreview,omitempty"`
+	Cockpit        *CockpitSummary       `json:"cockpit,omitempty"`
+	Narrative      string                `json:"narrative,omitempty"`
+	Chips          []ActionChip          `json:"chips,omitempty"`
+	AuditID        string                `json:"auditId,omitempty"`
+	ConfirmOutcome string                `json:"confirmOutcome,omitempty"`
 }
 
 // Validate checks ViewSpec invariants, including bounded [1..4] ActionChips and Cockpit KPIs.
@@ -587,6 +602,14 @@ type DeepAnalysisRequest struct {
 	Turn0Graph       *BlastRadiusView      `json:"turn0Graph,omitempty"`
 	AllowDeepContext bool                  `json:"allowDeepContext,omitempty"`
 }
+
+// Domain-level Kubernetes API error sentinels mapped by pkg/k8s so downstream packages
+// classify 409/403/404 failures via errors.Is without importing k8s.io packages.
+var (
+	ErrConflict  = errors.New("kubernetes resource conflict")
+	ErrForbidden = errors.New("kubernetes access forbidden")
+	ErrNotFound  = errors.New("kubernetes resource not found")
+)
 
 // ErrDecisionUnavailable signals that System 1 routing is offline, unconfigured, or
 // blocked by --airgapped, so callers must proceed directly to System 2.

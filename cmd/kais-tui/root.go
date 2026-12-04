@@ -106,7 +106,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	if auditPath == "" {
 		auditPath = policy.DefaultAuditPath()
 	}
-	gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath))
+	gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath)).WithScrubber(scrubber)
 
 	var s1 engine.DecisionRouter
 	s1Label := "off"

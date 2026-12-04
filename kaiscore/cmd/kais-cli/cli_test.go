@@ -126,6 +126,18 @@ func newCLIFixture() *cliFakeReader {
 					Raw: map[string]any{"status": map[string]any{"nodeInfo": map[string]any{"kubeletVersion": "v1.30.1"}, "conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}},
 				},
 			},
+			engine.GVRDeployments: {
+				{
+					APIVersion: "apps/v1", Kind: "Deployment", Version: "42",
+					Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+					Raw: map[string]any{
+						"apiVersion": "apps/v1",
+						"kind":       "Deployment",
+						"metadata":   map[string]any{"name": "checkout-api", "namespace": "prod", "resourceVersion": "42"},
+						"spec":       map[string]any{"replicas": int64(4), "selector": map[string]any{"matchLabels": map[string]any{"app": "checkout-api"}}},
+					},
+				},
+			},
 		},
 		metrics: &engine.MetricsSnapshot{
 			Available: true,
@@ -575,5 +587,106 @@ func TestCLIDashCockpitsAndFormats(t *testing.T) {
 
 	if _, err := h.run(cfgDir, "dash", "bogus"); err == nil {
 		t.Fatalf("expected error on unknown dash subcommand")
+	}
+}
+
+func TestCLIAuditAndUndoListSucceedOfflineWithoutKubeconfig(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	// Force cluster resolution failure (no kubeconfig and no in-cluster fallback).
+	h.ctxFactory = func(string, string) (engine.ContextManager, error) {
+		return nil, errors.New("no kubeconfig available")
+	}
+	h.rdFactory = func(string, string) (engine.ClusterReader, string, error) {
+		return nil, "", errors.New("in-cluster unavailable")
+	}
+
+	store := policy.NewAuditStore(h.auditPath)
+	_ = store.Append(policy.AuditRecord{
+		ID: "aud-offline-1", Context: "staging-gke", Action: "patch", Decision: "applied",
+		Target:       engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+		PreApplyYAML: "spec:\n  replicas: 2\n", Model: "gemini-4-neon",
+	})
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cfg-offline"), "apiVersion: kais.io/v1alpha1\n")
+
+	for _, args := range [][]string{
+		{"audit", "--format", "table"},
+		{"audit", "--format", "json"},
+		{"undo", "--list", "--format", "table"},
+		{"undo", "--list", "--format", "md"},
+	} {
+		out, err := h.run(cfgDir, args...)
+		if err != nil {
+			t.Fatalf("offline kais-cli %v failed: %v\nout=%s", args, err, out)
+		}
+		if !strings.Contains(out, "aud-offline-1") {
+			t.Errorf("offline kais-cli %v missing aud-offline-1:\n%s", args, out)
+		}
+	}
+
+	// Reject extra args on audit and invalid undo flag combos / argument smuggling.
+	for _, bad := range [][]string{
+		{"audit", "extra"},
+		{"undo"},
+		{"undo", "--list", "aud-offline-1"},
+		{"undo", "--list", "--dry-run"},
+		{"undo", "--list", "--yes"},
+		{"undo", "aud-offline-1", "--dry-run", "--yes"},
+		{"undo", "--", "-flag-id", "--yes"},
+		{"undo", "aud-1 --dry-run", "--yes"},
+		{"undo", "   ", "--yes"},
+	} {
+		if _, err := h.run(cfgDir, bad...); err == nil {
+			t.Errorf("expected validation error for kais-cli %v", bad)
+		}
+	}
+}
+
+func TestCLIWithScrubberAndUndoFormatOutcome(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	store := policy.NewAuditStore(h.auditPath)
+	_ = store.Append(policy.AuditRecord{
+		ID: "aud-custom-1", Context: "staging-gke", Action: "patch", Decision: "applied",
+		Target:       engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+		PreApplyYAML: "spec:\n  replicas: 2\n  note: CORP_TOK_998877\n",
+	})
+	_ = store.Append(policy.AuditRecord{
+		ID: "aud-clean-1", Context: "staging-gke", Action: "patch", Decision: "applied",
+		Target:       engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+		PreApplyYAML: "spec:\n  replicas: 2\n",
+	})
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cfg-scrub"), `apiVersion: kais.io/v1alpha1
+policy:
+  defaultMode: observe
+  contextOverrides:
+    staging-gke: propose
+redaction:
+  customPatterns:
+    - "CORP_TOK_[0-9]{6}"
+`)
+
+	// Custom pattern must cause PolicyGate to reject aud-custom-1 snapshot as secret-in-snapshot!
+	if _, err := h.run(cfgDir, "undo", "aud-custom-1", "--dry-run"); err == nil {
+		t.Fatalf("expected PolicyGate wired with custom Scrubber to reject custom secret snapshot")
+	}
+
+	// Clean undo --dry-run (md) and undo --yes (table) render Outcome and Audit ID cleanly.
+	mdOut, err := h.run(cfgDir, "undo", "aud-clean-1", "--dry-run", "--format", "md")
+	if err != nil {
+		t.Fatalf("undo --dry-run --format md failed: %v\nout=%s", err, mdOut)
+	}
+	if !strings.Contains(mdOut, "**Outcome**: `rollback-preview`") || !strings.Contains(mdOut, "**Audit ID**: `aud-clean-1`") {
+		t.Errorf("undo --dry-run md output missing Outcome/Audit ID:\n%s", mdOut)
+	}
+
+	out, err := h.run(cfgDir, "undo", "aud-clean-1", "--yes", "--format", "table")
+	if err != nil {
+		t.Fatalf("undo --yes failed: %v\nout=%s", err, out)
+	}
+	if !strings.Contains(out, "Outcome:") || !strings.Contains(out, "rollback-applied") || !strings.Contains(out, "Audit ID:") {
+		t.Errorf("undo --yes table output missing Outcome/Audit ID:\n%s", out)
 	}
 }

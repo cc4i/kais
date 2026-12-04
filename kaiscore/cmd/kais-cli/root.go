@@ -51,6 +51,9 @@ type buildOptions struct {
 	// allowInClusterFallback permits falling back to readerFactory when local kubeconfig has
 	// zero contexts and no --kubeconfig/--context flag was given (never for `ctx`).
 	allowInClusterFallback bool
+	// allowNoCluster allows local audit inspection (`audit`, `undo --list`) to run without
+	// any reachable cluster or kubeconfig.
+	allowNoCluster bool
 }
 
 func newRootCmd(deps cliDeps) *cobra.Command {
@@ -113,14 +116,17 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 
 		mgr, reader, ctxName, cleanup, err := resolveCluster(opts.allowInClusterFallback)
 		if err != nil {
-			return nil, nil, err
+			if !opts.allowNoCluster {
+				return nil, nil, err
+			}
+			mgr, reader, ctxName, cleanup = nil, nil, strings.TrimSpace(flags.context), func() {}
 		}
 
 		auditPath := deps.auditPath
 		if auditPath == "" {
 			auditPath = policy.DefaultAuditPath()
 		}
-		gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath))
+		gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath)).WithScrubber(scrubber)
 
 		var s1 engine.DecisionRouter
 		if p, ok := cfg.AI.Profiles[cfg.AI.System1Profile]; ok && p.Provider == engine.ProviderGeminiDecision {
@@ -311,20 +317,57 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	}
 	modelsCmd.Flags().BoolVar(&checkFlag, "check", true, "probe reachability and airgap compliance for configured profiles")
 
-	// 8. undo
+	// 8. audit
+	auditCmd := &cobra.Command{
+		Use:   "audit",
+		Short: "Inspect recorded patch and rollback entries in local audit.jsonl (works offline)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			view, err := dispatch(cmd, buildOptions{allowInClusterFallback: true, allowNoCluster: true}, engine.Action{Kind: engine.ActionCLI, Input: ":audit"})
+			if err != nil {
+				return err
+			}
+			return renderViewSpec(deps.stdout, view, flags.format)
+		},
+	}
+
+	// 9. undo
 	var undoDryRun bool
 	var undoYes bool
+	var undoList bool
 	undoCmd := &cobra.Command{
-		Use:   "undo <audit-id>",
-		Short: "Preview or apply a Server-Side Dry-Run rollback from audit.jsonl (active context must match)",
-		Args:  cobra.ExactArgs(1),
+		Use:   "undo [audit-id]",
+		Short: "List audit history (--list) or preview/apply a Server-Side Dry-Run rollback from audit.jsonl",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if !undoDryRun && !undoYes {
-				return fmt.Errorf("undo requires --dry-run to preview or --yes to apply rollback for audit %q", args[0])
+			if undoList {
+				if len(args) > 0 || undoDryRun || undoYes {
+					return errors.New("undo --list cannot be combined with an audit ID, --dry-run, or --yes")
+				}
+				view, err := dispatch(cmd, buildOptions{allowInClusterFallback: true, allowNoCluster: true}, engine.Action{Kind: engine.ActionUndo, Input: "--list"})
+				if err != nil {
+					return err
+				}
+				return renderViewSpec(deps.stdout, view, flags.format)
 			}
-			input := args[0]
+			if len(args) != 1 {
+				return errors.New("undo requires an <audit-id> (with --dry-run or --yes) or --list")
+			}
+			auditID := args[0]
+			if strings.TrimSpace(auditID) == "" || strings.ContainsAny(auditID, " \t\r\n") || strings.HasPrefix(auditID, "-") {
+				return fmt.Errorf("invalid audit ID %q", auditID)
+			}
+			if undoDryRun && undoYes {
+				return errors.New("undo --dry-run and --yes are mutually exclusive")
+			}
+			if !undoDryRun && !undoYes {
+				return fmt.Errorf("undo requires --dry-run to preview or --yes to apply rollback for audit %q", auditID)
+			}
+			input := auditID
 			if undoDryRun {
 				input += " --dry-run"
+			} else {
+				input += " --yes"
 			}
 			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionUndo, Input: input})
 			if err != nil {
@@ -333,10 +376,11 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			return renderViewSpec(deps.stdout, view, flags.format)
 		},
 	}
+	undoCmd.Flags().BoolVar(&undoList, "list", false, "list audit.jsonl entries and rollback eligibility (works offline)")
 	undoCmd.Flags().BoolVar(&undoDryRun, "dry-run", false, "preview rollback diff without applying")
 	undoCmd.Flags().BoolVar(&undoYes, "yes", false, "confirm rollback execution")
 
-	// 9. dash [sre|compute|topo|net]
+	// 10. dash [sre|compute|topo|net]
 	var dashBottomUp bool
 	dashCmd := &cobra.Command{
 		Use:   "dash [sre|compute|topo|net] [target]",
@@ -359,6 +403,6 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	}
 	dashCmd.Flags().BoolVar(&dashBottomUp, "bottom-up", false, "reverse blast-radius traversal direction for dash topo/net")
 
-	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, undoCmd, dashCmd)
+	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, auditCmd, undoCmd, dashCmd)
 	return root
 }

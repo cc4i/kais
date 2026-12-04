@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
+	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
 type stubReader struct {
@@ -19,6 +21,11 @@ type stubReader struct {
 	applyCalls  int
 	lastPatch   []byte
 	preYAML     string
+	postYAML    string
+	unifiedDiff string
+	pdbWarnings []string
+	liveDoc     *engine.ResourceDoc
+	applyErr    error
 }
 
 func (s *stubReader) Capabilities(context.Context) (*engine.ServerCapabilities, error) {
@@ -31,6 +38,10 @@ func (s *stubReader) PreferredGVR(context.Context, ...engine.GVR) (engine.GVR, b
 	return engine.GVRDeployments, true, nil
 }
 func (s *stubReader) Get(_ context.Context, _ engine.GVR, ns, name string) (*engine.ResourceDoc, error) {
+	if s.liveDoc != nil {
+		cp := *s.liveDoc
+		return &cp, nil
+	}
 	return &engine.ResourceDoc{
 		APIVersion: "apps/v1",
 		Kind:       "Deployment",
@@ -56,13 +67,22 @@ func (s *stubReader) CanI(context.Context, string, engine.GVR, string, string) (
 func (s *stubReader) DryRunPatch(_ context.Context, gvr engine.GVR, ns, name string, patch []byte, pt engine.PatchType) (*engine.PatchPreview, error) {
 	s.dryRunCalls++
 	s.lastPatch = append([]byte(nil), patch...)
+	postYAML := s.postYAML
+	if postYAML == "" && s.unifiedDiff == "" {
+		postYAML = "spec:\n  replicas: 4\n"
+	}
+	diff := s.unifiedDiff
+	if diff == "" {
+		diff = "- replicas: 2\n+ replicas: 4\n"
+	}
 	return &engine.PatchPreview{
 		Target:          engine.ResourceRef{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource, Namespace: ns, Name: name},
 		PatchType:       pt,
 		PreApplyYAML:    s.preYAML,
-		PostApplyYAML:   "spec:\n  replicas: 4\n",
-		UnifiedDiff:     "- replicas: 2\n+ replicas: 4\n",
+		PostApplyYAML:   postYAML,
+		UnifiedDiff:     diff,
 		AppliedPatch:    string(patch),
+		PDBWarnings:     s.pdbWarnings,
 		ResourceVersion: "42",
 		DryRunPassed:    true,
 	}, nil
@@ -70,6 +90,9 @@ func (s *stubReader) DryRunPatch(_ context.Context, gvr engine.GVR, ns, name str
 func (s *stubReader) ApplyPatch(_ context.Context, gvr engine.GVR, ns, name string, patch []byte, _ engine.PatchType) (*engine.ResourceDoc, error) {
 	s.applyCalls++
 	s.lastPatch = append([]byte(nil), patch...)
+	if s.applyErr != nil {
+		return nil, s.applyErr
+	}
 	return &engine.ResourceDoc{
 		APIVersion: "apps/v1",
 		Kind:       "Deployment",
@@ -248,5 +271,309 @@ func TestPolicyEdgeCasesRBACDenialAndAuditLookup(t *testing.T) {
 	// Invalid PolicyMode defaults safely to observe
 	if got := policy.NewGate(config.PolicyConfig{DefaultMode: "bad"}, false, store).EffectiveMode("any"); got != engine.PolicyObserve {
 		t.Errorf("invalid DefaultMode = %q, want observe", got)
+	}
+}
+
+func TestAuditStoreAppendDisablesHTMLEscapingForRedactedMarkers(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	store := policy.NewAuditStore(path)
+	if err := store.Append(policy.AuditRecord{
+		ID:           "aud-redacted-1",
+		Context:      "dev",
+		Action:       "patch",
+		AppliedPatch: `{"data":{"DB_PASSWORD":"<REDACTED>"}}`,
+		PreApplyYAML: "data:\n  DB_PASSWORD: \"<REDACTED>\"\n",
+		Decision:     "applied",
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if strings.Contains(string(raw), `\u003cREDACTED`) || strings.Contains(string(raw), `\u003e`) {
+		t.Fatalf("audit.jsonl HTML-escaped <REDACTED>:\n%s", string(raw))
+	}
+	if !strings.Contains(string(raw), "<REDACTED>") {
+		t.Fatalf("audit.jsonl missing literal <REDACTED>:\n%s", string(raw))
+	}
+	if _, err := store.FindByID(""); err == nil {
+		t.Errorf("FindByID(\"\") must fail closed")
+	}
+}
+
+func TestAuditWarningsAndPolicyErrorsNeverLeakRawSecrets(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	store := policy.NewAuditStore(path)
+	_ = store.Append(policy.AuditRecord{ID: "aud-ok", Context: "dev", Decision: "applied", PreApplyYAML: "spec:\n  replicas: 2\n"})
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	_, _ = f.WriteString("{corrupt ghp_1234567890abcdefghij1234567890ab\n")
+	_ = f.Close()
+
+	if _, err := store.List(); err == nil {
+		t.Fatalf("List() must fail closed on corrupt line")
+	} else if strings.Contains(err.Error(), "ghp_1234567890") {
+		t.Fatalf("List() error leaked raw corrupt line secret: %v", err)
+	}
+
+	recs, warnings, err := store.ListWithWarnings()
+	if err != nil {
+		t.Fatalf("ListWithWarnings: %v", err)
+	}
+	if len(recs) != 1 || recs[0].ID != "aud-ok" || len(warnings) != 1 {
+		t.Fatalf("unexpected ListWithWarnings: recs=%d warnings=%v", len(recs), warnings)
+	}
+	if strings.Contains(warnings[0], "ghp_1234567890") {
+		t.Fatalf("ListWithWarnings leaked raw secret in warning: %q", warnings[0])
+	}
+
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, store).WithScrubber(nil)
+	reader := &stubReader{
+		canIAllowed: true,
+		applyErr:    errors.Join(engine.ErrConflict, errors.New("conflict with ghp_1234567890abcdefghij1234567890ab")),
+	}
+	_, _, err = gate.ApplyApprovedPatch(context.Background(), reader, "dev", engine.GVRDeployments, "dev", "api", []byte(`{"spec":{"replicas":3}}`), engine.PatchMerge, nil, "m")
+	if !errors.Is(err, engine.ErrConflict) {
+		t.Fatalf("ApplyApprovedPatch lost engine.ErrConflict sentinel: %v", err)
+	}
+	if strings.Contains(err.Error(), "ghp_1234567890") {
+		t.Fatalf("ApplyApprovedPatch error leaked secret: %v", err)
+	}
+}
+
+func TestPolicyGateProposeAndApplyRejectSecretGVRAndInvalidOrRedactedPatches(t *testing.T) {
+	t.Parallel()
+
+	store := policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl"))
+	scrubber, err := redact.NewScrubber(redact.Options{CustomPatterns: []string{`CORP_KEY_[0-9]{6}`}})
+	if err != nil {
+		t.Fatalf("NewScrubber: %v", err)
+	}
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, store).WithScrubber(scrubber)
+	reader := &stubReader{canIAllowed: true, preYAML: "spec:\n  replicas: 2\n"}
+
+	var denied *policy.DeniedError
+	if _, _, err := gate.ProposePatch(context.Background(), reader, "dev", engine.GVRSecrets, "dev", "db-creds", []byte(`{"data":{"a":"b"}}`), engine.PatchMerge, "m"); !errors.As(err, &denied) {
+		t.Fatalf("ProposePatch on v1/secrets = %v, want *policy.DeniedError", err)
+	}
+	if _, _, err := gate.ApplyApprovedPatch(context.Background(), reader, "dev", engine.GVR{Group: "core", Version: "v1", Resource: "secret"}, "dev", "db-creds", []byte(`{"data":{"a":"b"}}`), engine.PatchMerge, nil, "m"); !errors.As(err, &denied) {
+		t.Fatalf("ApplyApprovedPatch on core/v1/secret = %v, want *policy.DeniedError", err)
+	}
+
+	badPatches := []string{
+		`not-json`,
+		`[{"op":"replace","path":"/spec/replicas","value":3}]`,
+		`{"metadata":null,"spec":{"replicas":3}}`,
+		`{"metadata":"bad","spec":{"replicas":3}}`,
+		`{"data":{"DB_PASSWORD":"raw-password"}}`,
+		`{"data":{"note":"CORP_KEY_123456"}}`,
+		`{"data":{"k":"<REDACTED>"}}`,
+		`{"data":{"k":"\u003cREDACTED\u003e"}}`,
+	}
+	for _, bp := range badPatches {
+		if _, _, err := gate.ProposePatch(context.Background(), reader, "dev", engine.GVRConfigMaps, "dev", "cfg", []byte(bp), engine.PatchMerge, "m"); err == nil {
+			t.Errorf("ProposePatch should reject bad patch %s", bp)
+		}
+		if _, _, err := gate.ApplyApprovedPatch(context.Background(), reader, "dev", engine.GVRConfigMaps, "dev", "cfg", []byte(bp), engine.PatchMerge, nil, "m"); err == nil {
+			t.Errorf("ApplyApprovedPatch should reject bad patch %s", bp)
+		}
+	}
+	if reader.dryRunCalls != 0 || reader.applyCalls != 0 {
+		t.Fatalf("rejected patches must trigger zero cluster calls, got dryRun=%d apply=%d", reader.dryRunCalls, reader.applyCalls)
+	}
+	if recs, _ := store.List(); len(recs) != 0 {
+		t.Fatalf("rejected patches must write zero audit records, got %d", len(recs))
+	}
+}
+
+func TestApplyApprovedPatchSanitizesPreApplyBeforeClusterWrite(t *testing.T) {
+	t.Parallel()
+
+	store := policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl"))
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, store)
+	reader := &stubReader{canIAllowed: true}
+
+	badPreview := &engine.PatchPreview{
+		PreApplyYAML: "spec:\n  replicas: 1\n---\nspec:\n  replicas: 2\n",
+		DryRunPassed: true,
+	}
+	if _, _, err := gate.ApplyApprovedPatch(context.Background(), reader, "dev", engine.GVRDeployments, "dev", "api", []byte(`{"spec":{"replicas":3}}`), engine.PatchMerge, badPreview, "m"); err == nil {
+		t.Fatalf("expected error for multi-doc PreApplyYAML in preview")
+	}
+	if reader.applyCalls != 0 {
+		t.Fatalf("malformed PreApplyYAML must fail BEFORE ApplyPatch, got applyCalls=%d", reader.applyCalls)
+	}
+}
+
+func TestPolicyGateScrubPreviewPreservesFallbackDiffWhenPreOrPostEmpty(t *testing.T) {
+	t.Parallel()
+
+	store := policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl"))
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, store)
+	reader := &stubReader{
+		canIAllowed: true,
+		preYAML:     "",
+		postYAML:    "",
+		unifiedDiff: "- token: secret-before-1\n+ token: secret-after-2\n+ replicas: 4\n",
+	}
+
+	preview, _, err := gate.ProposePatch(context.Background(), reader, "dev", engine.GVRDeployments, "dev", "api", []byte(`{"spec":{"replicas":4}}`), engine.PatchMerge, "m")
+	if err != nil {
+		t.Fatalf("ProposePatch: %v", err)
+	}
+	if strings.Contains(preview.UnifiedDiff, "secret-before-1") || strings.Contains(preview.UnifiedDiff, "secret-after-2") {
+		t.Fatalf("fallback UnifiedDiff leaked secret:\n%s", preview.UnifiedDiff)
+	}
+	if !strings.Contains(preview.UnifiedDiff, "+ replicas: 4") {
+		t.Fatalf("fallback UnifiedDiff was overwritten instead of preserved:\n%s", preview.UnifiedDiff)
+	}
+
+	// Important #5 regression: YAML-parse fallback & PDBWarnings scrub inline KV secrets (not just explicit tokens).
+	badYAMLReader := &stubReader{
+		canIAllowed: true,
+		preYAML:     ":::malformed\ndb_password: hunter2-pre\n",
+		postYAML:    ":::malformed\ndb_password: hunter2-post\n",
+		pdbWarnings: []string{"pdb blocked while password=pdb-secret-val"},
+	}
+	badPrev, _, err := gate.ProposePatch(context.Background(), badYAMLReader, "dev", engine.GVRDeployments, "dev", "api", []byte(`{"spec":{"replicas":4}}`), engine.PatchMerge, "m")
+	if err != nil {
+		t.Fatalf("ProposePatch(malformed preview): %v", err)
+	}
+	if strings.Contains(badPrev.PreApplyYAML, "hunter2-pre") || strings.Contains(badPrev.PostApplyYAML, "hunter2-post") {
+		t.Fatalf("malformed YAML fallback leaked inline KV secret: pre=%q post=%q", badPrev.PreApplyYAML, badPrev.PostApplyYAML)
+	}
+	if len(badPrev.PDBWarnings) == 0 || strings.Contains(badPrev.PDBWarnings[0], "pdb-secret-val") {
+		t.Fatalf("PDBWarnings leaked inline KV secret: %v", badPrev.PDBWarnings)
+	}
+}
+
+func TestPolicyGateListUndoableReasonsNoiseExclusionAndFullRFC7396Undo(t *testing.T) {
+	t.Parallel()
+
+	store := policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl"))
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, store)
+	if gate.ReadOnly() {
+		t.Errorf("ReadOnly() = true, want false")
+	}
+	if !policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, true, store).ReadOnly() {
+		t.Errorf("ReadOnly() = false for readOnly gate, want true")
+	}
+
+	fullPre := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n  namespace: dev\n  annotations:\n    keep: v1\nspec:\n  replicas: 2\n"
+	seed := []policy.AuditRecord{
+		{ID: "aud-noise-1", Context: "dev", Decision: "tool-read"},
+		{ID: "aud-noise-2", Context: "dev", Decision: "tool-error"},
+		{ID: "aud-noise-3", Context: "dev", Decision: "proposed"},
+		{ID: "aud-denied", Context: "dev", Decision: "denied"},
+		{ID: "aud-done", Context: "dev", Decision: "applied", Target: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "dev", Name: "api"}, PreApplyYAML: fullPre},
+		{ID: "aud-done-rb", Context: "dev", Action: "undo:aud-done", Decision: "rollback"},
+		{ID: "aud-other-ctx", Context: "prod", Decision: "applied", PreApplyYAML: fullPre},
+		{ID: "aud-no-ctx", Context: "", Decision: "applied", PreApplyYAML: fullPre},
+		{ID: "aud-secret", Context: "dev", Decision: "applied", Target: engine.ResourceRef{Version: "v1", Resource: "secrets", Namespace: "dev", Name: "s"}, PreApplyYAML: "data:\n  k: v\n"},
+		{ID: "aud-no-snap", Context: "dev", Decision: "applied", Target: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "dev", Name: "api"}},
+		{ID: "aud-raw-secret", Context: "dev", Decision: "applied", Target: engine.ResourceRef{Version: "v1", Resource: "configmaps", Namespace: "dev", Name: "cm"}, PreApplyYAML: "data:\n  DB_PASSWORD: raw-password\n"},
+		{ID: "aud-redacted", Context: "dev", Decision: "applied", Target: engine.ResourceRef{Version: "v1", Resource: "configmaps", Namespace: "dev", Name: "cm"}, PreApplyYAML: "data:\n  DB_PASSWORD: \"<REDACTED>\"\n"},
+		{ID: "aud-invalid", Context: "dev", Decision: "applied", Target: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "dev", Name: "api"}, PreApplyYAML: "spec:\n  a: 1\n---\nspec:\n  b: 2\n"},
+		{ID: "aud-good", Context: "dev", Action: "patch", Decision: "applied", Target: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "dev", Name: "api"}, PreApplyYAML: fullPre, Model: "gemini-4-neon"},
+	}
+	for _, r := range seed {
+		if err := store.Append(r); err != nil {
+			t.Fatalf("seed %s: %v", r.ID, err)
+		}
+	}
+
+	rows, warnings, err := gate.ListUndoable("dev", 0)
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("ListUndoable: err=%v warnings=%v", err, warnings)
+	}
+	byID := make(map[string]engine.AuditSummaryRow, len(rows))
+	for _, r := range rows {
+		if r.Decision == "tool-read" || r.Decision == "tool-error" || r.Decision == "proposed" {
+			t.Errorf("noise decision %q leaked into ListUndoable", r.Decision)
+		}
+		byID[r.ID] = r
+	}
+	wantReasons := map[string]string{
+		"aud-denied":     "not-applied",
+		"aud-done":       "already-rolled-back",
+		"aud-other-ctx":  "context-mismatch",
+		"aud-no-ctx":     "no-context",
+		"aud-secret":     "secret-blocked",
+		"aud-no-snap":    "no-snapshot",
+		"aud-raw-secret": "secret-in-snapshot",
+		"aud-redacted":   "redacted-snapshot",
+		"aud-invalid":    "invalid-snapshot",
+		"aud-good":       "",
+	}
+	for id, wantReason := range wantReasons {
+		r, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing row %q in ListUndoable", id)
+		}
+		if r.Reason != wantReason || r.Rollbackable != (wantReason == "") {
+			t.Errorf("row %q = (rollbackable=%v, reason=%q), want (rollbackable=%v, reason=%q)", id, r.Rollbackable, r.Reason, wantReason == "", wantReason)
+		}
+	}
+
+	liveReader := &stubReader{
+		canIAllowed: true,
+		liveDoc: &engine.ResourceDoc{
+			APIVersion: "apps/v1", Kind: "Deployment", Version: "99",
+			Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "dev", Name: "api"},
+			Raw: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata": map[string]any{
+					"name":            "api",
+					"namespace":       "dev",
+					"resourceVersion": "99",
+					"annotations":     map[string]any{"keep": "v1", "added-key": "remove-me"},
+				},
+				"spec": map[string]any{"replicas": int64(5)},
+			},
+		},
+	}
+	_, rbRec, err := gate.UndoForContext(context.Background(), liveReader, "dev", "aud-good", false)
+	if err != nil {
+		t.Fatalf("full-manifest UndoForContext: %v", err)
+	}
+	if rbRec.Decision != "rollback" || rbRec.Action != "undo:aud-good" {
+		t.Fatalf("unexpected rollback record: %+v", rbRec)
+	}
+	patchStr := string(liveReader.lastPatch)
+	if !strings.Contains(patchStr, `"added-key":null`) || !strings.Contains(patchStr, `"replicas":2`) || !strings.Contains(patchStr, `"resourceVersion":"99"`) {
+		t.Fatalf("expected RFC 7396 tombstone + replicas:2 + RV 99, got: %s", patchStr)
+	}
+
+	_ = store.Append(policy.AuditRecord{
+		ID: "aud-eq", Context: "dev", Decision: "applied",
+		Target:       engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "dev", Name: "api"},
+		PreApplyYAML: fullPre,
+	})
+	eqReader := &stubReader{
+		canIAllowed: true,
+		liveDoc: &engine.ResourceDoc{
+			APIVersion: "apps/v1", Kind: "Deployment", Version: "100",
+			Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "dev", Name: "api"},
+			Raw: map[string]any{
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "api", "namespace": "dev", "resourceVersion": "100", "annotations": map[string]any{"keep": "v1"}},
+				"spec":       map[string]any{"replicas": int64(2)},
+			},
+		},
+	}
+	if _, _, err := gate.UndoForContext(context.Background(), eqReader, "dev", "aud-eq", false); err == nil || !strings.Contains(err.Error(), "already matches pre-apply state") {
+		t.Fatalf("equal-state undo err = %v, want 'already matches pre-apply state'", err)
+	}
+	if eqReader.applyCalls != 0 {
+		t.Fatalf("equal-state undo must not call ApplyPatch")
 	}
 }

@@ -31,7 +31,7 @@ help:
 	@echo "  make build          - Build full kais binary"
 	@echo "  make cover          - Run Go test coverage profile"
 	@echo "  make eval           - Run continuous AI regression evals + Tier 3 dataset SHA-256 & grader mutant checks"
-	@echo "  make check-bands    - Evaluate Stage 6 operational control bands (bands.yaml)"
+	@echo "  make check-bands    - Evaluate Stage 6 operational control bands (.sdlc/bands.yaml)"
 	@echo "  make new-intent     - Scaffold a new Stage 1 dated YAML intent artifact (TITLE='...')"
 	@echo "  make docs-index     - Regenerate docs/INDEX.md from YAML front matter"
 	@echo "  make audit          - Run docs-chain, index, directive, and feature-map governance gates"
@@ -46,10 +46,10 @@ init: install-hooks
 	@echo "✅ Initialization complete. Review AGENTS.md, GEMINI.md, docs/INDEX.md, and docs/plans/00-ROADMAP.md."
 
 install-hooks:
-	@bash ./scripts/install-hooks.sh
+	@bash ./.sdlc/scripts/install-hooks.sh
 
 verify:
-	@bash ./scripts/verify.sh
+	@bash ./.sdlc/scripts/verify.sh
 
 test:
 	@echo "🧪 Running Go test suites..."
@@ -69,8 +69,8 @@ test:
 	fi
 
 lint:
-	@bash ./scripts/check-artifacts.sh
-	@python3 ./scripts/check_agents_md.py
+	@bash ./.sdlc/scripts/check-artifacts.sh
+	@python3 ./.sdlc/scripts/check_agents_md.py
 	@if [ -f "kaiscore/go.mod" ]; then \
 		(cd kaiscore && go vet ./...); \
 		if command -v golangci-lint >/dev/null 2>&1; then (cd kaiscore && golangci-lint run); fi; \
@@ -133,22 +133,22 @@ eval:
 	@python3 ./evals/run_evals.py
 
 check-bands:
-	@python3 ./scripts/check-control-bands.py
+	@python3 ./.sdlc/scripts/check-control-bands.py
 
 new-intent:
 	@if [ -z "$(TITLE)" ]; then \
 		echo "Usage: make new-intent TITLE='Feature Name'"; \
 		exit 1; \
 	fi
-	@bash ./scripts/new-intent.sh "$(TITLE)"
+	@bash ./.sdlc/scripts/new-intent.sh "$(TITLE)"
 
 docs-index:
-	@python3 ./scripts/generate_docs_index.py
+	@python3 ./.sdlc/scripts/generate_docs_index.py
 
 audit:
-	@bash ./scripts/check-artifacts.sh
-	@python3 ./scripts/check_agents_md.py
-	@python3 ./scripts/check_feature_map.py
+	@bash ./.sdlc/scripts/check-artifacts.sh
+	@python3 ./.sdlc/scripts/check_agents_md.py
+	@python3 ./.sdlc/scripts/check_feature_map.py
 
 release:
 	@if [ -z "$(VERSION)" ]; then \

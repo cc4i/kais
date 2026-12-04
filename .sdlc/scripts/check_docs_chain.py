@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""Enforce YAML front-matter SDLC artifact chain integrity and citation validity.
+
+Pure Python 3.14 stdlib so CI can run this before package installation.
+Legacy numbered artifacts (`000-*.md` through `<legacy_max_number>-*.md`, default 12)
+without YAML front matter are grandfathered cleanly; all higher-numbered artifacts,
+dated `YYYY-MM-DD-*.md` artifacts, and files carrying YAML front matter are enforced strictly.
+
+Checks:
+1. Shape: `slug`, `kind` (matching directory), valid `status` per kind state
+   machine, `parent` on plans (resolving spec or explicit `none`), and
+   `shipped:` on `shipped` plans.
+2. Slug consistency & Hard Confirm for Design: intent cannot remain
+   `proposed`/`rejected` once a spec or plan shares its slug; no non-abandoned
+   plan may point at a `draft` spec; plan `parent` must be a spec artifact
+   carrying the same slug.
+3. Shipped commit reachability: `shipped:` must be a hex commit SHA present in
+   git and reachable from `HEAD` (gracefully degraded on shallow clones).
+4. Repo-wide citations: every `docs/{intent,specs,plans}/<dated>.md` reference
+   in tracked files must exist on disk.
+5. Bidirectional plan checkboxes: `shipped` plans may not have unticked `- [ ]`
+   boxes; non-shipped plans with `- [x]` boxes and zero `- [ ]` boxes fail.
+6. Branch/staged code traceability (`--require-plan-for-code`): when changed
+   files touch configured `code_prefixes`, requires zero `draft` specs and at
+   least one active (`approved` / `in-progress`) or newly branch-shipped YAML plan
+   (historical shipped plans on `main` never authorize new code changes).
+7. Spec Mermaid diagrams (`require_spec_mermaid`, `spec_mermaid_since`): active YAML
+   specs dated on or after `spec_mermaid_since` must contain a fenced Mermaid
+   architecture diagram (`flowchart`, `graph`, `architecture-beta`, `block-beta`,
+   or C4) and either a Mermaid `sequenceDiagram` block or explicit `N/A` in the
+   Sequence Diagram section.
+
+Exit codes: 0 clean, 1 violations found.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import pathlib
+import re
+import subprocess
+import sys
+from typing import Any
+
+
+def _resolve_repo_root(script_file: str | pathlib.Path) -> pathlib.Path:
+    script_dir = pathlib.Path(script_file).resolve().parent
+    if script_dir.name == "scripts" and script_dir.parent.name == ".sdlc":
+        return script_dir.parent.parent
+    return script_dir.parent
+
+
+REPO = _resolve_repo_root(__file__)
+BASE_CANDIDATES = ("origin/main", "main")
+DEFAULT_LEGACY_MAX_NUMBER = 12
+DEFAULT_REQUIRE_SPEC_MERMAID = True
+DEFAULT_SPEC_MERMAID_SINCE = "2026-12-02"
+DEFAULT_REQUIRE_SPEC_ALTERNATIVES = True
+DEFAULT_SPEC_ALTERNATIVES_SINCE = "2026-12-03"
+DEFAULT_CODE_PREFIXES: tuple[str, ...] = (
+    "src/",
+    "app/",
+    "backend/",
+    "frontend/",
+    "packages/",
+    "lib/",
+    "cmd/",
+    "pkg/",
+    "services/",
+    "scripts/",
+    "README.md",
+    "AGENTS.md",
+)
+
+STATES: dict[str, set[str]] = {
+    "intent": {"proposed", "accepted", "superseded", "rejected"},
+    "spec": {"draft", "approved", "superseded"},
+    "plan": {"draft", "approved", "in-progress", "shipped", "abandoned"},
+    "report": {"final"},
+}
+
+KIND_OF_DIR: dict[str, str] = {
+    "intent": "intent",
+    "specs": "spec",
+    "plans": "plan",
+    "reports": "report",
+}
+
+DECIDED_INTENT = frozenset({"accepted", "superseded"})
+ACTIVE_PLAN = frozenset({"approved", "in-progress"})
+
+_LEGACY_NUMBERED = re.compile(r"^([0-9]{3})-.*\.md$")
+_CITATION = re.compile(r"docs/(?:specs|plans|intent)/\d{4}-\d{2}-\d{2}-[0-9A-Za-z._-]*\.md")
+_SHA = re.compile(r"[0-9a-f]{7,40}")
+_OPEN_BOX = re.compile(r"^\s*[-*]\s\[ \]", re.MULTILINE)
+_DONE_BOX = re.compile(r"^\s*[-*]\s\[[xX]\]", re.MULTILINE)
+_SKIP_FILENAMES = frozenset({"README.md", "00-ROADMAP.md"})
+_DATED_PREFIX = re.compile(r"^(\d{4}-\d{2}-\d{2})-")
+_MERMAID_FENCE = re.compile(r"```mermaid[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_ARCH_MERMAID = re.compile(
+    r"^\s*(?:flowchart|graph|architecture-beta|block-beta|C4Context|C4Container|C4Component)\b",
+    re.MULTILINE,
+)
+_SEQ_MERMAID = re.compile(r"^\s*sequenceDiagram\b", re.MULTILINE)
+_SEQ_SECTION = re.compile(
+    r"^#{2,4}\s+[^\n]*sequence\s+diagram[^\n]*(?:\n(.*?))?(?=^#{1,4}\s|\Z)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+_ALT_SECTION = re.compile(
+    r"^#{2,4}\s+[^\n]*alternatives\s+considered[^\n]*(?:\n(.*?))?(?=^#{1,4}\s|\Z)",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+_BRACKET_PLACEHOLDER = re.compile(r"\[[^\]]+\]")
+_NA_MARKER = re.compile(r"\bN/A\b", re.IGNORECASE)
+_CITATION_SKIP = re.compile(
+    r"(?:^|/)(?:tests?|__tests__)/"
+    r"|(?:^|/)test_[^/]+\.py$"
+    r"|\.(?:test|spec)\.(?:ts|tsx|js|jsx|mts|cts)$"
+    r"|^docs/reviews/"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Artifact:
+    rel: str
+    name: str
+    kind: str
+    slug: str | None
+    status: str | None
+    parent: str | None
+    shipped: str | None
+
+
+def _load_guard_config(repo: pathlib.Path) -> dict[str, Any]:
+    cfg_path = repo / ".sdlc" / "guard.json"
+    if not cfg_path.is_file():
+        cfg_path = repo / "sdlc-guard.json"
+    if not cfg_path.is_file():
+        return {}
+    try:
+        loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def read_front_matter(path: pathlib.Path) -> dict[str, str] | None:
+    """Parse leading flat YAML `---` front matter without external dependencies."""
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    if not text.startswith("---\n"):
+        return None
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        return None
+    fields: dict[str, str] = {}
+    for line in text[4:end].split("\n"):
+        if ":" in line:
+            key, _, value = line.partition(":")
+            fields[key.strip()] = value.split("#")[0].strip()
+    return fields
+
+
+def read_artifacts(
+    docs: pathlib.Path,
+    repo: pathlib.Path,
+    problems: list[str],
+    *,
+    legacy_max_number: int = DEFAULT_LEGACY_MAX_NUMBER,
+) -> list[Artifact]:
+    artifacts: list[Artifact] = []
+    for directory, kind in KIND_OF_DIR.items():
+        folder = docs / directory
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.glob("*.md")):
+            if path.name in _SKIP_FILENAMES:
+                continue
+            rel = path.relative_to(repo).as_posix()
+            fields = read_front_matter(path)
+            if fields is None:
+                legacy_match = _LEGACY_NUMBERED.match(path.name)
+                if legacy_match and int(legacy_match.group(1)) <= legacy_max_number:
+                    continue
+                problems.append(f"{rel}: no YAML front matter block")
+                artifacts.append(Artifact(rel, path.name, kind, None, None, None, None))
+                continue
+            for required in ("slug", "kind", "status"):
+                if not fields.get(required):
+                    problems.append(f"{rel}: front matter is missing `{required}`")
+            if fields.get("kind") not in (None, "", kind):
+                problems.append(
+                    f"{rel}: kind is `{fields['kind']}` but it sits in docs/{directory}/"
+                )
+            status = fields.get("status")
+            if status and status not in STATES[kind]:
+                allowed = ", ".join(sorted(STATES[kind]))
+                problems.append(f"{rel}: status `{status}` is not one of: {allowed}")
+
+            parent = fields.get("parent")
+            if kind == "plan":
+                if not parent:
+                    problems.append(
+                        f"{rel}: a plan must declare `parent` (a spec path, or `none`)"
+                    )
+                elif parent != "none" and not (repo / parent).exists():
+                    problems.append(f"{rel}: parent `{parent}` does not resolve")
+                if status == "shipped" and not fields.get("shipped"):
+                    problems.append(
+                        f"{rel}: status is shipped but there is no `shipped:` commit SHA"
+                    )
+            artifacts.append(
+                Artifact(
+                    rel=rel,
+                    name=path.name,
+                    kind=kind,
+                    slug=fields.get("slug") or None,
+                    status=status or None,
+                    parent=parent or None,
+                    shipped=fields.get("shipped") or None,
+                )
+            )
+    return artifacts
+
+
+def check_slug_consistency(
+    artifacts: list[Artifact], repo: pathlib.Path, problems: list[str]
+) -> int:
+    by_slug: dict[str, list[Artifact]] = {}
+    for artifact in artifacts:
+        if artifact.slug:
+            by_slug.setdefault(artifact.slug, []).append(artifact)
+    by_rel = {artifact.rel: artifact for artifact in artifacts}
+    checked = 0
+
+    for slug, group in sorted(by_slug.items()):
+        intent = next((a for a in group if a.kind == "intent"), None)
+        specs = [a for a in group if a.kind == "spec"]
+        plans = [a for a in group if a.kind == "plan"]
+        downstream = specs + plans
+
+        if intent is not None and intent.status is not None and downstream:
+            checked += 1
+            if intent.status not in DECIDED_INTENT:
+                names = ", ".join(sorted(d.name for d in downstream))
+                verdict = (
+                    "was rejected, but"
+                    if intent.status == "rejected"
+                    else f"is still `{intent.status}`, but"
+                )
+                problems.append(
+                    f"{intent.rel}: {verdict} {names} already exists for slug `{slug}`"
+                )
+
+        # Hard Confirm for Design: no non-abandoned plan may point at a still-draft spec
+        specs_by_rel = {s.rel: s for s in specs}
+        for plan in (p for p in plans if p.status not in (None, "abandoned")):
+            spec = specs_by_rel.get(str(plan.parent))
+            if spec is not None and spec.status == "draft":
+                checked += 1
+                problems.append(
+                    f"{plan.rel}: is `{plan.status}` while its spec {spec.name} is still `draft` "
+                    "(obtain human design confirmation before advancing)"
+                )
+
+    for plan in artifacts:
+        if plan.kind != "plan" or plan.parent in (None, "none"):
+            continue
+        target = by_rel.get(str(plan.parent))
+        if target is None:
+            if (repo / str(plan.parent)).exists():
+                checked += 1
+                problems.append(
+                    f"{plan.rel}: parent `{plan.parent}` exists but is not an artifact"
+                )
+            continue
+        checked += 1
+        if target.kind != "spec":
+            problems.append(
+                f"{plan.rel}: parent `{plan.parent}` is a {target.kind}, not a spec"
+            )
+        elif target.slug != plan.slug:
+            problems.append(
+                f"{plan.rel}: parent `{plan.parent}` carries slug `{target.slug}`, "
+                f"not `{plan.slug}`"
+            )
+    return checked
+
+
+def _git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], capture_output=True, text=True, cwd=repo)
+
+
+def _resolve_base(repo: pathlib.Path, explicit: str | None) -> str | None:
+    candidates = (explicit,) if explicit else BASE_CANDIDATES
+    for ref in candidates:
+        if ref and _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode == 0:
+            return ref
+    return None
+
+
+def _branch_context(
+    repo: pathlib.Path, base: str | None
+) -> tuple[set[str], str | None, str | None]:
+    if _git(repo, "rev-parse", "--git-dir").returncode != 0:
+        return set(), None, None
+    branch = _git(repo, "symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip() or None
+    resolved_base = _resolve_base(repo, base)
+    merge_base = ""
+    changed: set[str] = set()
+    if resolved_base and _git(repo, "rev-parse", "--verify", "HEAD").returncode == 0:
+        merge_base = _git(repo, "merge-base", resolved_base, "HEAD").stdout.strip()
+        head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        if merge_base and merge_base != head:
+            diff_out = _git(repo, "diff", "--name-only", f"{merge_base}..HEAD").stdout
+            changed.update(line.strip() for line in diff_out.splitlines() if line.strip())
+
+    status_out = _git(repo, "status", "--porcelain").stdout
+    for line in status_out.splitlines():
+        if len(line) >= 4:
+            path = line[3:].strip()
+            if " -> " in path:
+                path = path.split(" -> ", 1)[1].strip()
+            if path:
+                changed.add(path)
+    return changed, (merge_base or None), branch
+
+
+def _changed_files(
+    repo: pathlib.Path, *, staged: bool, base: str | None
+) -> tuple[set[str], str | None]:
+    if _git(repo, "rev-parse", "--git-dir").returncode != 0:
+        return set(), None
+    if staged:
+        out = _git(repo, "diff", "--cached", "--name-only", "--diff-filter=ACMR").stdout
+        return {line.strip() for line in out.splitlines() if line.strip()}, None
+
+    changed, merge_base, _ = _branch_context(repo, base)
+    return changed, merge_base
+
+
+def check_code_changes_have_plan(
+    artifacts: list[Artifact],
+    repo: pathlib.Path,
+    code_prefixes: tuple[str, ...],
+    *,
+    staged: bool,
+    base: str | None,
+    problems: list[str],
+) -> int:
+    changed, merge_base = _changed_files(repo, staged=staged, base=base)
+    changed_code = sorted(
+        path for path in changed if any(path == p or path.startswith(p) for p in code_prefixes)
+    )
+    if not changed_code:
+        return 0
+
+    draft_specs = [a.rel for a in artifacts if a.kind == "spec" and a.status == "draft"]
+    if draft_specs:
+        problems.append(
+            f"code changes ({', '.join(changed_code[:5])}) are blocked while design spec(s) sit at "
+            f"`status: draft`: {', '.join(draft_specs)}. Confirm design before implementing."
+        )
+        return len(changed_code)
+
+    active_plans = [a for a in artifacts if a.kind == "plan" and a.status in ACTIVE_PLAN]
+    if active_plans:
+        return len(changed_code)
+
+    # Allow a branch PR (both branch diff and staged follow-up commits) whose plan was
+    # stamped `shipped` ON THIS BRANCH (not inherited from main).
+    branch_changed, branch_merge_base, current_branch = _branch_context(repo, base)
+    eff_merge_base = merge_base or branch_merge_base
+    if current_branch not in ("main", "master") and eff_merge_base:
+        has_head = _git(repo, "rev-parse", "--verify", "--quiet", "HEAD").returncode == 0
+        branch_shipped: list[Artifact] = []
+        for art in artifacts:
+            if art.kind != "plan" or art.status != "shipped" or art.rel not in branch_changed:
+                continue
+            if not art.shipped or not _SHA.fullmatch(art.shipped):
+                continue
+            if not has_head or _git(repo, "cat-file", "-e", f"{art.shipped}^{{commit}}").returncode != 0:
+                continue
+            if _git(repo, "merge-base", "--is-ancestor", art.shipped, "HEAD").returncode != 0:
+                continue
+            if _git(repo, "merge-base", "--is-ancestor", art.shipped, eff_merge_base).returncode == 0:
+                continue
+            branch_shipped.append(art)
+        if branch_shipped:
+            return len(changed_code)
+
+    scope_label = "staged diff" if staged else "branch diff"
+    sample = ", ".join(changed_code[:5])
+    if len(changed_code) > 5:
+        sample += f" (+{len(changed_code) - 5} more)"
+    problems.append(
+        f"{scope_label} modifies code ({sample}) without an active (`approved` or `in-progress`) "
+        "or newly branch-shipped YAML plan in `docs/plans/`. Historical `shipped` plans and "
+        "legacy artifacts do not authorize new code changes."
+    )
+    return len(changed_code)
+
+
+def check_shipped_commits(
+    artifacts: list[Artifact], repo: pathlib.Path, problems: list[str]
+) -> int:
+    stamped = [a for a in artifacts if a.kind == "plan" and a.shipped]
+    if not stamped:
+        return 0
+    if _git(repo, "rev-parse", "--git-dir").returncode != 0:
+        print(f"docs-chain: not a git checkout; {len(stamped)} shipped commit(s) unverified")
+        return 0
+    if _git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "true":
+        print(f"docs-chain: shallow clone; {len(stamped)} shipped commit(s) unverified")
+        return 0
+    if _git(repo, "rev-parse", "--verify", "HEAD").returncode != 0:
+        print(f"docs-chain: no commits yet; {len(stamped)} shipped commit(s) unverified")
+        return 0
+
+    verdicts: dict[str, str | None] = {}
+    for sha in sorted({str(a.shipped) for a in stamped}):
+        if not _SHA.fullmatch(sha):
+            verdicts[sha] = "is not a commit SHA (branches, tags, or HEAD move)"
+        elif _git(repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
+            verdicts[sha] = "is not a commit in this repository"
+        elif _git(repo, "merge-base", "--is-ancestor", sha, "HEAD").returncode != 0:
+            verdicts[sha] = "is a commit, but is not reachable from HEAD"
+        else:
+            verdicts[sha] = None
+
+    for plan in stamped:
+        why = verdicts[str(plan.shipped)]
+        if why is not None:
+            problems.append(f"{plan.rel}: shipped `{plan.shipped}` {why}")
+    return len(stamped)
+
+
+def check_citations(repo: pathlib.Path, problems: list[str]) -> int:
+    ls = _git(repo, "ls-files", "-z")
+    if ls.returncode != 0:
+        return 0
+    checked = 0
+    for name in ls.stdout.split("\0"):
+        if not name or _CITATION_SKIP.search(name):
+            continue
+        path = repo / name
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for match in sorted(set(_CITATION.findall(text))):
+            checked += 1
+            if not (repo / match).exists():
+                problems.append(f"{name}: cites `{match}`, which does not exist")
+    return checked
+
+
+def check_plan_checkboxes(
+    artifacts: list[Artifact], repo: pathlib.Path, problems: list[str]
+) -> int:
+    checked = 0
+    for art in artifacts:
+        if art.kind != "plan" or art.status != "shipped":
+            continue
+        checked += 1
+        text = (repo / art.rel).read_text(encoding="utf-8", errors="ignore")
+        open_boxes = _OPEN_BOX.findall(text)
+        if open_boxes:
+            problems.append(
+                f"{art.rel}: shipped with {len(open_boxes)} unticked task box(es). "
+                "Tick completed items or rewrite dropped tasks as `- [x] Task - DROPPED: <reason>`."
+            )
+    return checked
+
+
+def check_finished_plans_are_stamped(
+    artifacts: list[Artifact], repo: pathlib.Path, problems: list[str]
+) -> int:
+    checked = 0
+    for art in artifacts:
+        if art.kind != "plan" or art.status in ("shipped", "abandoned", None):
+            continue
+        text = (repo / art.rel).read_text(encoding="utf-8", errors="ignore")
+        if _DONE_BOX.search(text) and not _OPEN_BOX.search(text):
+            checked += 1
+            problems.append(
+                f"{art.rel}: every task is ticked but status is {art.status!r}. "
+                "Stamp `status: shipped` with `shipped: <sha>` or untick incomplete tasks."
+            )
+    return checked
+
+
+def check_plans_account_for_feature_map(
+    artifacts: list[Artifact], repo: pathlib.Path, problems: list[str]
+) -> int:
+    """When docs/FEATURE-MAP.md exists, shipped plans must explicitly account for it."""
+    feature_map_rel = "docs/FEATURE-MAP.md"
+    if not (repo / feature_map_rel).is_file():
+        return 0
+    checked = 0
+    for art in artifacts:
+        if art.kind != "plan" or art.status != "shipped":
+            continue
+        checked += 1
+        text = (repo / art.rel).read_text(encoding="utf-8", errors="ignore")
+        if feature_map_rel not in text:
+            problems.append(
+                f"{art.rel}: shipped without accounting for `{feature_map_rel}`. "
+                "Add a task line naming it (ticked, or `- [x] Update docs/FEATURE-MAP.md - DROPPED: <reason>`)."
+            )
+    return checked
+
+
+def check_spec_mermaid_diagrams(
+    artifacts: list[Artifact],
+    repo: pathlib.Path,
+    problems: list[str],
+    *,
+    require_spec_mermaid: bool = DEFAULT_REQUIRE_SPEC_MERMAID,
+    spec_mermaid_since: str = DEFAULT_SPEC_MERMAID_SINCE,
+) -> int:
+    """Require Mermaid architecture diagram + sequence diagram (or N/A) in active specs."""
+    if not require_spec_mermaid:
+        return 0
+    checked = 0
+    for art in artifacts:
+        if art.kind != "spec" or art.status in (None, "superseded"):
+            continue
+        if spec_mermaid_since:
+            date_match = _DATED_PREFIX.match(art.name)
+            if date_match and date_match.group(1) < spec_mermaid_since:
+                continue
+        checked += 1
+        text = (repo / art.rel).read_text(encoding="utf-8", errors="ignore")
+        blocks = _MERMAID_FENCE.findall(text)
+        has_arch = any(_ARCH_MERMAID.search(body) for body in blocks)
+        if not has_arch:
+            problems.append(
+                f"{art.rel}: missing required Mermaid architecture diagram block "
+                "(add a fenced `mermaid` `flowchart` or architecture diagram)."
+            )
+        has_seq = any(_SEQ_MERMAID.search(body) for body in blocks)
+        if not has_seq:
+            has_na = any(
+                _NA_MARKER.search(match.group(0)) for match in _SEQ_SECTION.finditer(text)
+            )
+            if not has_na:
+                problems.append(
+                    f"{art.rel}: missing Mermaid `sequenceDiagram` for complex flows "
+                    "(add a `sequenceDiagram` block or state `N/A` in the Sequence Diagram section)."
+                )
+    return checked
+
+
+def check_spec_alternatives(
+    artifacts: list[Artifact],
+    repo: pathlib.Path,
+    problems: list[str],
+    *,
+    require_spec_alternatives: bool,
+    spec_alternatives_since: str,
+) -> int:
+    if not require_spec_alternatives:
+        return 0
+    checked = 0
+    for art in artifacts:
+        if art.kind != "spec" or art.status in (None, "superseded"):
+            continue
+        if spec_alternatives_since:
+            date_match = _DATED_PREFIX.match(art.name)
+            if not date_match or date_match.group(1) < spec_alternatives_since:
+                continue
+        checked += 1
+        text = (repo / art.rel).read_text(encoding="utf-8", errors="ignore")
+        match = _ALT_SECTION.search(text)
+        if match is None:
+            problems.append(
+                f"{art.rel}: missing required 'Alternatives Considered' section "
+                "(document declined architectural options and trade-offs)."
+            )
+            continue
+        body = _HTML_COMMENT.sub("", match.group(1) or "")
+        substantive = False
+        for raw_line in body.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or all(ch in "-_* " for ch in stripped):
+                continue
+            if stripped.startswith("*") and stripped.endswith("*") and stripped.count("*") == 2:
+                continue
+            cleaned = _BRACKET_PLACEHOLDER.sub("", stripped)
+            if re.search(r"[A-Za-z]{2,}", cleaned):
+                substantive = True
+                break
+        if not substantive:
+            problems.append(
+                f"{art.rel}: 'Alternatives Considered' contains only empty template placeholders "
+                "(add substantive declined options and rationale)."
+            )
+    return checked
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify SDLC docs chain integrity.")
+    parser.add_argument("--repo", default=str(REPO), help="Repository root path")
+    parser.add_argument(
+        "--require-plan-for-code",
+        action="store_true",
+        help="Fail when changed code files lack an active or newly branch-shipped YAML plan",
+    )
+    parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="Check staged diff (use with --require-plan-for-code in pre-commit hooks)",
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Base git ref for branch diff (default: origin/main, main)",
+    )
+    args = parser.parse_args(argv)
+
+    repo = pathlib.Path(args.repo).resolve()
+    docs = repo / "docs"
+    guard_cfg = _load_guard_config(repo)
+    legacy_max_raw = guard_cfg.get("legacy_max_number", DEFAULT_LEGACY_MAX_NUMBER)
+    legacy_max_number = int(legacy_max_raw) if isinstance(legacy_max_raw, int) else DEFAULT_LEGACY_MAX_NUMBER
+    require_spec_mermaid = bool(
+        guard_cfg.get("require_spec_mermaid", DEFAULT_REQUIRE_SPEC_MERMAID)
+    )
+    spec_mermaid_since_raw = guard_cfg.get("spec_mermaid_since", DEFAULT_SPEC_MERMAID_SINCE)
+    spec_mermaid_since = (
+        str(spec_mermaid_since_raw)
+        if isinstance(spec_mermaid_since_raw, str)
+        else DEFAULT_SPEC_MERMAID_SINCE
+    )
+    require_spec_alternatives = bool(
+        guard_cfg.get("require_spec_alternatives", DEFAULT_REQUIRE_SPEC_ALTERNATIVES)
+    )
+    spec_alts_since_raw = guard_cfg.get(
+        "spec_alternatives_since", DEFAULT_SPEC_ALTERNATIVES_SINCE
+    )
+    spec_alternatives_since = (
+        str(spec_alts_since_raw)
+        if isinstance(spec_alts_since_raw, str)
+        else DEFAULT_SPEC_ALTERNATIVES_SINCE
+    )
+    code_prefixes = tuple(str(p) for p in (guard_cfg.get("code_prefixes") or DEFAULT_CODE_PREFIXES))
+    problems: list[str] = []
+
+    artifacts = read_artifacts(docs, repo, problems, legacy_max_number=legacy_max_number)
+    rules = check_slug_consistency(artifacts, repo, problems)
+    commits = check_shipped_commits(artifacts, repo, problems)
+    citations = check_citations(repo, problems)
+    boxes = check_plan_checkboxes(artifacts, repo, problems)
+    check_finished_plans_are_stamped(artifacts, repo, problems)
+    mapped = check_plans_account_for_feature_map(artifacts, repo, problems)
+    spec_diagrams = check_spec_mermaid_diagrams(
+        artifacts,
+        repo,
+        problems,
+        require_spec_mermaid=require_spec_mermaid,
+        spec_mermaid_since=spec_mermaid_since,
+    )
+    spec_alternatives = check_spec_alternatives(
+        artifacts,
+        repo,
+        problems,
+        require_spec_alternatives=require_spec_alternatives,
+        spec_alternatives_since=spec_alternatives_since,
+    )
+    code_checked = 0
+    if args.require_plan_for_code:
+        code_checked = check_code_changes_have_plan(
+            artifacts,
+            repo,
+            code_prefixes,
+            staged=args.staged,
+            base=args.base,
+            problems=problems,
+        )
+
+    if problems:
+        print(f"docs-chain: {len(problems)} problem(s)\n")
+        for problem in problems:
+            print(f"  {problem}")
+        return 1
+
+    extra = f", {code_checked} changed code file(s) traced" if args.require_plan_for_code else ""
+    print(
+        f"docs-chain: {len(artifacts)} YAML artifacts, {citations} citations, "
+        f"{commits} shipped commits, {boxes} shipped plans, {mapped} feature-map checks, "
+        f"{spec_diagrams} spec diagram check(s), {spec_alternatives} spec alternatives check(s), "
+        f"{rules} cross-artifact rules{extra}, all consistent"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

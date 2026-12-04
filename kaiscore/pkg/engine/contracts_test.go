@@ -1,7 +1,11 @@
 package engine_test
 
 import (
+	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
@@ -218,5 +222,81 @@ func TestSeverityAndHealthScoreInvariants(t *testing.T) {
 	report.Score = 88
 	if err := report.Validate(); err != nil {
 		t.Errorf("expected valid HealthReport, got %v", err)
+	}
+}
+
+func TestPhase41EngineErrorsAuditSummaryRowAndViewSpecJSON(t *testing.T) {
+	t.Parallel()
+
+	for _, sentinel := range []error{engine.ErrConflict, engine.ErrForbidden, engine.ErrNotFound} {
+		if sentinel == nil || sentinel.Error() == "" {
+			t.Fatalf("expected non-empty sentinel error")
+		}
+	}
+	if errors.Is(engine.ErrConflict, engine.ErrForbidden) || errors.Is(engine.ErrConflict, engine.ErrNotFound) || errors.Is(engine.ErrForbidden, engine.ErrNotFound) {
+		t.Fatalf("sentinel errors must be distinct")
+	}
+
+	ts := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	row := engine.AuditSummaryRow{
+		ID:           "aud-1",
+		Timestamp:    ts,
+		Context:      "staging-gke",
+		Action:       "patch",
+		Target:       engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "api"},
+		Decision:     "applied",
+		Rollbackable: true,
+	}
+	raw, err := json.Marshal(row)
+	if err != nil {
+		t.Fatalf("marshal AuditSummaryRow: %v", err)
+	}
+	s := string(raw)
+	for _, want := range []string{`"id":"aud-1"`, `"context":"staging-gke"`, `"decision":"applied"`, `"rollbackable":true`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("AuditSummaryRow JSON missing %s: %s", want, s)
+		}
+	}
+	for _, omit := range []string{`"model"`, `"reason"`} {
+		if strings.Contains(s, omit) {
+			t.Errorf("AuditSummaryRow JSON should omit empty %s: %s", omit, s)
+		}
+	}
+
+	rowWithMeta := row
+	rowWithMeta.Model = "tier0-local"
+	rowWithMeta.Rollbackable = false
+	rowWithMeta.Reason = "already-rolled-back"
+	rawMeta, err := json.Marshal(rowWithMeta)
+	if err != nil {
+		t.Fatalf("marshal AuditSummaryRow with meta: %v", err)
+	}
+	if !strings.Contains(string(rawMeta), `"model":"tier0-local"`) || !strings.Contains(string(rawMeta), `"reason":"already-rolled-back"`) {
+		t.Errorf("AuditSummaryRow JSON missing model/reason: %s", string(rawMeta))
+	}
+
+	view := engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          "Undo Rollback Applied: aud-1",
+		Tier:           engine.TierLocalFast,
+		AuditID:        "aud-rb-1",
+		ConfirmOutcome: "rollback-applied",
+	}
+	if err := view.Validate(); err != nil {
+		t.Fatalf("ViewSpec.Validate(): %v", err)
+	}
+	vRaw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal ViewSpec: %v", err)
+	}
+	vs := string(vRaw)
+	if !strings.Contains(vs, `"auditId":"aud-rb-1"`) || !strings.Contains(vs, `"confirmOutcome":"rollback-applied"`) {
+		t.Errorf("ViewSpec JSON missing auditId/confirmOutcome: %s", vs)
+	}
+
+	emptyView := engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Pods", Tier: engine.TierLocalFast}
+	evRaw, _ := json.Marshal(emptyView)
+	if strings.Contains(string(evRaw), `"auditId"`) || strings.Contains(string(evRaw), `"confirmOutcome"`) {
+		t.Errorf("ViewSpec JSON should omit empty auditId/confirmOutcome: %s", string(evRaw))
 	}
 }

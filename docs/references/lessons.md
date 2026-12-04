@@ -2,15 +2,25 @@
 
 Post-mortems and empirical measurements worth preserving across sessions.
 
-Root agent directives (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `DSH.md`, `CODEX.md`) stay concise and navigable. Route knowledge to the container that fits its lifecycle:
+Root agent directives (`AGENTS.md` plus the thin `CLAUDE.md` and `DSH.md` adapters) stay concise and navigable. Route knowledge to the container that fits its lifecycle:
 
 | Knowledge Kind | Where It Belongs |
 |---|---|
-| Must always hold, mechanically decidable | Blocking `PreToolUse` hook (`scripts/agent_guard.py`) or CI gate |
-| Recurring judgment or domain invariant | Skill under `.gemini/skills/` + `.agents/skills/` paired with a regression test |
+| Must always hold, mechanically decidable | Blocking `PreToolUse` hook (`.sdlc/scripts/agent_guard.py`) or CI gate |
+| Recurring judgment or domain invariant | Skill under `.agents/skills/` paired with a regression test |
 | Historical post-mortems, failure forensics, and measured timings | This file (`docs/references/lessons.md`) |
 
 Order entries newest first. Add new post-mortems at the top with date, root cause, reproduction, and the permanent guard/test added.
+
+---
+
+## 2026-12-03 — Milestone 005 Spec/Plan Validation Did Not Converge (8 Rounds)
+
+**2026-12-03.** Milestone 005 (HITL remediation, `kais undo`, MCP connectors) went through 8 rounds of `spec-validator`/`plan-validator` without reaching the "0 confirmed Blockers/Importants" gate. Confirmed spec findings went 23 (R6) → 18 (R7) → 19 (R8, 12 Blockers).
+
+- **Root cause:** (1) one Spec covered three loosely related subsystems (~450 dense lines); (2) the Spec pinned internals (lock orders, field names, token lists, line numbers), so each fix added 5–10 new falsifiable claims; (3) the same rule was restated across Scenarios, §3, the sequence diagram, and the Plan, and copies drifted (`sc.mu` lock order, "90 tokens" listing 89); (4) fixes were written without re-reading code (e.g. nonexistent `m.canvasScroll`; real field is `scrollOffset` in `internal/tui/model.go`); (5) the gate also blocked on Importants, which a 3-skeptic default-to-reject panel always produces on a dense spec.
+- **Why it wasn't caught earlier:** documents can't be compiled or tested, so the only feedback was the next validation round.
+- **Permanent guard:** `docs/REVIEW.md` → *Pre-Implementation Validation Gate*: promotion on zero confirmed Blockers, confirmed Importants become named tests in the Plan's `Validation Carry-Over` table, max 3 rounds then split/cut scope, behavior-only specs, one source per rule, `file:line` citations verified in-session. Milestone 005 split into 005a (audit & undo), 005b (read-only MCP), 005c (HITL apply, in-process confirmation, single `Ctrl-C`).
 
 ---
 
@@ -28,8 +38,8 @@ Order entries newest first. Add new post-mortems at the top with date, root caus
 
 **2026-12-01.** After Milestone 002 shipped (`7b541a8`), 5 Go files were edited on `feat/002-phase1-kaiscore-engine-cli` directly from chat architecture approval while every plan in `docs/plans/` stood at `status: shipped` (zero `approved`/`in-progress` plans).
 
-- **Root cause:** Treated verbal chat sign-off (`"LGTM"`) as implementation permission without authoring `docs/intent/ -> docs/specs/ -> docs/plans/ (status: draft)`, while `scripts/agent_guard.py` was not invoked by the IDE PreToolUse hook runner and `.githooks/pre-commit` only counted total artifacts instead of checking active plan status.
-- **Why tests missed it:** `scripts/check_docs_chain.py` validates existing YAML artifacts and did not fail because zero new plan file existed yet; pre-commit only ran at commit time and checked `count_artifacts > 0`.
+- **Root cause:** Treated verbal chat sign-off (`"LGTM"`) as implementation permission without authoring `docs/intent/ -> docs/specs/ -> docs/plans/ (status: draft)`, while `.sdlc/scripts/agent_guard.py` was not invoked by the IDE PreToolUse hook runner and `.githooks/pre-commit` only counted total artifacts instead of checking active plan status.
+- **Why tests missed it:** `.sdlc/scripts/check_docs_chain.py` validates existing YAML artifacts and did not fail because zero new plan file existed yet; pre-commit only ran at commit time and checked `count_artifacts > 0`.
 - **Permanent guard:** Reverted all 5 premature Go edits, cut `feat/002b-llm-only-nl-local-kubectx` with the full dated YAML chain (`2026-12-01-llm-only-nl-local-kubectx-*`), and added an active-plan check to `.githooks/pre-commit` (zero `draft` plans and `>= 1` `approved`/`in-progress` plan whenever code under `kaiscore/`, `cmd/`, `internal/`, `pkg/`, `scripts/`, `README.md`, or `AGENTS.md` is staged), verified by a hermetic temporary-repo test covering draft, shipped, in-progress, and approved states.
 
 ---

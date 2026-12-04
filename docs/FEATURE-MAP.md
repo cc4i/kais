@@ -2,7 +2,7 @@
 
 **Verified against `516b153` (2026-12-02).**
 
-Authoritative inventory of `kais` user-facing and developer-facing surfaces. `scripts/check_feature_map.py` enforces that branches modifying triggered paths in `sdlc-surface.json` update this map or supply a `Feature-map: none - <reason>` git commit trailer.
+Authoritative inventory of `kais` user-facing and developer-facing surfaces. `.sdlc/scripts/check_feature_map.py` enforces that branches modifying triggered paths in `.sdlc/surface.json` update this map or supply a `Feature-map: none - <reason>` git commit trailer.
 
 ---
 
@@ -11,7 +11,7 @@ Authoritative inventory of `kais` user-facing and developer-facing surfaces. `sc
 | Command | Action |
 | :--- | :--- |
 | `make init` / `make install-hooks` | Initialize workspace folders and configure `.githooks` as `core.hooksPath` |
-| `make verify` | Run `scripts/verify.sh` (docs chain, `docs/INDEX.md`, directive check, feature map, shell/Python syntax, Go format/vet/lint/test, hard-fail `TODO:`/`FIXME:` gate) |
+| `make verify` | Run `.sdlc/scripts/verify.sh` (docs chain, `docs/INDEX.md`, directive check, feature map, shell/Python syntax, Go format/vet/lint/test, hard-fail `TODO:`/`FIXME:` gate) |
 | `make test` / `make lint` / `make format` | Run Go `-race` tests, `go vet` + `golangci-lint` (3-rule `depguard`), and `gofmt -s -w` |
 | `make build-cli` / `make build` | Build standalone `<35 MB` `bin/kais-cli` (`kaiscore/` with `GOWORK=off`) and full `bin/kais` TUI binary (`./cmd/kais-tui`) |
 | `make cover` | Run Go `-race` test coverage across both `kaiscore/` (`GOWORK=off`) and the root module (`./cmd/kais-tui`, `./internal/tui`) |
@@ -19,17 +19,17 @@ Authoritative inventory of `kais` user-facing and developer-facing surfaces. `sc
 | `make audit` | Run `check-artifacts.sh`, `check_agents_md.py`, and `check_feature_map.py` |
 | `make docs-index` | Regenerate `docs/INDEX.md` from YAML front matter |
 | `make new-intent TITLE="..."` | Scaffold dated YAML intent `docs/intent/YYYY-MM-DD-<slug>-intent.md` |
-| `make check-bands` | Validate Stage 6 operational control bands (`bands.yaml`) |
+| `make check-bands` | Validate Stage 6 operational control bands (`.sdlc/bands.yaml`) |
 | `make release VERSION=vX.Y.Z` | Cut annotated semantic release tag after full `verify.sh` |
 
 ## 2. AI-Native SDLC Enforcement Gates & Hooks
 
-- **Dual-Harness PreToolUse Guard**: `scripts/agent_guard.py` + `sdlc-guard.json` wired into `.claude/settings.json` (Claude Code) and `.gemini/hooks.json` (Antigravity). Enforces explicit staging, hard pause while any YAML plan is `status: draft`, active-plan requirement for code edits, branch-first commits/pushes, merge-commit preservation (`gh pr merge --merge`), and screenshot containment.
-- **Git Hooks**: `.githooks/pre-commit` (branch guard, artifact chain, active-plan hard pause on staged code — zero `draft` plans and `>= 1` `approved`/`in-progress` plan parsed from leading YAML front matter, `scripts/check_docs_chain.py`, `make verify`) and `.githooks/pre-push` (`make eval`).
-- **Tier 1 Docs & Directive Gates**: `scripts/check_docs_chain.py`, `scripts/generate_docs_index.py` -> `docs/INDEX.md`, `scripts/check_agents_md.py`, `docs/references/lessons.md`, `docs/references/operational-recipes.md`, `.gitignore` `.claude/*` split, CI home-path leak gate in `.github/workflows/artifact-integrity.yml`, and hard-fail `TODO:`/`FIXME:` stub check in `scripts/verify.sh`.
-- **Tier 2 Surface Gate**: `scripts/check_feature_map.py` + `sdlc-surface.json` -> `docs/FEATURE-MAP.md`.
-- **Tier 3 Eval Integrity**: `evals/manifest.json` + `scripts/audit_eval_integrity.py` + `scripts/validate_eval_graders.py` integrated into `evals/run_evals.py` (16 checks covering templates, directives, chain, docs hygiene, `kaiscore/`, `internal/tui/`, `cmd/kais-tui/`, `:dash` cockpits, live 2D graph, `Kopilot` branding, right-only `KAIS` header logo, ADK `google_search`, and Developer Knowledge MCP; 3 planted-fault mutants).
-- **Agents & Skills**: `.claude/agents/verifier.md`, `.gemini/agents/{product-owner,architect,engineer,auditor}.md`, and 6 skills mirrored across `.gemini/skills/` and `.agents/skills/` (`intent-capture`, `spec-architect`, `secure-api-design`, `verifier-loop`, `adversarial-review`, `tdd`).
+- **Dual-Harness PreToolUse Guard**: `.sdlc/scripts/agent_guard.py` + `.sdlc/guard.json` wired into `.claude/settings.json` (Claude Code) and `.agents/hooks.json`. Enforces explicit staging, hard pause while any YAML plan is `status: draft`, active-plan requirement for code edits, branch-first commits/pushes, merge-commit preservation (`gh pr merge --merge`), and screenshot containment.
+- **Git Hooks**: `.githooks/pre-commit` (branch guard, artifact chain, active-plan hard pause on staged code — zero `draft` plans and `>= 1` `approved`/`in-progress` plan parsed from leading YAML front matter, `.sdlc/scripts/check_docs_chain.py`, `make verify`) and `.githooks/pre-push` (`make eval`).
+- **Tier 1 Docs & Directive Gates**: `.sdlc/scripts/check_docs_chain.py`, `.sdlc/scripts/generate_docs_index.py` -> `docs/INDEX.md`, `.sdlc/scripts/check_agents_md.py`, `docs/references/lessons.md`, `docs/references/operational-recipes.md`, `.gitignore` `.claude/*` split, CI home-path leak gate in `.github/workflows/artifact-integrity.yml`, and hard-fail `TODO:`/`FIXME:` stub check in `.sdlc/scripts/verify.sh`.
+- **Tier 2 Surface Gate**: `.sdlc/scripts/check_feature_map.py` + `.sdlc/surface.json` -> `docs/FEATURE-MAP.md`.
+- **Tier 3 Eval Integrity**: `evals/manifest.json` + `.sdlc/scripts/audit_eval_integrity.py` + `.sdlc/scripts/validate_eval_graders.py` integrated into `evals/run_evals.py` (20 checks covering templates, directives, chain, docs hygiene, `kaiscore/`, `internal/tui/`, `cmd/kais-tui/`, `:dash` cockpits, live 2D graph, `Kopilot` branding, right-only `KAIS` header logo, ADK `google_search`, Developer Knowledge MCP, and Phase 4.1 audit sanitization & RFC 7396 `undo` invariants; 3 planted-fault mutants).
+- **Agents & Skills**: `.agents/agents/{architect,engineer,product-owner,verifier}.md` and 9 canonical skills in `.agents/skills/` (`adversarial-review`, `drift-report`, `intent-capture`, `plan-author`, `pr-review`, `secure-api-design`, `spec-architect`, `tdd`, `verifier-loop`).
 
 ## 3. `kaiscore` Engine & Headless CLI
 
@@ -71,6 +71,11 @@ Authoritative inventory of `kais` user-facing and developer-facing surfaces. `sc
   - `kaiscore/cmd/kais-cli`: Added `kais-cli dash [sre|compute|topo|net] [target]` (`-n`, `--format`, `--bottom-up`) with KPI & cockpit formatting in `table`, `json`, and `md`.
   - `kaiscore/pkg/config`: Added `ai.googleSearch` (default `true`, disabled under `--airgapped`) and `mcp.{developerKnowledge,servers}` (`https://developerknowledge.googleapis.com/mcp`, `GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY` fallback chain, air-gapped remote host guard) across `schema/kais.v1alpha1.json`, `config.go`, and `loader.go`.
   - `kaiscore/pkg/agent`: Enabled natural conversational Kopilot responses (`buildAgentInstruction(hasMCP, hasGoogleSearch)` avoiding forced K8s tool calls on conceptual questions), added ADK `google_search` tool (`search.go` wrapping `geminitool.GoogleSearch{}` via `agenttool.New` with `secretOnlyBeforeModelCallback`), and added pure-Go Streamable HTTP MCP ADK `tool.Toolset` (`mcp.go` connecting to Google Cloud Developer Knowledge MCP with `X-Goog-Api-Key`, `MCP-Session-Id`, JSON + SSE parsing, read-only default filtering, `32 KiB` scrubbed output cap, and graceful offline/auth degradation), wired through `cmd/kais-tui/root.go` and `kaiscore/cmd/kais-cli/root.go`.
+- **In Progress / Phase 4.1 (Milestone 005.1 — Structural Audit Sanitization, `:audit` & Safe RFC 7396 `kais undo`)**:
+  - `kaiscore/pkg/engine`: Exported `ErrConflict`, `ErrForbidden`, `ErrNotFound`, `AuditSummaryRow`, and `ViewSpec.{AuditID,ConfirmOutcome}`.
+  - `kaiscore/pkg/redact` & `kaiscore/pkg/k8s`: Added `ScrubExplicitPatterns`, `HasExplicitSecret`, `ScrubInlineKV` (preserving `sha384:`/`sha512:` digests and standard K8s schema keys); wrapped HTTP/API 409/403/404 errors into `engine.ErrConflict`/`ErrForbidden`/`ErrNotFound` across `DirectReader` and `restHelper.CheckAccess`.
+  - `kaiscore/pkg/policy`: Disabled HTML escaping in `AuditStore.Append`, fail-closed `FindByID("")`/`List()`, and sanitized `ListWithWarnings()`; added structural `sanitize.go` (`IsSecretGVR`, `SanitizeManifestForAudit`, `SanitizeYAMLForAudit`, `ScrubPatchForAudit`, `PatchHasStructuralSecret`, `YAMLHasStructuralSecret`, `JSONContainsRedacted`, `BuildUnifiedDiff`, `ComputeRFC7396RollbackPatch` with JSON-normalized numeric equivalence and `null` tombstones, `InjectResourceVersion`); upgraded `PolicyGate` (`WithScrubber`, `ReadOnly`, `ListUndoable` with 9 canonical `Reason` codes, pre-write `ApplyApprovedPatch` validation, and 5-step RFC 7396 `Undo`/`UndoForContext` rejecting `<REDACTED` / secret snapshots pre-diff).
+  - `kaiscore/pkg/orchestrator` & `kaiscore/cmd/kais-cli`: Added strict Tier-0 `:audit`/`:undo` token parser, offline cluster-free `:audit` / `:undo --list` / `ActionUndo --list` dispatch, `:audit` `TableRow.Ref == nil` cross-context isolation, `EnrichView` `:audit` `Undo` chip preservation, `kais-cli audit` and `kais-cli undo --list` offline subcommands, strict audit-ID validation, `.WithScrubber(scrubber)` wiring, and `ConfirmOutcome`/`AuditID` formatting in `table`/`md`.
 
 ## 4. Generative Terminal UI Shell (Bubble Tea Path D)
 
@@ -81,3 +86,5 @@ Authoritative inventory of `kais` user-facing and developer-facing surfaces. `sc
   - `internal/tui`: Per-launch unique `runID` on `SessionID` (`tui-<ctx>-<runID>-<seq>`) preventing cross-restart poisoned session replay; live & completed `Thought` + `▸`/`✓` `ToolName(ToolArgs)` timeline cards inside `ORCHESTRATOR CHAT`; extended `Palette` surface/card/muted/selection tokens preserving 16-field `Theme` compatibility; mockup-grade 2-row header ribbon (`KAIS` pill + `ViewStack:` breadcrumb & tier badge), focus-highlighted rounded split panes (`╭─╮│╰─╯`), priority-protected table column layout (`READY`/`STATUS`/`RESTARTS` preserved + semantic per-cell status coloring + `▌` row cursor), 2x2 bordered KPI card grid + `█░` block bars in `PerformanceCanvasView`, `●`/`├──`/`└──` tree DAG in `TopologyGraphView`, side-by-side RBAC/PDB cards in `DiffConfirmationView`, high-contrast framed composer card + `[ Dispatch ↵ ]`, pill ActionChips, and unified footer.
 - **Shipped (Milestone 004 / Phase 3 — Async S1 Lane, Live 2D Graph, Right-Only `KAIS` Logo & `Kopilot`)**:
   - `internal/tui` & `cmd/kais-tui`: Non-blocking 3rd async System-1 `EnrichView` lane (`enrichReqID` + `enrichGen` + `ClusterContext` stale-drop guards) rendering `✦ S1` triage banners and updating `[1..4]` `ActionChips` without mutating `ViewHistory` or cursor (`cfg.AI.AsyncEnrichment` wired in `cmd/kais-tui`); 4-card cockpit KPI strip; responsive 2D box-and-wire layered graph (`renderLayeredGraphDiagram`: horizontal `L7 -> L4 -> NetPol -> Pod` columns `>= 88`, vertical layered `52..87`, tree fallback `< 52`) with `j`/`k` node selection syncing `ActiveResource` and `5s` `:dash` auto-refresh ticker (`p` `ActionToggleLive` pause/resume + `● LIVE`/`⏸ PAUSED` badge); right-only 3-line geometric `KAIS` wordmark (`renderKaisHeaderLogo`) with `DefaultVersion` (`v0.2.0-dev` via `Makefile` `-ldflags`) and `by CC` pinned to the top right of the persistent 3-row header (`width >= 96 && height >= 16`) and right column of the `?` Help overlay, zero left logo on empty/compact views, and far-right compact `< 96` col `v0.2.0-dev · by CC` badge; complete user-facing `"Copilot"` -> `"Kopilot"` rebranding.
+- **In Progress / Phase 4.1 (Milestone 005.1 — `:audit` Chips, Scrubber Wiring & Rollback Outcome UI)**:
+  - `cmd/kais-tui` & `internal/tui`: Wired `.WithScrubber(scrubber)` onto `policy.NewGate` in `cmd/kais-tui/root.go`; preserved `:audit` `Undo` action chips in `mergeEnrichedChips`; upgraded `renderDiffConfirmation` to show `ConfirmOutcome` badges, ANSI-sanitized `AuditID`, and outcome-aware rollback footers without stale Phase 2 copy.

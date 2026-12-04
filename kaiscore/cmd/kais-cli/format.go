@@ -123,6 +123,12 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		_ = tw.Flush()
 	}
 
+	if view.ConfirmOutcome != "" {
+		fmt.Fprintf(w, "Outcome: %s\n", view.ConfirmOutcome)
+	}
+	if view.AuditID != "" {
+		fmt.Fprintf(w, "Audit ID: %s\n", view.AuditID)
+	}
 	if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
 		fmt.Fprintf(w, "\nDiff Preview:\n%s\n", view.DiffPreview.UnifiedDiff)
 	}
@@ -209,6 +215,12 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 			fmt.Fprintf(w, "| %s |\n", strings.Join(r.Cells, " | "))
 		}
 		fmt.Fprintln(w)
+	}
+	if view.ConfirmOutcome != "" {
+		fmt.Fprintf(w, "**Outcome**: `%s`\n\n", view.ConfirmOutcome)
+	}
+	if view.AuditID != "" {
+		fmt.Fprintf(w, "**Audit ID**: `%s`\n\n", view.AuditID)
 	}
 	if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
 		fmt.Fprintf(w, "## Diff Preview\n\n```diff\n%s```\n\n", view.DiffPreview.UnifiedDiff)

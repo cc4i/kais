@@ -24,16 +24,16 @@ jobs:
           fetch-depth: 0
 
       - name: Verify YAML Docs Chain & Shipped SHAs
-        run: python3 scripts/check_docs_chain.py
+        run: python3 .sdlc/scripts/check_docs_chain.py
 
       - name: Verify Generated Artifact Index
-        run: python3 scripts/generate_docs_index.py --check
+        run: python3 .sdlc/scripts/generate_docs_index.py --check
 
       - name: Verify Directives & README Claims
-        run: python3 scripts/check_agents_md.py
+        run: python3 .sdlc/scripts/check_agents_md.py
 
       - name: Verify Feature Surface Map
-        run: python3 scripts/check_feature_map.py
+        run: python3 .sdlc/scripts/check_feature_map.py
 
       - name: Check Personal Agent Config & Home-Path Leaks
         run: |

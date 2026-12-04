@@ -46,7 +46,7 @@
       "id": "eval-kais-architectural-firewalls",
       "name": "kais 3-Rule Firewall & Safety Directives Integrity",
       "type": "directive",
-      "targets": ["AGENTS.md", "GEMINI.md", "REVIEW.md"],
+      "targets": ["AGENTS.md", "GEMINI.md", "docs/REVIEW.md"],
       "must_contain": [
         "kaiscore",
         "SafeProjection",
@@ -194,6 +194,41 @@
         "DeterministicRoute",
         "\"github.com/cc4i/kais/kaiscore/pkg/orchestrator\""
       ]
+    },
+    {
+      "id": "eval-phase4-1-engine-contracts",
+      "name": "Milestone 005.1 Engine K8s Sentinels & Audit/Confirm ViewSpec Contracts",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/engine/"],
+      "must_contain": ["ErrConflict", "ErrForbidden", "ErrNotFound", "AuditSummaryRow", "ConfirmOutcome", "AuditID"]
+    },
+    {
+      "id": "eval-phase4-1-redact-explicit-patterns",
+      "name": "Milestone 005.1 Redact Explicit Patterns & Inline KV Helpers",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/redact/"],
+      "must_contain": ["ScrubExplicitPatterns", "HasExplicitSecret", "ScrubInlineKV"]
+    },
+    {
+      "id": "eval-phase4-1-policy-sanitize-and-undo",
+      "name": "Milestone 005.1 Structural Audit Sanitization & Safe RFC 7396 Undo",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/policy/"],
+      "must_contain": [
+        "IsSecretGVR",
+        "SanitizeManifestForAudit",
+        "ComputeRFC7396RollbackPatch",
+        "ListUndoable",
+        "ListWithWarnings",
+        "SetEscapeHTML(false)"
+      ]
+    },
+    {
+      "id": "eval-phase4-1-cli-audit-and-undo",
+      "name": "Milestone 005.1 Headless CLI audit & undo --list + Scrubber Wiring",
+      "type": "directive",
+      "targets": ["kaiscore/cmd/kais-cli/"],
+      "must_contain": ["auditCmd", "undoList", "WithScrubber", "allowNoCluster"]
     }
   ]
 }

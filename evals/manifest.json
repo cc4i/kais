@@ -3,7 +3,7 @@
   "datasets": [
     {
       "path": "evals/eval-config.json",
-      "sha256": "ccfe59b2a3c51ca535c801a551aa237f871dbb64954e5943a797a0024951bf09",
+      "sha256": "0e98d768baf81a589c3f443edb1d476894b0ba2bfe2ee1ab3359c5a5746bc232",
       "split": "core",
       "description": "Continuous kais SDLC & architectural firewall regression eval config"
     }
@@ -11,9 +11,8 @@
   "anti_contamination": {
     "scan_dirs": [
       "kaiscore",
-      ".gemini/skills",
-      ".gemini/agents",
-      ".agents/skills"
+      ".agents/skills",
+      ".agents/agents"
     ],
     "forbidden_tokens": []
   },
@@ -45,7 +44,7 @@
         "targets": [
           "AGENTS.md",
           "GEMINI.md",
-          "REVIEW.md"
+          "docs/REVIEW.md"
         ],
         "must_contain": [
           "kaiscore",

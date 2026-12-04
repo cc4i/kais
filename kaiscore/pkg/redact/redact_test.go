@@ -408,3 +408,68 @@ func TestProjectScrubsDocLabelsWhenRawOmitsMetadataLabels(t *testing.T) {
 		t.Errorf("Project mutated caller's doc.Labels map")
 	}
 }
+
+func TestScrubExplicitPatternsInlineKVAndDigestPreservation(t *testing.T) {
+	t.Parallel()
+
+	s, err := redact.NewScrubber(redact.Options{
+		CustomPatterns: []string{`CORP_SECRET_[A-Z0-9]{6}`},
+	})
+	if err != nil {
+		t.Fatalf("NewScrubber: %v", err)
+	}
+
+	// Explicit patterns scrub known secrets + custom patterns while leaving hex/high-entropy IDs intact.
+	gitSHA := "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+	if got := s.ScrubExplicitPatterns(gitSHA); got != gitSHA {
+		t.Errorf("ScrubExplicitPatterns altered git SHA: got %q, want %q", got, gitSHA)
+	}
+	if s.HasExplicitSecret(gitSHA) {
+		t.Errorf("HasExplicitSecret should return false for bare git SHA")
+	}
+	if s.HasExplicitSecret("") || s.ScrubExplicitPatterns("") != "" || s.ScrubInlineKV("") != "" {
+		t.Errorf("empty input should be no-op across explicit/inline helpers")
+	}
+
+	withSecrets := "ghp_1234567890abcdefghij1234567890ab CORP_SECRET_ABC123 https://admin:s3cr3t@db.internal/app"
+	scrubbed := s.ScrubExplicitPatterns(withSecrets)
+	if strings.Contains(scrubbed, "ghp_1234567890") || strings.Contains(scrubbed, "CORP_SECRET_ABC123") || strings.Contains(scrubbed, "s3cr3t") {
+		t.Errorf("ScrubExplicitPatterns leaked secret: %q", scrubbed)
+	}
+	if !s.HasExplicitSecret(withSecrets) {
+		t.Errorf("HasExplicitSecret should return true for explicit secrets")
+	}
+	if s.HasExplicitSecret(scrubbed) {
+		t.Errorf("HasExplicitSecret should return false after scrubbing: %q", scrubbed)
+	}
+
+	// ScrubInlineKV scrubs key=value / key: value pairs including tls-key, signing-key, auth, bearer
+	// while preserving non-secret K8s keys like automountServiceAccountToken and secretName.
+	inline := "--tls-key=super-private-val signing-key=abc123456 auth=my-auth-val bearer=tok-val-999 password=hunter2 automountServiceAccountToken: true secretName: app-tls"
+	gotInline := s.ScrubInlineKV(inline)
+	for _, leaked := range []string{"super-private-val", "abc123456", "my-auth-val", "tok-val-999", "hunter2"} {
+		if strings.Contains(gotInline, leaked) {
+			t.Errorf("ScrubInlineKV leaked %q in %q", leaked, gotInline)
+		}
+	}
+	if !strings.Contains(gotInline, "automountServiceAccountToken: true") || !strings.Contains(gotInline, "secretName: app-tls") {
+		t.Errorf("ScrubInlineKV corrupted non-secret K8s schema keys: %q", gotInline)
+	}
+	// Already-redacted standalone values remain untouched, while "<REDACTED> live-secret" prefix bypasses MUST be scrubbed.
+	if already := "--token=<REDACTED>"; s.ScrubInlineKV(already) != already {
+		t.Errorf("ScrubInlineKV modified already-redacted value: %q", s.ScrubInlineKV(already))
+	}
+	smuggled := `password="<REDACTED> live-secret-1" token=<REDACTED>live-secret-2`
+	gotSmuggled := s.ScrubInlineKV(smuggled)
+	if strings.Contains(gotSmuggled, "live-secret-1") || strings.Contains(gotSmuggled, "live-secret-2") {
+		t.Errorf("ScrubInlineKV allowed <REDACTED> prefix bypass: %q", gotSmuggled)
+	}
+
+	// ScrubText preserves sha256:, sha384:, and sha512: OCI digests.
+	digests := "img@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef " +
+		"img@sha384:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef " +
+		"img@sha512:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if got := s.ScrubText(digests); got != digests {
+		t.Errorf("ScrubText altered OCI digests:\ngot:  %s\nwant: %s", got, digests)
+	}
+}

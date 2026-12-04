@@ -4,11 +4,13 @@ package policy
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -89,20 +91,37 @@ func (s *AuditStore) Append(rec AuditRecord) error {
 	}
 	defer func() { _ = f.Close() }()
 
-	line, err := json.Marshal(rec)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(rec); err != nil {
 		return fmt.Errorf("marshal audit record: %w", err)
 	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
+	if _, err := f.Write(buf.Bytes()); err != nil {
 		return fmt.Errorf("write audit record: %w", err)
 	}
 	return nil
 }
 
-// List reads all AuditRecord lines persisted in the JSONL store.
+// List reads all AuditRecord lines persisted in the JSONL store, failing closed
+// on any malformed line or scanner error without echoing raw line bytes.
 func (s *AuditStore) List() ([]AuditRecord, error) {
+	records, warnings, err := s.ListWithWarnings()
+	if err != nil {
+		return nil, err
+	}
+	if len(warnings) > 0 {
+		return nil, fmt.Errorf("audit log contains %d corrupt record(s): %s", len(warnings), warnings[0])
+	}
+	return records, nil
+}
+
+// ListWithWarnings reads all valid AuditRecord entries from the JSONL store, skipping
+// corrupt JSONL lines while recording sanitized 1-based line-number warnings (never
+// echoing raw line content). I/O and 4 MiB scanner errors still return an error.
+func (s *AuditStore) ListWithWarnings() ([]AuditRecord, []string, error) {
 	if s == nil || s.path == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -110,43 +129,53 @@ func (s *AuditStore) List() ([]AuditRecord, error) {
 	f, err := os.Open(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, fmt.Errorf("open audit file: %w", err)
+		return nil, nil, fmt.Errorf("open audit file: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 
-	var records []AuditRecord
+	var (
+		records  []AuditRecord
+		warnings []string
+		lineNum  int
+	)
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
-		text := scanner.Text()
+		lineNum++
+		text := strings.TrimSpace(scanner.Text())
 		if text == "" {
 			continue
 		}
 		var rec AuditRecord
 		if err := json.Unmarshal([]byte(text), &rec); err != nil {
-			return nil, fmt.Errorf("decode audit record: %w", err)
+			warnings = append(warnings, fmt.Sprintf("skipped corrupt audit.jsonl line %d", lineNum))
+			continue
 		}
 		records = append(records, rec)
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan audit file: %w", err)
+		return nil, warnings, fmt.Errorf("scan audit file: %w", err)
 	}
-	return records, nil
+	return records, warnings, nil
 }
 
-// FindByID returns the matching AuditRecord or an error when missing.
+// FindByID returns the matching AuditRecord or an error when empty, corrupt, or missing.
 func (s *AuditStore) FindByID(id string) (*AuditRecord, error) {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return nil, errors.New("audit ID must not be empty")
+	}
 	records, err := s.List()
 	if err != nil {
 		return nil, err
 	}
 	for i := len(records) - 1; i >= 0; i-- {
-		if records[i].ID == id {
+		if records[i].ID == trimmed {
 			rec := records[i]
 			return &rec, nil
 		}
 	}
-	return nil, fmt.Errorf("audit record %q not found", id)
+	return nil, fmt.Errorf("audit record %q not found", trimmed)
 }

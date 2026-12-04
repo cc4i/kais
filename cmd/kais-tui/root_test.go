@@ -15,6 +15,7 @@ import (
 	"github.com/cc4i/kais/internal/tui"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
+	"github.com/cc4i/kais/kaiscore/pkg/policy"
 )
 
 type countingCloseReader struct {
@@ -930,5 +931,56 @@ ai:
 	}
 	if !strings.Contains(verBuf.String(), "v0.2.0-dev") {
 		t.Fatalf("expected --version output to contain v0.2.0-dev, got %q", verBuf.String())
+	}
+}
+
+func TestTUIRootWiresCustomScrubberIntoPolicyGate(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestFile(t, filepath.Join(cfgDir, "kais.yaml"), `apiVersion: kais.io/v1alpha1
+policy:
+  defaultMode: propose
+redaction:
+  customPatterns:
+    - "TUI_SECRET_[0-9]{6}"
+`)
+	auditPath := filepath.Join(tmp, "audit.jsonl")
+	store := policy.NewAuditStore(auditPath)
+	_ = store.Append(policy.AuditRecord{
+		ID: "aud-tui-sec", Context: "dev-gke", Action: "patch", Decision: "applied",
+		Target:       engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "dev", Name: "api"},
+		PreApplyYAML: "spec:\n  note: TUI_SECRET_123456\n",
+	})
+
+	rd := newFakeTUIReader()
+	mgr := &countingContextManager{
+		ContextManager: k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd}),
+	}
+	var mOut *tui.Model
+	cmd := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  auditPath,
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			mOut, _ = driveModel(t, model.(*tui.Model), 240, 36)
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgDir, "--view", ":audit"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	plain := tui.SanitizeMultiline(mOut.View().Content)
+	if !strings.Contains(plain, "aud-tui-sec") || !strings.Contains(plain, "secret-in-snapshot") {
+		t.Fatalf("expected TUI :audit to flag custom-pattern secret as secret-in-snapshot:\n%s", plain)
+	}
+	if strings.Contains(plain, "Undo aud-tui-sec") {
+		t.Fatalf("expected custom-pattern secret record not to expose Undo chip:\n%s", plain)
 	}
 }

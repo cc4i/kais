@@ -33,13 +33,39 @@ var (
 	reAuthHdr  = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*(?:bearer|basic|token)\s+)([^\s"',;]+)`)
 	reBearer   = regexp.MustCompile(`(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]{12,})`)
 	reHelmBlob = regexp.MustCompile(`(sh\.helm\.release\.v1\.[^\s=:]+[:=]\s*)([A-Za-z0-9+/=_-]{16,})`)
-	reKVQuoted = regexp.MustCompile(`(?i)("?(?:[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key(?:_id)?|client[_-]?secret|auth[_-]?token|dsn|conn(?:ection)?(?:_?str(?:ing)?)?|cookie|session[_-]?id|credential))"?\s*[:=]\s*)(?:"([^"]+)"|'([^']+)')`)
-	reKVPlain  = regexp.MustCompile(`(?i)("?(?:[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key(?:_id)?|client[_-]?secret|auth[_-]?token|dsn|conn(?:ection)?(?:_?str(?:ing)?)?|cookie|session[_-]?id|credential))"?\s*[:=]\s*)([^\s"',;}\]]+)`)
-	reTokenRun = regexp.MustCompile(`[A-Za-z0-9+/_-]{28,}={0,2}`)
-	reHexOnly  = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
+	reKVQuoted = regexp.MustCompile(`(?i)("?([a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key(?:_id)?|client[_-]?secret|auth[_-]?token|dsn|conn(?:ection)?(?:_?str(?:ing)?)?|cookie|session[_-]?id|credential))"?\s*[:=]\s*)(?:"([^"]+)"|'([^']+)')`)
+	reKVPlain  = regexp.MustCompile(`(?i)("?([a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key(?:_id)?|client[_-]?secret|auth[_-]?token|dsn|conn(?:ection)?(?:_?str(?:ing)?)?|cookie|session[_-]?id|credential))"?\s*[:=]\s*)([^\s"',;}\]]+)`)
 
-	reSensitiveKeyName = regexp.MustCompile(`(?i)(?:secret|token|pass|pwd|key|auth|cred|dsn|conn|private|cookie|bearer|api[_-]?key|session[_-]?id)`)
+	reInlineKVQuoted = regexp.MustCompile(`(?i)((?:--)?[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key(?:_id)?|tls[_-]?key|signing[_-]?key|client[_-]?secret|auth(?:[_-]?token)?|bearer|dsn|conn(?:ection)?(?:_?str(?:ing)?)?|cookie|session[_-]?id|credential)"?\s*[:=]\s*)(?:"([^"]+)"|'([^']+)')`)
+	reInlineKVPlain  = regexp.MustCompile(`(?i)((?:--)?[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api[_-]?key|apikey|access[_-]?key|private[_-]?key(?:_id)?|tls[_-]?key|signing[_-]?key|client[_-]?secret|auth(?:[_-]?token)?|bearer|dsn|conn(?:ection)?(?:_?str(?:ing)?)?|cookie|session[_-]?id|credential)"?\s*[:=]\s*)([^\s"',;}\]]+)`)
+	reTokenRun       = regexp.MustCompile(`[A-Za-z0-9+/_-]{28,}={0,2}`)
+	reHexOnly        = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
+
+	reSensitiveKeyName   = regexp.MustCompile(`(?i)(?:secret|token|pass|pwd|key|auth|cred|dsn|conn|private|cookie|bearer|api[_-]?key|session[_-]?id)`)
+	reExactRedactedToken = regexp.MustCompile(`^<REDACTED(?::[A-Za-z0-9_ .-]+)?>$`)
 )
+
+func isExactRedactedToken(val string) bool {
+	return reExactRedactedToken.MatchString(strings.TrimSpace(val))
+}
+
+func isNonSecretSchemaKey(key string) bool {
+	k := strings.Trim(strings.TrimLeft(strings.TrimSpace(key), "-"), `"`)
+	switch strings.ToLower(k) {
+	case "automountserviceaccounttoken", "secretname", "secretkeyref", "configmapkeyref", "topologykey":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractKVKey(prefix string) string {
+	idx := strings.IndexAny(prefix, ":=")
+	if idx >= 0 {
+		prefix = prefix[:idx]
+	}
+	return strings.Trim(strings.TrimSpace(prefix), `"`)
+}
 
 // Scrubber performs compiled, concurrency-safe projection and secret scrubbing.
 type Scrubber struct {
@@ -74,9 +100,10 @@ func DefaultScrubber() *Scrubber {
 	return &Scrubber{opts: Options{Mode: engine.RedactionSafeProjection}}
 }
 
-// ScrubText scrubs credentials, tokens, private keys, basic-auth URLs, custom
-// org patterns, and standalone high-entropy secrets from arbitrary text.
-func (s *Scrubber) ScrubText(in string) string {
+// ScrubExplicitPatterns scrubs explicit credential signatures (PEM, JWT, cloud/API keys,
+// basic-auth URLs, Authorization/Bearer headers, Helm blobs) and configured custom patterns
+// without applying generic key-value or high-entropy token heuristics.
+func (s *Scrubber) ScrubExplicitPatterns(in string) string {
 	if in == "" {
 		return ""
 	}
@@ -94,36 +121,81 @@ func (s *Scrubber) ScrubText(in string) string {
 	out = reBearer.ReplaceAllString(out, "${1}"+redactedToken)
 	out = reHelmBlob.ReplaceAllString(out, "${1}<REDACTED:HELM_RELEASE>")
 
-	out = reKVQuoted.ReplaceAllStringFunc(out, func(m string) string {
-		sub := reKVQuoted.FindStringSubmatch(m)
+	if s != nil {
+		for _, re := range s.custom {
+			out = re.ReplaceAllString(out, "<REDACTED:CUSTOM>")
+		}
+	}
+	return out
+}
+
+// HasExplicitSecret reports whether text contains any secret pattern matched by ScrubExplicitPatterns.
+func (s *Scrubber) HasExplicitSecret(in string) bool {
+	if in == "" {
+		return false
+	}
+	return s.ScrubExplicitPatterns(in) != in
+}
+
+// ScrubInlineKV scrubs inline key=value and key: value credential assignments (including
+// --tls-key, --signing-key, auth, and bearer) without invoking high-entropy token heuristics.
+func (s *Scrubber) ScrubInlineKV(in string) string {
+	if in == "" {
+		return ""
+	}
+	out := scrubKVMatches(in, reInlineKVQuoted, reInlineKVPlain)
+	if s != nil {
+		for _, re := range s.custom {
+			out = re.ReplaceAllString(out, "<REDACTED:CUSTOM>")
+		}
+	}
+	return out
+}
+
+func scrubKVMatches(in string, quoted, plain *regexp.Regexp) string {
+	out := quoted.ReplaceAllStringFunc(in, func(m string) string {
+		sub := quoted.FindStringSubmatch(m)
 		if len(sub) < 4 {
 			return m
 		}
-		val := sub[2]
-		if val == "" {
-			val = sub[3]
+		if isNonSecretSchemaKey(extractKVKey(sub[1])) {
+			return m
 		}
-		if strings.HasPrefix(val, "<REDACTED") {
+		val := sub[len(sub)-2]
+		if val == "" {
+			val = sub[len(sub)-1]
+		}
+		if isExactRedactedToken(val) {
 			return m
 		}
 		return sub[1] + `"` + redactedToken + `"`
 	})
 
-	out = reKVPlain.ReplaceAllStringFunc(out, func(m string) string {
-		sub := reKVPlain.FindStringSubmatch(m)
+	out = plain.ReplaceAllStringFunc(out, func(m string) string {
+		sub := plain.FindStringSubmatch(m)
 		if len(sub) < 3 {
 			return m
 		}
-		if strings.HasPrefix(sub[2], "<REDACTED") {
+		if isNonSecretSchemaKey(extractKVKey(sub[1])) {
+			return m
+		}
+		val := sub[len(sub)-1]
+		if isExactRedactedToken(val) {
 			return m
 		}
 		return sub[1] + redactedToken
 	})
+	return out
+}
 
-	for _, re := range s.custom {
-		out = re.ReplaceAllString(out, "<REDACTED:CUSTOM>")
+// ScrubText scrubs credentials, tokens, private keys, basic-auth URLs, custom
+// org patterns, and standalone high-entropy secrets from arbitrary text.
+func (s *Scrubber) ScrubText(in string) string {
+	if in == "" {
+		return ""
 	}
-
+	out := s.ScrubExplicitPatterns(in)
+	out = scrubKVMatches(out, reKVQuoted, reKVPlain)
 	out = scrubHighEntropyTokens(out)
 	return out
 }
@@ -152,10 +224,10 @@ func scrubHighEntropyTokens(in string) string {
 		start, end := loc[0], loc[1]
 		tok := in[start:end]
 
-		// Preserve OCI image sha256 digests and already-redacted markers.
+		// Preserve OCI image sha256/sha384/sha512 digests and already-redacted markers.
 		prefixStart := max(0, start-7)
 		prefix := strings.ToLower(in[prefixStart:start])
-		if strings.HasSuffix(prefix, "sha256:") || strings.HasPrefix(tok, "REDACTED") {
+		if strings.HasSuffix(prefix, "sha256:") || strings.HasSuffix(prefix, "sha384:") || strings.HasSuffix(prefix, "sha512:") || strings.HasPrefix(tok, "REDACTED") {
 			continue
 		}
 

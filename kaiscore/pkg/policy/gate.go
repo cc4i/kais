@@ -1,19 +1,19 @@
 package policy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
-
-	"gopkg.in/yaml.v3"
 
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
 // DeniedError signals that a mutating operation was blocked by PolicyGate.
@@ -30,9 +30,11 @@ func (e *DeniedError) Error() string {
 
 // Gate enforces observe/propose/auto-safe policy modes and writes audit records.
 type Gate struct {
+	mu       sync.RWMutex
 	cfg      config.PolicyConfig
 	readOnly bool
 	store    *AuditStore
+	scrubber *redact.Scrubber
 }
 
 // NewGate constructs a PolicyGate. When readOnly is true, EffectiveMode is always PolicyObserve.
@@ -44,7 +46,122 @@ func NewGate(cfg config.PolicyConfig, readOnly bool, store *AuditStore) *Gate {
 		cfg:      cfg,
 		readOnly: readOnly,
 		store:    store,
+		scrubber: redact.DefaultScrubber(),
 	}
+}
+
+// WithScrubber attaches s to the Gate (defaulting nil to redact.DefaultScrubber()) and returns g.
+func (g *Gate) WithScrubber(s *redact.Scrubber) *Gate {
+	if s == nil {
+		s = redact.DefaultScrubber()
+	}
+	g.mu.Lock()
+	g.scrubber = s
+	g.mu.Unlock()
+	return g
+}
+
+// ReadOnly reports whether the Gate was constructed with --readonly enforcement.
+func (g *Gate) ReadOnly() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.readOnly
+}
+
+func (g *Gate) activeScrubber() *redact.Scrubber {
+	g.mu.RLock()
+	s := g.scrubber
+	g.mu.RUnlock()
+	if s == nil {
+		return redact.DefaultScrubber()
+	}
+	return s
+}
+
+func scrubPolicyError(err error, scrubber *redact.Scrubber) error {
+	if err == nil {
+		return nil
+	}
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
+	var denied *DeniedError
+	if errors.As(err, &denied) {
+		cp := *denied
+		cp.Reason = scrubber.ScrubText(cp.Reason)
+		return &cp
+	}
+	msg := scrubber.ScrubText(err.Error())
+	switch {
+	case errors.Is(err, engine.ErrConflict):
+		return fmt.Errorf("%w: %s", engine.ErrConflict, msg)
+	case errors.Is(err, engine.ErrForbidden):
+		return fmt.Errorf("%w: %s", engine.ErrForbidden, msg)
+	case errors.Is(err, engine.ErrNotFound):
+		return fmt.Errorf("%w: %s", engine.ErrNotFound, msg)
+	default:
+		return errors.New(msg)
+	}
+}
+
+func validateIncomingPatch(gvr engine.GVR, patch []byte, scrubber *redact.Scrubber) error {
+	obj, err := decodeJSONObject(patch)
+	if err != nil {
+		return err
+	}
+	if rawMeta, exists := obj["metadata"]; exists {
+		if _, ok := rawMeta.(map[string]any); !ok {
+			return errors.New("patch metadata must be a JSON object")
+		}
+	}
+	if JSONContainsRedacted(patch) {
+		return errors.New("patch must not contain <REDACTED> placeholders")
+	}
+	hasSecret, err := PatchHasStructuralSecret(gvr, patch, scrubber)
+	if err != nil {
+		return err
+	}
+	if hasSecret {
+		return errors.New("patch contains unredacted secret data")
+	}
+	return nil
+}
+
+func scrubPreviewForAudit(gvr engine.GVR, preview *engine.PatchPreview, scrubber *redact.Scrubber) *engine.PatchPreview {
+	if preview == nil {
+		return nil
+	}
+	cp := *preview
+	if strings.TrimSpace(cp.PreApplyYAML) != "" {
+		if clean, err := SanitizeYAMLForAudit(gvr, cp.PreApplyYAML, scrubber); err == nil {
+			cp.PreApplyYAML = clean
+		} else {
+			cp.PreApplyYAML = scrubber.ScrubText(scrubber.ScrubInlineKV(cp.PreApplyYAML))
+		}
+	}
+	if strings.TrimSpace(cp.PostApplyYAML) != "" {
+		if clean, err := SanitizeYAMLForAudit(gvr, cp.PostApplyYAML, scrubber); err == nil {
+			cp.PostApplyYAML = clean
+		} else {
+			cp.PostApplyYAML = scrubber.ScrubText(scrubber.ScrubInlineKV(cp.PostApplyYAML))
+		}
+	}
+	if strings.TrimSpace(cp.AppliedPatch) != "" {
+		cp.AppliedPatch = ScrubPatchForAudit(gvr, []byte(cp.AppliedPatch), scrubber)
+	}
+	if cp.PreApplyYAML != "" && cp.PostApplyYAML != "" {
+		cp.UnifiedDiff = BuildUnifiedDiff(cp.PreApplyYAML, cp.PostApplyYAML, scrubber)
+	} else if cp.UnifiedDiff != "" {
+		cp.UnifiedDiff = scrubUnifiedDiff(cp.UnifiedDiff, scrubber)
+	}
+	if len(cp.PDBWarnings) > 0 {
+		out := make([]string, len(cp.PDBWarnings))
+		for i, w := range cp.PDBWarnings {
+			out[i] = scrubber.ScrubText(scrubber.ScrubInlineKV(w))
+		}
+		cp.PDBWarnings = out
+	}
+	return &cp
 }
 
 // Store returns the backing AuditStore.
@@ -93,15 +210,27 @@ func (g *Gate) ProposePatch(
 	patchType engine.PatchType,
 	model string,
 ) (*engine.PatchPreview, *AuditRecord, error) {
+	scrubber := g.activeScrubber()
+	if IsSecretGVR(gvr) {
+		return nil, nil, &DeniedError{
+			Context: clusterContext,
+			Mode:    g.EffectiveMode(clusterContext),
+			Action:  "patch",
+			Reason:  "direct mutations to v1/secrets are blocked",
+		}
+	}
 	if err := g.CheckMutation(clusterContext, "patch"); err != nil {
 		return nil, nil, err
+	}
+	if err := validateIncomingPatch(gvr, patch, scrubber); err != nil {
+		return nil, nil, scrubPolicyError(err, scrubber)
 	}
 	if reader == nil {
 		return nil, nil, errors.New("cluster reader is nil")
 	}
 	allowed, err := reader.CanI(ctx, ns, gvr, name, "patch")
 	if err != nil {
-		return nil, nil, fmt.Errorf("rbac CanI check failed: %w", err)
+		return nil, nil, scrubPolicyError(fmt.Errorf("rbac CanI check failed: %w", err), scrubber)
 	}
 	if !allowed {
 		return nil, nil, &DeniedError{
@@ -114,8 +243,9 @@ func (g *Gate) ProposePatch(
 
 	preview, err := reader.DryRunPatch(ctx, gvr, ns, name, patch, patchType)
 	if err != nil {
-		return nil, nil, fmt.Errorf("server-side dry-run failed: %w", err)
+		return nil, nil, scrubPolicyError(fmt.Errorf("server-side dry-run failed: %w", err), scrubber)
 	}
+	preview = scrubPreviewForAudit(gvr, preview, scrubber)
 
 	rec := AuditRecord{
 		APIVersion:      AuditAPIVersion,
@@ -126,7 +256,7 @@ func (g *Gate) ProposePatch(
 		Action:          "patch",
 		Target:          preview.Target,
 		PatchType:       patchType,
-		AppliedPatch:    string(patch),
+		AppliedPatch:    ScrubPatchForAudit(gvr, patch, scrubber),
 		PreApplyYAML:    preview.PreApplyYAML,
 		ResourceVersion: preview.ResourceVersion,
 		Model:           model,
@@ -152,26 +282,48 @@ func (g *Gate) ApplyApprovedPatch(
 	preview *engine.PatchPreview,
 	model string,
 ) (*engine.ResourceDoc, *AuditRecord, error) {
+	scrubber := g.activeScrubber()
+	if IsSecretGVR(gvr) {
+		return nil, nil, &DeniedError{
+			Context: clusterContext,
+			Mode:    g.EffectiveMode(clusterContext),
+			Action:  "apply-patch",
+			Reason:  "direct mutations to v1/secrets are blocked",
+		}
+	}
 	if err := g.CheckMutation(clusterContext, "apply-patch"); err != nil {
 		return nil, nil, err
+	}
+	if err := validateIncomingPatch(gvr, patch, scrubber); err != nil {
+		return nil, nil, scrubPolicyError(err, scrubber)
 	}
 	if reader == nil {
 		return nil, nil, errors.New("cluster reader is nil")
 	}
-	doc, err := reader.ApplyPatch(ctx, gvr, ns, name, patch, patchType)
-	if err != nil {
-		return nil, nil, fmt.Errorf("apply patch failed: %w", err)
-	}
 
 	preYAML := ""
-	rv := doc.Version
+	rv := ""
 	dryPassed := false
 	if preview != nil {
-		preYAML = preview.PreApplyYAML
+		if strings.TrimSpace(preview.PreApplyYAML) != "" {
+			sanitizedPre, err := SanitizeYAMLForAudit(gvr, preview.PreApplyYAML, scrubber)
+			if err != nil {
+				return nil, nil, scrubPolicyError(fmt.Errorf("sanitize preApplyYAML before apply: %w", err), scrubber)
+			}
+			preYAML = sanitizedPre
+		}
 		if preview.ResourceVersion != "" {
 			rv = preview.ResourceVersion
 		}
 		dryPassed = preview.DryRunPassed
+	}
+
+	doc, err := reader.ApplyPatch(ctx, gvr, ns, name, patch, patchType)
+	if err != nil {
+		return nil, nil, scrubPolicyError(fmt.Errorf("apply patch failed: %w", err), scrubber)
+	}
+	if rv == "" && doc != nil {
+		rv = doc.Version
 	}
 
 	rec := AuditRecord{
@@ -183,7 +335,7 @@ func (g *Gate) ApplyApprovedPatch(
 		Action:          "patch",
 		Target:          engine.ResourceRef{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource, Namespace: ns, Name: name},
 		PatchType:       patchType,
-		AppliedPatch:    string(patch),
+		AppliedPatch:    ScrubPatchForAudit(gvr, patch, scrubber),
 		PreApplyYAML:    preYAML,
 		ResourceVersion: rv,
 		Model:           model,
@@ -197,6 +349,98 @@ func (g *Gate) ApplyApprovedPatch(
 	return doc, &rec, nil
 }
 
+// ListUndoable inspects audit.jsonl via ListWithWarnings, excludes non-mutation noise
+// before applying the newest-first limit (default/max 50), and evaluates rollbackability
+// against activeContext using the same preconditions as UndoForContext.
+func (g *Gate) ListUndoable(activeContext string, limit int) ([]engine.AuditSummaryRow, []string, error) {
+	if g.store == nil {
+		return nil, nil, errors.New("audit store not configured")
+	}
+	records, warnings, err := g.store.ListWithWarnings()
+	if err != nil {
+		return nil, warnings, err
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 50
+	}
+
+	rolledBack := make(map[string]bool)
+	for _, r := range records {
+		if r.Decision == "rollback" && strings.HasPrefix(r.Action, "undo:") {
+			rolledBack[strings.TrimPrefix(r.Action, "undo:")] = true
+		}
+	}
+
+	active := strings.TrimSpace(activeContext)
+	scrubber := g.activeScrubber()
+	rows := make([]engine.AuditSummaryRow, 0, min(len(records), limit))
+	for i := len(records) - 1; i >= 0 && len(rows) < limit; i-- {
+		rec := records[i]
+		switch rec.Decision {
+		case "tool-read", "tool-error", "proposed":
+			continue
+		}
+		rollbackable, reason := evaluateUndoEligibility(rec, active, rolledBack, scrubber)
+		rows = append(rows, engine.AuditSummaryRow{
+			ID:           rec.ID,
+			Timestamp:    rec.Timestamp,
+			Context:      rec.Context,
+			Action:       rec.Action,
+			Target:       rec.Target,
+			Decision:     rec.Decision,
+			Model:        rec.Model,
+			Rollbackable: rollbackable,
+			Reason:       reason,
+		})
+	}
+	return rows, warnings, nil
+}
+
+func evaluateUndoEligibility(rec AuditRecord, activeContext string, rolledBack map[string]bool, scrubber *redact.Scrubber) (bool, string) {
+	if rec.Decision != "applied" {
+		return false, "not-applied"
+	}
+	id := strings.TrimSpace(rec.ID)
+	if id == "" {
+		return false, "invalid-snapshot"
+	}
+	if rolledBack[id] {
+		return false, "already-rolled-back"
+	}
+	recorded := strings.TrimSpace(rec.Context)
+	if activeContext == "" || recorded == "" {
+		return false, "no-context"
+	}
+	if recorded != activeContext {
+		return false, "context-mismatch"
+	}
+	gvr := engine.GVR{Group: rec.Target.Group, Version: rec.Target.Version, Resource: rec.Target.Resource}
+	if IsSecretGVR(gvr) {
+		return false, "secret-blocked"
+	}
+	if strings.TrimSpace(rec.PreApplyYAML) == "" {
+		return false, "no-snapshot"
+	}
+	hasSecret, err := YAMLHasStructuralSecret(gvr, rec.PreApplyYAML, scrubber)
+	if err != nil {
+		return false, "invalid-snapshot"
+	}
+	if hasSecret {
+		return false, "secret-in-snapshot"
+	}
+	if yamlContainsRedacted(rec.PreApplyYAML) {
+		return false, "redacted-snapshot"
+	}
+	sanitized, err := SanitizeYAMLForAudit(gvr, rec.PreApplyYAML, scrubber)
+	if err != nil || strings.TrimSpace(sanitized) == "" {
+		return false, "invalid-snapshot"
+	}
+	if yamlContainsRedacted(sanitized) {
+		return false, "redacted-snapshot"
+	}
+	return true, ""
+}
+
 // Undo previews and optionally applies a Server-Side Dry-Run rollback for a prior applied AuditRecord,
 // evaluating policy against the context recorded on the audit entry.
 func (g *Gate) Undo(
@@ -205,11 +449,11 @@ func (g *Gate) Undo(
 	auditID string,
 	dryRunOnly bool,
 ) (*engine.PatchPreview, *AuditRecord, error) {
-	orig, err := g.findAudit(auditID)
+	records, orig, err := g.findAuditWithHistory(auditID)
 	if err != nil {
 		return nil, nil, err
 	}
-	return g.undoWithTarget(ctx, reader, orig.Context, orig, dryRunOnly)
+	return g.undoWithTarget(ctx, reader, orig.Context, records, orig, dryRunOnly)
 }
 
 // UndoForContext is the context-aware rollback entry point used by the Orchestrator. It fails
@@ -226,7 +470,7 @@ func (g *Gate) UndoForContext(
 	if active == "" {
 		return nil, nil, errors.New("undo requires an active context; none is selected")
 	}
-	orig, err := g.findAudit(auditID)
+	records, orig, err := g.findAuditWithHistory(auditID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -237,55 +481,176 @@ func (g *Gate) UndoForContext(
 	if recorded != active {
 		return nil, nil, fmt.Errorf("audit record %q belongs to context %s, active context is %s; switch context before undo", auditID, recorded, active)
 	}
-	return g.undoWithTarget(ctx, reader, active, orig, dryRunOnly)
+	return g.undoWithTarget(ctx, reader, active, records, orig, dryRunOnly)
 }
 
-func (g *Gate) findAudit(auditID string) (*AuditRecord, error) {
-	if g.store == nil {
-		return nil, errors.New("audit store not configured")
+func (g *Gate) findAuditWithHistory(auditID string) ([]AuditRecord, *AuditRecord, error) {
+	trimmed := strings.TrimSpace(auditID)
+	if trimmed == "" {
+		return nil, nil, errors.New("audit ID must not be empty")
 	}
-	return g.store.FindByID(auditID)
+	if g.store == nil {
+		return nil, nil, errors.New("audit store not configured")
+	}
+	records, err := g.store.List()
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].ID == trimmed {
+			rec := records[i]
+			return records, &rec, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("audit record %q not found", trimmed)
+}
+
+func hasRollbackRecord(records []AuditRecord, origID string) bool {
+	wantAction := "undo:" + origID
+	for _, r := range records {
+		if r.Decision == "rollback" && r.Action == wantAction {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Gate) undoWithTarget(
 	ctx context.Context,
 	reader engine.ClusterReader,
 	targetContext string,
+	records []AuditRecord,
 	orig *AuditRecord,
 	dryRunOnly bool,
 ) (*engine.PatchPreview, *AuditRecord, error) {
+	scrubber := g.activeScrubber()
 	auditID := orig.ID
-	if orig.PreApplyYAML == "" {
-		return nil, nil, fmt.Errorf("audit record %q has no preApplyYAML snapshot for rollback", auditID)
+	gvr := engine.GVR{
+		Group:    orig.Target.Group,
+		Version:  orig.Target.Version,
+		Resource: orig.Target.Resource,
+	}
+
+	// Step 2: Canonical v1/secrets denial and (for live undo) CheckMutation BEFORE eligibility checks.
+	if IsSecretGVR(gvr) {
+		return nil, nil, &DeniedError{
+			Context: targetContext,
+			Mode:    g.EffectiveMode(targetContext),
+			Action:  "undo",
+			Reason:  "direct rollbacks on v1/secrets are blocked",
+		}
 	}
 	if !dryRunOnly {
 		if err := g.CheckMutation(targetContext, "undo"); err != nil {
 			return nil, nil, err
 		}
 	}
+
+	// Step 3: Record eligibility & pre-diff snapshot validation.
+	if orig.Decision != "applied" {
+		return nil, nil, fmt.Errorf("audit record %q has decision %q (only applied records can be rolled back)", auditID, orig.Decision)
+	}
+	if hasRollbackRecord(records, auditID) {
+		return nil, nil, fmt.Errorf("audit record %q has already been rolled back", auditID)
+	}
+	if strings.TrimSpace(orig.PreApplyYAML) == "" {
+		return nil, nil, fmt.Errorf("audit record %q has no preApplyYAML snapshot for rollback", auditID)
+	}
+	hasSecret, err := YAMLHasStructuralSecret(gvr, orig.PreApplyYAML, scrubber)
+	if err != nil {
+		return nil, nil, scrubPolicyError(fmt.Errorf("invalid preApplyYAML snapshot for audit %q: %w", auditID, err), scrubber)
+	}
+	if hasSecret {
+		return nil, nil, fmt.Errorf("audit record %q preApplyYAML contains unredacted secrets; refusing rollback", auditID)
+	}
+	if yamlContainsRedacted(orig.PreApplyYAML) {
+		return nil, nil, fmt.Errorf("audit record %q preApplyYAML contains redacted placeholders; refusing rollback", auditID)
+	}
+	sanitizedBefore, err := SanitizeYAMLForAudit(gvr, orig.PreApplyYAML, scrubber)
+	if err != nil || strings.TrimSpace(sanitizedBefore) == "" {
+		return nil, nil, fmt.Errorf("audit record %q preApplyYAML could not be sanitized for rollback", auditID)
+	}
+	if yamlContainsRedacted(sanitizedBefore) {
+		return nil, nil, fmt.Errorf("audit record %q preApplyYAML requires redaction; refusing rollback", auditID)
+	}
+
+	// Step 4: Reader presence & RBAC CanI("patch") on live rollback.
 	if reader == nil {
 		return nil, nil, errors.New("cluster reader is nil")
 	}
+	if !dryRunOnly {
+		allowed, cErr := reader.CanI(ctx, orig.Target.Namespace, gvr, orig.Target.Name, "patch")
+		if cErr != nil {
+			return nil, nil, scrubPolicyError(fmt.Errorf("rbac CanI check failed: %w", cErr), scrubber)
+		}
+		if !allowed {
+			return nil, nil, &DeniedError{
+				Context: targetContext,
+				Mode:    g.EffectiveMode(targetContext),
+				Action:  "undo",
+				Reason:  fmt.Sprintf("RBAC denied patch on %s %s/%s", gvr.String(), orig.Target.Namespace, orig.Target.Name),
+			}
+		}
+	}
 
-	rollbackPatch, err := yamlToJSON(orig.PreApplyYAML)
+	// Step 5: Live Get, symmetric RFC 7396 diff (or partial fallback), defense-in-depth check, live RV, DryRunPatch, ApplyPatch.
+	liveDoc, err := reader.Get(ctx, gvr, orig.Target.Namespace, orig.Target.Name)
 	if err != nil {
-		return nil, nil, fmt.Errorf("convert preApplyYAML to rollback patch: %w", err)
+		return nil, nil, scrubPolicyError(fmt.Errorf("fetch live target for rollback: %w", err), scrubber)
 	}
-	gvr := engine.GVR{
-		Group:    orig.Target.Group,
-		Version:  orig.Target.Version,
-		Resource: orig.Target.Resource,
+	if liveDoc == nil {
+		return nil, nil, errors.New("fetch live target for rollback: nil resource")
 	}
+
+	beforeMap, err := parseSingleYAMLMap(sanitizedBefore)
+	if err != nil || len(beforeMap) == 0 {
+		return nil, nil, fmt.Errorf("parse sanitized preApplyYAML for audit %q", auditID)
+	}
+
+	var rollbackPatch []byte
+	if len(liveDoc.Raw) > 0 && isFullManifest(liveDoc.Raw) && isFullManifest(beforeMap) {
+		sanitizedLiveYAML, lErr := SanitizeManifestForAudit(gvr, liveDoc.Raw, scrubber)
+		if lErr != nil {
+			return nil, nil, scrubPolicyError(fmt.Errorf("sanitize live target: %w", lErr), scrubber)
+		}
+		liveMap, pErr := parseSingleYAMLMap(sanitizedLiveYAML)
+		if pErr != nil {
+			return nil, nil, scrubPolicyError(fmt.Errorf("parse sanitized live target: %w", pErr), scrubber)
+		}
+		rollbackPatch, err = ComputeRFC7396RollbackPatch(liveMap, beforeMap)
+		if err != nil {
+			return nil, nil, scrubPolicyError(fmt.Errorf("compute RFC 7396 rollback patch: %w", err), scrubber)
+		}
+		if bytes.Equal(bytes.TrimSpace(rollbackPatch), []byte("{}")) {
+			return nil, nil, fmt.Errorf("resource %s already matches pre-apply state; no changes to roll back", orig.Target.FQN())
+		}
+	} else {
+		rollbackPatch, err = encodeJSONNoEscape(beforeMap)
+		if err != nil {
+			return nil, nil, scrubPolicyError(fmt.Errorf("encode fallback rollback patch: %w", err), scrubber)
+		}
+	}
+
+	if JSONContainsRedacted(rollbackPatch) {
+		return nil, nil, fmt.Errorf("rollback patch for audit %q contains redacted placeholders; refusing rollback", auditID)
+	}
+
+	rollbackPatch, err = InjectResourceVersion(rollbackPatch, liveDoc.Version)
+	if err != nil {
+		return nil, nil, scrubPolicyError(fmt.Errorf("inject live resourceVersion: %w", err), scrubber)
+	}
+
 	preview, err := reader.DryRunPatch(ctx, gvr, orig.Target.Namespace, orig.Target.Name, rollbackPatch, engine.PatchMerge)
 	if err != nil {
-		return nil, nil, fmt.Errorf("rollback dry-run failed: %w", err)
+		return nil, nil, scrubPolicyError(fmt.Errorf("rollback dry-run failed: %w", err), scrubber)
 	}
+	preview = scrubPreviewForAudit(gvr, preview, scrubber)
 	if dryRunOnly {
 		return preview, orig, nil
 	}
 
 	if _, err := reader.ApplyPatch(ctx, gvr, orig.Target.Namespace, orig.Target.Name, rollbackPatch, engine.PatchMerge); err != nil {
-		return nil, nil, fmt.Errorf("apply rollback failed: %w", err)
+		return nil, nil, scrubPolicyError(fmt.Errorf("apply rollback failed: %w", err), scrubber)
 	}
 	rec := AuditRecord{
 		APIVersion:      AuditAPIVersion,
@@ -296,7 +661,7 @@ func (g *Gate) undoWithTarget(
 		Action:          "undo:" + orig.ID,
 		Target:          orig.Target,
 		PatchType:       engine.PatchMerge,
-		AppliedPatch:    string(rollbackPatch),
+		AppliedPatch:    ScrubPatchForAudit(gvr, rollbackPatch, scrubber),
 		PreApplyYAML:    preview.PreApplyYAML,
 		ResourceVersion: preview.ResourceVersion,
 		Model:           "tier0-local",
@@ -308,14 +673,6 @@ func (g *Gate) undoWithTarget(
 		return nil, nil, err
 	}
 	return preview, &rec, nil
-}
-
-func yamlToJSON(yamlText string) ([]byte, error) {
-	var raw any
-	if err := yaml.Unmarshal([]byte(yamlText), &raw); err != nil {
-		return nil, err
-	}
-	return json.Marshal(raw)
 }
 
 func newAuditID() string {

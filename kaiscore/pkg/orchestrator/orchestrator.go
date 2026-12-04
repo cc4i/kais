@@ -283,6 +283,17 @@ func (o *Orchestrator) Dispatch(ctx context.Context, act engine.Action, onDelta 
 }
 
 func (o *Orchestrator) handleUndo(ctx context.Context, act engine.Action) (*engine.ViewSpec, error) {
+	args, err := parseUndoArgs(act.Input, false)
+	if err != nil {
+		return nil, err
+	}
+	if args.list {
+		return o.handleAuditList()
+	}
+	return o.executeUndo(ctx, args.auditID, args.dryRun)
+}
+
+func (o *Orchestrator) executeUndo(ctx context.Context, auditID string, dryOnly bool) (*engine.ViewSpec, error) {
 	if o.deps.PolicyGate == nil {
 		return nil, errors.New("policy gate not configured")
 	}
@@ -290,29 +301,136 @@ func (o *Orchestrator) handleUndo(ctx context.Context, act engine.Action) (*engi
 	if err != nil {
 		return nil, err
 	}
-	dryOnly := strings.Contains(act.Input, "--dry-run")
-	auditID := strings.Fields(act.Input)[0]
 	preview, rec, err := o.deps.PolicyGate.UndoForContext(ctx, reader, ctxName, auditID, dryOnly)
 	if err != nil {
 		return nil, err
 	}
 	title := fmt.Sprintf("Undo Rollback Preview: %s", auditID)
+	outcome := "rollback-preview"
+	recID := auditID
+	if rec != nil && rec.ID != "" {
+		recID = rec.ID
+	}
 	if !dryOnly {
-		title = fmt.Sprintf("Undo Rollback Applied: %s (audit=%s)", auditID, rec.ID)
+		title = fmt.Sprintf("Undo Rollback Applied: %s (audit=%s)", auditID, recID)
+		outcome = "rollback-applied"
 	}
 	view := &engine.ViewSpec{
-		Kind:        engine.ViewDiffConfirmation,
-		Title:       title,
-		Subtitle:    fmt.Sprintf("Context %s | Target %s | DryRunPassed=%v", ctxName, preview.Target.FQN(), preview.DryRunPassed),
-		Tier:        engine.TierLocalFast,
-		RouterMode:  tier0Mode,
-		DiffPreview: preview,
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          title,
+		Subtitle:       fmt.Sprintf("Context %s | Target %s | DryRunPassed=%v", ctxName, preview.Target.FQN(), preview.DryRunPassed),
+		Tier:           engine.TierLocalFast,
+		RouterMode:     tier0Mode,
+		DiffPreview:    preview,
+		AuditID:        recID,
+		ConfirmOutcome: outcome,
 	}
 	o.updateWorkspace(view, &preview.Target)
 	return view, nil
 }
 
+func (o *Orchestrator) handleAuditList() (*engine.ViewSpec, error) {
+	if o.deps.PolicyGate == nil {
+		return nil, errors.New("policy gate not configured")
+	}
+	activeCtx := o.liveContext()
+	rows, warnings, err := o.deps.PolicyGate.ListUndoable(activeCtx, 50)
+	if err != nil {
+		return nil, err
+	}
+	tableRows := make([]engine.TableRow, 0, len(rows))
+	chips := make([]engine.ActionChip, 0, 4)
+	for _, r := range rows {
+		ts := "-"
+		if !r.Timestamp.IsZero() {
+			ts = r.Timestamp.UTC().Format("2006-01-02 15:04:05Z")
+		}
+		target := r.Target.FQN()
+		if target == "" {
+			target = "-"
+		}
+		model := r.Model
+		if model == "" {
+			model = "-"
+		}
+		undoCell := r.Reason
+		sev := engine.SeverityInfo
+		if r.Rollbackable {
+			undoCell = "ready"
+			if len(chips) < 4 {
+				chips = append(chips, engine.ActionChip{
+					Hotkey:  fmt.Sprintf("%d", len(chips)+1),
+					Label:   "Undo " + shortAuditID(r.ID),
+					Command: ":undo " + r.ID + " --dry-run",
+					Tier:    engine.TierLocalFast,
+				})
+			}
+		} else if r.Decision == "denied" || r.Decision == "tool-denied" || r.Decision == "rejected" {
+			sev = engine.SeverityWarning
+		}
+		tableRows = append(tableRows, engine.TableRow{
+			ID:       r.ID,
+			Cells:    []string{ts, r.ID, r.Context, r.Action, target, r.Decision, model, undoCell},
+			Ref:      nil,
+			Severity: sev,
+		})
+	}
+	ctxLabel := activeCtx
+	if ctxLabel == "" {
+		ctxLabel = "none"
+	}
+	subtitle := fmt.Sprintf("Context %s | %d audit record(s)", ctxLabel, len(tableRows))
+	if len(warnings) > 0 {
+		subtitle += " | Warnings: " + strings.Join(warnings, "; ")
+	}
+	view := &engine.ViewSpec{
+		Kind:       engine.ViewDynamicTable,
+		Title:      "Audit Log",
+		Subtitle:   subtitle,
+		Tier:       engine.TierLocalFast,
+		RouterMode: tier0Mode,
+		Columns: []engine.TableColumn{
+			{Name: "TIME", Key: "time"},
+			{Name: "ID", Key: "id"},
+			{Name: "CONTEXT", Key: "context"},
+			{Name: "ACTION", Key: "action"},
+			{Name: "TARGET", Key: "target"},
+			{Name: "DECISION", Key: "decision"},
+			{Name: "MODEL", Key: "model"},
+			{Name: "UNDO", Key: "undo"},
+		},
+		Rows:  tableRows,
+		Chips: chips,
+	}
+	o.syncWorkspaceView(view)
+	return view, nil
+}
+
+func shortAuditID(id string) string {
+	if len(id) <= 16 {
+		return id
+	}
+	return id[:16]
+}
+
 func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, ns string, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+	switch firstNormalizedToken(act.Input) {
+	case "audit":
+		if err := parseAuditArgs(act.Input); err != nil {
+			return nil, err
+		}
+		return o.handleAuditList()
+	case "undo":
+		args, err := parseUndoArgs(act.Input, true)
+		if err != nil {
+			return nil, err
+		}
+		if args.list {
+			return o.handleAuditList()
+		}
+		return o.executeUndo(ctx, args.auditID, args.dryRun)
+	}
+
 	cmd := parseCommand(act.Input, ns)
 	if cmd.parseErr != nil {
 		return nil, cmd.parseErr

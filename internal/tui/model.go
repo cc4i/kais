@@ -491,6 +491,15 @@ func mergeEnrichedChips(existing, enriched []engine.ActionChip) []engine.ActionC
 		c.Hotkey = fmt.Sprintf("%d", len(out)+1)
 		out = append(out, c)
 	}
+	if hasAuditUndoChips(existing) {
+		for _, c := range existing {
+			add(c)
+		}
+		for _, c := range enriched {
+			add(c)
+		}
+		return out
+	}
 	for _, c := range enriched {
 		add(c)
 	}
@@ -498,6 +507,15 @@ func mergeEnrichedChips(existing, enriched []engine.ActionChip) []engine.ActionC
 		add(c)
 	}
 	return out
+}
+
+func hasAuditUndoChips(chips []engine.ActionChip) bool {
+	for _, c := range chips {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Command)), ":undo ") {
+			return true
+		}
+	}
+	return false
 }
 
 func isLiveDashCmd(cmd string) bool {

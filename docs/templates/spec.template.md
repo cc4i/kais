@@ -115,6 +115,6 @@ sequenceDiagram
 
 ## 5. Adversarial Review & Sign-Off
 
-- **Spec Gate Verdict**: [ ] PASSED by `spec-validator` (2-of-3 skeptic majority)
+- **Spec Gate Verdict**: [ ] PASSED by `spec-validator` (2-of-3 skeptic majority, zero confirmed Blockers, Round ≤ 3 per `REVIEW.md`)
 - **Sign-off**: [ ] Tech Lead / Architect approval on YYYY-MM-DD
 - **Ready for Stage 3 (Build)**: `docs/plans/YYYY-MM-DD-[feature-slug]-phase-1.md`

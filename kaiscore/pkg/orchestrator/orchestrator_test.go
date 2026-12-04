@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -1531,5 +1532,172 @@ func TestOrchestratorDashCockpitsAndEnrichView(t *testing.T) {
 	cancel()
 	if _, err := orch.EnrichView(canCtx, netView); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled from cancelled EnrichView, got %v", err)
+	}
+}
+
+func TestOrchestratorOfflineBareUndoAndActionUndoListZeroClusterCalls(t *testing.T) {
+	t.Parallel()
+
+	gate, path := devProdGate(t)
+	_ = gate.Store().Append(policy.AuditRecord{
+		ID: "aud-1", Context: "dev-gke", Action: "patch", Decision: "applied",
+		Target:       engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "dev", Name: "api"},
+		PreApplyYAML: "spec:\n  replicas: 2\n", Model: "gemini-4-neon",
+	})
+	_ = gate.Store().Append(policy.AuditRecord{ID: "aud-noise", Context: "dev-gke", Decision: "tool-read"})
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("open audit: %v", err)
+	}
+	_, _ = f.WriteString("{corrupt\n")
+	_ = f.Close()
+
+	// No Reader and no ContextManager -> completely offline.
+	orch := orchestrator.New(orchestrator.Dependencies{
+		PolicyGate:     gate,
+		ClusterContext: "dev-gke",
+	})
+
+	for _, act := range []engine.Action{
+		{Kind: engine.ActionCLI, Input: ":audit"},
+		{Kind: engine.ActionCLI, Input: ":undo"},
+		{Kind: engine.ActionCLI, Input: ":undo --list"},
+		{Kind: engine.ActionUndo, Input: "--list"},
+	} {
+		v, err := orch.Dispatch(context.Background(), act, nil)
+		if err != nil {
+			t.Fatalf("offline Dispatch(%+v) failed: %v", act, err)
+		}
+		if v.Kind != engine.ViewDynamicTable || v.Tier != engine.TierLocalFast || v.Narrative != "" {
+			t.Fatalf("unexpected audit table view for %+v: kind=%v tier=%v narrative=%q", act, v.Kind, v.Tier, v.Narrative)
+		}
+		if len(v.Columns) != 8 || v.Columns[0].Name != "TIME" || v.Columns[7].Name != "UNDO" {
+			t.Fatalf("unexpected columns: %+v", v.Columns)
+		}
+		if len(v.Rows) != 1 || v.Rows[0].ID != "aud-1" || v.Rows[0].Ref != nil {
+			t.Fatalf("expected 1 non-noise row with nil Ref, got %+v", v.Rows)
+		}
+		if !strings.Contains(v.Subtitle, "corrupt") {
+			t.Errorf("expected corrupt-line warning in Subtitle, got %q", v.Subtitle)
+		}
+		if len(v.Chips) != 1 || v.Chips[0].Tier != engine.TierLocalFast || v.Chips[0].Command != ":undo aud-1 --dry-run" {
+			t.Fatalf("unexpected Undo chip: %+v", v.Chips)
+		}
+	}
+}
+
+func TestTier0AuditAndUndoRejectUnknownAndConflictingFlags(t *testing.T) {
+	t.Parallel()
+
+	dev := newTestFixtureReader("dev")
+	gate, _ := devProdGate(t)
+	_ = gate.Store().Append(policy.AuditRecord{
+		ID: "aud-dev-1", Context: "dev-gke", Action: "patch", Decision: "applied",
+		Target:       engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+		PreApplyYAML: "spec:\n  replicas: 2\n",
+	})
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         dev,
+		PolicyGate:     gate,
+		ClusterContext: "dev-gke",
+	})
+	ctx := context.Background()
+
+	// Invalid audit / undo invocations must error cleanly with zero cluster writes.
+	badActions := []engine.Action{
+		{Kind: engine.ActionCLI, Input: ":audit extra"},
+		{Kind: engine.ActionCLI, Input: ":audit -n prod"},
+		{Kind: engine.ActionCLI, Input: ":undo --force aud-dev-1"},
+		{Kind: engine.ActionCLI, Input: ":undo -n prod aud-dev-1"},
+		{Kind: engine.ActionCLI, Input: ":undo --bad=1 aud-dev-1"},
+		{Kind: engine.ActionCLI, Input: ":undo aud-dev-1 --dry-run --yes"},
+		{Kind: engine.ActionCLI, Input: ":undo --list aud-dev-1"},
+		{Kind: engine.ActionCLI, Input: ":undo --list --dry-run"},
+		{Kind: engine.ActionUndo, Input: "--dry-run --yes aud-dev-1"},
+		{Kind: engine.ActionUndo, Input: "--unknown aud-dev-1"},
+	}
+	for _, act := range badActions {
+		if _, err := orch.Dispatch(ctx, act, nil); err == nil {
+			t.Errorf("expected parse error for %+v", act)
+		}
+	}
+	if dev.dryRunCalls != 0 || dev.applyCalls != 0 {
+		t.Fatalf("invalid commands triggered cluster calls: dryRun=%d apply=%d", dev.dryRunCalls, dev.applyCalls)
+	}
+
+	// TUI ":undo <id>" and ":undo --dry-run <id>" default to dry-run preview; ":undo <id> --yes" applies live.
+	prev1, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":undo aud-dev-1"}, nil)
+	if err != nil || prev1.ConfirmOutcome != "rollback-preview" || prev1.AuditID != "aud-dev-1" || dev.applyCalls != 0 {
+		t.Fatalf("TUI bare :undo <id> = (%+v, %v), applyCalls=%d", prev1, err, dev.applyCalls)
+	}
+	prev2, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":undo --dry-run aud-dev-1"}, nil)
+	if err != nil || prev2.ConfirmOutcome != "rollback-preview" || dev.applyCalls != 0 {
+		t.Fatalf("TUI flag-first :undo --dry-run <id> = (%+v, %v)", prev2, err)
+	}
+	applied, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":undo --yes aud-dev-1"}, nil)
+	if err != nil || applied.ConfirmOutcome != "rollback-applied" || applied.AuditID == "" || applied.AuditID == "aud-dev-1" || dev.applyCalls != 1 {
+		t.Fatalf("TUI :undo --yes <id> = (%+v, %v), applyCalls=%d", applied, err, dev.applyCalls)
+	}
+}
+
+func TestEnrichViewAndTUIModelPreserveAuditUndoChips(t *testing.T) {
+	t.Parallel()
+
+	gate, _ := devProdGate(t)
+	_ = gate.Store().Append(policy.AuditRecord{
+		ID: "aud-dev-1", Context: "dev-gke", Action: "patch", Decision: "applied",
+		Target:       engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+		PreApplyYAML: "spec:\n  replicas: 2\n",
+	})
+	s1 := &stubDecisionRouter{result: &engine.DecisionResult{
+		ViewKind:   engine.ViewDynamicTable,
+		RouterMode: "gemini-decision",
+		Chips: []engine.ActionChip{
+			{Hotkey: "1", Label: "Health", Command: ":health", Tier: engine.TierLocalFast},
+			{Hotkey: "2", Label: "SRE Dash", Command: ":dash sre", Tier: engine.TierLocalFast},
+			{Hotkey: "3", Label: "Compute", Command: ":dash compute", Tier: engine.TierLocalFast},
+			{Hotkey: "4", Label: "Net", Command: ":dash net", Tier: engine.TierLocalFast},
+		},
+	}}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		PolicyGate:     gate,
+		DecisionRouter: s1,
+		ClusterContext: "dev-gke",
+	})
+	auditView, err := orch.Dispatch(context.Background(), engine.Action{Kind: engine.ActionCLI, Input: ":audit"}, nil)
+	if err != nil {
+		t.Fatalf(":audit: %v", err)
+	}
+	enr, err := orch.EnrichView(context.Background(), auditView)
+	if err != nil {
+		t.Fatalf("EnrichView(:audit): %v", err)
+	}
+	if len(enr.Chips) == 0 || enr.Chips[0].Command != ":undo aud-dev-1 --dry-run" {
+		t.Fatalf("System-1 EnrichView displaced :audit Undo chip: %+v", enr.Chips)
+	}
+}
+
+func TestAuditTableRowCursorDoesNotPolluteActiveResourceAcrossContexts(t *testing.T) {
+	t.Parallel()
+
+	gate, _ := devProdGate(t)
+	_ = gate.Store().Append(policy.AuditRecord{
+		ID: "aud-prod-sec", Context: "prod-gke", Action: "patch", Decision: "denied",
+		Target: engine.ResourceRef{Version: "v1", Resource: "secrets", Namespace: "prod", Name: "db-creds"},
+	})
+	orch := orchestrator.New(orchestrator.Dependencies{
+		PolicyGate:     gate,
+		ClusterContext: "dev-gke",
+	})
+	orch.SetActiveResource(&engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "dev", Name: "api"})
+	view, err := orch.Dispatch(context.Background(), engine.Action{Kind: engine.ActionCLI, Input: ":audit"}, nil)
+	if err != nil {
+		t.Fatalf(":audit: %v", err)
+	}
+	if len(view.Rows) != 1 || view.Rows[0].Ref != nil {
+		t.Fatalf(":audit row must leave Ref nil to avoid foreign-context pollution: %+v", view.Rows)
+	}
+	if ws := orch.Workspace(); ws.ActiveResource != nil && ws.ActiveResource.Name == "db-creds" {
+		t.Fatalf("ActiveResource polluted by foreign-context audit row: %+v", ws.ActiveResource)
 	}
 }
