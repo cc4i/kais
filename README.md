@@ -6,7 +6,6 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Go 1.26+](https://img.shields.io/badge/Go-1.26+-00ADD8.svg)](docs/references/kais_master_design_plan.md)
-[![SDLC: AI-Native](https://img.shields.io/badge/SDLC-AI--Native-brightgreen.svg)](docs/plans/00-ROADMAP.md)
 
 [Quick Install](#quick-install) · [Configure](#configure) · [Build from Source](#build-from-source) · [Capabilities](#capabilities) · [Architecture](#architecture)
 
@@ -119,36 +118,36 @@ go install -trimpath -tags=netgo -ldflags="-s -w -X main.version=v0.2.0" ./cmd/k
 (cd kaiscore && GOWORK=off go install -trimpath -tags=netgo -ldflags="-s -w -X main.version=v0.2.0" ./cmd/kais-cli)
 ```
 
-### Developer & SDLC Verification Commands
-
-```bash
-make init              # Install local Git SDLC enforcement hooks (.githooks/)
-make verify            # Run docs chain, INDEX, directives, feature map, Go vet/lint/test & anti-shortcuts
-make eval              # Run AI SDLC regression evals + Tier 3 SHA-256 lock & mutant checks
-make release-snapshot  # Build local GoReleaser v2 snapshot (auto-skips SBOM if syft absent)
-make docs-index        # Regenerate docs/INDEX.md from YAML front matter
-make audit             # Run governance audits (docs chain, INDEX, directives, feature map)
-make check-bands       # Validate Stage 6 operational control bands
-```
-
 ---
 
 ## Architecture
 
-- **Master Architecture & Implementation Plan (v3.0)**: [`docs/references/kais_master_design_plan.md`](docs/references/kais_master_design_plan.md)
-- **Architecture Decision Record (`kaiscore`)**: [`docs/adr/001-kaiscore-architecture.md`](docs/adr/001-kaiscore-architecture.md)
-- **Interactive 5-View TUI Prototype**: [`docs/references/kais_tui_mockup.html`](docs/references/kais_tui_mockup.html)
-- **Archived v1 `k9s` Codebase Analysis Baseline**: [`docs/references/kais_architecture_and_roadmap_report.md`](docs/references/kais_architecture_and_roadmap_report.md)
-- **Governance & Planning**: [`docs/INDEX.md`](docs/INDEX.md), [`docs/FEATURE-MAP.md`](docs/FEATURE-MAP.md), [`docs/plans/00-ROADMAP.md`](docs/plans/00-ROADMAP.md)
-- **Lessons & Operational Recipes**: [`docs/references/lessons.md`](docs/references/lessons.md), [`docs/references/operational-recipes.md`](docs/references/operational-recipes.md)
+```mermaid
+flowchart TD
+    UI["Terminals & CLI · kais (Bubble Tea v2 TUI) | kais-cli (Headless Binary)"]
+    ORCH["Centralized Orchestrator · Tier 0 Shortcuts | System 1 Router | ADK-Go v2 Kopilot"]
+    CORE["Pure Go SRE Core · 4 Cockpits & 13 Analyzers | SafeProjection | observe/propose HITL"]
+    K8S["Cluster Layer · Bounded Informer & Direct Reader"]
+    API["Kubernetes API Server"]
 
-### Repository Layout
+    UI -->|"Keys, Prompts & Chips"| ORCH
+    ORCH -->|"Live ViewSpec Panes & Cards"| UI
+    ORCH -->|"Redacted Telemetry & Dry-Run Patches"| CORE
+    CORE --> K8S
+    K8S --> API
+```
 
-- `kaiscore/`: Standalone zero-`k9s`, zero-TUI Go module (`github.com/cc4i/kais/kaiscore`) housing `kaiscore/pkg/` (`engine`, `config`, `k8s`, `redact`, `policy`, `signals`, `graph`, `health`, `agent`, `orchestrator`), embedded SRE `kaiscore/skills/`, and `kaiscore/cmd/kais-cli/`.
-- `cmd/kais-tui/` & `internal/tui/`: Bubble Tea v2 interactive terminal shell and renderers.
-- `docs/{intent,specs,plans,reviews,references,adr,architecture,assets}/`: Dated YAML AI-Native SDLC artifacts (`YYYY-MM-DD-<slug>-<kind>.md`), roadmap, surface map, visual assets, and references.
-- `.sdlc/` & `evals/`: SDLC enforcement scripts, `guard.json`, `surface.json`, `bands.yaml`, and SHA-256-locked regression evals.
-- `.agents/`: Shared coding-agent definitions and workflow skills (`AGENTS.md` is the canonical rulebook; `CLAUDE.md` and `GEMINI.md` are thin harness adapters).
+- **Strict Module & Firewall Isolation**: Standalone [`kaiscore/`](kaiscore/) compiles independently into `< 35 MiB` `kais-cli` with zero terminal UI dependencies, enforced alongside `k8s.io/*` and `ADK-Go v2` encapsulation boundaries by compile-time `depguard` rules.
+- **Three-Tier Latency & Cost Routing**: Exact `k9s` keybindings execute locally in `0 ms` (Tier 0), a low-overhead System 1 router selects live views and tools, and multi-provider `Kopilot` (`ADK-Go v2`) handles deep root-cause diagnosis.
+- **Safety & Privacy by Design**: Outbound telemetry passes through mandatory `SafeProjection` redaction before reaching any LLM, while cluster mutations stay disabled under `observe` and require `propose` Dry-Run, PDB verification, and explicit approval.
+
+Read the full [Master Architecture Plan (v3.0)](docs/references/kais_master_design_plan.md) and [ADR-001](docs/adr/001-kaiscore-architecture.md) for module boundaries and design decisions.
+
+---
+
+## Contributing
+
+See [AGENTS.md](AGENTS.md) for the AI-native SDLC workflow, architectural firewalls, and contributor verification gates (`make verify` and `make eval`).
 
 ---
 
