@@ -60,7 +60,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout Release Tag with Full History
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.release-please.outputs.tag_name }}
           fetch-depth: 0
@@ -98,7 +98,7 @@ jobs:
       attestations: write
     steps:
       - name: Checkout Release Tag with Full History
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.release-please.outputs.tag_name }}
           fetch-depth: 0
