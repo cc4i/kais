@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,8 +12,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
@@ -234,6 +238,20 @@ func (h *cliHarness) run(cfgDir string, args ...string) (string, error) {
 	cmd.SetArgs(append([]string{"--config", cfgDir}, args...))
 	err := cmd.Execute()
 	return out.String(), err
+}
+
+func (h *cliHarness) runSplit(cfgDir string, args ...string) (stdout, stderr string, err error) {
+	var outBuf, errBuf bytes.Buffer
+	deps := cliDeps{
+		stdout:                &outBuf,
+		stderr:                &errBuf,
+		auditPath:             h.auditPath,
+		sessionDir:            filepath.Join(h.tmp, "sessions"),
+		readerFactory:         h.rdFactory,
+		contextManagerFactory: h.ctxFactory,
+	}
+	err = runMain(context.Background(), deps, append([]string{"--config", cfgDir}, args...))
+	return outBuf.String(), errBuf.String(), err
 }
 
 func TestCLISubcommandsAndOutputFormats(t *testing.T) {
@@ -688,5 +706,221 @@ redaction:
 	}
 	if !strings.Contains(out, "Outcome:") || !strings.Contains(out, "rollback-applied") || !strings.Contains(out, "Audit ID:") {
 		t.Errorf("undo --yes table output missing Outcome/Audit ID:\n%s", out)
+	}
+}
+
+// TestHelperCLIMCPStdioServer runs as a hermetic local stdio MCP server subprocess when
+// GO_WANT_CLI_MCP_HELPER=1 is passed via envFrom. Calls os.Exit(0) in helper mode so
+// Go's test runner never pollutes JSON-RPC stdout.
+func TestHelperCLIMCPStdioServer(_ *testing.T) {
+	if os.Getenv("GO_WANT_CLI_MCP_HELPER") != "1" {
+		return
+	}
+	go func() {
+		time.Sleep(20 * time.Second)
+		os.Exit(0)
+	}()
+
+	var pidFile string
+	for i := 0; i < len(os.Args); i++ {
+		if os.Args[i] == "--pid-file" && i+1 < len(os.Args) {
+			pidFile = os.Args[i+1]
+		}
+	}
+	if pidFile != "" {
+		_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600)
+	}
+
+	writeJSON := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = os.Stdout.Write(append(b, '\n'))
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &msg) != nil {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{"protocolVersion": "2025-03-26"},
+			})
+		case "tools/list":
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{
+					"tools": []any{map[string]any{"name": "query_range", "description": "PromQL query"}},
+				},
+			})
+		}
+	}
+	os.Exit(0)
+}
+
+func TestCLIMCPWarningsToStderrKeepJSONCleanAndFormatWarnings(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	ollama := newMockOllama(t)
+	badMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("mcp upstream error"))
+	}))
+	defer badMCP.Close()
+
+	// 1. Default unconfigured DeveloperKnowledge emits zero stderr warnings and valid JSON stdout.
+	cleanDir := writeKaisYAML(t, filepath.Join(h.tmp, "clean-mcp"), `apiVersion: kais.io/v1alpha1
+ai:
+  system2Profile: local
+  profiles:
+    local:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: `+ollama.URL+`
+mcp:
+  developerKnowledge:
+    enabled: true
+    apiKeyEnv: TEST_UNSET_DK_CLI_KEY
+`)
+	cleanOut, cleanErr, err := h.runSplit(cleanDir, "ask", "list all nodes", "--format", "json")
+	if err != nil {
+		t.Fatalf("clean ask json failed: %v\nstderr=%s", err, cleanErr)
+	}
+	if strings.TrimSpace(cleanErr) != "" {
+		t.Fatalf("default unconfigured DeveloperKnowledge must emit empty stderr, got %q", cleanErr)
+	}
+	var cleanView engine.ViewSpec
+	if err := json.Unmarshal([]byte(cleanOut), &cleanView); err != nil {
+		t.Fatalf("clean stdout must be valid JSON: %v\nout=%s", err, cleanOut)
+	}
+
+	// 2. Explicit user MCP startup + discovery warnings route startup warning to stderr, keep JSON stdout valid with "warnings", and render in table/md.
+	warnDir := writeKaisYAML(t, filepath.Join(h.tmp, "warn-mcp"), `apiVersion: kais.io/v1alpha1
+ai:
+  system2Profile: local
+  profiles:
+    local:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: `+ollama.URL+`
+mcp:
+  developerKnowledge:
+    enabled: false
+  servers:
+    - name: pd-missing
+      preset: pagerduty
+      url: http://127.0.0.1:19992/mcp
+      apiKeyEnv: TEST_UNSET_PD_CLI_KEY
+    - name: prom-down
+      preset: prometheus
+      url: `+badMCP.URL+`
+`)
+	jsonOut, stderrOut, err := h.runSplit(warnDir, "ask", "list all nodes", "--format", "json")
+	if err != nil {
+		t.Fatalf("warn ask json failed: %v\nstderr=%s", err, stderrOut)
+	}
+	if !strings.Contains(stderrOut, "pd-missing") {
+		t.Fatalf("expected explicit MCP startup warning on stderr, got %q", stderrOut)
+	}
+	var warnView engine.ViewSpec
+	if err := json.Unmarshal([]byte(jsonOut), &warnView); err != nil {
+		t.Fatalf("JSON stdout must remain valid when MCP warnings exist: %v\nout=%s", err, jsonOut)
+	}
+	if len(warnView.Warnings) < 2 {
+		t.Fatalf("expected startup + discovery warnings in JSON ViewSpec.Warnings, got %v", warnView.Warnings)
+	}
+
+	tableOut, _, err := h.runSplit(warnDir, "ask", "list all nodes", "--format", "table")
+	if err != nil {
+		t.Fatalf("warn ask table failed: %v", err)
+	}
+	if !strings.Contains(tableOut, "Warnings:") || !strings.Contains(tableOut, "pd-missing") {
+		t.Fatalf("table output missing Warnings section:\n%s", tableOut)
+	}
+
+	mdOut, _, err := h.runSplit(warnDir, "ask", "list all nodes", "--format", "md")
+	if err != nil {
+		t.Fatalf("warn ask md failed: %v", err)
+	}
+	if !strings.Contains(mdOut, "## Warnings") || !strings.Contains(mdOut, "pd-missing") {
+		t.Fatalf("markdown output missing Warnings section:\n%s", mdOut)
+	}
+}
+
+func TestCLIClosesStdioMCPSubprocessOnExit(t *testing.T) {
+	// Non-parallel because we set GO_WANT_CLI_MCP_HELPER via t.Setenv.
+	t.Setenv("GO_WANT_CLI_MCP_HELPER", "1")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	h := newHarness(t)
+	ollama := newMockOllama(t)
+	pidFile := filepath.Join(h.tmp, "cli-mcp.pid")
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				if p, err := os.FindProcess(pid); err == nil {
+					_ = p.Kill()
+				}
+			}
+		}
+	})
+
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "stdio-cli"), fmt.Sprintf(`apiVersion: kais.io/v1alpha1
+ai:
+  system2Profile: local
+  profiles:
+    local:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: %s
+mcp:
+  developerKnowledge:
+    enabled: false
+  servers:
+    - name: prom-stdio
+      preset: prometheus
+      transport: stdio
+      command: %q
+      args: ["-test.run=^TestHelperCLIMCPStdioServer$", "--", "--pid-file", %q]
+      envFrom: ["GO_WANT_CLI_MCP_HELPER"]
+`, ollama.URL, exe, pidFile))
+
+	stdout, stderr, err := h.runSplit(cfgDir, "ask", "list all nodes", "--format", "json")
+	if err != nil {
+		t.Fatalf("kais-cli ask with stdio MCP failed: %v\nstderr=%s\nstdout=%s", err, stderr, stdout)
+	}
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("expected stdio helper subprocess to spawn and write %s: %v", pidFile, err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(rawPID), err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	alive := true
+	for time.Now().Before(deadline) {
+		proc, fErr := os.FindProcess(pid)
+		if fErr != nil {
+			alive = false
+			break
+		}
+		if sigErr := proc.Signal(syscall.Signal(0)); sigErr != nil {
+			alive = false
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if alive {
+		t.Fatalf("stdio MCP subprocess pid=%d was NOT reaped when kais-cli exited", pid)
 	}
 }

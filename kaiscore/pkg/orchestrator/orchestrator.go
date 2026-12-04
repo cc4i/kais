@@ -636,6 +636,7 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 	view.Tier = engine.TierSystem2Deep
 	view.RouterMode = formatRouterMode(deepRes.Provider, deepRes.Model)
 	view.Narrative = deepRes.Narrative
+	view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, view.Warnings, deepRes.Warnings)
 	o.updateWorkspace(view, activeRef)
 	return view, nil
 }
@@ -711,6 +712,7 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 	view.RouterMode = formatRouterMode(deepRes.Provider, deepRes.Model)
 	view.Narrative = deepRes.Narrative
 	view.Chips = mergeChips(deepRes.SuggestedChips, decChips, view.Chips)
+	view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, view.Warnings, deepRes.Warnings)
 
 	if updateView != nil && !changed {
 		o.syncWorkspaceView(updateView)
@@ -742,6 +744,31 @@ func (o *Orchestrator) outbound(res *engine.DeepAnalysisResult) string {
 		return o.deps.DeepAgent.LastOutboundPayload()
 	}
 	return ""
+}
+
+func mergeScrubbedWarnings(scrubber *redact.Scrubber, groups ...[]string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, g := range groups {
+		for _, raw := range g {
+			w := strings.TrimSpace(raw)
+			if w == "" {
+				continue
+			}
+			if scrubber != nil {
+				w = strings.TrimSpace(scrubber.ScrubInlineKV(scrubber.ScrubText(w)))
+			}
+			if w == "" {
+				continue
+			}
+			if _, dup := seen[w]; dup {
+				continue
+			}
+			seen[w] = struct{}{}
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func formatRouterMode(provider, model string) string {

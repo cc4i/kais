@@ -1701,3 +1701,99 @@ func TestAuditTableRowCursorDoesNotPolluteActiveResourceAcrossContexts(t *testin
 		t.Fatalf("ActiveResource polluted by foreign-context audit row: %+v", ws.ActiveResource)
 	}
 }
+
+func TestOrchestratorForwardsAndScrubsDeepWarnings(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	r := newTestFixtureReader("prod")
+	sc, err := redact.NewScrubber(redact.Options{CustomPatterns: []string{`ORCH_SECRET_[0-9]{4}`}})
+	if err != nil {
+		t.Fatalf("NewScrubber: %v", err)
+	}
+	s2 := &stubResettableDeepAgent{
+		result: &engine.DeepAnalysisResult{
+			Narrative: "RCA complete",
+			Provider:  engine.ProviderGemini,
+			Model:     "gemini-3-flash",
+			Warnings: []string{
+				`MCP server "prom" failed: Bearer ghp_1234567890abcdefghijklmnopqrstuvwx`,
+				`MCP server "loki" failed: token=inline_secret_abc ORCH_SECRET_9876`,
+				`MCP server "prom" failed: Bearer ghp_1234567890abcdefghijklmnopqrstuvwx`,
+			},
+		},
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         r,
+		DeepAgent:      s2,
+		Scrubber:       sc,
+		ClusterContext: "prod-gke",
+		Namespace:      "prod",
+	})
+
+	// 1. handleDiagnose (--deep) forwards and scrubs warnings without altering Subtitle.
+	diagView, err := orch.Dispatch(ctx, engine.Action{
+		Kind:      engine.ActionCLI,
+		Input:     "diagnose deployment/checkout-api",
+		Namespace: "prod",
+		Deep:      true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("diagnose --deep: %v", err)
+	}
+	if len(diagView.Warnings) != 2 {
+		t.Fatalf("diagnose Warnings = %#v, want 2 deduplicated warnings", diagView.Warnings)
+	}
+	for _, w := range diagView.Warnings {
+		for _, leak := range []string{"ghp_1234567890abcdefghijklmnopqrstuvwx", "inline_secret_abc", "ORCH_SECRET_9876"} {
+			if strings.Contains(w, leak) {
+				t.Fatalf("diagnose ViewSpec.Warnings leaked %q: %q", leak, w)
+			}
+		}
+	}
+
+	// 2. handleNaturalLanguage (narrative-only AND CapturedView) forwards and scrubs warnings.
+	nlView, err := orch.Dispatch(ctx, engine.Action{
+		Kind:  engine.ActionNaturalLanguage,
+		Input: "why are pods restarting?",
+	}, nil)
+	if err != nil {
+		t.Fatalf("natural language: %v", err)
+	}
+	if len(nlView.Warnings) != 2 {
+		t.Fatalf("natural-language Warnings = %#v, want 2 deduplicated warnings", nlView.Warnings)
+	}
+	for _, w := range nlView.Warnings {
+		for _, leak := range []string{"ghp_1234567890abcdefghijklmnopqrstuvwx", "inline_secret_abc", "ORCH_SECRET_9876"} {
+			if strings.Contains(w, leak) {
+				t.Fatalf("natural-language ViewSpec.Warnings leaked %q: %q", leak, w)
+			}
+		}
+	}
+
+	s2.result.CapturedView = &engine.ViewSpec{
+		Kind:     engine.ViewDynamicTable,
+		Title:    "Pods",
+		Subtitle: "Existing subtitle",
+		Tier:     engine.TierSystem2Deep,
+		Warnings: []string{"existing warning auth=cap_secret_11"},
+	}
+	capView, err := orch.Dispatch(ctx, engine.Action{
+		Kind:  engine.ActionNaturalLanguage,
+		Input: "list pods",
+	}, nil)
+	if err != nil {
+		t.Fatalf("captured-view natural language: %v", err)
+	}
+	if capView.Subtitle != "Existing subtitle" {
+		t.Fatalf("Subtitle modified unexpectedly: %q", capView.Subtitle)
+	}
+	if len(capView.Warnings) != 3 {
+		t.Fatalf("captured-view Warnings = %#v, want 3 scrubbed warnings", capView.Warnings)
+	}
+	for _, w := range capView.Warnings {
+		if strings.Contains(w, "cap_secret_11") || strings.Contains(w, "ORCH_SECRET_9876") {
+			t.Fatalf("captured-view Warnings leaked secret: %q", w)
+		}
+	}
+}

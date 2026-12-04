@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -239,54 +240,139 @@ func scrubContentInPlace(c *genai.Content, scrubber *redact.Scrubber) {
 
 const redactedValue = "<REDACTED>"
 
-// scrubMapInPlace scrubs every value in m. Non-empty string values under credential-like key
-// names are replaced outright; all other values are scrubbed recursively by scrubValue.
+var reExactRedacted = regexp.MustCompile(`^<REDACTED(?::[A-Za-z0-9_ .-]+)?>$`)
+
+func isExactRedactedString(s string) bool {
+	return reExactRedacted.MatchString(strings.TrimSpace(s))
+}
+
+func scrubTextFull(s string, scrubber *redact.Scrubber) string {
+	if s == "" || scrubber == nil {
+		return s
+	}
+	return scrubber.ScrubInlineKV(scrubber.ScrubText(s))
+}
+
+// scrubMapInPlace scrubs every key and value in m. Non-empty strings, []byte, and nested
+// containers under credential-like key names are redacted (while preserving scalar bool/numeric
+// values such as dryRunPassed); all other values are scrubbed recursively by scrubValue.
 func scrubMapInPlace(m map[string]any, scrubber *redact.Scrubber) {
 	if m == nil || scrubber == nil {
 		return
 	}
-	for k, v := range m {
-		if s, ok := v.(string); ok && s != "" && redact.IsSensitiveKey(k) && !strings.HasPrefix(s, "<REDACTED") {
-			m[k] = redactedValue
-			continue
+	scrubStr := func(s string) string { return scrubTextFull(s, scrubber) }
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	for _, k := range keys {
+		v := m[k]
+		cleanKey := scrubStr(k)
+		sensitive := redact.IsSensitiveKey(k) || redact.IsSensitiveKey(cleanKey)
+		cleaned := scrubValueWith(v, scrubStr, false, sensitive)
+		if cleanKey != k {
+			delete(m, k)
 		}
-		m[k] = scrubValue(v, scrubber)
+		m[cleanKey] = cleaned
 	}
 }
 
+// deepScrubValue returns a deep-cloned scrubbed copy of v without mutating the caller's input,
+// applying both exact secret replacement (when exact != nil) and redact.Scrubber rules.
+func deepScrubValue(v any, scrubber *redact.Scrubber, exact *mcpSecretRedactor) any {
+	if scrubber == nil && exact == nil {
+		return v
+	}
+	scrubStr := func(s string) string {
+		if exact != nil {
+			return exact.ScrubString(s)
+		}
+		return scrubTextFull(s, scrubber)
+	}
+	return scrubValueWith(v, scrubStr, true, false)
+}
+
 // scrubValue returns a scrubbed copy (or in-place scrubbed value) of v covering strings,
-// maps, typed slices ([]string, []map[string]any, [][]string, ...), and structs.
+// []byte, maps, typed slices ([]string, []map[string]any, [][]string, ...), and structs.
 func scrubValue(v any, scrubber *redact.Scrubber) any {
+	if scrubber == nil {
+		return v
+	}
+	return scrubValueWith(v, func(s string) string { return scrubTextFull(s, scrubber) }, false, false)
+}
+
+func scrubValueWith(v any, scrubStr func(string) string, clone, forceRedact bool) any {
 	switch tv := v.(type) {
 	case nil:
 		return nil
-	case string:
-		return scrubber.ScrubText(tv)
 	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, json.Number:
 		return v
-	case map[string]any:
-		scrubMapInPlace(tv, scrubber)
-		return tv
-	case []any:
-		for i, item := range tv {
-			tv[i] = scrubValue(item, scrubber)
+	case string:
+		if forceRedact {
+			if tv == "" || isExactRedactedString(tv) {
+				return tv
+			}
+			return redactedValue
 		}
-		return tv
+		return scrubStr(tv)
+	case []byte:
+		if forceRedact {
+			if len(tv) == 0 || isExactRedactedString(string(tv)) {
+				if clone {
+					return append([]byte(nil), tv...)
+				}
+				return tv
+			}
+			return redactedValue
+		}
+		return []byte(scrubStr(string(tv)))
+	case map[string]any:
+		out := tv
+		if clone {
+			out = make(map[string]any, len(tv))
+		}
+		keys := make([]string, 0, len(tv))
+		for k := range tv {
+			keys = append(keys, k)
+		}
+		for _, k := range keys {
+			val := tv[k]
+			ck := scrubStr(k)
+			sensitive := forceRedact || redact.IsSensitiveKey(k) || redact.IsSensitiveKey(ck)
+			if !clone && ck != k {
+				delete(out, k)
+			}
+			out[ck] = scrubValueWith(val, scrubStr, clone, sensitive)
+		}
+		return out
+	case []any:
+		out := tv
+		if clone {
+			out = make([]any, len(tv))
+		}
+		for i, item := range tv {
+			out[i] = scrubValueWith(item, scrubStr, clone, forceRedact)
+		}
+		return out
 	case []string:
 		out := make([]string, len(tv))
 		for i, s := range tv {
-			out[i] = scrubber.ScrubText(s)
+			out[i] = scrubValueWith(s, scrubStr, clone, forceRedact).(string)
 		}
 		return out
 	case []map[string]any:
-		for _, item := range tv {
-			scrubMapInPlace(item, scrubber)
+		out := tv
+		if clone {
+			out = make([]map[string]any, len(tv))
 		}
-		return tv
+		for i, item := range tv {
+			out[i] = scrubValueWith(item, scrubStr, clone, forceRedact).(map[string]any)
+		}
+		return out
 	case [][]string:
 		out := make([][]string, len(tv))
 		for i, row := range tv {
-			out[i] = scrubValue(row, scrubber).([]string)
+			out[i] = scrubValueWith(row, scrubStr, clone, forceRedact).([]string)
 		}
 		return out
 	}
@@ -295,8 +381,8 @@ func scrubValue(v any, scrubber *redact.Scrubber) any {
 	switch rv.Kind() {
 	case reflect.Slice, reflect.Array:
 		out := make([]any, rv.Len())
-		for i := 0; i < rv.Len(); i++ {
-			out[i] = scrubValue(rv.Index(i).Interface(), scrubber)
+		for i := range rv.Len() {
+			out[i] = scrubValueWith(rv.Index(i).Interface(), scrubStr, true, forceRedact)
 		}
 		return out
 	case reflect.Map, reflect.Struct, reflect.Pointer, reflect.Interface:
@@ -311,8 +397,11 @@ func scrubValue(v any, scrubber *redact.Scrubber) any {
 		if err := json.Unmarshal(b, &generic); err != nil {
 			return redactedValue
 		}
-		return scrubValue(generic, scrubber)
+		return scrubValueWith(generic, scrubStr, true, forceRedact)
 	default:
+		if forceRedact {
+			return redactedValue
+		}
 		return v
 	}
 }

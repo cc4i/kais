@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
@@ -16,14 +19,24 @@ func newLocalContextManager(kubeconfigPath, contextOverride string) (engine.Cont
 	return mgr, nil
 }
 
+func runMain(ctx context.Context, deps tuiDeps, args []string) error {
+	cmd := newRootCmd(deps)
+	if args != nil {
+		cmd.SetArgs(args)
+	}
+	return cmd.ExecuteContext(ctx)
+}
+
 func main() {
-	cmd := newRootCmd(tuiDeps{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := runMain(ctx, tuiDeps{
 		stdout:                os.Stdout,
 		stderr:                os.Stderr,
 		readerFactory:         k8s.NewDirectReaderFromKubeconfig,
 		contextManagerFactory: newLocalContextManager,
-	})
-	if err := cmd.Execute(); err != nil {
+	}, nil); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

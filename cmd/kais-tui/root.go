@@ -100,7 +100,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	if err != nil {
 		return err
 	}
-	defer cleanup()
+	defer func() { cleanup() }()
 
 	auditPath := deps.auditPath
 	if auditPath == "" {
@@ -154,6 +154,19 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		})
 		switch {
 		case rErr == nil:
+			prevCleanup := cleanup
+			cleanup = func() {
+				_ = rt.Close()
+				prevCleanup()
+			}
+			if ws := rt.StartupWarnings(); len(ws) > 0 {
+				joined := strings.Join(ws, "; ")
+				if startupNotice == "" {
+					startupNotice = joined
+				} else {
+					startupNotice += "; " + joined
+				}
+			}
 			s2 = rt
 			if label := strings.TrimSpace(cfg.AI.Profiles[s2Profile].Model); label != "" {
 				s2Label = label

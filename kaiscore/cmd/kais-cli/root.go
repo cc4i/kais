@@ -163,6 +163,16 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 				cleanup()
 				return nil, nil, fmt.Errorf("initialize System 2 model profile %q: %w", s2Profile, rErr)
 			}
+			prevCleanup := cleanup
+			cleanup = func() {
+				_ = rt.Close()
+				prevCleanup()
+			}
+			if deps.stderr != nil {
+				for _, w := range rt.StartupWarnings() {
+					_, _ = fmt.Fprintf(deps.stderr, "warning: %s\n", w)
+				}
+			}
 			s2 = rt
 		}
 

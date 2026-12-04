@@ -487,6 +487,7 @@ type ViewSpec struct {
 	Chips          []ActionChip          `json:"chips,omitempty"`
 	AuditID        string                `json:"auditId,omitempty"`
 	ConfirmOutcome string                `json:"confirmOutcome,omitempty"`
+	Warnings       []string              `json:"warnings,omitempty"`
 }
 
 // Validate checks ViewSpec invariants, including bounded [1..4] ActionChips and Cockpit KPIs.
@@ -649,6 +650,7 @@ type DeepAnalysisResult struct {
 	CapturedView    *ViewSpec    `json:"capturedView,omitempty"`
 	ActiveContext   string       `json:"activeContext,omitempty"`
 	ActivePolicy    PolicyMode   `json:"activePolicy,omitempty"`
+	Warnings        []string     `json:"warnings,omitempty"`
 }
 
 // ModelHealth summarizes reachability and airgap policy compliance for a configured profile.

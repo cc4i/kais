@@ -5,7 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"net/netip"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -70,12 +70,19 @@ type rawDevKnowledgeConfig struct {
 
 type rawMCPServerConfig struct {
 	Name           string            `yaml:"name"`
+	Preset         string            `yaml:"preset"`
+	Transport      string            `yaml:"transport"`
 	URL            string            `yaml:"url"`
+	Command        string            `yaml:"command"`
+	Args           []string          `yaml:"args"`
+	EnvFrom        []string          `yaml:"envFrom"`
 	APIKeyEnv      string            `yaml:"apiKeyEnv"`
 	APIKeyHeader   string            `yaml:"apiKeyHeader"`
+	AuthPrefix     *string           `yaml:"authPrefix"`
 	BearerTokenEnv string            `yaml:"bearerTokenEnv"`
 	Headers        map[string]string `yaml:"headers"`
 	ReadOnly       *bool             `yaml:"readOnly"`
+	TimeoutSeconds *int              `yaml:"timeoutSeconds"`
 }
 
 type rawPolicyConfig struct {
@@ -251,35 +258,21 @@ func parseAndValidateYAML(data []byte, cfg *Config) error {
 		cfg.MCP.DeveloperKnowledge.Enabled = *raw.MCP.DeveloperKnowledge.Enabled
 	}
 	if strings.TrimSpace(raw.MCP.DeveloperKnowledge.Endpoint) != "" {
-		cfg.MCP.DeveloperKnowledge.Endpoint = strings.TrimSpace(raw.MCP.DeveloperKnowledge.Endpoint)
+		dkEndpoint := strings.TrimSpace(raw.MCP.DeveloperKnowledge.Endpoint)
+		if err := validateMCPHTTPURL("mcp.developerKnowledge.endpoint", raw.MCP.DeveloperKnowledge.Endpoint); err != nil {
+			return err
+		}
+		cfg.MCP.DeveloperKnowledge.Endpoint = dkEndpoint
 	}
 	if strings.TrimSpace(raw.MCP.DeveloperKnowledge.APIKeyEnv) != "" {
 		cfg.MCP.DeveloperKnowledge.APIKeyEnv = strings.TrimSpace(raw.MCP.DeveloperKnowledge.APIKeyEnv)
 	}
 	if len(raw.MCP.Servers) > 0 {
-		cfg.MCP.Servers = make([]MCPServerConfig, len(raw.MCP.Servers))
-		for i, rs := range raw.MCP.Servers {
-			readOnly := true
-			if rs.ReadOnly != nil {
-				readOnly = *rs.ReadOnly
-			}
-			var hdrs map[string]string
-			if len(rs.Headers) > 0 {
-				hdrs = make(map[string]string, len(rs.Headers))
-				for k, v := range rs.Headers {
-					hdrs[k] = v
-				}
-			}
-			cfg.MCP.Servers[i] = MCPServerConfig{
-				Name:           strings.TrimSpace(rs.Name),
-				URL:            strings.TrimSpace(rs.URL),
-				APIKeyEnv:      strings.TrimSpace(rs.APIKeyEnv),
-				APIKeyHeader:   strings.TrimSpace(rs.APIKeyHeader),
-				BearerTokenEnv: strings.TrimSpace(rs.BearerTokenEnv),
-				Headers:        hdrs,
-				ReadOnly:       readOnly,
-			}
+		servers, err := parseAndValidateMCPServers(raw.MCP.Servers, cfg.AI.Profiles, cfg.MCP.DeveloperKnowledge.APIKeyEnv)
+		if err != nil {
+			return err
 		}
+		cfg.MCP.Servers = servers
 	}
 
 	if raw.K9sFallback.Enabled != nil {
@@ -290,8 +283,321 @@ func parseAndValidateYAML(data []byte, cfg *Config) error {
 	return nil
 }
 
+func parseAndValidateMCPServers(rawServers []rawMCPServerConfig, profiles map[string]engine.ModelProfile, devKnowledgeAPIKeyEnv string) ([]MCPServerConfig, error) {
+	configuredSecretEnvs := make(map[string]struct{}, len(profiles)+1)
+	for _, prof := range profiles {
+		if k := strings.ToUpper(strings.TrimSpace(prof.APIKeyEnv)); k != "" {
+			configuredSecretEnvs[k] = struct{}{}
+		}
+	}
+	if k := strings.ToUpper(strings.TrimSpace(devKnowledgeAPIKeyEnv)); k != "" {
+		configuredSecretEnvs[k] = struct{}{}
+	}
+
+	seenNames := make(map[string]struct{}, len(rawServers))
+	out := make([]MCPServerConfig, 0, len(rawServers))
+	for i, rs := range rawServers {
+		prefix := fmt.Sprintf("mcp.servers[%d]", i)
+		name := strings.TrimSpace(rs.Name)
+		sanitized := SanitizeMCPIdentifier(name)
+		if sanitized == "" {
+			return nil, &ValidationError{Field: prefix + ".name", Message: "server name sanitizes to empty identifier"}
+		}
+		if sanitized == "devknowledge" {
+			return nil, &ValidationError{Field: prefix + ".name", Message: `server name "devknowledge" is reserved`}
+		}
+		if _, dup := seenNames[sanitized]; dup {
+			return nil, &ValidationError{Field: prefix + ".name", Message: fmt.Sprintf("duplicate sanitized server name %q", sanitized)}
+		}
+		seenNames[sanitized] = struct{}{}
+
+		if rs.ReadOnly != nil && !*rs.ReadOnly {
+			return nil, &ValidationError{Field: prefix + ".readOnly", Message: "mutating MCP servers (readOnly: false) are unsupported"}
+		}
+
+		preset := strings.TrimSpace(rs.Preset)
+		if preset == "" {
+			preset = MCPPresetCustom
+		}
+		switch preset {
+		case MCPPresetCustom, MCPPresetPrometheus, MCPPresetLoki, MCPPresetArgoCD, MCPPresetPagerDuty:
+		default:
+			return nil, &ValidationError{Field: prefix + ".preset", Message: fmt.Sprintf("unsupported preset %q", preset)}
+		}
+
+		transport := strings.TrimSpace(rs.Transport)
+		if transport == "" {
+			transport = MCPTransportHTTP
+		}
+		switch transport {
+		case MCPTransportHTTP, MCPTransportStdio:
+		default:
+			return nil, &ValidationError{Field: prefix + ".transport", Message: fmt.Sprintf("unsupported transport %q", transport)}
+		}
+
+		timeoutSeconds := DefaultMCPTimeoutSeconds
+		if rs.TimeoutSeconds != nil {
+			if *rs.TimeoutSeconds < 1 || *rs.TimeoutSeconds > 60 {
+				return nil, &ValidationError{Field: prefix + ".timeoutSeconds", Message: "must be between 1 and 60"}
+			}
+			timeoutSeconds = *rs.TimeoutSeconds
+		}
+
+		if transport == MCPTransportStdio {
+			if rs.URL != "" || rs.APIKeyEnv != "" || rs.APIKeyHeader != "" || rs.AuthPrefix != nil || rs.BearerTokenEnv != "" || len(rs.Headers) > 0 {
+				return nil, &ValidationError{Field: prefix, Message: "stdio MCP servers must not configure HTTP fields"}
+			}
+			if containsCRLFNUL(rs.Command) {
+				return nil, &ValidationError{Field: prefix + ".command", Message: "must not contain CR, LF, or NUL characters"}
+			}
+			cmd := strings.TrimSpace(rs.Command)
+			if cmd == "" {
+				return nil, &ValidationError{Field: prefix + ".command", Message: "command must not be empty for stdio transport"}
+			}
+			var args []string
+			if len(rs.Args) > 0 {
+				args = make([]string, len(rs.Args))
+				for j, arg := range rs.Args {
+					if containsCRLFNUL(arg) {
+						return nil, &ValidationError{Field: fmt.Sprintf("%s.args[%d]", prefix, j), Message: "must not contain CR, LF, or NUL characters"}
+					}
+					args[j] = arg
+				}
+			}
+			var envFrom []string
+			if len(rs.EnvFrom) > 0 {
+				envFrom = make([]string, len(rs.EnvFrom))
+				for j, envName := range rs.EnvFrom {
+					envClean := strings.TrimSpace(envName)
+					if err := validateMCPEnvRef(fmt.Sprintf("%s.envFrom[%d]", prefix, j), envClean, configuredSecretEnvs); err != nil {
+						return nil, err
+					}
+					envFrom[j] = envClean
+				}
+			}
+			out = append(out, MCPServerConfig{
+				Name:           name,
+				Preset:         preset,
+				Transport:      MCPTransportStdio,
+				Command:        cmd,
+				Args:           args,
+				EnvFrom:        envFrom,
+				ReadOnly:       true,
+				TimeoutSeconds: timeoutSeconds,
+			})
+			continue
+		}
+
+		if rs.Command != "" || len(rs.Args) > 0 || len(rs.EnvFrom) > 0 {
+			return nil, &ValidationError{Field: prefix, Message: "http MCP servers must not configure stdio fields"}
+		}
+		if err := validateMCPHTTPURL(prefix+".url", rs.URL); err != nil {
+			return nil, err
+		}
+
+		apiKeyEnv := strings.TrimSpace(rs.APIKeyEnv)
+		if apiKeyEnv != "" {
+			if err := validateMCPEnvRef(prefix+".apiKeyEnv", apiKeyEnv, configuredSecretEnvs); err != nil {
+				return nil, err
+			}
+		}
+		bearerTokenEnv := strings.TrimSpace(rs.BearerTokenEnv)
+		if bearerTokenEnv != "" {
+			if err := validateMCPEnvRef(prefix+".bearerTokenEnv", bearerTokenEnv, configuredSecretEnvs); err != nil {
+				return nil, err
+			}
+		}
+
+		if containsCRLFNUL(rs.APIKeyHeader) {
+			return nil, &ValidationError{Field: prefix + ".apiKeyHeader", Message: "must not contain CR, LF, or NUL characters"}
+		}
+		if rs.AuthPrefix != nil && containsCRLFNUL(*rs.AuthPrefix) {
+			return nil, &ValidationError{Field: prefix + ".authPrefix", Message: "must not contain CR, LF, or NUL characters"}
+		}
+
+		apiKeyHeader := strings.TrimSpace(rs.APIKeyHeader)
+		headerOverridden := apiKeyHeader != ""
+		authPrefix := ""
+		if rs.AuthPrefix != nil {
+			authPrefix = *rs.AuthPrefix
+		}
+		defaultHeader, defaultPrefix := presetAuthDefaults(preset)
+		if apiKeyEnv != "" {
+			if apiKeyHeader == "" {
+				apiKeyHeader = defaultHeader
+			}
+			if rs.AuthPrefix == nil && (!headerOverridden || strings.EqualFold(apiKeyHeader, defaultHeader)) {
+				authPrefix = defaultPrefix
+			}
+		}
+
+		usedHeaders := make(map[string]string, len(rs.Headers)+2)
+		var hdrs map[string]string
+		if len(rs.Headers) > 0 {
+			keys := make([]string, 0, len(rs.Headers))
+			for k := range rs.Headers {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			hdrs = make(map[string]string, len(rs.Headers))
+			for _, k := range keys {
+				v := rs.Headers[k]
+				if containsCRLFNUL(k) || !isValidHTTPHeaderName(strings.TrimSpace(k)) {
+					return nil, &ValidationError{Field: prefix + ".headers", Message: fmt.Sprintf("invalid HTTP header name %q", k)}
+				}
+				if containsCRLFNUL(v) {
+					return nil, &ValidationError{Field: prefix + ".headers." + k, Message: "header value must not contain CR, LF, or NUL characters"}
+				}
+				canon := http.CanonicalHeaderKey(strings.TrimSpace(k))
+				if IsForbiddenMCPHeader(canon) {
+					return nil, &ValidationError{Field: prefix + ".headers." + k, Message: fmt.Sprintf("header %q is forbidden", canon)}
+				}
+				if prev, exists := usedHeaders[canon]; exists {
+					return nil, &ValidationError{Field: prefix + ".headers." + k, Message: fmt.Sprintf("case-insensitive header collision on %q (already set by %s)", canon, prev)}
+				}
+				usedHeaders[canon] = "headers"
+				hdrs[canon] = v
+			}
+		}
+
+		if apiKeyHeader != "" {
+			if !isValidHTTPHeaderName(apiKeyHeader) {
+				return nil, &ValidationError{Field: prefix + ".apiKeyHeader", Message: fmt.Sprintf("invalid HTTP header name %q", apiKeyHeader)}
+			}
+			apiKeyHeader = http.CanonicalHeaderKey(apiKeyHeader)
+			if IsForbiddenMCPHeader(apiKeyHeader) {
+				return nil, &ValidationError{Field: prefix + ".apiKeyHeader", Message: fmt.Sprintf("header %q is forbidden", apiKeyHeader)}
+			}
+			if prev, exists := usedHeaders[apiKeyHeader]; exists {
+				return nil, &ValidationError{Field: prefix + ".apiKeyHeader", Message: fmt.Sprintf("header collision on %q (already set by %s)", apiKeyHeader, prev)}
+			}
+			usedHeaders[apiKeyHeader] = "apiKeyHeader"
+		}
+
+		if bearerTokenEnv != "" {
+			const authHeader = "Authorization"
+			if prev, exists := usedHeaders[authHeader]; exists {
+				return nil, &ValidationError{Field: prefix + ".bearerTokenEnv", Message: fmt.Sprintf("header collision on %q (already set by %s)", authHeader, prev)}
+			}
+			usedHeaders[authHeader] = "bearerTokenEnv"
+		}
+
+		out = append(out, MCPServerConfig{
+			Name:           name,
+			Preset:         preset,
+			Transport:      MCPTransportHTTP,
+			URL:            strings.TrimSpace(rs.URL),
+			APIKeyEnv:      apiKeyEnv,
+			APIKeyHeader:   apiKeyHeader,
+			AuthPrefix:     authPrefix,
+			BearerTokenEnv: bearerTokenEnv,
+			Headers:        hdrs,
+			ReadOnly:       true,
+			TimeoutSeconds: timeoutSeconds,
+		})
+	}
+	return out, nil
+}
+
+func presetAuthDefaults(preset string) (header, prefix string) {
+	switch preset {
+	case MCPPresetPrometheus, MCPPresetLoki, MCPPresetArgoCD:
+		return "Authorization", "Bearer "
+	case MCPPresetPagerDuty:
+		return "Authorization", "Token token="
+	default:
+		return "X-Goog-Api-Key", ""
+	}
+}
+
+func validateMCPEnvRef(field, envName string, configuredSecretEnvs map[string]struct{}) error {
+	if IsForbiddenMCPEnvVar(envName) {
+		return &ValidationError{Field: field, Message: fmt.Sprintf("environment variable %q is forbidden for MCP servers", envName)}
+	}
+	if _, blocked := configuredSecretEnvs[strings.ToUpper(envName)]; blocked {
+		return &ValidationError{Field: field, Message: fmt.Sprintf("environment variable %q is reserved for configured AI/DeveloperKnowledge credentials", envName)}
+	}
+	return nil
+}
+
+func validateMCPHTTPURL(field, rawURL string) error {
+	if containsCRLFNUL(rawURL) {
+		return &ValidationError{Field: field, Message: "URL must not contain CR, LF, or NUL characters"}
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return &ValidationError{Field: field, Message: fmt.Sprintf("invalid URL %q", sanitizeURLForError(trimmed))}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return &ValidationError{Field: field, Message: fmt.Sprintf("URL scheme %q is unsupported; only http and https are allowed", u.Scheme)}
+	}
+	if u.User != nil {
+		return &ValidationError{Field: field, Message: fmt.Sprintf("URL %q must not embed credentials (userinfo)", sanitizeURLForError(trimmed))}
+	}
+	if u.Hostname() == "" {
+		return &ValidationError{Field: field, Message: "URL must include a hostname"}
+	}
+	if IsCloudMetadataHost(u.Hostname()) {
+		return &ValidationError{Field: field, Message: fmt.Sprintf("cloud metadata host %q is blocked", u.Hostname())}
+	}
+	return nil
+}
+
+func containsCRLFNUL(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
+func isValidHTTPHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	reURLUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s'"]+@`)
+	reURLQuery    = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]+?)\?[^\s'"]*`)
+)
+
+func sanitizeURLForError(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Scheme != "" {
+		clone := *u
+		if clone.User != nil {
+			clone.User = url.User("<redacted>")
+		}
+		if clone.RawQuery != "" {
+			clone.RawQuery = "<redacted>"
+		}
+		return clone.String()
+	}
+	return sanitizeURLsInText(raw)
+}
+
+func sanitizeURLsInText(s string) string {
+	s = reURLUserinfo.ReplaceAllString(s, "${1}<redacted>@")
+	s = reURLQuery.ReplaceAllString(s, "${1}?<redacted>")
+	return s
+}
+
 func validateAirgappedMCPServers(servers []MCPServerConfig) error {
 	for _, srv := range servers {
+		if srv.Transport == MCPTransportStdio {
+			continue
+		}
 		if strings.TrimSpace(srv.URL) == "" {
 			return &AirgappedViolationError{
 				Profile:  "mcp:" + srv.Name,
@@ -303,14 +609,14 @@ func validateAirgappedMCPServers(servers []MCPServerConfig) error {
 		if err != nil || u.Hostname() == "" {
 			return &AirgappedViolationError{
 				Profile:  "mcp:" + srv.Name,
-				Endpoint: srv.URL,
+				Endpoint: sanitizeURLForError(srv.URL),
 				Reason:   "invalid MCP server URL or missing hostname",
 			}
 		}
-		if !isAllowedAirgappedHost(u.Hostname()) {
+		if !IsAllowedAirgappedHost(u.Hostname()) {
 			return &AirgappedViolationError{
 				Profile:  "mcp:" + srv.Name,
-				Endpoint: srv.URL,
+				Endpoint: sanitizeURLForError(srv.URL),
 				Reason:   fmt.Sprintf("host %q is not localhost, loopback, RFC1918/ULA private IP, or .local/.internal", u.Hostname()),
 			}
 		}
@@ -373,35 +679,15 @@ func validateAirgappedProfiles(profiles map[string]engine.ModelProfile) error {
 				Reason:   "invalid baseURL or missing hostname",
 			}
 		}
-		if !isAllowedAirgappedHost(u.Hostname()) {
+		if !IsAllowedAirgappedHost(u.Hostname()) {
 			return &AirgappedViolationError{
 				Profile:  name,
-				Endpoint: prof.BaseURL,
+				Endpoint: sanitizeURLForError(prof.BaseURL),
 				Reason:   fmt.Sprintf("host %q is not localhost, loopback, RFC1918/ULA private IP, or .local/.internal", u.Hostname()),
 			}
 		}
 	}
 	return nil
-}
-
-func isAllowedAirgappedHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" {
-		return false
-	}
-	if h == "localhost" {
-		return true
-	}
-	if addr, err := netip.ParseAddr(h); err == nil {
-		return addr.IsLoopback() || addr.IsPrivate()
-	}
-	if strings.HasSuffix(h, ".local") && len(h) > len(".local") {
-		return true
-	}
-	if strings.HasSuffix(h, ".internal") && len(h) > len(".internal") {
-		return true
-	}
-	return false
 }
 
 func resolveKaisConfigDir(override string) string {
@@ -508,15 +794,28 @@ func normalizeForJSONSchema(v any) any {
 func toValidationError(err error) *ValidationError {
 	var verr *jsonschema.ValidationError
 	if !errors.As(err, &verr) {
-		return &ValidationError{Message: err.Error()}
+		return &ValidationError{Message: sanitizeURLsInText(err.Error())}
 	}
 	leaf := verr
 	for len(leaf.Causes) > 0 {
 		leaf = leaf.Causes[0]
 	}
 	field := strings.Join(leaf.InstanceLocation, ".")
+	msg := leaf.Error()
+	if isURLField(field) && (strings.Contains(msg, "not valid 'uri'") || strings.Contains(msg, `not valid "uri"`)) {
+		msg = "invalid URI format"
+	} else {
+		msg = sanitizeURLsInText(msg)
+	}
 	return &ValidationError{
 		Field:   field,
-		Message: leaf.Error(),
+		Message: msg,
 	}
+}
+
+func isURLField(field string) bool {
+	lower := strings.ToLower(field)
+	return lower == "url" || strings.HasSuffix(lower, ".url") ||
+		lower == "endpoint" || strings.HasSuffix(lower, ".endpoint") ||
+		lower == "baseurl" || strings.HasSuffix(lower, ".baseurl")
 }

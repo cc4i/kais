@@ -135,6 +135,12 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 	if view.Narrative != "" {
 		fmt.Fprintf(w, "\nAnalysis:\n%s\n", view.Narrative)
 	}
+	if len(view.Warnings) > 0 {
+		fmt.Fprintln(w, "\nWarnings:")
+		for _, warn := range view.Warnings {
+			fmt.Fprintf(w, "- %s\n", warn)
+		}
+	}
 	return nil
 }
 
@@ -227,6 +233,13 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 	}
 	if view.Narrative != "" {
 		fmt.Fprintf(w, "## Analysis\n\n%s\n", view.Narrative)
+	}
+	if len(view.Warnings) > 0 {
+		fmt.Fprintln(w, "\n## Warnings")
+		fmt.Fprintln(w)
+		for _, warn := range view.Warnings {
+			fmt.Fprintf(w, "- %s\n", warn)
+		}
 	}
 	return nil
 }

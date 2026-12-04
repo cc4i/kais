@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -44,15 +45,19 @@ type RuntimeConfig struct {
 
 // Runtime implements engine.DeepAgent on top of encapsulated ADK-Go v2 primitives.
 type Runtime struct {
-	cfg           RuntimeConfig
-	activeProfile engine.ModelProfile
-	llm           model.LLM
-	runner        *runner.Runner
-	guard         *CallbackGuard
-	session       *sessionContext
-	skillNames    []string
+	cfg             RuntimeConfig
+	activeProfile   engine.ModelProfile
+	llm             model.LLM
+	runner          *runner.Runner
+	guard           *CallbackGuard
+	session         *sessionContext
+	skillNames      []string
+	mcpClosers      []mcpToolsetCloser
+	startupWarnings []string
 
-	runMu sync.Mutex
+	closeMu sync.Mutex
+	closed  bool
+	runMu   sync.Mutex
 }
 
 const maxLLMCallsPerTurn = 8
@@ -66,17 +71,35 @@ const baseAgentInstruction = `You are Kopilot, kais's AI Kubernetes SRE and Goog
   - Context switching is limited to contexts already configured in the user's local kubeconfig: call list_kube_contexts, then switch_kube_context with an exact name. Never accept URLs, tokens, or unknown names.
   - propose_resource_patch is a read-only dry-run preview and is refused in observe mode; report the refusal instead of retrying.`
 
-func buildAgentInstruction(hasMCP, hasGoogleSearch bool) string {
+func buildAgentInstruction(hasDevKnowledge bool, userHints []mcpServerHint, hasGoogleSearch bool) string {
 	var b strings.Builder
 	b.WriteString(baseAgentInstruction)
-	if hasMCP {
+	if hasDevKnowledge {
 		b.WriteString("\n- For Google Cloud / GKE official docs, APIs, quotas, release notes, and best-practice questions, prefer Developer Knowledge MCP tools (`devknowledge_*`) when available.")
+	}
+	for _, h := range userHints {
+		fmt.Fprintf(&b, "\n- Read-only MCP connector %q (`mcp_%s__*`): %s.", h.server, h.server, presetCapabilityHint(h.preset))
 	}
 	if hasGoogleSearch {
 		b.WriteString("\n- For current public web facts, unfamiliar errors, or general non-cluster questions when docs tools are insufficient, call `google_search`.")
 	}
 	b.WriteString("\nAfter tools return, synthesize a concise, accurate summary. Never echo secrets.")
 	return b.String()
+}
+
+func presetCapabilityHint(preset string) string {
+	switch preset {
+	case config.MCPPresetPrometheus:
+		return "use for read-only Prometheus metrics, PromQL queries, and alerting status"
+	case config.MCPPresetLoki:
+		return "use for read-only Loki log search and LogQL queries"
+	case config.MCPPresetArgoCD:
+		return "use for read-only ArgoCD GitOps application sync state and diffs"
+	case config.MCPPresetPagerDuty:
+		return "use for read-only PagerDuty incidents, services, and on-call context"
+	default:
+		return "use for read-only external diagnostics and telemetry"
+	}
 }
 
 func airgapCheck(profile engine.ModelProfile) error {
@@ -154,9 +177,9 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		tools = append(tools, searchTool)
 		hasSearch = true
 	}
-	mcpSets := buildMCPToolsets(cfg, profile)
+	mcpBuilt := buildMCPToolsets(cfg, profile)
 	toolsets := []tool.Toolset{skillTS}
-	toolsets = append(toolsets, mcpSets...)
+	toolsets = append(toolsets, mcpBuilt.toolsets...)
 
 	var genCfg *genai.GenerateContentConfig
 	if profile.Provider == engine.ProviderGemini {
@@ -170,7 +193,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		Description:           "Kopilot Kubernetes SRE & Cloud assistant backed by structured cluster tools, Google Search, Developer Knowledge MCP, and SKILL.md runbooks.",
 		Model:                 combinedLLM,
 		GenerateContentConfig: genCfg,
-		Instruction:           buildAgentInstruction(len(mcpSets) > 0, hasSearch),
+		Instruction:           buildAgentInstruction(mcpBuilt.hasDevKnowledge, mcpBuilt.userHints, hasSearch),
 		Tools:                 tools,
 		Toolsets:              toolsets,
 		BeforeModelCallbacks: []llmagent.BeforeModelCallback{
@@ -203,13 +226,15 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	}
 
 	return &Runtime{
-		cfg:           cfg,
-		activeProfile: profile,
-		llm:           combinedLLM,
-		runner:        r,
-		guard:         guard,
-		session:       sc,
-		skillNames:    skillNames,
+		cfg:             cfg,
+		activeProfile:   profile,
+		llm:             combinedLLM,
+		runner:          r,
+		guard:           guard,
+		session:         sc,
+		skillNames:      skillNames,
+		mcpClosers:      mcpBuilt.closers,
+		startupWarnings: mcpBuilt.startupWarnings,
 	}, nil
 }
 
@@ -357,7 +382,66 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 		CapturedView:    captured,
 		ActiveContext:   activeCtx,
 		ActivePolicy:    activePolicy,
+		Warnings:        r.MCPWarnings(),
 	}, nil
+}
+
+// Close idempotently shuts down all configured MCP toolsets (reaping local stdio process groups
+// and sending best-effort HTTP session DELETEs). Safe to call concurrently with Analyze.
+func (r *Runtime) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.closeMu.Lock()
+	if r.closed {
+		r.closeMu.Unlock()
+		return nil
+	}
+	r.closed = true
+	closers := append([]mcpToolsetCloser(nil), r.mcpClosers...)
+	r.closeMu.Unlock()
+
+	var errs []error
+	for _, c := range closers {
+		if c == nil {
+			continue
+		}
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// StartupWarnings returns scrubbed startup warnings for explicit user mcp.servers[] issues only
+// (never for default unconfigured DeveloperKnowledge).
+func (r *Runtime) StartupWarnings() []string {
+	if r == nil || len(r.startupWarnings) == 0 {
+		return nil
+	}
+	out := make([]string, len(r.startupWarnings))
+	copy(out, r.startupWarnings)
+	return out
+}
+
+// MCPWarnings returns deduplicated scrubbed startup and discovery warnings across all MCP toolsets.
+func (r *Runtime) MCPWarnings() []string {
+	if r == nil {
+		return nil
+	}
+	var out []string
+	for _, w := range r.startupWarnings {
+		out = appendUniqueString(out, w)
+	}
+	for _, c := range r.mcpClosers {
+		if c == nil {
+			continue
+		}
+		for _, w := range c.Warnings() {
+			out = appendUniqueString(out, w)
+		}
+	}
+	return out
 }
 
 // LastOutboundPayload returns the exact sanitized outbound payload captured by BeforeModelCallback.
@@ -548,3 +632,4 @@ func formatCompactToolArgs(args map[string]any, scrubber *redact.Scrubber) strin
 }
 
 var _ engine.DeepAgent = (*Runtime)(nil)
+var _ io.Closer = (*Runtime)(nil)

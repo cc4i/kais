@@ -300,3 +300,70 @@ func TestPhase41EngineErrorsAuditSummaryRowAndViewSpecJSON(t *testing.T) {
 		t.Errorf("ViewSpec JSON should omit empty auditId/confirmOutcome: %s", string(evRaw))
 	}
 }
+
+func TestPhase42WarningsJSONSerialization(t *testing.T) {
+	t.Parallel()
+
+	deep := engine.DeepAnalysisResult{
+		Narrative: "Analysis complete",
+		Provider:  "gemini",
+		Model:     "gemini-3-flash",
+		Warnings:  []string{"MCP server \"prom\" unavailable: dial refused"},
+	}
+	dRaw, err := json.Marshal(deep)
+	if err != nil {
+		t.Fatalf("marshal DeepAnalysisResult: %v", err)
+	}
+	if !strings.Contains(string(dRaw), `"warnings":["MCP server \"prom\" unavailable: dial refused"]`) {
+		t.Errorf("DeepAnalysisResult JSON missing warnings: %s", string(dRaw))
+	}
+	var roundTripDeep engine.DeepAnalysisResult
+	if err := json.Unmarshal(dRaw, &roundTripDeep); err != nil {
+		t.Fatalf("unmarshal DeepAnalysisResult: %v", err)
+	}
+	if len(roundTripDeep.Warnings) != 1 || roundTripDeep.Warnings[0] != deep.Warnings[0] {
+		t.Errorf("roundTripDeep.Warnings = %#v, want %#v", roundTripDeep.Warnings, deep.Warnings)
+	}
+
+	emptyDeep := engine.DeepAnalysisResult{Narrative: "Clean", Provider: "gemini", Model: "gemini-3-flash"}
+	edRaw, err := json.Marshal(emptyDeep)
+	if err != nil {
+		t.Fatalf("marshal empty DeepAnalysisResult: %v", err)
+	}
+	if strings.Contains(string(edRaw), `"warnings"`) {
+		t.Errorf("DeepAnalysisResult JSON should omit empty warnings: %s", string(edRaw))
+	}
+
+	view := engine.ViewSpec{
+		Kind:     engine.ViewDynamicTable,
+		Title:    "Diagnose",
+		Tier:     engine.TierSystem2Deep,
+		Warnings: []string{"MCP server \"loki\" timed out"},
+	}
+	if err := view.Validate(); err != nil {
+		t.Fatalf("ViewSpec.Validate(): %v", err)
+	}
+	vRaw, err := json.Marshal(view)
+	if err != nil {
+		t.Fatalf("marshal ViewSpec: %v", err)
+	}
+	if !strings.Contains(string(vRaw), `"warnings":["MCP server \"loki\" timed out"]`) {
+		t.Errorf("ViewSpec JSON missing warnings: %s", string(vRaw))
+	}
+	var roundTripView engine.ViewSpec
+	if err := json.Unmarshal(vRaw, &roundTripView); err != nil {
+		t.Fatalf("unmarshal ViewSpec: %v", err)
+	}
+	if len(roundTripView.Warnings) != 1 || roundTripView.Warnings[0] != view.Warnings[0] {
+		t.Errorf("roundTripView.Warnings = %#v, want %#v", roundTripView.Warnings, view.Warnings)
+	}
+
+	emptyView := engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Pods", Tier: engine.TierLocalFast}
+	evRaw, err := json.Marshal(emptyView)
+	if err != nil {
+		t.Fatalf("marshal empty ViewSpec: %v", err)
+	}
+	if strings.Contains(string(evRaw), `"warnings"`) {
+		t.Errorf("ViewSpec JSON should omit empty warnings: %s", string(evRaw))
+	}
+}

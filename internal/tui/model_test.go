@@ -1753,3 +1753,45 @@ func TestAuditTableRowCursorDoesNotPolluteActiveResourceAcrossContexts(t *testin
 		t.Fatalf("cursoring over :audit rows must leave ActiveResource nil, got %+v", ws.ActiveResource)
 	}
 }
+
+func TestTUINarrativeOnlyAITurnSurfacesSanitizedWarnings(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "dev")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind == engine.ActionNaturalLanguage {
+			if onDelta != nil {
+				onDelta(engine.StreamDelta{Text: "Cluster looks nominal."})
+			}
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "kais AI Response",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "Cluster looks nominal.",
+				Warnings: []string{
+					"MCP server \"prom\" timed out\x1b[31m ALERT\x1b[0m\r\ninjected",
+				},
+			}, nil
+		}
+		return samplePodsTable(engine.TableRow{ID: "pay-0", Cells: []string{"payments", "pay-0", "Running"}, Ref: samplePodRef("payments", "pay-0")}), nil
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 160, 36)
+
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "check cluster health")
+
+	status := m.StatusMessage()
+	if !strings.Contains(status, `MCP server "prom" timed out`) {
+		t.Fatalf("narrative-only AI turn must surface warning in status message, got %q", status)
+	}
+	if strings.Contains(status, "\x1b") || strings.ContainsAny(status, "\r\n") {
+		t.Fatalf("status message leaked raw ANSI or control chars: %q", status)
+	}
+
+	plain := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(plain, `MCP server "prom" timed out`) {
+		t.Fatalf("narrative-only AI turn must surface sanitized warning in TUI view:\n%s", plain)
+	}
+}

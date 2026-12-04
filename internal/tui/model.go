@@ -669,11 +669,17 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 
 	narrative := partial
 	var chips []engine.ActionChip
+	var sanitizedWarnings []string
 	if msg.view != nil {
 		if strings.TrimSpace(msg.view.Narrative) != "" {
 			narrative = msg.view.Narrative
 		}
 		chips = append([]engine.ActionChip(nil), msg.view.Chips...)
+		for _, w := range msg.view.Warnings {
+			if clean := SanitizeInline(w); clean != "" {
+				sanitizedWarnings = append(sanitizedWarnings, clean)
+			}
+		}
 	}
 	if narrative != "" || thoughts != "" || len(tools) > 0 || len(steps) > 0 || len(chips) > 0 {
 		m.appendChatEntry(chatEntry{
@@ -686,17 +692,34 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 			chips:     chips,
 		})
 	}
+	var warnNotice string
+	if len(sanitizedWarnings) > 0 {
+		warnNotice = "Warning: " + strings.Join(sanitizedWarnings, "; ")
+		m.appendChatEntry(chatEntry{
+			id:      fmt.Sprintf("turn-%d-warn", msg.reqID),
+			role:    "system",
+			content: warnNotice,
+		})
+	}
 
 	if msg.view == nil || isNarrativeOnlyAIView(msg.view) {
 		if clusterChanged {
 			m.clearStaleCanvas()
 		}
-		m.statusMsg = "Kopilot updated"
+		if warnNotice != "" {
+			m.statusMsg = warnNotice
+		} else {
+			m.statusMsg = "Kopilot updated"
+		}
 		return m, nil
 	}
 
 	m.applyView(msg.view, !clusterChanged, "", nil)
-	m.statusMsg = SanitizeInline(msg.view.Title)
+	if warnNotice != "" {
+		m.statusMsg = warnNotice
+	} else {
+		m.statusMsg = SanitizeInline(msg.view.Title)
+	}
 	return m, nil
 }
 

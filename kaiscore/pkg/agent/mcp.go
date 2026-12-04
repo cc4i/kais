@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,68 +34,310 @@ import (
 const (
 	mcpProtocolVersion   = "2025-03-26"
 	mcpDiscoveryTimeout  = 5 * time.Second
+	mcpDiscoveryCooldown = 30 * time.Second
 	mcpCallTimeout       = 15 * time.Second
 	maxMCPOutputBytes    = 32 * 1024
 	maxMCPSSELineBytes   = 2 * 1024 * 1024
+	maxMCPSSETotalBytes  = 4 * 1024 * 1024
+	maxMCPListPages      = 10
 	devKnowledgeName     = "devknowledge"
 	devKnowledgeEndpoint = "https://developerknowledge.googleapis.com/mcp"
 )
 
-func buildMCPToolsets(cfg RuntimeConfig, activeProfile engine.ModelProfile) []tool.Toolset {
-	var sets []tool.Toolset
+type mcpServerHint struct {
+	server string
+	preset string
+}
+
+type mcpBuildResult struct {
+	toolsets        []tool.Toolset
+	closers         []mcpToolsetCloser
+	startupWarnings []string
+	userHints       []mcpServerHint
+	hasDevKnowledge bool
+}
+
+func buildMCPToolsets(cfg RuntimeConfig, activeProfile engine.ModelProfile) mcpBuildResult {
+	scrubber := cfg.Scrubber
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
+	baseRedactor := newMCPSecretRedactor(scrubber, nil)
+	var out mcpBuildResult
+	addStartupWarning := func(msg string) {
+		w := scrubAndTruncateMCPWarning(msg, baseRedactor)
+		if w != "" {
+			out.startupWarnings = appendUniqueString(out.startupWarnings, w)
+		}
+	}
 
 	dk := cfg.MCPConfig.DeveloperKnowledge
 	if dk.Enabled && !cfg.Airgapped {
-		endpoint := strings.TrimSpace(dk.Endpoint)
+		rawEndpoint := dk.Endpoint
+		endpoint := strings.TrimSpace(rawEndpoint)
 		if endpoint == "" {
+			rawEndpoint = devKnowledgeEndpoint
 			endpoint = devKnowledgeEndpoint
 		}
-		if apiKey := resolveDeveloperKnowledgeAPIKey(dk.APIKeyEnv, activeProfile, cfg.APIKeys); apiKey != "" {
-			sets = append(sets, newStreamableMCPToolset(streamableMCPConfig{
-				name:       devKnowledgeName,
-				endpoint:   endpoint,
-				headers:    map[string]string{"X-Goog-Api-Key": apiKey},
-				readOnly:   true,
-				httpClient: cfg.HTTPClient,
-				scrubber:   cfg.Scrubber,
-			}))
+		if validateRuntimeHTTPURL(rawEndpoint, false) == nil {
+			if apiKey := resolveDeveloperKnowledgeAPIKey(dk.APIKeyEnv, activeProfile, cfg.APIKeys); apiKey != "" && !hasCRLFNUL(apiKey) {
+				ts := newStreamableMCPToolset(streamableMCPConfig{
+					name:           devKnowledgeName,
+					isDevKnowledge: true,
+					endpoint:       endpoint,
+					headers:        map[string]string{"X-Goog-Api-Key": apiKey},
+					exactSecrets:   []string{apiKey},
+					timeout:        mcpCallTimeout,
+					airgapped:      cfg.Airgapped,
+					httpClient:     cfg.HTTPClient,
+					scrubber:       scrubber,
+				})
+				out.toolsets = append(out.toolsets, ts)
+				out.closers = append(out.closers, ts)
+				out.hasDevKnowledge = true
+			}
 		}
 	}
+
+	configuredSecretEnvs := collectConfiguredSecretEnvs(cfg)
+	profileNames := collectProfileNames(cfg.AIConfig.Profiles)
+	seenServers := make(map[string]struct{}, len(cfg.MCPConfig.Servers))
 
 	for _, srv := range cfg.MCPConfig.Servers {
-		name := sanitizeMCPIdentifier(srv.Name)
-		ep := strings.TrimSpace(srv.URL)
-		if name == "" || ep == "" {
+		sanitized := config.SanitizeMCPIdentifier(srv.Name)
+		if sanitized == "" {
+			addStartupWarning("MCP server skipped: server name sanitizes to empty identifier")
 			continue
 		}
-		if cfg.Airgapped && !isLocalOrPrivateEndpoint(ep) {
+		if sanitized == devKnowledgeName {
+			addStartupWarning(`MCP server "devknowledge" skipped: reserved server name`)
 			continue
 		}
-		hdrs := make(map[string]string, len(srv.Headers)+2)
-		for k, v := range srv.Headers {
-			hdrs[k] = v
+		if _, dup := seenServers[sanitized]; dup {
+			addStartupWarning(fmt.Sprintf("MCP server %q skipped: duplicate sanitized server name", sanitized))
+			continue
 		}
-		if apiKey := resolveSecretFromEnvOrMap(srv.APIKeyEnv, cfg.APIKeys); apiKey != "" {
-			hName := strings.TrimSpace(srv.APIKeyHeader)
-			if hName == "" {
-				hName = "X-Goog-Api-Key"
+		seenServers[sanitized] = struct{}{}
+
+		transport := strings.TrimSpace(srv.Transport)
+		if transport == "" {
+			transport = config.MCPTransportHTTP
+		}
+		preset := strings.TrimSpace(srv.Preset)
+		if preset == "" {
+			preset = config.MCPPresetCustom
+		}
+		timeout := time.Duration(clampMCPTimeoutSeconds(srv.TimeoutSeconds)) * time.Second
+
+		switch transport {
+		case config.MCPTransportHTTP:
+			ts, warn := buildHTTPMCPToolset(sanitized, preset, srv, timeout, cfg, configuredSecretEnvs, profileNames, scrubber)
+			if warn != "" {
+				addStartupWarning(warn)
+				continue
 			}
-			hdrs[hName] = apiKey
+			out.toolsets = append(out.toolsets, ts)
+			out.closers = append(out.closers, ts)
+			out.userHints = append(out.userHints, mcpServerHint{server: sanitized, preset: preset})
+		case config.MCPTransportStdio:
+			ts, warn := buildStdioMCPToolset(sanitized, srv, timeout, cfg, configuredSecretEnvs, profileNames, scrubber)
+			if warn != "" {
+				addStartupWarning(warn)
+				continue
+			}
+			out.toolsets = append(out.toolsets, ts)
+			out.closers = append(out.closers, ts)
+			out.userHints = append(out.userHints, mcpServerHint{server: sanitized, preset: preset})
+		default:
+			addStartupWarning(fmt.Sprintf("MCP server %q skipped: unsupported transport %q", sanitized, transport))
 		}
-		if bearer := resolveSecretFromEnvOrMap(srv.BearerTokenEnv, cfg.APIKeys); bearer != "" {
-			hdrs["Authorization"] = "Bearer " + bearer
-		}
-		sets = append(sets, newStreamableMCPToolset(streamableMCPConfig{
-			name:       name,
-			endpoint:   ep,
-			headers:    hdrs,
-			readOnly:   srv.ReadOnly,
-			httpClient: cfg.HTTPClient,
-			scrubber:   cfg.Scrubber,
-		}))
 	}
 
-	return sets
+	return out
+}
+
+func buildHTTPMCPToolset(
+	sanitized, preset string,
+	srv config.MCPServerConfig,
+	timeout time.Duration,
+	cfg RuntimeConfig,
+	configuredSecretEnvs, profileNames map[string]struct{},
+	scrubber *redact.Scrubber,
+) (*streamableMCPToolset, string) {
+	if err := validateRuntimeHTTPURL(srv.URL, cfg.Airgapped); err != nil {
+		return nil, fmt.Sprintf("MCP server %q skipped: %s", sanitized, err.Error())
+	}
+	ep := strings.TrimSpace(srv.URL)
+
+	hdrs := make(map[string]string, len(srv.Headers)+2)
+	var exactSecrets []string
+
+	if len(srv.Headers) > 0 {
+		keys := make([]string, 0, len(srv.Headers))
+		for k := range srv.Headers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := srv.Headers[k]
+			if hasCRLFNUL(k) || hasCRLFNUL(v) {
+				return nil, fmt.Sprintf("MCP server %q skipped: header contains CR/LF/NUL", sanitized)
+			}
+			canon := http.CanonicalHeaderKey(strings.TrimSpace(k))
+			if canon == "" || config.IsForbiddenMCPHeader(canon) {
+				return nil, fmt.Sprintf("MCP server %q skipped: forbidden header %q", sanitized, canon)
+			}
+			hdrs[canon] = v
+			if redact.IsSensitiveKey(canon) && len(v) >= minExactSecretChars {
+				exactSecrets = append(exactSecrets, v)
+			}
+		}
+	}
+
+	if apiKeyEnv := strings.TrimSpace(srv.APIKeyEnv); apiKeyEnv != "" {
+		if isBlockedMCPEnv(apiKeyEnv, configuredSecretEnvs) {
+			return nil, fmt.Sprintf("MCP server %q skipped: forbidden credential env var %q", sanitized, apiKeyEnv)
+		}
+		apiKey := resolveMCPUserSecret(apiKeyEnv, cfg.APIKeys, profileNames)
+		if apiKey == "" {
+			return nil, fmt.Sprintf("MCP server %q skipped: environment variable %s is not set", sanitized, apiKeyEnv)
+		}
+		if hasCRLFNUL(apiKey) || hasCRLFNUL(srv.APIKeyHeader) || hasCRLFNUL(srv.AuthPrefix) {
+			return nil, fmt.Sprintf("MCP server %q skipped: resolved API key or auth header contains CR/LF/NUL", sanitized)
+		}
+		hName := strings.TrimSpace(srv.APIKeyHeader)
+		authPrefix := srv.AuthPrefix
+		if hName == "" {
+			defH, defP := defaultPresetAuth(preset)
+			hName = defH
+			if authPrefix == "" {
+				authPrefix = defP
+			}
+		}
+		hName = http.CanonicalHeaderKey(hName)
+		if config.IsForbiddenMCPHeader(hName) {
+			return nil, fmt.Sprintf("MCP server %q skipped: forbidden header %q", sanitized, hName)
+		}
+		hdrs[hName] = authPrefix + apiKey
+		exactSecrets = append(exactSecrets, apiKey)
+		if authPrefix != "" {
+			exactSecrets = append(exactSecrets, authPrefix+apiKey)
+		}
+	}
+
+	if bearerEnv := strings.TrimSpace(srv.BearerTokenEnv); bearerEnv != "" {
+		if isBlockedMCPEnv(bearerEnv, configuredSecretEnvs) {
+			return nil, fmt.Sprintf("MCP server %q skipped: forbidden credential env var %q", sanitized, bearerEnv)
+		}
+		bearer := resolveMCPUserSecret(bearerEnv, cfg.APIKeys, profileNames)
+		if bearer == "" {
+			return nil, fmt.Sprintf("MCP server %q skipped: environment variable %s is not set", sanitized, bearerEnv)
+		}
+		if hasCRLFNUL(bearer) {
+			return nil, fmt.Sprintf("MCP server %q skipped: resolved bearer token contains CR/LF/NUL", sanitized)
+		}
+		hdrs["Authorization"] = "Bearer " + bearer
+		exactSecrets = append(exactSecrets, bearer)
+	}
+
+	return newStreamableMCPToolset(streamableMCPConfig{
+		name:         sanitized,
+		endpoint:     ep,
+		headers:      hdrs,
+		exactSecrets: exactSecrets,
+		timeout:      timeout,
+		airgapped:    cfg.Airgapped,
+		httpClient:   cfg.HTTPClient,
+		scrubber:     scrubber,
+	}), ""
+}
+
+func defaultPresetAuth(preset string) (header, prefix string) {
+	switch preset {
+	case config.MCPPresetPrometheus, config.MCPPresetLoki, config.MCPPresetArgoCD:
+		return "Authorization", "Bearer "
+	case config.MCPPresetPagerDuty:
+		return "Authorization", "Token token="
+	default:
+		return "X-Goog-Api-Key", ""
+	}
+}
+
+func clampMCPTimeoutSeconds(sec int) int {
+	if sec <= 0 {
+		return config.DefaultMCPTimeoutSeconds
+	}
+	if sec > 60 {
+		return 60
+	}
+	return sec
+}
+
+func collectConfiguredSecretEnvs(cfg RuntimeConfig) map[string]struct{} {
+	out := make(map[string]struct{}, len(cfg.AIConfig.Profiles)+1)
+	for _, p := range cfg.AIConfig.Profiles {
+		if k := strings.ToUpper(strings.TrimSpace(p.APIKeyEnv)); k != "" {
+			out[k] = struct{}{}
+		}
+	}
+	if k := strings.ToUpper(strings.TrimSpace(cfg.MCPConfig.DeveloperKnowledge.APIKeyEnv)); k != "" {
+		out[k] = struct{}{}
+	}
+	return out
+}
+
+func collectProfileNames(profiles map[string]engine.ModelProfile) map[string]struct{} {
+	out := make(map[string]struct{}, len(profiles))
+	for name := range profiles {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			out[trimmed] = struct{}{}
+		}
+	}
+	return out
+}
+
+func isBlockedMCPEnv(name string, configuredSecretEnvs map[string]struct{}) bool {
+	if config.IsForbiddenMCPEnvVar(name) {
+		return true
+	}
+	_, blocked := configuredSecretEnvs[strings.ToUpper(strings.TrimSpace(name))]
+	return blocked
+}
+
+func hasCRLFNUL(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
+func validateRuntimeHTTPURL(rawURL string, airgapped bool) error {
+	if hasCRLFNUL(rawURL) {
+		return errors.New("HTTP endpoint URL contains CR/LF/NUL")
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return errors.New("empty HTTP endpoint URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return errors.New("invalid HTTP endpoint URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported URL scheme %q", u.Scheme)
+	}
+	if u.User != nil {
+		return errors.New("URL must not embed credentials (userinfo)")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return errors.New("URL missing hostname")
+	}
+	if config.IsCloudMetadataHost(host) {
+		return fmt.Errorf("cloud metadata host %q is blocked", host)
+	}
+	if airgapped && !config.IsAllowedAirgappedHost(host) {
+		return fmt.Errorf("host %q blocked by --airgapped policy", host)
+	}
+	return nil
 }
 
 func resolveDeveloperKnowledgeAPIKey(configuredEnv string, activeProfile engine.ModelProfile, overrides map[string]string) string {
@@ -112,6 +357,27 @@ func resolveDeveloperKnowledgeAPIKey(configuredEnv string, activeProfile engine.
 	return ""
 }
 
+// resolveMCPUserSecret resolves an MCP secret or envFrom value from cfg.APIKeys (skipping
+// keys that match a configured AIConfig.Profiles name) or os.Getenv without stripping internal
+// CR/LF so callers can reject control characters fail-closed.
+func resolveMCPUserSecret(key string, overrides map[string]string, profileNames map[string]struct{}) string {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return ""
+	}
+	if overrides != nil {
+		if _, isProfile := profileNames[k]; !isProfile {
+			if v, ok := overrides[k]; ok && strings.TrimSpace(v) != "" {
+				return v
+			}
+		}
+	}
+	if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
+		return v
+	}
+	return ""
+}
+
 func resolveSecretFromEnvOrMap(key string, overrides map[string]string) string {
 	k := strings.TrimSpace(key)
 	if k == "" {
@@ -125,61 +391,190 @@ func resolveSecretFromEnvOrMap(key string, overrides map[string]string) string {
 	return strings.TrimSpace(os.Getenv(k))
 }
 
-func isLocalOrPrivateEndpoint(rawURL string) bool {
-	if isLocalURL(rawURL) {
-		return true
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if addr, err := netip.ParseAddr(h); err == nil {
-		return addr.IsLoopback() || addr.IsPrivate()
-	}
-	return strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal")
-}
-
-func sanitizeMCPIdentifier(raw string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_', r == '-':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
+func appendUniqueString(slice []string, item string) []string {
+	for _, existing := range slice {
+		if existing == item {
+			return slice
 		}
 	}
-	return strings.Trim(b.String(), "_")
+	return append(slice, item)
 }
 
-func isUnsafeMCPToolName(name string) bool {
-	n := strings.ToLower(name)
-	for _, verb := range []string{"delete", "patch", "apply", "scale", "create", "update", "write", "exec", "remove", "put", "post"} {
-		if strings.Contains(n, verb) {
-			return true
+func effectiveURLPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func checkMCPDialIP(addr netip.Addr, airgapped bool) error {
+	unmapped := addr.WithZone("").Unmap()
+	if config.IsCloudMetadataHost(unmapped.String()) {
+		return fmt.Errorf("cloud metadata IP %s blocked", unmapped)
+	}
+	if airgapped && !unmapped.IsLoopback() && !unmapped.IsPrivate() {
+		return fmt.Errorf("non-private IP %s blocked under --airgapped", unmapped)
+	}
+	return nil
+}
+
+func cloneMCPHTTPClient(base *http.Client, endpoint string, airgapped bool) *http.Client {
+	var client http.Client
+	if base != nil {
+		client = *base
+	}
+	// Enforce timeout strictly via per-call context.WithTimeout so timeoutSeconds 31..60 are never clipped.
+	client.Timeout = 0
+
+	origURL, _ := url.Parse(endpoint)
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("stopped after 5 MCP redirects")
+		}
+		if req.URL == nil {
+			return errors.New("invalid redirect URL")
+		}
+		if req.URL.User != nil {
+			return errors.New("blocked MCP redirect containing credentials")
+		}
+		if config.IsCloudMetadataHost(req.URL.Hostname()) {
+			return errors.New("blocked MCP redirect to cloud metadata host")
+		}
+		ref := origURL
+		if ref == nil && len(via) > 0 {
+			ref = via[0].URL
+		}
+		if ref != nil {
+			if !strings.EqualFold(req.URL.Scheme, ref.Scheme) ||
+				!strings.EqualFold(req.URL.Hostname(), ref.Hostname()) ||
+				effectiveURLPort(req.URL) != effectiveURLPort(ref) {
+				return errors.New("blocked cross-origin MCP redirect")
+			}
+		}
+		return nil
+	}
+
+	switch tr := client.Transport.(type) {
+	case nil:
+		if def, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := def.Clone()
+			cloned.DialContext = wrapMCPDialContext(cloned.DialContext, airgapped)
+			client.Transport = cloned
+		}
+	case *http.Transport:
+		cloned := tr.Clone()
+		cloned.DialContext = wrapMCPDialContext(cloned.DialContext, airgapped)
+		client.Transport = cloned
+	default:
+		client.Transport = &mcpGuardRoundTripper{base: tr, airgapped: airgapped}
+	}
+	return &client
+}
+
+func wrapMCPDialContext(baseDial func(ctx context.Context, network, addr string) (net.Conn, error), airgapped bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if baseDial == nil {
+		baseDial = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if config.IsCloudMetadataHost(host) {
+			return nil, fmt.Errorf("cloud metadata host %q blocked", host)
+		}
+		if parsed, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil {
+			if err := checkMCPDialIP(parsed, airgapped); err != nil {
+				return nil, err
+			}
+			return baseDial(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var allowed []netip.Addr
+		for _, ip := range ips {
+			parsed, ok := netip.AddrFromSlice(ip.IP)
+			if !ok {
+				continue
+			}
+			if ip.Zone != "" {
+				parsed = parsed.WithZone(ip.Zone)
+			}
+			if err := checkMCPDialIP(parsed, airgapped); err != nil {
+				return nil, err
+			}
+			allowed = append(allowed, parsed.Unmap())
+		}
+		if len(allowed) == 0 {
+			return nil, fmt.Errorf("no permitted IP addresses resolved for %q", host)
+		}
+		var lastErr error
+		for _, ip := range allowed {
+			conn, dialErr := baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
+type mcpGuardRoundTripper struct {
+	base      http.RoundTripper
+	airgapped bool
+}
+
+func (g *mcpGuardRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.URL != nil {
+		if err := validateRuntimeHTTPURL(req.URL.String(), g.airgapped); err != nil {
+			return nil, err
 		}
 	}
-	return false
+	return g.base.RoundTrip(req)
+}
+
+type mcpHTTPStatusError struct {
+	statusCode int
+	body       string
+}
+
+func (e *mcpHTTPStatusError) Error() string {
+	return fmt.Sprintf("MCP HTTP %d: %s", e.statusCode, e.body)
 }
 
 type streamableMCPConfig struct {
-	name       string
-	endpoint   string
-	headers    map[string]string
-	readOnly   bool
-	httpClient *http.Client
-	scrubber   *redact.Scrubber
+	name           string
+	isDevKnowledge bool
+	endpoint       string
+	headers        map[string]string
+	exactSecrets   []string
+	timeout        time.Duration
+	airgapped      bool
+	httpClient     *http.Client
+	scrubber       *redact.Scrubber
+	now            func() time.Time
 }
 
 type streamableMCPToolset struct {
 	cfg      streamableMCPConfig
+	client   *http.Client
 	nextID   atomic.Int64
 	mu       sync.Mutex
+	closed   bool
 	inited   bool
+	lastFail time.Time
 	sessID   string
 	cached   []tool.Tool
+	warnings []string
 	scrubber *redact.Scrubber
+	redactor *mcpSecretRedactor
+	nowFn    func() time.Time
 }
 
 func newStreamableMCPToolset(cfg streamableMCPConfig) *streamableMCPToolset {
@@ -187,72 +582,160 @@ func newStreamableMCPToolset(cfg streamableMCPConfig) *streamableMCPToolset {
 	if sc == nil {
 		sc = redact.DefaultScrubber()
 	}
-	if cfg.httpClient == nil {
-		cfg.httpClient = &http.Client{Timeout: mcpCallTimeout}
+	if cfg.timeout <= 0 {
+		cfg.timeout = mcpCallTimeout
 	}
-	return &streamableMCPToolset{cfg: cfg, scrubber: sc}
+	if cfg.timeout > 60*time.Second {
+		cfg.timeout = 60 * time.Second
+	}
+	// Streamable HTTP MCP toolsets enforce read-only filtering unconditionally in Tools() and BeforeToolCallback.
+	nowFn := cfg.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &streamableMCPToolset{
+		cfg:      cfg,
+		client:   cloneMCPHTTPClient(cfg.httpClient, cfg.endpoint, cfg.airgapped),
+		scrubber: sc,
+		redactor: newMCPSecretRedactor(sc, cfg.exactSecrets),
+		nowFn:    nowFn,
+	}
 }
 
 func (ts *streamableMCPToolset) Name() string {
 	return "mcp-" + ts.cfg.name
 }
 
+func (ts *streamableMCPToolset) Warnings() []string {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if len(ts.warnings) == 0 {
+		return nil
+	}
+	out := make([]string, len(ts.warnings))
+	copy(out, ts.warnings)
+	return out
+}
+
+func (ts *streamableMCPToolset) recordWarningLocked(msg string) {
+	w := scrubAndTruncateMCPWarning(msg, ts.redactor)
+	if w != "" {
+		ts.warnings = appendUniqueString(ts.warnings, w)
+	}
+}
+
+func (ts *streamableMCPToolset) Close() error {
+	ts.mu.Lock()
+	if ts.closed {
+		ts.mu.Unlock()
+		return nil
+	}
+	ts.closed = true
+	sessID := ts.sessID
+	ts.sessID = ""
+	ts.mu.Unlock()
+
+	if sessID != "" {
+		delCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if req, err := http.NewRequestWithContext(delCtx, http.MethodDelete, ts.cfg.endpoint, nil); err == nil {
+			ts.applyHeaders(req, sessID)
+			if resp, err := ts.client.Do(req); err == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+		}
+	}
+	return nil
+}
+
 // Tools lazily discovers read-only tools from the remote Streamable HTTP MCP server.
-// Any transport, auth, or timeout failure degrades gracefully by returning zero tools.
+// Any transport, auth, or timeout failure caches a 30s cooldown, records a scrubbed warning,
+// and degrades gracefully by returning zero tools.
 func (ts *streamableMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
+	if ts.closed {
+		return nil, nil
+	}
 	if ts.inited {
 		return append([]tool.Tool(nil), ts.cached...), nil
 	}
+	if !ts.lastFail.IsZero() && ts.nowFn().Sub(ts.lastFail) < mcpDiscoveryCooldown {
+		return nil, nil
+	}
 
-	discCtx, cancel := context.WithTimeout(ctx, mcpDiscoveryTimeout)
+	discTimeout := min(ts.cfg.timeout, mcpDiscoveryTimeout)
+	discCtx, cancel := context.WithTimeout(ctx, discTimeout)
 	defer cancel()
 
 	if err := ts.initializeLocked(discCtx); err != nil {
+		ts.lastFail = ts.nowFn()
+		ts.recordWarningLocked(fmt.Sprintf("MCP server %q discovery failed: %s", ts.cfg.name, err.Error()))
 		return nil, nil
 	}
 	listed, err := ts.listToolsLocked(discCtx)
 	if err != nil {
+		ts.lastFail = ts.nowFn()
+		ts.recordWarningLocked(fmt.Sprintf("MCP server %q tools/list failed: %s", ts.cfg.name, err.Error()))
 		return nil, nil
 	}
 
 	tools := make([]tool.Tool, 0, len(listed))
+	seenExposed := make(map[string]struct{}, len(listed))
 	for _, mt := range listed {
-		if mt.Name == "" || (ts.cfg.readOnly && isUnsafeMCPToolName(mt.Name)) {
+		if isUnsafeMCPTool(mt.Name, mt.Annotations) {
 			continue
 		}
-		exposedName := ts.cfg.name + "_" + sanitizeMCPIdentifier(mt.Name)
+		exposedName, ok := formatMCPToolName(ts.cfg.name, ts.cfg.isDevKnowledge, mt.Name)
+		if !ok {
+			continue
+		}
+		if _, dup := seenExposed[exposedName]; dup {
+			ts.recordWarningLocked(fmt.Sprintf("MCP server %q: duplicate tool %q ignored", ts.cfg.name, exposedName))
+			continue
+		}
+		seenExposed[exposedName] = struct{}{}
+
+		cleanDesc := ts.redactor.ScrubString(mt.Description)
+		var cleanSchema any
+		if mt.InputSchema != nil {
+			cleanSchema = deepScrubValue(mt.InputSchema, ts.scrubber, ts.redactor)
+		}
 		decl := &genai.FunctionDeclaration{
 			Name:        exposedName,
-			Description: mt.Description,
+			Description: cleanDesc,
 		}
-		if mt.InputSchema != nil {
-			decl.ParametersJsonSchema = mt.InputSchema
+		if cleanSchema != nil {
+			decl.ParametersJsonSchema = cleanSchema
 		}
 		tools = append(tools, &remoteMCPTool{
 			name:        exposedName,
 			remoteName:  mt.Name,
-			description: mt.Description,
+			description: cleanDesc,
+			annotations: mt.Annotations,
 			decl:        decl,
-			client:      ts,
+			caller:      ts,
 		})
 	}
 	ts.cached = tools
 	ts.inited = true
+	ts.lastFail = time.Time{}
 	return append([]tool.Tool(nil), ts.cached...), nil
 }
 
 type mcpListedTool struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	InputSchema any    `json:"inputSchema"`
+	Name        string              `json:"name"`
+	Description string              `json:"description"`
+	InputSchema any                 `json:"inputSchema"`
+	Annotations *mcpToolAnnotations `json:"annotations,omitempty"`
 }
 
 type mcpRPCResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      any             `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
 	Error   *struct {
 		Code    int    `json:"code"`
@@ -260,10 +743,27 @@ type mcpRPCResponse struct {
 	} `json:"error,omitempty"`
 }
 
+func jsonRPCIDMatches(rawID json.RawMessage, want int64) bool {
+	trimmed := bytes.TrimSpace(rawID)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var idInt int64
+	if err := json.Unmarshal(trimmed, &idInt); err == nil {
+		return idInt == want
+	}
+	var idFloat float64
+	if err := json.Unmarshal(trimmed, &idFloat); err == nil && math.Trunc(idFloat) == idFloat {
+		return int64(idFloat) == want
+	}
+	return false
+}
+
 func (ts *streamableMCPToolset) initializeLocked(ctx context.Context) error {
+	reqID := ts.nextID.Add(1)
 	reqBody := map[string]any{
 		"jsonrpc": "2.0",
-		"id":      ts.nextID.Add(1),
+		"id":      reqID,
 		"method":  "initialize",
 		"params": map[string]any{
 			"protocolVersion": mcpProtocolVersion,
@@ -274,65 +774,126 @@ func (ts *streamableMCPToolset) initializeLocked(ctx context.Context) error {
 			},
 		},
 	}
-	_, sessID, err := ts.postJSONRPC(ctx, reqBody, "")
+	_, sessID, err := ts.postJSONRPC(ctx, reqBody, reqID, true, "")
 	if err != nil {
 		return err
 	}
-	if sessID != "" {
-		ts.sessID = sessID
-	}
+	ts.sessID = sessID
 	// Send initialized notification best-effort; Streamable HTTP allows empty 202/204/405.
 	_, _, _ = ts.postJSONRPC(ctx, map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "notifications/initialized",
-	}, ts.sessID)
+	}, 0, false, ts.sessID)
 	return nil
 }
 
 func (ts *streamableMCPToolset) listToolsLocked(ctx context.Context) ([]mcpListedTool, error) {
-	reqBody := map[string]any{
-		"jsonrpc": "2.0",
-		"id":      ts.nextID.Add(1),
-		"method":  "tools/list",
-		"params":  map[string]any{},
+	var all []mcpListedTool
+	cursor := ""
+	seenCursors := make(map[string]struct{})
+	for range maxMCPListPages {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		reqID := ts.nextID.Add(1)
+		reqBody := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      reqID,
+			"method":  "tools/list",
+			"params":  params,
+		}
+		raw, _, err := ts.postJSONRPC(ctx, reqBody, reqID, true, ts.sessID)
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			Tools      []mcpListedTool `json:"tools"`
+			NextCursor string          `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return nil, err
+		}
+		all = append(all, res.Tools...)
+		next := strings.TrimSpace(res.NextCursor)
+		if next == "" {
+			break
+		}
+		if _, loop := seenCursors[next]; loop {
+			break
+		}
+		seenCursors[next] = struct{}{}
+		cursor = next
 	}
-	raw, _, err := ts.postJSONRPC(ctx, reqBody, ts.sessID)
-	if err != nil {
-		return nil, err
-	}
-	var res struct {
-		Tools []mcpListedTool `json:"tools"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil, err
-	}
-	return res.Tools, nil
+	return all, nil
 }
 
 func (ts *streamableMCPToolset) callTool(ctx context.Context, remoteName string, args any) (map[string]any, error) {
-	callCtx, cancel := context.WithTimeout(ctx, mcpCallTimeout)
-	defer cancel()
-
 	ts.mu.Lock()
+	if ts.closed {
+		ts.mu.Unlock()
+		return nil, errors.New("MCP toolset closed")
+	}
 	sessID := ts.sessID
 	ts.mu.Unlock()
 
-	if args == nil {
-		args = map[string]any{}
-	}
-	raw, _, err := ts.postJSONRPC(callCtx, map[string]any{
-		"jsonrpc": "2.0",
-		"id":      ts.nextID.Add(1),
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      remoteName,
-			"arguments": args,
-		},
-	}, sessID)
-	if err != nil {
-		return nil, err
+	callCtx, cancel := context.WithTimeout(ctx, ts.cfg.timeout)
+	defer cancel()
+
+	cleanArgs := deepScrubValue(args, ts.scrubber, ts.redactor)
+	if cleanArgs == nil {
+		cleanArgs = map[string]any{}
 	}
 
+	invoke := func(sid string) (json.RawMessage, error) {
+		reqID := ts.nextID.Add(1)
+		raw, _, err := ts.postJSONRPC(callCtx, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      reqID,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      remoteName,
+				"arguments": cleanArgs,
+			},
+		}, reqID, true, sid)
+		return raw, err
+	}
+
+	raw, err := invoke(sessID)
+	if err != nil && sessID != "" {
+		var statusErr *mcpHTTPStatusError
+		if errors.As(err, &statusErr) && statusErr.statusCode == http.StatusNotFound {
+			// Recover once from HTTP 404 session expiry via serialized re-init.
+			newSessID, reinitErr := ts.reinitializeSession(callCtx, sessID)
+			if reinitErr == nil {
+				raw, err = invoke(newSessID)
+			} else {
+				err = reinitErr
+			}
+		}
+	}
+	if err != nil {
+		return nil, errors.New(scrubAndTruncateMCPError(err.Error(), ts.redactor))
+	}
+	return decodeMCPCallResult(raw, ts.redactor)
+}
+
+func (ts *streamableMCPToolset) reinitializeSession(ctx context.Context, expiredSessID string) (string, error) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.closed {
+		return "", errors.New("MCP toolset closed")
+	}
+	if ts.sessID != expiredSessID && ts.sessID != "" {
+		return ts.sessID, nil
+	}
+	if err := ts.initializeLocked(ctx); err != nil {
+		return "", err
+	}
+	return ts.sessID, nil
+}
+
+func decodeMCPCallResult(raw json.RawMessage, redactor *mcpSecretRedactor) (map[string]any, error) {
 	var res struct {
 		Content []struct {
 			Type string `json:"type"`
@@ -342,7 +903,7 @@ func (ts *streamableMCPToolset) callTool(ctx context.Context, remoteName string,
 		IsError           bool `json:"isError"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return nil, fmt.Errorf("decode MCP tools/call result: %w", err)
+		return nil, fmt.Errorf("decode MCP tools/call result: %s", scrubAndTruncateMCPError(err.Error(), redactor))
 	}
 
 	var parts []string
@@ -353,24 +914,42 @@ func (ts *streamableMCPToolset) callTool(ctx context.Context, remoteName string,
 	}
 	text := strings.Join(parts, "\n")
 	if text == "" && res.StructuredContent != nil {
-		if b, mErr := json.Marshal(res.StructuredContent); mErr == nil {
+		var sc *redact.Scrubber
+		if redactor != nil {
+			sc = redactor.scrubber
+		}
+		cleanedStructured := deepScrubValue(res.StructuredContent, sc, redactor)
+		if b, mErr := json.Marshal(cleanedStructured); mErr == nil {
 			text = string(b)
 		}
 	}
-	text = ts.scrubber.ScrubText(text)
-	if len(text) > maxMCPOutputBytes {
-		text = text[:maxMCPOutputBytes] + "\n...[truncated]..."
-	}
 	if res.IsError {
-		if text == "" {
-			text = "MCP tool returned an error"
+		errText := scrubAndTruncateMCPError(text, redactor)
+		if errText == "" {
+			errText = "MCP tool returned an error"
 		}
-		return nil, errors.New(text)
+		return nil, errors.New(errText)
 	}
-	return map[string]any{"output": text}, nil
+	return map[string]any{"output": scrubAndTruncateMCPOutput(text, redactor)}, nil
 }
 
-func (ts *streamableMCPToolset) postJSONRPC(ctx context.Context, payload map[string]any, sessID string) (json.RawMessage, string, error) {
+func (ts *streamableMCPToolset) applyHeaders(req *http.Request, sessID string) {
+	// Apply user/auth headers FIRST so MCP protocol framing headers always take precedence.
+	for k, v := range ts.cfg.headers {
+		if config.IsForbiddenMCPHeader(k) {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("MCP-Protocol-Version", mcpProtocolVersion)
+	if sessID != "" {
+		req.Header.Set("MCP-Session-Id", sessID)
+	}
+}
+
+func (ts *streamableMCPToolset) postJSONRPC(ctx context.Context, payload map[string]any, reqID int64, expectReply bool, sessID string) (json.RawMessage, string, error) {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, "", err
@@ -379,103 +958,136 @@ func (ts *streamableMCPToolset) postJSONRPC(ctx context.Context, payload map[str
 	if err != nil {
 		return nil, "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("MCP-Protocol-Version", mcpProtocolVersion)
-	if sessID != "" {
-		req.Header.Set("MCP-Session-Id", sessID)
-	}
-	for k, v := range ts.cfg.headers {
-		req.Header.Set(k, v)
-	}
+	ts.applyHeaders(req, sessID)
 
-	resp, err := ts.cfg.httpClient.Do(req)
+	resp, err := ts.client.Do(req)
 	if err != nil {
 		return nil, "", err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	respSessID := strings.TrimSpace(resp.Header.Get("MCP-Session-Id"))
 	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusAccepted {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, respSessID, nil
 	}
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, respSessID, err
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, respSessID, fmt.Errorf("MCP HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		return nil, respSessID, &mcpHTTPStatusError{
+			statusCode: resp.StatusCode,
+			body:       scrubAndTruncateMCPError(string(errBody), ts.redactor),
+		}
 	}
 
-	rpcBytes := rawResp
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
-		extracted, sseErr := extractLastSSEData(rawResp)
+		rpc, sseErr := readSSEResponseByID(resp.Body, reqID, expectReply)
 		if sseErr != nil {
 			return nil, respSessID, sseErr
 		}
-		rpcBytes = extracted
+		if rpc == nil {
+			return nil, respSessID, nil
+		}
+		if rpc.Error != nil {
+			return nil, respSessID, fmt.Errorf("MCP error %d: %s", rpc.Error.Code, scrubAndTruncateMCPError(rpc.Error.Message, ts.redactor))
+		}
+		return rpc.Result, respSessID, nil
 	}
-	if len(bytes.TrimSpace(rpcBytes)) == 0 {
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxMCPSSETotalBytes))
+	if err != nil {
+		return nil, respSessID, err
+	}
+	if len(bytes.TrimSpace(rawResp)) == 0 {
 		return nil, respSessID, nil
 	}
 
 	var rpc mcpRPCResponse
-	if err := json.Unmarshal(rpcBytes, &rpc); err != nil {
+	if err := json.Unmarshal(rawResp, &rpc); err != nil {
 		return nil, respSessID, fmt.Errorf("parse MCP JSON-RPC response: %w", err)
 	}
 	if rpc.Error != nil {
-		return nil, respSessID, fmt.Errorf("MCP error %d: %s", rpc.Error.Code, rpc.Error.Message)
+		return nil, respSessID, fmt.Errorf("MCP error %d: %s", rpc.Error.Code, scrubAndTruncateMCPError(rpc.Error.Message, ts.redactor))
+	}
+	if expectReply && len(bytes.TrimSpace(rpc.ID)) > 0 && !jsonRPCIDMatches(rpc.ID, reqID) {
+		return nil, respSessID, fmt.Errorf("mismatched MCP JSON-RPC response id")
 	}
 	return rpc.Result, respSessID, nil
 }
 
-func extractLastSSEData(raw []byte) ([]byte, error) {
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
+func readSSEResponseByID(body io.Reader, reqID int64, expectReply bool) (*mcpRPCResponse, error) {
+	scanner := bufio.NewScanner(io.LimitReader(body, maxMCPSSETotalBytes))
 	scanner.Buffer(make([]byte, 0, 64*1024), maxMCPSSELineBytes)
-	var lastEvent []byte
+
 	var cur []string
-	flush := func() {
-		if len(cur) > 0 {
-			joined := strings.TrimSpace(strings.Join(cur, "\n"))
-			if joined != "" && strings.HasPrefix(joined, "{") {
-				lastEvent = []byte(joined)
-			}
-			cur = nil
+	var lastEvent *mcpRPCResponse
+
+	parseEvent := func() (*mcpRPCResponse, bool) {
+		if len(cur) == 0 {
+			return nil, false
 		}
+		joined := strings.TrimSpace(strings.Join(cur, "\n"))
+		cur = nil
+		if joined == "" || !strings.HasPrefix(joined, "{") {
+			return nil, false
+		}
+		var rpc mcpRPCResponse
+		if err := json.Unmarshal([]byte(joined), &rpc); err != nil {
+			return nil, false
+		}
+		if expectReply {
+			if jsonRPCIDMatches(rpc.ID, reqID) {
+				return &rpc, true
+			}
+			// Ignore server notifications or unrelated messages.
+			return nil, false
+		}
+		lastEvent = &rpc
+		return nil, false
 	}
+
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), "\r")
 		if line == "" {
-			flush()
+			if matched, done := parseEvent(); done {
+				return matched, nil
+			}
 			continue
 		}
 		if after, ok := strings.CutPrefix(line, "data:"); ok {
 			cur = append(cur, strings.TrimSpace(after))
 		}
 	}
-	flush()
+	if matched, done := parseEvent(); done {
+		return matched, nil
+	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	if len(lastEvent) == 0 {
-		return nil, errors.New("empty SSE payload from MCP server")
+	if expectReply {
+		return nil, errors.New("SSE stream ended without matching JSON-RPC response")
 	}
 	return lastEvent, nil
+}
+
+type mcpToolCaller interface {
+	callTool(ctx context.Context, remoteName string, args any) (map[string]any, error)
 }
 
 type remoteMCPTool struct {
 	name        string
 	remoteName  string
 	description string
+	annotations *mcpToolAnnotations
 	decl        *genai.FunctionDeclaration
-	client      *streamableMCPToolset
+	caller      mcpToolCaller
 }
 
-func (t *remoteMCPTool) Name() string        { return t.name }
-func (t *remoteMCPTool) Description() string { return t.description }
-func (t *remoteMCPTool) IsLongRunning() bool { return false }
+func (t *remoteMCPTool) Name() string                        { return t.name }
+func (t *remoteMCPTool) Description() string                 { return t.description }
+func (t *remoteMCPTool) IsLongRunning() bool                 { return false }
+func (t *remoteMCPTool) mcpRemoteName() string               { return t.remoteName }
+func (t *remoteMCPTool) mcpAnnotations() *mcpToolAnnotations { return t.annotations }
 
 func (t *remoteMCPTool) ProcessRequest(_ agent.Context, req *model.LLMRequest) error {
 	return toolutils.PackTool(req, t)
@@ -486,5 +1098,5 @@ func (t *remoteMCPTool) Declaration() *genai.FunctionDeclaration {
 }
 
 func (t *remoteMCPTool) Run(ctx agent.Context, args any) (map[string]any, error) {
-	return t.client.callTool(ctx, t.remoteName, args)
+	return t.caller.callTool(ctx, t.remoteName, args)
 }

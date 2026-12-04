@@ -78,20 +78,51 @@
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["name", "url"],
+            "required": ["name"],
             "additionalProperties": false,
             "properties": {
               "name": { "type": "string", "minLength": 1 },
+              "preset": { "type": "string", "enum": ["custom", "prometheus", "loki", "argocd", "pagerduty"], "default": "custom" },
+              "transport": { "type": "string", "enum": ["http", "stdio"], "default": "http" },
               "url": { "type": "string", "format": "uri" },
+              "command": { "type": "string", "minLength": 1 },
+              "args": { "type": "array", "items": { "type": "string" } },
+              "envFrom": { "type": "array", "items": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" } },
               "apiKeyEnv": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
               "apiKeyHeader": { "type": "string" },
+              "authPrefix": { "type": "string" },
               "bearerTokenEnv": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
               "headers": {
                 "type": "object",
                 "additionalProperties": { "type": "string" }
               },
-              "readOnly": { "type": "boolean", "default": true }
-            }
+              "readOnly": { "type": "boolean", "const": true, "default": true },
+              "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 60, "default": 15 }
+            },
+            "allOf": [
+              {
+                "if": { "properties": { "transport": { "const": "stdio" } }, "required": ["transport"] },
+                "then": {
+                  "required": ["command"],
+                  "properties": {
+                    "url": false,
+                    "apiKeyEnv": false,
+                    "apiKeyHeader": false,
+                    "authPrefix": false,
+                    "bearerTokenEnv": false,
+                    "headers": false
+                  }
+                },
+                "else": {
+                  "required": ["url"],
+                  "properties": {
+                    "command": false,
+                    "args": false,
+                    "envFrom": false
+                  }
+                }
+              }
+            ]
           }
         }
       }

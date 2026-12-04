@@ -521,9 +521,6 @@ mcp:
       bearerTokenEnv: LOCAL_MCP_BEARER
       headers:
         X-Scope: gke
-    - name: writable-local
-      url: http://localhost:9091/mcp
-      readOnly: false
 `)
 	ovCfg, err := config.Load(config.LoadOptions{ConfigDir: ovDir, K9sConfigDir: t.TempDir()})
 	if err != nil {
@@ -535,14 +532,26 @@ mcp:
 	if ovCfg.MCP.DeveloperKnowledge.Enabled || ovCfg.MCP.DeveloperKnowledge.APIKeyEnv != "CUSTOM_DEVKNOWLEDGE_KEY" {
 		t.Errorf("unexpected DeveloperKnowledge override: %+v", ovCfg.MCP.DeveloperKnowledge)
 	}
-	if len(ovCfg.MCP.Servers) != 2 {
-		t.Fatalf("len(MCP.Servers) = %d, want 2", len(ovCfg.MCP.Servers))
+	if len(ovCfg.MCP.Servers) != 1 {
+		t.Fatalf("len(MCP.Servers) = %d, want 1", len(ovCfg.MCP.Servers))
 	}
 	if !ovCfg.MCP.Servers[0].ReadOnly || ovCfg.MCP.Servers[0].APIKeyHeader != "X-Custom-Key" || ovCfg.MCP.Servers[0].Headers["X-Scope"] != "gke" {
 		t.Errorf("unexpected MCP.Servers[0]: %+v", ovCfg.MCP.Servers[0])
 	}
-	if ovCfg.MCP.Servers[1].ReadOnly {
-		t.Errorf("expected MCP.Servers[1].ReadOnly = false when explicitly overridden")
+
+	// 2b. readOnly: false must fail closed with *config.ValidationError.
+	mutDir := t.TempDir()
+	writeKaisYAML(t, mutDir, `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: writable-local
+      url: http://localhost:9091/mcp
+      readOnly: false
+`)
+	_, mutErr := config.Load(config.LoadOptions{ConfigDir: mutDir, K9sConfigDir: t.TempDir()})
+	var mutVErr *config.ValidationError
+	if !errors.As(mutErr, &mutVErr) {
+		t.Fatalf("expected ValidationError for readOnly: false, got %T (%v)", mutErr, mutErr)
 	}
 
 	// 3. Airgapped mode allows default developerKnowledge (disabled at runtime) + loopback mcp.servers,
@@ -584,5 +593,609 @@ mcp:
 	var verr *config.ValidationError
 	if !errors.As(schemaErr, &verr) {
 		t.Fatalf("expected ValidationError for invalid mcp apiKeyEnv, got %T (%v)", schemaErr, schemaErr)
+	}
+}
+
+func TestConfigLoadMCPTransportSchemaHeadersMetadataAndURLSanitization(t *testing.T) {
+	t.Parallel()
+
+	// 1. Valid HTTP presets + stdio server + airgapped=true with local HTTP and stdio.
+	okDir := t.TempDir()
+	writeKaisYAML(t, okDir, `apiVersion: kais.io/v1alpha1
+airgapped: true
+mcp:
+  servers:
+    - name: pd-ops
+      preset: pagerduty
+      url: http://127.0.0.1:9090/mcp
+      apiKeyEnv: PD_API_TOKEN
+    - name: prom-http
+      preset: prometheus
+      url: http://127.0.0.1:9091/mcp
+      apiKeyEnv: PROM_TOKEN
+      timeoutSeconds: 45
+    - name: loki-custom-hdr
+      preset: loki
+      url: http://localhost:9092/mcp
+      apiKeyEnv: LOKI_TOKEN
+      apiKeyHeader: x-loki-key
+    - name: argocd-empty-prefix
+      preset: argocd
+      url: http://10.0.0.5:8080/mcp
+      apiKeyEnv: ARGO_TOKEN
+      authPrefix: ""
+    - name: custom-def
+      url: http://127.0.0.1:9093/mcp
+      apiKeyEnv: CUSTOM_TOKEN
+    - name: prom-stdio
+      preset: prometheus
+      transport: stdio
+      command: /usr/local/bin/prometheus-mcp
+      args: ["--readonly", "--url", "http://127.0.0.1:9090"]
+      envFrom: ["PROMETHEUS_URL", "PROMETHEUS_TOKEN"]
+`)
+	cfg, err := config.Load(config.LoadOptions{ConfigDir: okDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load() valid MCP presets + stdio failed: %v", err)
+	}
+	if len(cfg.MCP.Servers) != 6 {
+		t.Fatalf("len(Servers) = %d, want 6", len(cfg.MCP.Servers))
+	}
+	pd := cfg.MCP.Servers[0]
+	if pd.Transport != config.MCPTransportHTTP || pd.Preset != config.MCPPresetPagerDuty || !pd.ReadOnly ||
+		pd.APIKeyHeader != "Authorization" || pd.AuthPrefix != "Token token=" || pd.TimeoutSeconds != config.DefaultMCPTimeoutSeconds {
+		t.Errorf("pagerduty preset defaults wrong: %+v", pd)
+	}
+	promHTTP := cfg.MCP.Servers[1]
+	if promHTTP.APIKeyHeader != "Authorization" || promHTTP.AuthPrefix != "Bearer " || promHTTP.TimeoutSeconds != 45 {
+		t.Errorf("prometheus preset defaults wrong: %+v", promHTTP)
+	}
+	loki := cfg.MCP.Servers[2]
+	if loki.APIKeyHeader != "X-Loki-Key" || loki.AuthPrefix != "" {
+		t.Errorf("overridden apiKeyHeader must suppress preset authPrefix: %+v", loki)
+	}
+	argo := cfg.MCP.Servers[3]
+	if argo.APIKeyHeader != "Authorization" || argo.AuthPrefix != "" {
+		t.Errorf("explicit empty authPrefix must suppress preset authPrefix: %+v", argo)
+	}
+	customSrv := cfg.MCP.Servers[4]
+	if customSrv.Preset != config.MCPPresetCustom || customSrv.APIKeyHeader != "X-Goog-Api-Key" || customSrv.AuthPrefix != "" {
+		t.Errorf("custom preset defaults wrong: %+v", customSrv)
+	}
+	promStdio := cfg.MCP.Servers[5]
+	if promStdio.Transport != config.MCPTransportStdio || promStdio.Command != "/usr/local/bin/prometheus-mcp" ||
+		len(promStdio.Args) != 3 || len(promStdio.EnvFrom) != 2 || promStdio.TimeoutSeconds != config.DefaultMCPTimeoutSeconds {
+		t.Errorf("stdio server wrong: %+v", promStdio)
+	}
+
+	// 2. Helper invariants: SanitizeMCPIdentifier, IsCloudMetadataHost, IsAllowedAirgappedHost.
+	if got := config.SanitizeMCPIdentifier("  Prom__Main/v1  "); got != "prom_main_v1" {
+		t.Errorf("SanitizeMCPIdentifier = %q, want prom_main_v1", got)
+	}
+	if got := config.SanitizeMCPIdentifier("___"); got != "" {
+		t.Errorf("SanitizeMCPIdentifier(___) = %q, want empty", got)
+	}
+	for _, metaHost := range []string{"metadata.google.internal", "METADATA.GOOG.", "169.254.169.254", "fe80::1", "fd00:ec2::254", "::ffff:169.254.169.254"} {
+		if !config.IsCloudMetadataHost(metaHost) {
+			t.Errorf("IsCloudMetadataHost(%q) = false, want true", metaHost)
+		}
+		if config.IsAllowedAirgappedHost(metaHost) {
+			t.Errorf("IsAllowedAirgappedHost(%q) = true, want false", metaHost)
+		}
+	}
+	for _, badAirHost := range []string{"", ".internal", "..internal", ".local", "mcp.public.example"} {
+		if config.IsAllowedAirgappedHost(badAirHost) {
+			t.Errorf("IsAllowedAirgappedHost(%q) = true, want false", badAirHost)
+		}
+	}
+	for _, okAirHost := range []string{"localhost", "127.0.0.1", "::1", "10.1.2.3", "prom.corp.internal", "loki.mesh.local"} {
+		if !config.IsAllowedAirgappedHost(okAirHost) {
+			t.Errorf("IsAllowedAirgappedHost(%q) = false, want true", okAirHost)
+		}
+	}
+
+	// 3. Fail-closed schema & semantic rejections.
+	validationCases := []struct {
+		name        string
+		yaml        string
+		wantField   string
+		mustNotLeak []string
+	}{
+		{
+			name: "http missing url",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: no-url
+`,
+			wantField: "url",
+		},
+		{
+			name: "stdio missing command",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: no-cmd
+      transport: stdio
+`,
+			wantField: "command",
+		},
+		{
+			name: "stdio whitespace-only command",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: ws-cmd
+      transport: stdio
+      command: "   "
+`,
+			wantField: "command",
+		},
+		{
+			name: "stdio rejects mixed http url via Draft-07 properties:false",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: mixed-stdio
+      transport: stdio
+      command: /bin/true
+      url: http://127.0.0.1:9090/mcp
+`,
+			wantField: "url",
+		},
+		{
+			name: "stdio rejects mixed headers via Draft-07 properties:false",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: mixed-stdio-hdr
+      transport: stdio
+      command: /bin/true
+      headers:
+        X-Test: "1"
+`,
+			wantField: "headers",
+		},
+		{
+			name: "http rejects mixed command via Draft-07 properties:false",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: mixed-http
+      url: http://127.0.0.1:9090/mcp
+      command: /bin/true
+`,
+			wantField: "command",
+		},
+		{
+			name: "http rejects mixed envFrom via Draft-07 properties:false",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: mixed-http-env
+      url: http://127.0.0.1:9090/mcp
+      envFrom: ["PROM_URL"]
+`,
+			wantField: "envFrom",
+		},
+		{
+			name: "http non-http scheme rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: bad-scheme
+      url: ftp://127.0.0.1/mcp
+`,
+			wantField: "url",
+		},
+		{
+			name: "http embedded userinfo rejected without leaking secret",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: userinfo-url
+      url: https://alice:super_secret_pw@mcp.example.com/v1?api_key=leak_query_99
+`,
+			wantField:   "url",
+			mustNotLeak: []string{"super_secret_pw", "leak_query_99"},
+		},
+		{
+			name: "malformed URI format error sanitized in toValidationError",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: malformed-uri
+      url: "https://bob:format_secret_pw@mcp.example.com/v1?token=format_query_leak bad space"
+`,
+			wantField:   "url",
+			mustNotLeak: []string{"format_secret_pw", "format_query_leak"},
+		},
+		{
+			name: "cloud metadata endpoint rejected even when airgapped=false",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: gcp-meta
+      url: http://metadata.google.internal/computeMetadata/v1
+`,
+			wantField: "url",
+		},
+		{
+			name: "aws ipv6 metadata endpoint rejected even when airgapped=false",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: aws-meta
+      url: http://[fd00:ec2::254]/latest/meta-data
+`,
+			wantField: "url",
+		},
+		{
+			name: "developerKnowledge overridden endpoint rejects userinfo",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  developerKnowledge:
+    endpoint: https://u:dk_secret_pw@developerknowledge.googleapis.com/mcp?k=dk_q_leak
+`,
+			wantField:   "developerKnowledge.endpoint",
+			mustNotLeak: []string{"dk_secret_pw", "dk_q_leak"},
+		},
+		{
+			name: "developerKnowledge overridden endpoint rejects metadata host",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  developerKnowledge:
+    endpoint: http://169.254.169.254/latest/meta-data
+`,
+			wantField: "developerKnowledge.endpoint",
+		},
+		{
+			name: "developerKnowledge overridden endpoint rejects non-http scheme",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  developerKnowledge:
+    endpoint: ftp://developerknowledge.googleapis.com/mcp
+`,
+			wantField: "developerKnowledge.endpoint",
+		},
+		{
+			name: "stdio arg with LF rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: bad-arg
+      transport: stdio
+      command: /bin/echo
+      args: ["ok", "bad\nline"]
+`,
+			wantField: "args",
+		},
+		{
+			name: "stdio command with NUL rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: bad-cmd-nul
+      transport: stdio
+      command: "/bin/echo\x00evil"
+`,
+			wantField: "command",
+		},
+		{
+			name: "reserved name devknowledge rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: DevKnowledge
+      url: http://127.0.0.1:9090/mcp
+`,
+			wantField: "name",
+		},
+		{
+			name: "empty sanitized name rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: "___"
+      url: http://127.0.0.1:9090/mcp
+`,
+			wantField: "name",
+		},
+		{
+			name: "duplicate sanitized names rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: "Prom__Main"
+      url: http://127.0.0.1:9090/mcp
+    - name: "prom_main"
+      url: http://127.0.0.1:9091/mcp
+`,
+			wantField: "name",
+		},
+		{
+			name: "CRLF in header value rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: crlf-hdr
+      url: http://127.0.0.1:9090/mcp
+      headers:
+        X-Trace: "ok\r\nX-Injected: evil"
+`,
+			wantField: "headers",
+		},
+		{
+			name: "CRLF in authPrefix rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: crlf-prefix
+      url: http://127.0.0.1:9090/mcp
+      apiKeyEnv: MY_TOKEN
+      authPrefix: "Bearer\r\n"
+`,
+			wantField: "authPrefix",
+		},
+		{
+			name: "forbidden protocol header MCP-Session-Id rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: proto-hdr
+      url: http://127.0.0.1:9090/mcp
+      headers:
+        mcp-session-id: forged
+`,
+			wantField: "headers",
+		},
+		{
+			name: "forbidden framing header Host rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: host-hdr
+      url: http://127.0.0.1:9090/mcp
+      headers:
+        Host: evil.example
+`,
+			wantField: "headers",
+		},
+		{
+			name: "case-insensitive collision between headers and bearerTokenEnv rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: hdr-collide
+      url: http://127.0.0.1:9090/mcp
+      bearerTokenEnv: MY_BEARER
+      headers:
+        authorization: "Bearer static"
+`,
+			wantField: "bearerTokenEnv",
+		},
+		{
+			name: "collision between preset Authorization apiKeyEnv and bearerTokenEnv rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: preset-collide
+      preset: prometheus
+      url: http://127.0.0.1:9090/mcp
+      apiKeyEnv: PROM_KEY
+      bearerTokenEnv: PROM_BEARER
+`,
+			wantField: "bearerTokenEnv",
+		},
+		{
+			name: "timeoutSeconds above 60 rejected",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: slow-srv
+      url: http://127.0.0.1:9090/mcp
+      timeoutSeconds: 61
+`,
+			wantField: "timeoutSeconds",
+		},
+	}
+
+	for _, tc := range validationCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			writeKaisYAML(t, dir, tc.yaml)
+			_, err := config.Load(config.LoadOptions{ConfigDir: dir, K9sConfigDir: t.TempDir()})
+			var verr *config.ValidationError
+			if !errors.As(err, &verr) {
+				t.Fatalf("err = %T (%v), want *config.ValidationError", err, err)
+			}
+			if !strings.Contains(verr.Error(), tc.wantField) {
+				t.Errorf("ValidationError = %q, want substring %q", verr.Error(), tc.wantField)
+			}
+			for _, secret := range tc.mustNotLeak {
+				if strings.Contains(verr.Error(), secret) {
+					t.Errorf("ValidationError leaked secret %q: %s", secret, verr.Error())
+				}
+			}
+		})
+	}
+
+	// 4. Airgapped rejections on bare .internal and public MCP endpoints.
+	for _, badURL := range []string{"http://.internal/mcp", "https://mcp.public.example/mcp"} {
+		t.Run("airgapped rejects "+badURL, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			writeKaisYAML(t, dir, "apiVersion: kais.io/v1alpha1\nairgapped: true\nmcp:\n  servers:\n    - name: bad-air\n      url: "+badURL+"\n")
+			_, err := config.Load(config.LoadOptions{ConfigDir: dir, K9sConfigDir: t.TempDir()})
+			var aerr *config.AirgappedViolationError
+			if !errors.As(err, &aerr) {
+				t.Fatalf("err = %T (%v), want *config.AirgappedViolationError", err, err)
+			}
+		})
+	}
+}
+
+func TestConfigMCPCredentialDenylistAcrossBothTransports(t *testing.T) {
+	t.Parallel()
+
+	forbidden := []string{
+		"KUBECONFIG", "kubeconfig", "KUBE_TOKEN", "KUBERNETES_SERVICE_HOST",
+		"AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
+		"GOOGLE_OAUTH_ACCESS_TOKEN", "GOOGLE_CREDENTIALS", "GOOGLE_IMPERSONATE_SERVICE_ACCOUNT",
+		"GOOGLE_AUTH_TOKEN", "CLOUDSDK_AUTH_ACCESS_TOKEN", "GCLOUD_TOKEN", "GCP_KEY",
+		"AZURE_CLIENT_SECRET", "ARM_CLIENT_SECRET", "VAULT_TOKEN", "MSI_SECRET",
+		"IDENTITY_HEADER", "DOCKER_AUTH_CONFIG", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+		"GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+		"KAIS_API_TOKEN", "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO",
+		"LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "BASH_FUNC_foo", "ENV",
+		"ZDOTDIR", "PROMPT_COMMAND", "IFS", "NODE_OPTIONS", "NODE_PATH",
+		"PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONUSERBASE",
+		"PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
+		"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
+		"DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER", "CORECLR_PROFILER_PATH",
+		"GOFLAGS", "GOPATH", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH",
+		"GIT_CONFIG_PARAMETERS", "OPENSSL_CONF", "OPENSSL_ENGINES", "GCONV_PATH",
+	}
+	for _, envVar := range forbidden {
+		if !config.IsForbiddenMCPEnvVar(envVar) {
+			t.Errorf("IsForbiddenMCPEnvVar(%q) = false, want true", envVar)
+		}
+	}
+	for _, allowed := range []string{"PROMETHEUS_URL", "PROMETHEUS_TOKEN", "LOKI_API_KEY", "PAGERDUTY_TOKEN", "LOG_LEVEL", "HOME"} {
+		if config.IsForbiddenMCPEnvVar(allowed) {
+			t.Errorf("IsForbiddenMCPEnvVar(%q) = true, want false", allowed)
+		}
+	}
+
+	cases := []struct {
+		name      string
+		yaml      string
+		wantField string
+	}{
+		{
+			name: "stdio envFrom blocks KUBECONFIG",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: s-kube
+      transport: stdio
+      command: /bin/true
+      envFrom: ["KUBECONFIG"]
+`,
+			wantField: "envFrom",
+		},
+		{
+			name: "stdio envFrom blocks LD_PRELOAD",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: s-ld
+      transport: stdio
+      command: /bin/true
+      envFrom: ["LD_PRELOAD"]
+`,
+			wantField: "envFrom",
+		},
+		{
+			name: "stdio envFrom blocks configured ai profile apiKeyEnv",
+			yaml: `apiVersion: kais.io/v1alpha1
+ai:
+  profiles:
+    deep:
+      provider: gemini
+      model: gemini-3-flash
+      apiKeyEnv: CUSTOM_TEAM_LLM_KEY
+mcp:
+  servers:
+    - name: s-llm
+      transport: stdio
+      command: /bin/true
+      envFrom: ["CUSTOM_TEAM_LLM_KEY"]
+`,
+			wantField: "envFrom",
+		},
+		{
+			name: "stdio envFrom blocks configured developerKnowledge apiKeyEnv",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  developerKnowledge:
+    apiKeyEnv: CUSTOM_DK_SECRET
+  servers:
+    - name: s-dk
+      transport: stdio
+      command: /bin/true
+      envFrom: ["CUSTOM_DK_SECRET"]
+`,
+			wantField: "envFrom",
+		},
+		{
+			name: "http apiKeyEnv blocks GEMINI_API_KEY",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: h-gem
+      url: http://127.0.0.1:9090/mcp
+      apiKeyEnv: GEMINI_API_KEY
+`,
+			wantField: "apiKeyEnv",
+		},
+		{
+			name: "http bearerTokenEnv blocks AWS_SECRET_ACCESS_KEY",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: h-aws
+      url: http://127.0.0.1:9090/mcp
+      bearerTokenEnv: AWS_SECRET_ACCESS_KEY
+`,
+			wantField: "bearerTokenEnv",
+		},
+		{
+			name: "http apiKeyEnv blocks configured ai profile apiKeyEnv",
+			yaml: `apiVersion: kais.io/v1alpha1
+ai:
+  profiles:
+    deep:
+      provider: anthropic
+      model: claude-opus-5
+      apiKeyEnv: TEAM_CLAUDE_KEY
+mcp:
+  servers:
+    - name: h-llm
+      url: http://127.0.0.1:9090/mcp
+      apiKeyEnv: TEAM_CLAUDE_KEY
+`,
+			wantField: "apiKeyEnv",
+		},
+		{
+			name: "http bearerTokenEnv blocks configured developerKnowledge apiKeyEnv",
+			yaml: `apiVersion: kais.io/v1alpha1
+mcp:
+  developerKnowledge:
+    apiKeyEnv: CUSTOM_DK_SECRET
+  servers:
+    - name: h-dk
+      url: http://127.0.0.1:9090/mcp
+      bearerTokenEnv: CUSTOM_DK_SECRET
+`,
+			wantField: "bearerTokenEnv",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			writeKaisYAML(t, dir, tc.yaml)
+			_, err := config.Load(config.LoadOptions{ConfigDir: dir, K9sConfigDir: t.TempDir()})
+			var verr *config.ValidationError
+			if !errors.As(err, &verr) {
+				t.Fatalf("err = %T (%v), want *config.ValidationError", err, err)
+			}
+			if !strings.Contains(verr.Error(), tc.wantField) {
+				t.Errorf("ValidationError = %q, want substring %q", verr.Error(), tc.wantField)
+			}
+		})
 	}
 }

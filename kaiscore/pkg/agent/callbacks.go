@@ -282,14 +282,46 @@ func isMutatingToolName(name string) bool {
 	return strings.Contains(n, "patch") || strings.Contains(n, "apply") || strings.Contains(n, "delete") || strings.Contains(n, "scale")
 }
 
-// BeforeToolCallback enforces policy against the LIVE context (after any switch_kube_context)
-// strictly before a mutating tool executes; it fails closed when no PolicyGate is configured.
+// BeforeToolCallback enforces unconditional read-only MCP guards via mcpToolMeta (and
+// mcp_/devknowledge_ post-__ fallback) and enforces policy against the LIVE context for
+// built-in mutating K8s tools; it fails closed when no PolicyGate is configured.
 func (g *CallbackGuard) BeforeToolCallback() llmagent.BeforeToolCallback {
 	return func(_ agent.Context, t tool.Tool, _ map[string]any) (map[string]any, error) {
-		if t == nil || !isMutatingToolName(t.Name()) {
+		if t == nil {
 			return nil, nil
 		}
 		live := g.liveContext()
+		mode := engine.PolicyObserve
+		if g.gate != nil {
+			mode = g.gate.EffectiveMode(live)
+		}
+
+		if meta, ok := t.(mcpToolMeta); ok {
+			if isUnsafeMCPTool(meta.mcpRemoteName(), meta.mcpAnnotations()) {
+				return nil, &policy.DeniedError{
+					Context: live,
+					Mode:    mode,
+					Action:  t.Name(),
+					Reason:  "mutating or non-read-only MCP tools are unconditionally blocked",
+				}
+			}
+			return nil, nil
+		}
+		if toolSeg, isMCP := extractMCPToolSegment(t.Name()); isMCP {
+			if isUnsafeMCPTool(toolSeg, nil) {
+				return nil, &policy.DeniedError{
+					Context: live,
+					Mode:    mode,
+					Action:  t.Name(),
+					Reason:  "mutating or non-read-only MCP tools are unconditionally blocked",
+				}
+			}
+			return nil, nil
+		}
+
+		if !isMutatingToolName(t.Name()) {
+			return nil, nil
+		}
 		if g.gate == nil {
 			return nil, &policy.DeniedError{Context: live, Mode: engine.PolicyObserve, Action: t.Name(), Reason: "no policy gate configured; mutations fail closed"}
 		}
@@ -300,7 +332,7 @@ func (g *CallbackGuard) BeforeToolCallback() llmagent.BeforeToolCallback {
 	}
 }
 
-// AfterToolCallback scrubs tool output and appends an audit entry classifying the outcome.
+// AfterToolCallback scrubs tool output and returned errors and appends an audit entry classifying the outcome.
 func (g *CallbackGuard) AfterToolCallback() llmagent.AfterToolCallback {
 	return func(_ agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
 		tName := "unknown"
@@ -315,11 +347,28 @@ func (g *CallbackGuard) AfterToolCallback() llmagent.AfterToolCallback {
 			scrubMapInPlace(result, g.scrubber)
 		}
 
+		var errMsg string
+		if toolErr != nil {
+			errMsg = scrubTextFull(toolErr.Error(), g.scrubber)
+			if errMsg != toolErr.Error() {
+				var denied *policy.DeniedError
+				if errors.As(toolErr, &denied) {
+					toolErr = &policy.DeniedError{
+						Context: scrubTextFull(denied.Context, g.scrubber),
+						Mode:    denied.Mode,
+						Action:  scrubTextFull(denied.Action, g.scrubber),
+						Reason:  scrubTextFull(denied.Reason, g.scrubber),
+					}
+				} else {
+					toolErr = errors.New(errMsg)
+				}
+			}
+		}
+
 		if g.gate != nil && g.gate.Store() != nil {
 			live := g.liveContext()
-			decision, approved, errMsg := "tool-read", true, ""
+			decision, approved := "tool-read", true
 			if toolErr != nil {
-				errMsg = g.scrubber.ScrubText(toolErr.Error())
 				approved = false
 				decision = "tool-error"
 				var denied *policy.DeniedError
@@ -388,5 +437,8 @@ func scrubViewSpec(v *engine.ViewSpec, s *redact.Scrubber) {
 		d.PostApplyYAML = s.ScrubText(d.PostApplyYAML)
 		d.UnifiedDiff = s.ScrubText(d.UnifiedDiff)
 		d.AppliedPatch = s.ScrubText(d.AppliedPatch)
+	}
+	for i := range v.Warnings {
+		v.Warnings[i] = scrubTextFull(v.Warnings[i], s)
 	}
 }

@@ -1,13 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -148,6 +155,8 @@ func isolateTUIEnv(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
 	t.Setenv("CUSTOM_TEST_GEMINI_KEY", "")
 	t.Setenv("K9S_CONFIG_DIR", "")
 	t.Setenv("KAIS_CONFIG_DIR", "")
@@ -982,5 +991,231 @@ redaction:
 	}
 	if strings.Contains(plain, "Undo aud-tui-sec") {
 		t.Fatalf("expected custom-pattern secret record not to expose Undo chip:\n%s", plain)
+	}
+}
+
+// TestHelperTUIMCPStdioServer runs as a hermetic local stdio MCP server subprocess when
+// GO_WANT_TUI_MCP_HELPER=1 is passed via envFrom. Calls os.Exit(0) in helper mode so
+// Go's test runner never pollutes JSON-RPC stdout.
+func TestHelperTUIMCPStdioServer(_ *testing.T) {
+	if os.Getenv("GO_WANT_TUI_MCP_HELPER") != "1" {
+		return
+	}
+	go func() {
+		time.Sleep(20 * time.Second)
+		os.Exit(0)
+	}()
+
+	var pidFile string
+	for i := 0; i < len(os.Args); i++ {
+		if os.Args[i] == "--pid-file" && i+1 < len(os.Args) {
+			pidFile = os.Args[i+1]
+		}
+	}
+	if pidFile != "" {
+		_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600)
+	}
+
+	writeJSON := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = os.Stdout.Write(append(b, '\n'))
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &msg) != nil {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{"protocolVersion": "2025-03-26"},
+			})
+		case "tools/list":
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{
+					"tools": []any{map[string]any{"name": "query_range", "description": "PromQL query"}},
+				},
+			})
+		}
+	}
+	os.Exit(0)
+}
+
+func TestTUIClosesStdioMCPSubprocessOnExit(t *testing.T) {
+	isolateTUIEnv(t)
+	t.Setenv("GO_WANT_TUI_MCP_HELPER", "1")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	tmp := t.TempDir()
+	pidFile := filepath.Join(tmp, "tui-mcp.pid")
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				if p, err := os.FindProcess(pid); err == nil {
+					_ = p.Kill()
+				}
+			}
+		}
+	})
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "tui-chat-1",
+			"choices": []any{map[string]any{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "TUI Kopilot answer"},
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestFile(t, filepath.Join(cfgDir, "kais.yaml"), fmt.Sprintf(`apiVersion: kais.io/v1alpha1
+ai:
+  asyncEnrichment: false
+  system2Profile: local
+  profiles:
+    local:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: %s
+mcp:
+  developerKnowledge:
+    enabled: false
+  servers:
+    - name: prom-stdio
+      preset: prometheus
+      transport: stdio
+      command: %q
+      args: ["-test.run=^TestHelperTUIMCPStdioServer$", "--", "--pid-file", %q]
+      envFrom: ["GO_WANT_TUI_MCP_HELPER"]
+`, llmSrv.URL, exe, pidFile))
+
+	rd := newFakeTUIReader()
+	mgr := &countingContextManager{
+		ContextManager: k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd}),
+	}
+	deps := tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			msgs := []tea.Msg{
+				tea.KeyPressMsg{Code: 'i', Text: "i"},
+				tea.KeyPressMsg{Code: 'h', Text: "h"},
+				tea.KeyPressMsg{Code: 'i', Text: "i"},
+				tea.KeyPressMsg{Code: tea.KeyEnter},
+			}
+			_, _ = driveModel(t, model.(*tui.Model), 120, 36, msgs...)
+			return nil
+		},
+	}
+
+	if err := runMain(context.Background(), deps, []string{"--config", cfgDir}); err != nil {
+		t.Fatalf("runMain failed: %v", err)
+	}
+	if mgr.closeCalls.Load() != 1 {
+		t.Fatalf("expected cluster manager Close called once, got %d", mgr.closeCalls.Load())
+	}
+
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("expected AI turn inside TUI runProgram to lazily spawn stdio MCP helper (%s): %v", pidFile, err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(rawPID), err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	alive := true
+	for time.Now().Before(deadline) {
+		proc, fErr := os.FindProcess(pid)
+		if fErr != nil {
+			alive = false
+			break
+		}
+		if sigErr := proc.Signal(syscall.Signal(0)); sigErr != nil {
+			alive = false
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if alive {
+		t.Fatalf("stdio MCP subprocess pid=%d was NOT reaped on TUI exit (defer cleanup fix failed)", pid)
+	}
+}
+
+func TestTUIStartupNoticeSurfacesExplicitMCPWarnings(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestFile(t, filepath.Join(cfgDir, "kais.yaml"), `apiVersion: kais.io/v1alpha1
+ai:
+  asyncEnrichment: false
+  system2Profile: local
+  profiles:
+    local:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: http://127.0.0.1:11434/v1
+mcp:
+  developerKnowledge:
+    enabled: true
+    apiKeyEnv: TEST_UNSET_DK_TUI_KEY
+  servers:
+    - name: pd-missing
+      preset: pagerduty
+      url: http://127.0.0.1:19993/mcp
+      apiKeyEnv: TEST_UNSET_PD_TUI_KEY
+`)
+
+	rd := newFakeTUIReader()
+	mgr := &countingContextManager{
+		ContextManager: k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd}),
+	}
+	var plain string
+	cmd := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			m, _ := driveModel(t, model.(*tui.Model), 180, 36)
+			plain = tui.SanitizeMultiline(m.View().Content)
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgDir})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if !strings.Contains(plain, "pd-missing") {
+		t.Fatalf("expected TUI StartupNotice to surface explicit MCP warning for pd-missing:\n%s", plain)
+	}
+	if strings.Contains(plain, "! ; ") {
+		t.Fatalf("StartupNotice must not contain a leading separator when initially empty:\n%s", plain)
+	}
+	if strings.Contains(plain, "TEST_UNSET_DK_TUI_KEY") {
+		t.Fatalf("default unconfigured DeveloperKnowledge must not emit startup warning:\n%s", plain)
 	}
 }

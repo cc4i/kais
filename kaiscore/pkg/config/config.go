@@ -4,6 +4,9 @@ package config
 
 import (
 	"fmt"
+	"net/http"
+	"net/netip"
+	"strings"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
@@ -15,6 +18,20 @@ const (
 	DefaultDeveloperKnowledgeMCPEndpoint = "https://developerknowledge.googleapis.com/mcp"
 	// DefaultDeveloperKnowledgeAPIKeyEnv is the default env var holding the Developer Knowledge API key.
 	DefaultDeveloperKnowledgeAPIKeyEnv = "GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY"
+
+	// MCP transport modes.
+	MCPTransportHTTP  = "http"
+	MCPTransportStdio = "stdio"
+
+	// MCP connector presets.
+	MCPPresetCustom     = "custom"
+	MCPPresetPrometheus = "prometheus"
+	MCPPresetLoki       = "loki"
+	MCPPresetArgoCD     = "argocd"
+	MCPPresetPagerDuty  = "pagerduty"
+
+	// DefaultMCPTimeoutSeconds is the default per-call MCP request timeout.
+	DefaultMCPTimeoutSeconds = 15
 )
 
 // LoadOptions controls configuration paths and CLI security overrides.
@@ -63,15 +80,22 @@ type DeveloperKnowledgeConfig struct {
 	APIKeyEnv string `json:"apiKeyEnv,omitempty" yaml:"apiKeyEnv,omitempty"`
 }
 
-// MCPServerConfig configures an additional Streamable HTTP MCP server for System 2.
+// MCPServerConfig configures an optional read-only Streamable HTTP or local stdio MCP server for System 2.
 type MCPServerConfig struct {
 	Name           string            `json:"name" yaml:"name"`
-	URL            string            `json:"url" yaml:"url"`
+	Preset         string            `json:"preset,omitempty" yaml:"preset,omitempty"`
+	Transport      string            `json:"transport,omitempty" yaml:"transport,omitempty"`
+	URL            string            `json:"url,omitempty" yaml:"url,omitempty"`
+	Command        string            `json:"command,omitempty" yaml:"command,omitempty"`
+	Args           []string          `json:"args,omitempty" yaml:"args,omitempty"`
+	EnvFrom        []string          `json:"envFrom,omitempty" yaml:"envFrom,omitempty"`
 	APIKeyEnv      string            `json:"apiKeyEnv,omitempty" yaml:"apiKeyEnv,omitempty"`
 	APIKeyHeader   string            `json:"apiKeyHeader,omitempty" yaml:"apiKeyHeader,omitempty"`
+	AuthPrefix     string            `json:"authPrefix,omitempty" yaml:"authPrefix,omitempty"`
 	BearerTokenEnv string            `json:"bearerTokenEnv,omitempty" yaml:"bearerTokenEnv,omitempty"`
 	Headers        map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
 	ReadOnly       bool              `json:"readOnly" yaml:"readOnly"`
+	TimeoutSeconds int               `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
 }
 
 // MCPConfig configures external MCP documentation and diagnostic toolsets.
@@ -131,4 +155,204 @@ type AirgappedViolationError struct {
 
 func (e *AirgappedViolationError) Error() string {
 	return fmt.Sprintf("airgapped violation in profile %q (endpoint %q): %s", e.Profile, e.Endpoint, e.Reason)
+}
+
+// SanitizeMCPIdentifier normalizes an MCP server or tool name segment to lowercase
+// ASCII [a-z0-9_-], collapsing consecutive underscores to a single underscore and
+// trimming leading/trailing underscores so "__" never appears inside a segment.
+func SanitizeMCPIdentifier(raw string) string {
+	var b strings.Builder
+	lastUnderscore := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-':
+			b.WriteRune(r)
+			lastUnderscore = false
+		default:
+			if !lastUnderscore {
+				b.WriteByte('_')
+				lastUnderscore = true
+			}
+		}
+	}
+	return strings.Trim(b.String(), "_")
+}
+
+var (
+	forbiddenMCPEnvExact = map[string]struct{}{
+		"KUBECONFIG":                         {},
+		"GOOGLE_APPLICATION_CREDENTIALS":     {},
+		"GOOGLE_OAUTH_ACCESS_TOKEN":          {},
+		"GOOGLE_CREDENTIALS":                 {},
+		"GOOGLE_IMPERSONATE_SERVICE_ACCOUNT": {},
+		"MSI_SECRET":                         {},
+		"IDENTITY_HEADER":                    {},
+		"DOCKER_AUTH_CONFIG":                 {},
+		"GEMINI_API_KEY":                     {},
+		"GOOGLE_API_KEY":                     {},
+		"GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY": {},
+		"ANTHROPIC_API_KEY":                  {},
+		"OPENAI_API_KEY":                     {},
+		"SSH_AUTH_SOCK":                      {},
+		"SSH_AGENT_PID":                      {},
+		"GPG_AGENT_INFO":                     {},
+		"BASH_ENV":                           {},
+		"ENV":                                {},
+		"ZDOTDIR":                            {},
+		"PROMPT_COMMAND":                     {},
+		"IFS":                                {},
+		"NODE_OPTIONS":                       {},
+		"NODE_PATH":                          {},
+		"PYTHONPATH":                         {},
+		"PYTHONSTARTUP":                      {},
+		"PYTHONHOME":                         {},
+		"PYTHONUSERBASE":                     {},
+		"PERL5OPT":                           {},
+		"PERL5LIB":                           {},
+		"RUBYOPT":                            {},
+		"RUBYLIB":                            {},
+		"JAVA_TOOL_OPTIONS":                  {},
+		"_JAVA_OPTIONS":                      {},
+		"JDK_JAVA_OPTIONS":                   {},
+		"DOTNET_STARTUP_HOOKS":               {},
+		"GOFLAGS":                            {},
+		"GOPATH":                             {},
+		"GIT_EXEC_PATH":                      {},
+		"GIT_CONFIG_PARAMETERS":              {},
+		"OPENSSL_CONF":                       {},
+		"OPENSSL_ENGINES":                    {},
+		"GCONV_PATH":                         {},
+	}
+	forbiddenMCPEnvPrefixes = []string{
+		"KUBE_",
+		"KUBERNETES_",
+		"AWS_",
+		"GOOGLE_CLOUD_",
+		"GOOGLE_AUTH_",
+		"CLOUDSDK_",
+		"GCLOUD_",
+		"GCP_",
+		"AZURE_",
+		"ARM_",
+		"VAULT_",
+		"KAIS_",
+		"LD_",
+		"DYLD_",
+		"BASH_FUNC_",
+		"CORECLR_PROFILER",
+		"GIT_SSH",
+	}
+	forbiddenMCPHeaders = map[string]struct{}{
+		"Host":                 {},
+		"Content-Length":       {},
+		"Transfer-Encoding":    {},
+		"Connection":           {},
+		"Upgrade":              {},
+		"Te":                   {},
+		"Trailer":              {},
+		"Proxy-Authorization":  {},
+		"Content-Type":         {},
+		"Accept":               {},
+		"Mcp-Protocol-Version": {},
+		"Mcp-Session-Id":       {},
+	}
+	ipv4LinkLocalPrefix = netip.MustParsePrefix("169.254.0.0/16")
+	ipv6LinkLocalPrefix = netip.MustParsePrefix("fe80::/10")
+	awsIPv6MetadataAddr = netip.MustParseAddr("fd00:ec2::254")
+)
+
+// IsForbiddenMCPEnvVar reports whether name is a blocked ambient credential or
+// code-execution environment variable that MCP connectors may never inherit or reference.
+func IsForbiddenMCPEnvVar(name string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" {
+		return false
+	}
+	if _, blocked := forbiddenMCPEnvExact[upper]; blocked {
+		return true
+	}
+	for _, prefix := range forbiddenMCPEnvPrefixes {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsForbiddenMCPHeader reports whether an HTTP header name is a framing, hop-by-hop,
+// or MCP protocol header that user server configs must not override.
+func IsForbiddenMCPHeader(name string) bool {
+	canon := http.CanonicalHeaderKey(strings.TrimSpace(name))
+	_, blocked := forbiddenMCPHeaders[canon]
+	return blocked
+}
+
+// IsCloudMetadataHost reports whether host or IP targets a cloud instance metadata service.
+func IsCloudMetadataHost(host string) bool {
+	h := normalizeHost(host)
+	if h == "" {
+		return false
+	}
+	if h == "metadata.google.internal" || strings.HasSuffix(h, ".metadata.google.internal") ||
+		h == "metadata.goog" || strings.HasSuffix(h, ".metadata.goog") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		unmapped := addr.WithZone("").Unmap()
+		if ipv4LinkLocalPrefix.Contains(unmapped) || ipv6LinkLocalPrefix.Contains(unmapped) || unmapped == awsIPv6MetadataAddr {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAllowedAirgappedHost reports whether host is permitted under --airgapped mode
+// (localhost, loopback, non-metadata RFC1918/ULA private IP, or non-empty .local/.internal host).
+func IsAllowedAirgappedHost(host string) bool {
+	h := normalizeHost(host)
+	if h == "" || IsCloudMetadataHost(h) {
+		return false
+	}
+	if h == "localhost" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		unmapped := addr.WithZone("").Unmap()
+		return unmapped.IsLoopback() || unmapped.IsPrivate()
+	}
+	for _, suffix := range []string{".local", ".internal"} {
+		if strings.HasSuffix(h, suffix) {
+			prefix := strings.TrimSuffix(h, suffix)
+			if isValidHostnamePrefix(prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeHost(host string) string {
+	h := strings.TrimSpace(host)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
+
+func isValidHostnamePrefix(prefix string) bool {
+	if prefix == "" || strings.HasPrefix(prefix, ".") || strings.HasSuffix(prefix, ".") {
+		return false
+	}
+	labels := strings.Split(prefix, ".")
+	for _, label := range labels {
+		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }

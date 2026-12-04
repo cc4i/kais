@@ -229,6 +229,68 @@
       "type": "directive",
       "targets": ["kaiscore/cmd/kais-cli/"],
       "must_contain": ["auditCmd", "undoList", "WithScrubber", "allowNoCluster"]
+    },
+    {
+      "id": "eval-phase4-2-config-mcp",
+      "name": "Milestone 005.2 Dual-Transport MCP Config, Presets & Shared Denylist/Airgap Guards",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/config/"],
+      "must_contain": [
+        "MCPTransportStdio",
+        "MCPPresetPagerDuty",
+        "DefaultMCPTimeoutSeconds",
+        "SanitizeMCPIdentifier",
+        "IsForbiddenMCPEnvVar",
+        "IsCloudMetadataHost",
+        "IsAllowedAirgappedHost"
+      ]
+    },
+    {
+      "id": "eval-phase4-2-config-schema",
+      "name": "Milestone 005.2 kais.v1alpha1.json MCP Schema Read-Only & Transport Rules",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/config/schema/kais.v1alpha1.json"],
+      "must_contain": ["timeoutSeconds", "envFrom", "authPrefix", "\"const\": true"]
+    },
+    {
+      "id": "eval-phase4-2-agent-mcp",
+      "name": "Milestone 005.2 Pure-Go stdio MCP, Unconditional Read-Only Guard & Runtime Warnings",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/agent/"],
+      "must_contain": [
+        "stdioMCPToolset",
+        "mcpToolMeta",
+        "Setpgid",
+        "StartupWarnings",
+        "MCPWarnings",
+        "notifications/cancelled"
+      ],
+      "must_not_contain": [
+        "DeterministicRoute",
+        "\"github.com/cc4i/kais/kaiscore/pkg/orchestrator\"",
+        "\"sh\", \"-c\""
+      ]
+    },
+    {
+      "id": "eval-phase4-2-engine-warnings",
+      "name": "Milestone 005.2 Additive Engine Warnings Contract",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/engine/"],
+      "must_contain": ["json:\"warnings,omitempty\""]
+    },
+    {
+      "id": "eval-phase4-2-tui-warnings",
+      "name": "Milestone 005.2 TUI Narrative-Only AI Warning Surfacing",
+      "type": "directive",
+      "targets": ["internal/tui/"],
+      "must_contain": ["view.Warnings"]
+    },
+    {
+      "id": "eval-phase4-2-cli-tui-signals",
+      "name": "Milestone 005.2 CLI & TUI Signal Teardown, StartupWarnings & Runtime.Close Wiring",
+      "type": "directive",
+      "targets": ["kaiscore/cmd/kais-cli/", "cmd/kais-tui/"],
+      "must_contain": ["NotifyContext", "StartupWarnings", ".Close()"]
     }
   ]
 }
