@@ -94,7 +94,7 @@ func TestDirectReaderPaginationFieldSelectorAndCanICache(t *testing.T) {
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrListKinds)
 
 	listCalls := 0
-	dyn.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+	dyn.PrependReactor("list", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
 		listCalls++
 		switch listCalls {
 		case 1:

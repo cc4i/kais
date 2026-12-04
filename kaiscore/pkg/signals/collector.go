@@ -113,8 +113,8 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 				continue
 			}
 			status, _ := h.Raw["status"].(map[string]any)
-			cur := int32(toInt(status["currentReplicas"]))
-			maxR := int32(toInt(spec["maxReplicas"]))
+			cur := clampInt32(toInt(status["currentReplicas"]))
+			maxR := clampInt32(toInt(spec["maxReplicas"]))
 			rep.HPACurrentReplicas = cur
 			rep.HPAMaxReplicas = maxR
 			if maxR > 0 {
@@ -132,7 +132,7 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 			if matchesAnyPod(matchedPods, selMap) || strings.Contains(pdb.Ref.Name, workload) {
 				status, _ := pdb.Raw["status"].(map[string]any)
 				rep.HasPDB = true
-				rep.PDBDisruptionsAllowed = int32(toInt(status["disruptionsAllowed"]))
+				rep.PDBDisruptionsAllowed = clampInt32(toInt(status["disruptionsAllowed"]))
 				break
 			}
 		}

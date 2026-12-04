@@ -29,7 +29,7 @@ func assertNoUnsafeTerminalBytes(t *testing.T, got string, allowNewline bool, al
 		if r >= 0x80 && r <= 0x9f {
 			t.Errorf("unexpected C1 rune %U in %q", r, got)
 		}
-		if r < 0x20 && r != '\n' && !(allowSGR && r == '\x1b') {
+		if r < 0x20 && r != '\n' && (!allowSGR || r != '\x1b') {
 			t.Errorf("unexpected C0 rune %U in %q", r, got)
 		}
 	}

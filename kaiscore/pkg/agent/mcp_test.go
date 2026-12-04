@@ -154,7 +154,7 @@ func TestMCPScrubsShortSecretsNestedArgsMetadataWarningsAndErrors(t *testing.T) 
 	t.Parallel()
 
 	sc := redact.DefaultScrubber()
-	const shortPDToken = "u+9xK2mPq7rT4vW8yZ1a" // 20-char PagerDuty-style short secret (below 28-char high-entropy threshold)
+	const shortPDToken = "u+9xK2mPq7rT4vW8yZ1a" //nolint:gosec // synthetic test secret below high-entropy threshold
 
 	redactor := newMCPSecretRedactor(sc, []string{shortPDToken, "tiny"})
 	if got := redactor.ScrubString("token=" + shortPDToken + " raw " + shortPDToken + " tiny"); strings.Contains(got, shortPDToken) || !strings.Contains(got, "tiny") {
@@ -162,7 +162,7 @@ func TestMCPScrubsShortSecretsNestedArgsMetadataWarningsAndErrors(t *testing.T) 
 	}
 
 	// Prefix bypass closed on <REDACTED> and scalar bool/numbers preserved under IsSensitiveKey.
-	args := map[string]any{
+	args := map[string]any{ //nolint:gosec // synthetic credential payload verifying deepScrubValue
 		"password":     "<REDACTED> leaked_after_prefix",
 		"dryRunPassed": true,
 		"tokenCount":   42,
@@ -319,7 +319,7 @@ func TestMCPScrubsShortSecretsNestedArgsMetadataWarningsAndErrors(t *testing.T) 
 		t.Fatalf("tools/list InputSchema leaked secret: %s", declJSON)
 	}
 
-	out, err := ts.callTool(context.Background(), "list_incidents", map[string]any{
+	out, err := ts.callTool(context.Background(), "list_incidents", map[string]any{ //nolint:gosec // synthetic credential args verifying outbound redaction
 		"query":    "check " + shortPDToken,
 		"password": "nested_arg_secret",
 	})
@@ -594,7 +594,7 @@ func TestAgentHTTPMCPCredentialDenylistAndAPIKeyIsolation(t *testing.T) {
 		AIConfig: config.AIConfig{
 			System2Profile: "PROM_TOKEN", // profile name collides intentionally with an MCP env key!
 			Profiles: map[string]engine.ModelProfile{
-				"PROM_TOKEN": {
+				"PROM_TOKEN": { //nolint:gosec // synthetic test profile testing credential collision isolation
 					Name:      "PROM_TOKEN",
 					Provider:  engine.ProviderGemini,
 					Model:     "gemini-3-flash",
@@ -609,13 +609,13 @@ func TestAgentHTTPMCPCredentialDenylistAndAPIKeyIsolation(t *testing.T) {
 			},
 			Servers: []config.MCPServerConfig{
 				{Name: "bad-kube", URL: "http://127.0.0.1:9001/mcp", APIKeyEnv: "KUBECONFIG"},
-				{Name: "bad-llm", URL: "http://127.0.0.1:9002/mcp", APIKeyEnv: "CUSTOM_LLM_SECRET"},
+				{Name: "bad-llm", URL: "http://127.0.0.1:9002/mcp", APIKeyEnv: "CUSTOM_LLM_SECRET"}, //nolint:gosec // synthetic env var name fixture
 				{Name: "bad-dk", URL: "http://127.0.0.1:9003/mcp", BearerTokenEnv: "CUSTOM_DK_SECRET"},
 				{Name: "profile-iso", URL: "http://127.0.0.1:9004/mcp", APIKeyEnv: "PROM_TOKEN"},
 				{Name: "crlf-secret", URL: "http://127.0.0.1:9005/mcp", APIKeyEnv: "CRLF_KEY"},
 			},
 		},
-		APIKeys: map[string]string{
+		APIKeys: map[string]string{ //nolint:gosec // synthetic secrets verifying outbound redaction & isolation
 			"PROM_TOKEN":        "llm-profile-secret-must-not-leak",
 			"CUSTOM_LLM_SECRET": "llm-env-secret",
 			"CUSTOM_DK_SECRET":  "dk-env-secret",
@@ -665,7 +665,7 @@ func TestRuntimeMCPWarningsAndDefaultDevKnowledgeSilence(t *testing.T) {
 			},
 		},
 		MCPConfig: config.MCPConfig{
-			DeveloperKnowledge: config.DeveloperKnowledgeConfig{
+			DeveloperKnowledge: config.DeveloperKnowledgeConfig{ //nolint:gosec // synthetic env var name fixture
 				Enabled:   true,
 				Endpoint:  config.DefaultDeveloperKnowledgeMCPEndpoint,
 				APIKeyEnv: "UNSET_DEVKNOWLEDGE_KEY_FOR_TEST",
@@ -701,7 +701,7 @@ func TestRuntimeMCPWarningsAndDefaultDevKnowledgeSilence(t *testing.T) {
 		},
 		MCPConfig: config.MCPConfig{
 			Servers: []config.MCPServerConfig{
-				{Name: "pd-missing", Preset: config.MCPPresetPagerDuty, URL: "http://127.0.0.1:19991/mcp", APIKeyEnv: "MISSING_PD_ENV_FOR_TEST"},
+				{Name: "pd-missing", Preset: config.MCPPresetPagerDuty, URL: "http://127.0.0.1:19991/mcp", APIKeyEnv: "MISSING_PD_ENV_FOR_TEST"}, //nolint:gosec // synthetic env var name fixture
 				{Name: "prom-down", Preset: config.MCPPresetPrometheus, URL: badMCP.URL},
 			},
 		},
@@ -795,7 +795,7 @@ func TestHTTPMCPPresetBuildersRedirectsErrorsDialerAndRuntimeHelpers(t *testing.
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"jsonrpc": "2.0", "id": rpc["id"],
 					"result": map[string]any{
-						"structuredContent": map[string]any{
+						"structuredContent": map[string]any{ //nolint:gosec // synthetic tool response verifying redaction
 							"ok":     true,
 							"secret": "pd_tok_short_12345",
 							"credentials": map[string]any{
@@ -843,17 +843,17 @@ func TestHTTPMCPPresetBuildersRedirectsErrorsDialerAndRuntimeHelpers(t *testing.
 				{Name: "bad-empty-url"},
 				{Name: "bad-crlf-url", URL: "http://127.0.0.1/mcp\r\n"},
 				{Name: "bad-scheme", URL: "ftp://127.0.0.1/mcp"},
-				{Name: "bad-userinfo", URL: "http://user:pw@127.0.0.1/mcp"},
+				{Name: "bad-userinfo", URL: "http://user:pw@127.0.0.1/mcp"}, //nolint:gosec // synthetic URL verifying userinfo rejection
 				{Name: "bad-nohost", URL: "http:///mcp"},
 				{Name: "bad-meta", URL: "http://169.254.169.254/latest"},
 				{Name: "bad-hdr-crlf", URL: srv.URL, Headers: map[string]string{"X-Test": "a\r\nb"}},
 				{Name: "bad-hdr-forbid", URL: srv.URL, Headers: map[string]string{"Host": "evil"}},
 				{Name: "bad-key-hdr-forbid", URL: srv.URL, APIKeyEnv: "CUST_TOK", APIKeyHeader: "Content-Type"},
-				{Name: "bad-bearer-missing", URL: srv.URL, BearerTokenEnv: "UNSET_BEAR_ENV"},
+				{Name: "bad-bearer-missing", URL: srv.URL, BearerTokenEnv: "UNSET_BEAR_ENV"}, //nolint:gosec // synthetic env var name fixture
 				{Name: "bad-bearer-crlf", URL: srv.URL, BearerTokenEnv: "CRLF_BEAR"},
 			},
 		},
-		APIKeys: map[string]string{
+		APIKeys: map[string]string{ //nolint:gosec // synthetic secrets verifying outbound redaction & isolation
 			"PD_TOK":    "pd_tok_short_12345",
 			"PROM_TOK":  "prom_tok_123456",
 			"CUST_TOK":  "cust_tok_123456",

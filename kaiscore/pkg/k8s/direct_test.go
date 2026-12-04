@@ -226,7 +226,7 @@ func TestRestHelperCheckAccessWrapsHTTPStatusSentinels(t *testing.T) {
 	// Also exercise HTTP 200 (allowed true/false), HTTP 500 default error, and malformed JSON body.
 	t.Run("200 allowed", func(t *testing.T) {
 		t.Parallel()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"status":{"allowed":true}}`))
 		}))
@@ -244,7 +244,7 @@ func TestRestHelperCheckAccessWrapsHTTPStatusSentinels(t *testing.T) {
 
 	t.Run("500 internal error", func(t *testing.T) {
 		t.Parallel()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 		}))
 		defer srv.Close()
@@ -261,7 +261,7 @@ func TestRestHelperCheckAccessWrapsHTTPStatusSentinels(t *testing.T) {
 
 	t.Run("200 malformed json", func(t *testing.T) {
 		t.Parallel()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(`{not-json`))
 		}))
 		defer srv.Close()

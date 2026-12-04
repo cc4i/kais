@@ -44,70 +44,105 @@ func routingMeta(view *engine.ViewSpec) string {
 	}
 }
 
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (ew *errWriter) printf(format string, args ...any) {
+	ew.printfTo(ew.w, format, args...)
+}
+
+func (ew *errWriter) println(args ...any) {
+	ew.printlnTo(ew.w, args...)
+}
+
+func (ew *errWriter) printfTo(dst io.Writer, format string, args ...any) {
+	if ew.err != nil {
+		return
+	}
+	_, ew.err = fmt.Fprintf(dst, format, args...)
+}
+
+func (ew *errWriter) printlnTo(dst io.Writer, args ...any) {
+	if ew.err != nil {
+		return
+	}
+	_, ew.err = fmt.Fprintln(dst, args...)
+}
+
+func (ew *errWriter) flush(tw *tabwriter.Writer) {
+	if ew.err != nil {
+		return
+	}
+	ew.err = tw.Flush()
+}
+
 func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
-	fmt.Fprintf(w, "%s\n", view.Title)
+	ew := &errWriter{w: w}
+	ew.printf("%s\n", view.Title)
 	if view.Subtitle != "" {
-		fmt.Fprintf(w, "%s\n", view.Subtitle)
+		ew.printf("%s\n", view.Subtitle)
 	}
 	if meta := routingMeta(view); meta != "" {
-		fmt.Fprintf(w, "%s\n", meta)
+		ew.printf("%s\n", meta)
 	}
 	if view.Cockpit != nil && len(view.Cockpit.KPIs) > 0 {
-		fmt.Fprintln(w)
+		ew.println()
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "KPI\tVALUE\tDETAIL\tSEVERITY")
+		ew.printlnTo(tw, "KPI\tVALUE\tDETAIL\tSEVERITY")
 		for _, k := range view.Cockpit.KPIs {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", k.Label, k.Value, k.Detail, k.Severity)
+			ew.printfTo(tw, "%s\t%s\t%s\t%s\n", k.Label, k.Value, k.Detail, k.Severity)
 		}
-		_ = tw.Flush()
+		ew.flush(tw)
 	}
-	fmt.Fprintln(w)
+	ew.println()
 
 	if view.Performance != nil {
 		p := view.Performance
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "SIGNAL\tVALUE")
-		fmt.Fprintf(tw, "CFS Throttle\t%.1f%%\n", p.CFSThrottlePct)
-		fmt.Fprintf(tw, "Memory Headroom\t%.1f%%\n", p.MemoryHeadroomPct)
-		fmt.Fprintf(tw, "OOMKills (24h)\t%d\n", p.OOMCount24h)
-		fmt.Fprintf(tw, "HPA Saturation\t%d/%d (%.1f%%)\n", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
+		ew.printlnTo(tw, "SIGNAL\tVALUE")
+		ew.printfTo(tw, "CFS Throttle\t%.1f%%\n", p.CFSThrottlePct)
+		ew.printfTo(tw, "Memory Headroom\t%.1f%%\n", p.MemoryHeadroomPct)
+		ew.printfTo(tw, "OOMKills (24h)\t%d\n", p.OOMCount24h)
+		ew.printfTo(tw, "HPA Saturation\t%d/%d (%.1f%%)\n", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
 		if p.HasPDB {
-			fmt.Fprintf(tw, "PDB DisruptionsAllowed\t%d\n", p.PDBDisruptionsAllowed)
+			ew.printfTo(tw, "PDB DisruptionsAllowed\t%d\n", p.PDBDisruptionsAllowed)
 		}
-		fmt.Fprintf(tw, "Probe Failures\treadiness=%d liveness=%d\n", p.ReadinessFailures, p.LivenessFailures)
-		fmt.Fprintf(tw, "Ready Endpoints\t%d/%d\n", p.ReadyEndpoints, p.TotalEndpoints)
-		fmt.Fprintf(tw, "Log Error Rate\t%.2f/min (p50=%.1fms p95=%.1fms p99=%.1fms)\n", p.LogErrorRatePerMin, p.LatencyP50Ms, p.LatencyP95Ms, p.LatencyP99Ms)
-		_ = tw.Flush()
+		ew.printfTo(tw, "Probe Failures\treadiness=%d liveness=%d\n", p.ReadinessFailures, p.LivenessFailures)
+		ew.printfTo(tw, "Ready Endpoints\t%d/%d\n", p.ReadyEndpoints, p.TotalEndpoints)
+		ew.printfTo(tw, "Log Error Rate\t%.2f/min (p50=%.1fms p95=%.1fms p99=%.1fms)\n", p.LogErrorRatePerMin, p.LatencyP50Ms, p.LatencyP95Ms, p.LatencyP99Ms)
+		ew.flush(tw)
 	}
 
 	if l := view.LogAnomalies; l != nil {
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "SIGNAL\tVALUE")
-		fmt.Fprintf(tw, "Target\t%s\n", l.Target.FQN())
-		fmt.Fprintf(tw, "Lines (total / error)\t%d / %d\n", l.TotalLines, l.ErrorLines)
-		fmt.Fprintf(tw, "Error Rate\t%.2f/min\n", l.ErrorRatePerMin)
-		fmt.Fprintf(tw, "Latency\tp50=%.0fms p95=%.0fms p99=%.0fms\n", l.P50Ms, l.P95Ms, l.P99Ms)
-		_ = tw.Flush()
+		ew.printlnTo(tw, "SIGNAL\tVALUE")
+		ew.printfTo(tw, "Target\t%s\n", l.Target.FQN())
+		ew.printfTo(tw, "Lines (total / error)\t%d / %d\n", l.TotalLines, l.ErrorLines)
+		ew.printfTo(tw, "Error Rate\t%.2f/min\n", l.ErrorRatePerMin)
+		ew.printfTo(tw, "Latency\tp50=%.0fms p95=%.0fms p99=%.0fms\n", l.P50Ms, l.P95Ms, l.P99Ms)
+		ew.flush(tw)
 		if len(l.Clusters) > 0 {
-			fmt.Fprintln(w)
+			ew.println()
 			tw = tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-			fmt.Fprintln(tw, "SIGNATURE\tCOUNT\tSAMPLE")
+			ew.printlnTo(tw, "SIGNATURE\tCOUNT\tSAMPLE")
 			for _, c := range l.Clusters {
-				fmt.Fprintf(tw, "%s\t%d\t%s\n", c.Signature, c.Count, c.SampleLine)
+				ew.printfTo(tw, "%s\t%d\t%s\n", c.Signature, c.Count, c.SampleLine)
 			}
-			_ = tw.Flush()
+			ew.flush(tw)
 		}
 	}
 
 	if g := view.Graph; g != nil && view.Kind == engine.ViewTopologyGraph {
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "GRAPH\tVALUE")
-		fmt.Fprintf(tw, "Root\t%s\n", g.Root.FQN())
-		fmt.Fprintf(tw, "Direction\t%s\n", g.Direction)
-		fmt.Fprintf(tw, "Nodes / Edges\t%d / %d\n", len(g.Nodes), len(g.Edges))
-		fmt.Fprintf(tw, "Affected\t%s\n", refList(g.Affected))
-		fmt.Fprintf(tw, "PDB Blockers\t%s\n", refList(g.PDBBlockers))
-		_ = tw.Flush()
+		ew.printlnTo(tw, "GRAPH\tVALUE")
+		ew.printfTo(tw, "Root\t%s\n", g.Root.FQN())
+		ew.printfTo(tw, "Direction\t%s\n", g.Direction)
+		ew.printfTo(tw, "Nodes / Edges\t%d / %d\n", len(g.Nodes), len(g.Edges))
+		ew.printfTo(tw, "Affected\t%s\n", refList(g.Affected))
+		ew.printfTo(tw, "PDB Blockers\t%s\n", refList(g.PDBBlockers))
+		ew.flush(tw)
 	}
 
 	if len(view.Columns) > 0 {
@@ -116,64 +151,64 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		for i, c := range view.Columns {
 			headers[i] = c.Name
 		}
-		fmt.Fprintln(tw, strings.Join(headers, "\t"))
+		ew.printlnTo(tw, strings.Join(headers, "\t"))
 		for _, r := range view.Rows {
-			fmt.Fprintln(tw, strings.Join(r.Cells, "\t"))
+			ew.printlnTo(tw, strings.Join(r.Cells, "\t"))
 		}
-		_ = tw.Flush()
+		ew.flush(tw)
 	}
 
 	if view.ConfirmOutcome != "" {
-		fmt.Fprintf(w, "Outcome: %s\n", view.ConfirmOutcome)
+		ew.printf("Outcome: %s\n", view.ConfirmOutcome)
 	}
 	if view.AuditID != "" {
-		fmt.Fprintf(w, "Audit ID: %s\n", view.AuditID)
+		ew.printf("Audit ID: %s\n", view.AuditID)
 	}
 	if undoCmd := viewUndoCommand(view); undoCmd != "" {
-		fmt.Fprintf(w, "Rollback Hint: %s\n", undoCmd)
+		ew.printf("Rollback Hint: %s\n", undoCmd)
 	}
 	if pdbWarnings := viewPDBWarnings(view); len(pdbWarnings) > 0 {
-		fmt.Fprintln(w, "\nPDB Warnings:")
+		ew.println("\nPDB Warnings:")
 		for _, warn := range pdbWarnings {
-			fmt.Fprintf(w, "- %s\n", warn)
+			ew.printf("- %s\n", warn)
 		}
 	}
 	if r := view.Rollout; r != nil {
-		fmt.Fprintln(w, "\nRollout Status:")
+		ew.println("\nRollout Status:")
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "FIELD\tVALUE")
-		fmt.Fprintf(tw, "State\t%s\n", r.State)
+		ew.printlnTo(tw, "FIELD\tVALUE")
+		ew.printfTo(tw, "State\t%s\n", r.State)
 		if r.Target.Name != "" {
-			fmt.Fprintf(tw, "Target\t%s\n", r.Target.FQN())
+			ew.printfTo(tw, "Target\t%s\n", r.Target.FQN())
 		}
 		if r.DesiredReplicas > 0 || r.ReadyReplicas > 0 || r.AvailableReplicas > 0 {
-			fmt.Fprintf(tw, "Replicas\t%d/%d ready, %d/%d available (updated %d)\n",
+			ew.printfTo(tw, "Replicas\t%d/%d ready, %d/%d available (updated %d)\n",
 				r.ReadyReplicas, r.DesiredReplicas, r.AvailableReplicas, r.DesiredReplicas, r.UpdatedReplicas)
 		}
 		if r.Generation > 0 || r.ObservedGen > 0 {
-			fmt.Fprintf(tw, "Generation\t%d / %d\n", r.ObservedGen, r.Generation)
+			ew.printfTo(tw, "Generation\t%d / %d\n", r.ObservedGen, r.Generation)
 		}
 		if r.ElapsedMs > 0 {
-			fmt.Fprintf(tw, "Elapsed\t%dms\n", r.ElapsedMs)
+			ew.printfTo(tw, "Elapsed\t%dms\n", r.ElapsedMs)
 		}
 		if r.Message != "" {
-			fmt.Fprintf(tw, "Message\t%s\n", r.Message)
+			ew.printfTo(tw, "Message\t%s\n", r.Message)
 		}
-		_ = tw.Flush()
+		ew.flush(tw)
 	}
 	if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
-		fmt.Fprintf(w, "\nDiff Preview:\n%s\n", view.DiffPreview.UnifiedDiff)
+		ew.printf("\nDiff Preview:\n%s\n", view.DiffPreview.UnifiedDiff)
 	}
 	if view.Narrative != "" {
-		fmt.Fprintf(w, "\nAnalysis:\n%s\n", view.Narrative)
+		ew.printf("\nAnalysis:\n%s\n", view.Narrative)
 	}
 	if len(view.Warnings) > 0 {
-		fmt.Fprintln(w, "\nWarnings:")
+		ew.println("\nWarnings:")
 		for _, warn := range view.Warnings {
-			fmt.Fprintf(w, "- %s\n", warn)
+			ew.printf("- %s\n", warn)
 		}
 	}
-	return nil
+	return ew.err
 }
 
 func refList(refs []engine.ResourceRef) string {
@@ -188,57 +223,58 @@ func refList(refs []engine.ResourceRef) string {
 }
 
 func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
-	fmt.Fprintf(w, "# %s\n\n", view.Title)
+	ew := &errWriter{w: w}
+	ew.printf("# %s\n\n", view.Title)
 	if view.Subtitle != "" {
-		fmt.Fprintf(w, "%s\n\n", view.Subtitle)
+		ew.printf("%s\n\n", view.Subtitle)
 	}
 	if meta := routingMeta(view); meta != "" {
-		fmt.Fprintf(w, "_%s_\n\n", meta)
+		ew.printf("_%s_\n\n", meta)
 	}
 	if view.Cockpit != nil && len(view.Cockpit.KPIs) > 0 {
-		fmt.Fprintln(w, "## Cockpit KPIs")
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "| KPI | Value | Detail | Severity |")
-		fmt.Fprintln(w, "| :--- | :--- | :--- | :--- |")
+		ew.println("## Cockpit KPIs")
+		ew.println()
+		ew.println("| KPI | Value | Detail | Severity |")
+		ew.println("| :--- | :--- | :--- | :--- |")
 		for _, k := range view.Cockpit.KPIs {
-			fmt.Fprintf(w, "| %s | %s | %s | %s |\n", k.Label, k.Value, k.Detail, k.Severity)
+			ew.printf("| %s | %s | %s | %s |\n", k.Label, k.Value, k.Detail, k.Severity)
 		}
-		fmt.Fprintln(w)
+		ew.println()
 	}
 	if view.Performance != nil {
 		p := view.Performance
-		fmt.Fprintln(w, "| Signal | Value |")
-		fmt.Fprintln(w, "| :--- | :--- |")
-		fmt.Fprintf(w, "| CFS Throttle | %.1f%% |\n", p.CFSThrottlePct)
-		fmt.Fprintf(w, "| OOMKills (24h) | %d |\n", p.OOMCount24h)
-		fmt.Fprintf(w, "| HPA Saturation | %d/%d (%.1f%%) |\n", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
-		fmt.Fprintf(w, "| Probe Failures | readiness=%d, liveness=%d |\n", p.ReadinessFailures, p.LivenessFailures)
-		fmt.Fprintf(w, "| Log Error Rate / p95 | %.2f/min / %.1fms |\n\n", p.LogErrorRatePerMin, p.LatencyP95Ms)
+		ew.println("| Signal | Value |")
+		ew.println("| :--- | :--- |")
+		ew.printf("| CFS Throttle | %.1f%% |\n", p.CFSThrottlePct)
+		ew.printf("| OOMKills (24h) | %d |\n", p.OOMCount24h)
+		ew.printf("| HPA Saturation | %d/%d (%.1f%%) |\n", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
+		ew.printf("| Probe Failures | readiness=%d, liveness=%d |\n", p.ReadinessFailures, p.LivenessFailures)
+		ew.printf("| Log Error Rate / p95 | %.2f/min / %.1fms |\n\n", p.LogErrorRatePerMin, p.LatencyP95Ms)
 	}
 	if l := view.LogAnomalies; l != nil {
-		fmt.Fprintln(w, "| Signal | Value |")
-		fmt.Fprintln(w, "| :--- | :--- |")
-		fmt.Fprintf(w, "| Target | %s |\n", l.Target.FQN())
-		fmt.Fprintf(w, "| Lines (total / error) | %d / %d |\n", l.TotalLines, l.ErrorLines)
-		fmt.Fprintf(w, "| Error Rate | %.2f/min |\n", l.ErrorRatePerMin)
-		fmt.Fprintf(w, "| Latency | p50=%.0fms p95=%.0fms p99=%.0fms |\n\n", l.P50Ms, l.P95Ms, l.P99Ms)
+		ew.println("| Signal | Value |")
+		ew.println("| :--- | :--- |")
+		ew.printf("| Target | %s |\n", l.Target.FQN())
+		ew.printf("| Lines (total / error) | %d / %d |\n", l.TotalLines, l.ErrorLines)
+		ew.printf("| Error Rate | %.2f/min |\n", l.ErrorRatePerMin)
+		ew.printf("| Latency | p50=%.0fms p95=%.0fms p99=%.0fms |\n\n", l.P50Ms, l.P95Ms, l.P99Ms)
 		if len(l.Clusters) > 0 {
-			fmt.Fprintln(w, "| Signature | Count | Sample |")
-			fmt.Fprintln(w, "| :--- | :--- | :--- |")
+			ew.println("| Signature | Count | Sample |")
+			ew.println("| :--- | :--- | :--- |")
 			for _, c := range l.Clusters {
-				fmt.Fprintf(w, "| %s | %d | %s |\n", c.Signature, c.Count, c.SampleLine)
+				ew.printf("| %s | %d | %s |\n", c.Signature, c.Count, c.SampleLine)
 			}
-			fmt.Fprintln(w)
+			ew.println()
 		}
 	}
 	if g := view.Graph; g != nil && view.Kind == engine.ViewTopologyGraph {
-		fmt.Fprintln(w, "| Graph | Value |")
-		fmt.Fprintln(w, "| :--- | :--- |")
-		fmt.Fprintf(w, "| Root | %s |\n", g.Root.FQN())
-		fmt.Fprintf(w, "| Direction | %s |\n", g.Direction)
-		fmt.Fprintf(w, "| Nodes / Edges | %d / %d |\n", len(g.Nodes), len(g.Edges))
-		fmt.Fprintf(w, "| Affected | %s |\n", refList(g.Affected))
-		fmt.Fprintf(w, "| PDB Blockers | %s |\n\n", refList(g.PDBBlockers))
+		ew.println("| Graph | Value |")
+		ew.println("| :--- | :--- |")
+		ew.printf("| Root | %s |\n", g.Root.FQN())
+		ew.printf("| Direction | %s |\n", g.Direction)
+		ew.printf("| Nodes / Edges | %d / %d |\n", len(g.Nodes), len(g.Edges))
+		ew.printf("| Affected | %s |\n", refList(g.Affected))
+		ew.printf("| PDB Blockers | %s |\n\n", refList(g.PDBBlockers))
 	}
 	if len(view.Columns) > 0 {
 		headers := make([]string, len(view.Columns))
@@ -247,68 +283,68 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 			headers[i] = c.Name
 			seps[i] = ":---"
 		}
-		fmt.Fprintf(w, "| %s |\n", strings.Join(headers, " | "))
-		fmt.Fprintf(w, "| %s |\n", strings.Join(seps, " | "))
+		ew.printf("| %s |\n", strings.Join(headers, " | "))
+		ew.printf("| %s |\n", strings.Join(seps, " | "))
 		for _, r := range view.Rows {
-			fmt.Fprintf(w, "| %s |\n", strings.Join(r.Cells, " | "))
+			ew.printf("| %s |\n", strings.Join(r.Cells, " | "))
 		}
-		fmt.Fprintln(w)
+		ew.println()
 	}
 	if view.ConfirmOutcome != "" {
-		fmt.Fprintf(w, "**Outcome**: `%s`\n\n", view.ConfirmOutcome)
+		ew.printf("**Outcome**: `%s`\n\n", view.ConfirmOutcome)
 	}
 	if view.AuditID != "" {
-		fmt.Fprintf(w, "**Audit ID**: `%s`\n\n", view.AuditID)
+		ew.printf("**Audit ID**: `%s`\n\n", view.AuditID)
 	}
 	if undoCmd := viewUndoCommand(view); undoCmd != "" {
-		fmt.Fprintf(w, "**Rollback Hint**: `%s`\n\n", undoCmd)
+		ew.printf("**Rollback Hint**: `%s`\n\n", undoCmd)
 	}
 	if pdbWarnings := viewPDBWarnings(view); len(pdbWarnings) > 0 {
-		fmt.Fprintln(w, "## PDB Warnings")
-		fmt.Fprintln(w)
+		ew.println("## PDB Warnings")
+		ew.println()
 		for _, warn := range pdbWarnings {
-			fmt.Fprintf(w, "- %s\n", warn)
+			ew.printf("- %s\n", warn)
 		}
-		fmt.Fprintln(w)
+		ew.println()
 	}
 	if r := view.Rollout; r != nil {
-		fmt.Fprintln(w, "## Rollout Status")
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "| Field | Value |")
-		fmt.Fprintln(w, "| :--- | :--- |")
-		fmt.Fprintf(w, "| State | `%s` |\n", r.State)
+		ew.println("## Rollout Status")
+		ew.println()
+		ew.println("| Field | Value |")
+		ew.println("| :--- | :--- |")
+		ew.printf("| State | `%s` |\n", r.State)
 		if r.Target.Name != "" {
-			fmt.Fprintf(w, "| Target | `%s` |\n", r.Target.FQN())
+			ew.printf("| Target | `%s` |\n", r.Target.FQN())
 		}
 		if r.DesiredReplicas > 0 || r.ReadyReplicas > 0 || r.AvailableReplicas > 0 {
-			fmt.Fprintf(w, "| Replicas | %d/%d ready, %d/%d available (updated %d) |\n",
+			ew.printf("| Replicas | %d/%d ready, %d/%d available (updated %d) |\n",
 				r.ReadyReplicas, r.DesiredReplicas, r.AvailableReplicas, r.DesiredReplicas, r.UpdatedReplicas)
 		}
 		if r.Generation > 0 || r.ObservedGen > 0 {
-			fmt.Fprintf(w, "| Generation | %d / %d |\n", r.ObservedGen, r.Generation)
+			ew.printf("| Generation | %d / %d |\n", r.ObservedGen, r.Generation)
 		}
 		if r.ElapsedMs > 0 {
-			fmt.Fprintf(w, "| Elapsed | %dms |\n", r.ElapsedMs)
+			ew.printf("| Elapsed | %dms |\n", r.ElapsedMs)
 		}
 		if r.Message != "" {
-			fmt.Fprintf(w, "| Message | %s |\n", r.Message)
+			ew.printf("| Message | %s |\n", r.Message)
 		}
-		fmt.Fprintln(w)
+		ew.println()
 	}
 	if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
-		fmt.Fprintf(w, "## Diff Preview\n\n```diff\n%s```\n\n", view.DiffPreview.UnifiedDiff)
+		ew.printf("## Diff Preview\n\n```diff\n%s```\n\n", view.DiffPreview.UnifiedDiff)
 	}
 	if view.Narrative != "" {
-		fmt.Fprintf(w, "## Analysis\n\n%s\n", view.Narrative)
+		ew.printf("## Analysis\n\n%s\n", view.Narrative)
 	}
 	if len(view.Warnings) > 0 {
-		fmt.Fprintln(w, "\n## Warnings")
-		fmt.Fprintln(w)
+		ew.println("\n## Warnings")
+		ew.println()
 		for _, warn := range view.Warnings {
-			fmt.Fprintf(w, "- %s\n", warn)
+			ew.printf("- %s\n", warn)
 		}
 	}
-	return nil
+	return ew.err
 }
 
 func renderModelHealth(w io.Writer, models []engine.ModelHealth, format string) error {
@@ -320,12 +356,14 @@ func renderModelHealth(w io.Writer, models []engine.ModelHealth, format string) 
 		return enc.Encode(models)
 	case "", "table", "md", "markdown":
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "PROFILE\tPROVIDER\tMODEL\tHEALTHY\tAIRGAP_OK\tLATENCY_MS\tMESSAGE")
+		ew := &errWriter{w: w}
+		ew.printlnTo(tw, "PROFILE\tPROVIDER\tMODEL\tHEALTHY\tAIRGAP_OK\tLATENCY_MS\tMESSAGE")
 		for _, m := range models {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%v\t%v\t%d\t%s\n",
+			ew.printfTo(tw, "%s\t%s\t%s\t%v\t%v\t%d\t%s\n",
 				m.Profile, m.Provider, m.Model, m.Healthy, m.AirgappedAllowed, m.LatencyMs, m.Message)
 		}
-		return tw.Flush()
+		ew.flush(tw)
+		return ew.err
 	default:
 		return fmt.Errorf("unsupported output format %q", format)
 	}

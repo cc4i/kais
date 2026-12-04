@@ -340,7 +340,7 @@ func TestEvaluatePDBBlockersNonPodSkipAndFailClosedErrors(t *testing.T) {
 
 	// 4. matchLabels, matchExpressions, empty selector {}, nil/absent selector, and disruptionsAllowed > 0.
 	selectorReader := &hitlFakeReader{
-		getFn: func(_ context.Context, gvr engine.GVR, ns, name string) (*engine.ResourceDoc, error) {
+		getFn: func(_ context.Context, _ engine.GVR, ns, name string) (*engine.ResourceDoc, error) {
 			return makeDeployDoc(ns, name,
 				map[string]any{"app": "checkout"},
 				map[string]any{"app": "checkout", "tier": "backend"},

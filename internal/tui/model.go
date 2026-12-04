@@ -1611,8 +1611,8 @@ func (m *Model) handleCommandKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mod
 
 func (m *Model) dispatchColonCommand(raw string, kind engine.ActionKind) (tea.Model, tea.Cmd) {
 	norm := ":" + strings.TrimPrefix(strings.TrimSpace(raw), ":")
-	if handled, next, cmd := m.handleLocalWorkspaceCommand(norm); handled {
-		return next, cmd
+	if handled, next := m.handleLocalWorkspaceCommand(norm); handled {
+		return next, nil
 	}
 	originCmd := pickerOriginCommand(norm)
 	return m.dispatchTier0(
@@ -1638,47 +1638,47 @@ func pickerOriginCommand(norm string) string {
 	}
 }
 
-func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model, tea.Cmd) {
+func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model) {
 	fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(norm), ":"))
 	if len(fields) == 0 {
-		return false, m, nil
+		return false, m
 	}
 	switch strings.ToLower(fields[0]) {
 	case "split":
 		for _, f := range fields[1:] {
 			if strings.HasPrefix(f, "-") {
 				m.statusMsg = fmt.Sprintf("Unknown split flag %q (usage: :split <25..80|reset>)", SanitizeInline(f))
-				return true, m, nil
+				return true, m
 			}
 		}
 		if len(fields) == 1 {
 			m.statusMsg = fmt.Sprintf("Split: %d%% / %d%% (usage: :split <25..80|reset>)", m.splitPct, 100-m.splitPct)
-			return true, m, nil
+			return true, m
 		}
 		if len(fields) > 2 {
 			m.statusMsg = "Usage: :split <25..80|reset>"
-			return true, m, nil
+			return true, m
 		}
 		arg := strings.ToLower(strings.TrimSpace(fields[1]))
 		if arg == "reset" {
 			m.splitPct = defaultSplitPct
 			m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
-			return true, m, nil
+			return true, m
 		}
 		pct, err := strconv.Atoi(arg)
 		if err != nil || pct < minSplitPct || pct > maxSplitPct {
 			m.statusMsg = fmt.Sprintf("Invalid split ratio %q: expected 25..80 or reset", SanitizeInline(fields[1]))
-			return true, m, nil
+			return true, m
 		}
 		m.splitPct = pct
 		m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
-		return true, m, nil
+		return true, m
 
 	case "mouse":
 		for _, f := range fields[1:] {
 			if strings.HasPrefix(f, "-") {
 				m.statusMsg = fmt.Sprintf("Unknown mouse flag %q (usage: :mouse [on|off])", SanitizeInline(f))
-				return true, m, nil
+				return true, m
 			}
 		}
 		if len(fields) == 1 {
@@ -1687,11 +1687,11 @@ func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model, tea.C
 				m.draggingDivider = false
 			}
 			m.statusMsg = fmt.Sprintf("Mouse mode: %s", onOffLabel(m.mouseEnabled))
-			return true, m, nil
+			return true, m
 		}
 		if len(fields) > 2 {
 			m.statusMsg = "Usage: :mouse [on|off]"
-			return true, m, nil
+			return true, m
 		}
 		switch strings.ToLower(strings.TrimSpace(fields[1])) {
 		case "on":
@@ -1704,10 +1704,10 @@ func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model, tea.C
 		default:
 			m.statusMsg = fmt.Sprintf("Invalid mouse mode %q: expected on or off", SanitizeInline(fields[1]))
 		}
-		return true, m, nil
+		return true, m
 
 	default:
-		return false, m, nil
+		return false, m
 	}
 }
 
@@ -2271,7 +2271,8 @@ func (m *Model) View() tea.View {
 			Render(fitPlainCell(prefix+m.enrichBanner, m.width)))
 	}
 	var cmdMatch PaletteMatch
-	if m.focus == FocusCommand {
+	switch m.focus {
+	case FocusCommand:
 		rawCmd := m.cmdInput.Value()
 		cmdMatch = MatchPalette(rawCmd, m.paletteCursor, m.paletteCache)
 		cmdLine := StripNonSGR(strings.ReplaceAll(m.cmdInput.View(), "\r", ""))
@@ -2279,7 +2280,7 @@ func (m *Model) View() tea.View {
 			cmdLine += FormatGhostSuffix(cmdMatch.GhostSuffix, m.theme)
 		}
 		topLines = append(topLines, clipToWidth(StripNonSGR(cmdLine), m.width))
-	} else if m.focus == FocusFilter {
+	case FocusFilter:
 		topLines = append(topLines, clipToWidth(SanitizeMultiline(m.filterInput.View()), m.width))
 	}
 	if m.startupNotice != "" && m.height >= 6 {
@@ -2304,7 +2305,8 @@ func (m *Model) View() tea.View {
 
 	bodyH := m.height - chromeLines
 	var middleLines []string
-	if m.overlay == OverlayPayload {
+	switch m.overlay {
+	case OverlayPayload:
 		res := RenderPayloadOverlay(PayloadOverlayData{
 			Payload:       ws.LastPayload,
 			RedactionMode: m.redactionMode,
@@ -2313,10 +2315,10 @@ func (m *Model) View() tea.View {
 			ScrollOffset:  m.overlayScroll,
 		}, m.theme, m.width, bodyH)
 		middleLines = strings.Split(res.Content, "\n")
-	} else if m.overlay == OverlayHelp {
+	case OverlayHelp:
 		res := RenderHelpOverlayWithVersion(m.keyMap, m.overlayScroll, m.version, m.theme, m.width, bodyH)
 		middleLines = strings.Split(res.Content, "\n")
-	} else {
+	default:
 		middleLines = m.renderWorkspaceBody(ws, bodyH)
 		if m.focus == FocusCommand && len(cmdMatch.Candidates) > 0 {
 			if popup := RenderCommandPalettePopup(cmdMatch, m.theme, m.width, bodyH); len(popup) > 0 {
@@ -2464,12 +2466,13 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if m.focus == FocusCommand {
+	switch m.focus {
+	case FocusCommand:
 		m.cmdInput.Reset()
 		m.cmdHistory.ResetBrowse()
 		m.paletteCursor = 0
 		m.setFocus(FocusCanvas)
-	} else if m.focus == FocusFilter {
+	case FocusFilter:
 		m.filterInput.Blur()
 		m.setFocus(FocusCanvas)
 	}
@@ -3187,9 +3190,7 @@ func (m *Model) renderTranscriptLines(width int) []string {
 			lines = append(lines, renderToolStepLines(entry.toolSteps, entry.tools, true)...)
 			if strings.TrimSpace(entry.content) != "" {
 				rendered := m.mdCache.Render(entry.id, entry.content, max(width-1, 20))
-				for _, rl := range strings.Split(strings.TrimRight(rendered, "\n "), "\n") {
-					lines = append(lines, rl)
-				}
+				lines = append(lines, strings.Split(strings.TrimRight(rendered, "\n "), "\n")...)
 			}
 			if len(entry.chips) > 0 {
 				var chipLabels []string

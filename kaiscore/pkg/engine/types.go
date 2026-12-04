@@ -11,6 +11,7 @@ import (
 // PolicyMode defines the cluster mutation guardrail for a context.
 type PolicyMode string
 
+// Policy modes enforcing read-only vs. guarded mutation execution.
 const (
 	PolicyObserve  PolicyMode = "observe"
 	PolicyPropose  PolicyMode = "propose"
@@ -30,6 +31,7 @@ func (m PolicyMode) Valid() bool {
 // RedactionMode defines how cluster objects are projected before model egress.
 type RedactionMode string
 
+// Redaction modes controlling object projection before model egress.
 const (
 	RedactionSafeProjection RedactionMode = "safe-projection"
 	RedactionDeepScrubbed   RedactionMode = "deep-scrubbed"
@@ -48,6 +50,7 @@ func (m RedactionMode) Valid() bool {
 // RoutingTier identifies which tier of the centralized orchestrator handles an action.
 type RoutingTier string
 
+// Orchestrator routing tiers ordered from local deterministic to deep analysis.
 const (
 	TierLocalFast   RoutingTier = "tier0-local"
 	TierSystem1Fast RoutingTier = "system1-fast"
@@ -67,6 +70,7 @@ func (t RoutingTier) Valid() bool {
 // ViewKind identifies a typed generative terminal view emitted by the orchestrator.
 type ViewKind string
 
+// Supported generative view kinds emitted by the orchestrator.
 const (
 	ViewDynamicTable      ViewKind = "dynamic-table"
 	ViewPerformanceCanvas ViewKind = "performance-canvas"

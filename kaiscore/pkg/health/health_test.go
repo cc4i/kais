@@ -100,7 +100,7 @@ func makeHelmReleaseData(t *testing.T, name, status, manifest string) string {
 		"name":     name,
 		"version":  3,
 		"info":     map[string]any{"status": status},
-		"config":   map[string]any{"dbPassword": "DO_NOT_LEAK_HELM_VALUE_999"},
+		"config":   map[string]any{"dbPassword": "DO_NOT_LEAK_HELM_VALUE_999"}, //nolint:gosec // synthetic Helm fixture for redaction test
 		"manifest": manifest,
 	}
 	rawJSON, err := json.Marshal(payload)

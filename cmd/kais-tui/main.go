@@ -1,3 +1,4 @@
+// Package main provides the kais TUI entrypoint.
 package main
 
 import (

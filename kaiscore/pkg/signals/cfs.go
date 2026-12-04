@@ -64,7 +64,7 @@ func ExtractPodLifecycleStats(pods []engine.ResourceDoc) (oomCount int, totalRes
 				isOOM := false
 				if lastState, ok := cs["lastState"].(map[string]any); ok {
 					if term, ok := lastState["terminated"].(map[string]any); ok {
-						code := int32(toInt(term["exitCode"]))
+						code := clampInt32(toInt(term["exitCode"]))
 						reason := fmt.Sprint(term["reason"])
 						if code != 0 {
 							exitCodes[code]++
@@ -76,7 +76,7 @@ func ExtractPodLifecycleStats(pods []engine.ResourceDoc) (oomCount int, totalRes
 				}
 				if state, ok := cs["state"].(map[string]any); ok {
 					if term, ok := state["terminated"].(map[string]any); ok {
-						code := int32(toInt(term["exitCode"]))
+						code := clampInt32(toInt(term["exitCode"]))
 						reason := fmt.Sprint(term["reason"])
 						if code != 0 {
 							exitCodes[code]++
@@ -97,6 +97,16 @@ func ExtractPodLifecycleStats(pods []engine.ResourceDoc) (oomCount int, totalRes
 		}
 	}
 	return oomCount, totalRestarts, exitCodes
+}
+
+func clampInt32(v int) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(v)
 }
 
 func toInt(v any) int {

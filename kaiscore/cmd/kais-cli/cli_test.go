@@ -1,3 +1,4 @@
+// Package main tests the kais CLI entrypoint.
 package main
 
 import (
@@ -730,7 +731,7 @@ func TestHelperCLIMCPStdioServer(_ *testing.T) {
 		}
 	}
 	if pidFile != "" {
-		_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600)
+		_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600) //nolint:gosec // test helper writes pid file from explicit test arg
 	}
 
 	writeJSON := func(v any) {
@@ -866,7 +867,7 @@ func TestCLIClosesStdioMCPSubprocessOnExit(t *testing.T) {
 	ollama := newMockOllama(t)
 	pidFile := filepath.Join(h.tmp, "cli-mcp.pid")
 	t.Cleanup(func() {
-		if raw, err := os.ReadFile(pidFile); err == nil {
+		if raw, err := os.ReadFile(pidFile); err == nil { //nolint:gosec // test cleans up helper pid file
 			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
 				if p, err := os.FindProcess(pid); err == nil {
 					_ = p.Kill()
@@ -899,7 +900,7 @@ mcp:
 	if err != nil {
 		t.Fatalf("kais-cli ask with stdio MCP failed: %v\nstderr=%s\nstdout=%s", err, stderr, stdout)
 	}
-	rawPID, err := os.ReadFile(pidFile)
+	rawPID, err := os.ReadFile(pidFile) //nolint:gosec // test reads temp helper pid file
 	if err != nil {
 		t.Fatalf("expected stdio helper subprocess to spawn and write %s: %v", pidFile, err)
 	}

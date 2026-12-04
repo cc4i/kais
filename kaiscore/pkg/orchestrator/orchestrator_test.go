@@ -205,12 +205,12 @@ type fakeCtxMgr struct {
 	clusters map[string]string
 }
 
-func newFakeCtxMgr(current string, readers map[string]engine.ClusterReader) *fakeCtxMgr {
+func newFakeCtxMgr(readers map[string]engine.ClusterReader) *fakeCtxMgr {
 	clusters := map[string]string{}
 	for n := range readers {
 		clusters[n] = "gke-" + strings.TrimSuffix(n, "-gke")
 	}
-	return &fakeCtxMgr{current: current, readers: readers, clusters: clusters}
+	return &fakeCtxMgr{current: "dev-gke", readers: readers, clusters: clusters}
 }
 
 func (m *fakeCtxMgr) names() []string {
@@ -425,7 +425,7 @@ func TestOrchestratorCtxListSwitchPolicyRebindAndUndoIsolation(t *testing.T) {
 
 	dev := newTestFixtureReader("dev")
 	prod := newTestFixtureReader("prod")
-	mgr := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	mgr := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
 	gate, _ := devProdGate(t)
 	if err := gate.Store().Append(policy.AuditRecord{
 		ID: "aud-dev-1", Context: "dev-gke", PolicyMode: engine.PolicyPropose, Action: "patch",
@@ -606,7 +606,7 @@ func TestNaturalLanguageCapturedViewChipsAndContextSync(t *testing.T) {
 
 	dev := newTestFixtureReader("dev")
 	prod := newTestFixtureReader("prod")
-	mgr := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	mgr := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
 	gate, _ := devProdGate(t)
 	nodes := engine.FormatResourceTable("NODES (prod-gke)", engine.GVRNodes, prod.docs[engine.GVRNodes], engine.TierSystem2Deep)
 	deep := &stubDeepAgent{
@@ -681,7 +681,7 @@ func TestNaturalLanguageNarrativeOnlyAndAnalyzeErrorStillSyncs(t *testing.T) {
 
 	dev := newTestFixtureReader("dev")
 	prod := newTestFixtureReader("prod")
-	mgr := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	mgr := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
 	gate, _ := devProdGate(t)
 
 	plain := &stubDeepAgent{result: &engine.DeepAnalysisResult{Narrative: "Kubernetes uses etcd."}}
@@ -721,7 +721,7 @@ func TestOrchestratorCLIVerbsDiagnoseDeepAndPopView(t *testing.T) {
 
 	dev := newTestFixtureReader("dev")
 	prod := newTestFixtureReader("prod")
-	mgr := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	mgr := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
 	gate, _ := devProdGate(t)
 	deep := &stubDeepAgent{}
 	orch := orchestrator.New(orchestrator.Dependencies{ContextManager: mgr, DeepAgent: deep, PolicyGate: gate, Scrubber: redact.DefaultScrubber(), Namespace: "prod"})
@@ -996,7 +996,7 @@ func TestOrchestratorTurnScopedPayloadCaptureAndContextSwitchIsolation(t *testin
 	prod := newTestFixtureReader("prod")
 
 	// 1. S1 capture via outboundReader on HTTP 500 + Turn 2 clears Turn 1 payload before callback + post-turn Ctrl-V retains LastPayload.
-	mgr := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	mgr := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
 	gate, _ := devProdGate(t)
 	s1 := &stubOutboundRouter{payload: `{"s1":"<REDACTED>"}`, err: fmt.Errorf("%w: HTTP 500", engine.ErrDecisionUnavailable)}
 	s2 := &stubResettableDeepAgent{}
@@ -1048,7 +1048,7 @@ func TestOrchestratorTurnScopedPayloadCaptureAndContextSwitchIsolation(t *testin
 	}
 
 	// 3. Ctrl-C cancel -> immediate :ctx prod-gke drops unwinding Turn 1 payload (zero cross-cluster bleed).
-	mgr3 := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	mgr3 := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
 	started := make(chan struct{})
 	release := make(chan struct{})
 	s2Race := &stubResettableDeepAgent{err: context.Canceled}
@@ -1070,13 +1070,15 @@ func TestOrchestratorTurnScopedPayloadCaptureAndContextSwitchIsolation(t *testin
 		t.Fatalf(":ctx prod-gke: %v", err)
 	}
 	close(release)
-	<-done
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Logf("cancelled turn exited with: %v", err)
+	}
 	if ws := orchRace.Workspace(); ws.ClusterContext != "prod-gke" || ws.LastPayload != "" || ws.SessionID != "" || s2Race.resets == 0 {
 		t.Fatalf("cross-cluster unwind bleed or missing reset: ws=%+v resets=%d", ws, s2Race.resets)
 	}
 
 	// 4. Mid-turn switch_kube_context invalidates Workspace() live payload via liveCtx != ClusterContext.
-	mgr4 := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	mgr4 := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
 	s2Mid := &stubResettableDeepAgent{}
 	orchMid := orchestrator.New(orchestrator.Dependencies{
 		ContextManager: mgr4, DeepAgent: s2Mid, PolicyGate: gate, Scrubber: redact.DefaultScrubber(), Namespace: "prod",
@@ -1546,7 +1548,7 @@ func TestOrchestratorOfflineBareUndoAndActionUndoListZeroClusterCalls(t *testing
 		PreApplyYAML: "spec:\n  replicas: 2\n", Model: "gemini-4-neon",
 	})
 	_ = gate.Store().Append(policy.AuditRecord{ID: "aud-noise", Context: "dev-gke", Decision: "tool-read"})
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600) //nolint:gosec // test appends corrupt line to temp audit file
 	if err != nil {
 		t.Fatalf("open audit: %v", err)
 	}
@@ -1972,7 +1974,7 @@ func TestOrchestratorHITLDispatchDiagnosePromotionAndSelectiveInvalidation(t *te
 
 	// 2. ActionConfirm preserves non-empty caller act.SessionID (even if Workspace.SessionID differs!)
 	//    and returns Rollout, AuditID, ConfirmOutcome, and :undo chip.
-	s2.confirmFn = func(sessID string, dec engine.ConfirmationDecision) (*engine.DeepAnalysisResult, error) {
+	s2.confirmFn = func(_ string, _ engine.ConfirmationDecision) (*engine.DeepAnalysisResult, error) {
 		return &engine.DeepAnalysisResult{
 			Narrative:      "Applied cleanly",
 			Provider:       "gemini",
@@ -2046,14 +2048,13 @@ func TestOrchestratorHITLDispatchDiagnosePromotionAndSelectiveInvalidation(t *te
 	s2.hasPending = true
 	s2.pendingCtx = "prod-gke"
 	s2.pendingEpoch = mgr.ContextEpoch()
-	invBefore := s2.invalidatedCount
 	s2.mu.Unlock()
 	_, _ = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":ctx prod-gke"}, nil) // switch to observe
 	s2.mu.Lock()
 	s2.hasPending = true // re-arm to isolate S1 MutationIntent invalidation specifically
 	s2.pendingCtx = "prod-gke"
 	s2.pendingEpoch = mgr.ContextEpoch()
-	invBefore = s2.invalidatedCount
+	invBefore := s2.invalidatedCount
 	s2.mu.Unlock()
 	s1.result = &engine.DecisionResult{MutationIntent: true}
 	var denied *policy.DeniedError
@@ -2127,9 +2128,10 @@ func (m *fakeModelManager) ListModels() []engine.ModelProfileInfo {
 	out := make([]engine.ModelProfileInfo, len(m.models))
 	copy(out, m.models)
 	for i := range out {
-		if out[i].Role == engine.ModelRoleKopilot {
+		switch out[i].Role {
+		case engine.ModelRoleKopilot:
 			out[i].Active = m.kopilotAgent != nil && out[i].Profile == m.kopilotProf
-		} else if out[i].Role == engine.ModelRoleRouter {
+		case engine.ModelRoleRouter:
 			if m.router == nil {
 				out[i].Active = out[i].Profile == "off"
 			} else {
@@ -2576,7 +2578,7 @@ func TestOrchestratorKopilotSwapClearsLastPayloadAndSessionIDOnlyOnChange(t *tes
 		},
 	}
 	rd := newTestFixtureReader("prod")
-	ctxMgr := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": rd, "prod-gke": rd})
+	ctxMgr := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": rd, "prod-gke": rd})
 	orch := orchestrator.New(orchestrator.Dependencies{
 		ContextManager: ctxMgr,
 		ModelManager:   mm,

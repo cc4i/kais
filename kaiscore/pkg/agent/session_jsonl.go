@@ -128,7 +128,7 @@ func (s *JSONLSessionService) AppendEvent(ctx context.Context, sess session.Sess
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.sessionFilePath(sess.AppName(), sess.UserID(), sess.ID())
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) //nolint:gosec // p resolves via SHA-256 hex filename inside session root
 	if err != nil {
 		return fmt.Errorf("open session jsonl: %w", err)
 	}

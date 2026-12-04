@@ -165,7 +165,7 @@ func TestKaiscoreGoModContainsZeroProhibitedModules(t *testing.T) {
 	t.Parallel()
 
 	goModPath := filepath.Join(kaiscoreRoot(t), "go.mod")
-	data, err := os.ReadFile(goModPath)
+	data, err := os.ReadFile(goModPath) //nolint:gosec // test verifies repository go.mod
 	if err != nil {
 		t.Fatalf("reading kaiscore/go.mod: %v", err)
 	}

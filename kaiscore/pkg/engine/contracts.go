@@ -108,6 +108,7 @@ type LogOptions struct {
 // PatchType selects Kubernetes patch semantics.
 type PatchType string
 
+// Supported Kubernetes patch strategies.
 const (
 	PatchStrategicMerge PatchType = "application/strategic-merge-patch+json"
 	PatchMerge          PatchType = "application/merge-patch+json"
@@ -205,6 +206,7 @@ type ClusterReader interface {
 // Severity ranks findings, incidents, and table highlights.
 type Severity string
 
+// Finding severity levels returned by deterministic analyzers.
 const (
 	SeverityCritical Severity = "critical"
 	SeverityWarning  Severity = "warning"
@@ -224,6 +226,7 @@ func (s Severity) Valid() bool {
 // AnalyzerStatus records the outcome of an individual deterministic analyzer.
 type AnalyzerStatus string
 
+// Analyzer outcome statuses recorded on diagnostic runs.
 const (
 	AnalyzerPassed      AnalyzerStatus = "passed"
 	AnalyzerFindings    AnalyzerStatus = "findings"
@@ -368,6 +371,7 @@ type AppPerformanceReport struct {
 // ActionKind categorizes unified inputs dispatched into the centralized Orchestrator.
 type ActionKind string
 
+// Input action kinds handled by the orchestrator.
 const (
 	ActionShortcut        ActionKind = "shortcut"
 	ActionChipClick       ActionKind = "chip"
