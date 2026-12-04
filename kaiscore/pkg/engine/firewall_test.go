@@ -45,6 +45,7 @@ func checkImports(relPath string, imports []string) []firewallViolation {
 
 	inK8sBoundary := strings.HasPrefix(rel, "pkg/k8s/") || strings.HasPrefix(rel, "pkg/remote/")
 	inAgentBoundary := strings.HasPrefix(rel, "pkg/agent/")
+	inOrchestratorBoundary := strings.HasPrefix(rel, "pkg/orchestrator/")
 	isTestFile := strings.HasSuffix(rel, "_test.go")
 
 	// Binary budget: production pkg/k8s files stay on dynamic + rest + clientcmd + tools/cache.
@@ -57,6 +58,9 @@ func checkImports(relPath string, imports []string) []firewallViolation {
 	for _, imp := range imports {
 		if inAgentBoundary && hasImportPrefix(imp, "github.com/cc4i/kais/kaiscore/pkg/orchestrator") {
 			violations = append(violations, firewallViolation{rule: "Layering (pkg/agent must not import pkg/orchestrator)", file: rel, importPath: imp})
+		}
+		if inOrchestratorBoundary && hasImportPrefix(imp, "github.com/cc4i/kais/kaiscore/pkg/agent") {
+			violations = append(violations, firewallViolation{rule: "Layering (pkg/orchestrator must not import pkg/agent)", file: rel, importPath: imp})
 		}
 		if strings.HasPrefix(rel, "pkg/k8s/") && !isTestFile {
 			for _, denied := range k8sUmbrellaDenied {
@@ -273,6 +277,12 @@ func TestFirewallRejectsProhibitedImports(t *testing.T) {
 			src:       `package main; import _ "github.com/spf13/cobra"`,
 			wantCount: 0,
 		},
+		{
+			name:      "Layering rejects pkg/agent import in pkg/orchestrator",
+			relPath:   "pkg/orchestrator/bad.go",
+			src:       `package orchestrator; import _ "github.com/cc4i/kais/kaiscore/pkg/agent"`,
+			wantCount: 1,
+		},
 	}
 
 	fset := token.NewFileSet()
@@ -296,5 +306,33 @@ func TestFirewallRejectsProhibitedImports(t *testing.T) {
 				t.Errorf("checkImports(%s) returned %d violations (%v), want %d", tc.relPath, len(got), got, tc.wantCount)
 			}
 		})
+	}
+}
+
+func TestFirewallRejectsOrchestratorImportingAgent(t *testing.T) {
+	t.Parallel()
+
+	fset := token.NewFileSet()
+	src := `package orchestrator
+import _ "github.com/cc4i/kais/kaiscore/pkg/agent"
+`
+	fileAST, err := parser.ParseFile(fset, "pkg/orchestrator/violation.go", src, parser.ImportsOnly)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	var imports []string
+	for _, spec := range fileAST.Imports {
+		unquoted, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			t.Fatalf("unquote: %v", err)
+		}
+		imports = append(imports, unquoted)
+	}
+	got := checkImports("pkg/orchestrator/violation.go", imports)
+	if len(got) != 1 {
+		t.Fatalf("checkImports(pkg/orchestrator/violation.go) = %v, want 1 violation", got)
+	}
+	if !strings.Contains(got[0].String(), "pkg/orchestrator must not import pkg/agent") {
+		t.Errorf("violation message = %q, want pkg/orchestrator must not import pkg/agent", got[0].String())
 	}
 }

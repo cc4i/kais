@@ -1199,3 +1199,94 @@ mcp:
 		})
 	}
 }
+
+func TestLoadUIMouseAndInvalidAirgapURLSanitization(t *testing.T) {
+	t.Parallel()
+
+	// 1. Default ui.mouse is false when config is absent or ui block is omitted.
+	missingCfg, err := config.Load(config.LoadOptions{ConfigDir: t.TempDir(), K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load() missing config failed: %v", err)
+	}
+	if missingCfg.UI.Mouse {
+		t.Errorf("default UI.Mouse = true, want false")
+	}
+
+	omittedDir := t.TempDir()
+	writeKaisYAML(t, omittedDir, "apiVersion: kais.io/v1alpha1\n")
+	omittedCfg, err := config.Load(config.LoadOptions{ConfigDir: omittedDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load() omitted ui failed: %v", err)
+	}
+	if omittedCfg.UI.Mouse {
+		t.Errorf("omitted UI.Mouse = true, want false")
+	}
+
+	// 2. Explicit ui.mouse: true decodes cleanly.
+	trueDir := t.TempDir()
+	writeKaisYAML(t, trueDir, "apiVersion: kais.io/v1alpha1\nui:\n  mouse: true\n")
+	trueCfg, err := config.Load(config.LoadOptions{ConfigDir: trueDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load() ui.mouse=true failed: %v", err)
+	}
+	if !trueCfg.UI.Mouse {
+		t.Errorf("UI.Mouse = false, want true")
+	}
+
+	// 3. Unknown ui.* fields and non-bool ui.mouse fail schema validation.
+	for _, tc := range []struct {
+		name      string
+		yaml      string
+		wantField string
+	}{
+		{
+			name:      "unknown ui field",
+			yaml:      "apiVersion: kais.io/v1alpha1\nui:\n  extraToggle: true\n",
+			wantField: "extraToggle",
+		},
+		{
+			name:      "non-bool ui.mouse",
+			yaml:      "apiVersion: kais.io/v1alpha1\nui:\n  mouse: \"yes\"\n",
+			wantField: "mouse",
+		},
+	} {
+		dir := t.TempDir()
+		writeKaisYAML(t, dir, tc.yaml)
+		_, err := config.Load(config.LoadOptions{ConfigDir: dir, K9sConfigDir: t.TempDir()})
+		var verr *config.ValidationError
+		if !errors.As(err, &verr) {
+			t.Fatalf("%s: err = %T (%v), want *config.ValidationError", tc.name, err, err)
+		}
+		if !strings.Contains(verr.Error(), tc.wantField) {
+			t.Errorf("%s: ValidationError = %q, want substring %q", tc.name, verr.Error(), tc.wantField)
+		}
+	}
+
+	// 4. Invalid-hostname airgap baseURL and fragment-bearing URLs must sanitize credentials, queries, and fragments.
+	for _, tc := range []struct {
+		name    string
+		baseURL string
+	}{
+		{
+			name:    "empty host baseURL strips userinfo query and fragment",
+			baseURL: "http://alice:pw_secret_1@/v1?api_key=query_secret_1#frag_secret_1",
+		},
+		{
+			name:    "public host baseURL strips userinfo query and fragment",
+			baseURL: "https://bob:pw_secret_2@api.openai.com/v1?token=query_secret_2#frag_secret_2",
+		},
+	} {
+		dir := t.TempDir()
+		writeKaisYAML(t, dir, "apiVersion: kais.io/v1alpha1\nairgapped: true\nai:\n  profiles:\n    bad:\n      provider: openai-compat\n      model: m\n      baseURL: "+tc.baseURL+"\n")
+		_, err := config.Load(config.LoadOptions{ConfigDir: dir, K9sConfigDir: t.TempDir()})
+		var aerr *config.AirgappedViolationError
+		if !errors.As(err, &aerr) {
+			t.Fatalf("%s: err = %T (%v), want *config.AirgappedViolationError", tc.name, err, err)
+		}
+		for _, leak := range []string{"pw_secret", "query_secret", "frag_secret"} {
+			if strings.Contains(aerr.Error(), leak) || strings.Contains(aerr.Endpoint, leak) {
+				t.Errorf("%s: airgap error leaked %q: %v", tc.name, leak, aerr)
+			}
+		}
+	}
+}

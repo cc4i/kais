@@ -61,6 +61,13 @@
         "configDir": { "type": "string" }
       }
     },
+    "ui": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mouse": { "type": "boolean", "default": false }
+      }
+    },
     "mcp": {
       "type": "object",
       "additionalProperties": false,

@@ -51,7 +51,7 @@ func BuildModel(ctx context.Context, profile engine.ModelProfile, apiKey string,
 			envName = defaultAPIKeyEnv(profile.Provider)
 		}
 		return fmt.Errorf("%w: profile %q requires an API key for non-local endpoint %q (set %s or apiKeyEnv in kais.yaml)",
-			ErrMissingAPIKey, profile.Name, endpoint, envName)
+			ErrMissingAPIKey, profile.Name, sanitizeEndpointURL(endpoint), envName)
 	}
 	switch profile.Provider {
 	case engine.ProviderGemini:

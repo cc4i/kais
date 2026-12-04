@@ -105,77 +105,97 @@ const (
 	ActionFocusChat
 	// ActionQuit cancels active lanes and exits the TUI ("q").
 	ActionQuit
+	// ActionResizeLeft shrinks the left workspace split pane (Alt+Left in Canvas/Chat, "[" in Canvas).
+	ActionResizeLeft
+	// ActionResizeRight expands the left workspace split pane (Alt+Right in Canvas/Chat, "]" in Canvas).
+	ActionResizeRight
+	// ActionResizeReset resets or cycles the workspace split preset ("=" in Canvas).
+	ActionResizeReset
+	// ActionCommandComplete accepts the active command palette completion candidate ("Tab" in FocusCommand).
+	ActionCommandComplete
 )
 
 // KeyMap holds the collision-free keybindings across all canvas, input, and overlay modes.
 type KeyMap struct {
-	CtrlC          key.Binding
-	OverlayPayload key.Binding
-	OverlayHelp    key.Binding
-	OverlayEsc     key.Binding
-	ToggleDrawer   key.Binding
-	CanvasEsc      key.Binding
-	ChatEsc        key.Binding
-	Enter          key.Binding
-	InsertNewline  key.Binding
-	SwitchFocus    key.Binding
-	PageUp         key.Binding
-	PageDown       key.Binding
-	ScrollDown     key.Binding
-	ScrollUp       key.Binding
-	ScrollTop      key.Binding
-	ScrollBottom   key.Binding
-	Logs           key.Binding
-	Describe       key.Binding
-	YAML           key.Binding
-	Diagnose       key.Binding
-	ToggleTopo     key.Binding
-	Refresh        key.Binding
-	ToggleLive     key.Binding
-	Chip1          key.Binding
-	Chip2          key.Binding
-	Chip3          key.Binding
-	Chip4          key.Binding
-	OpenCommand    key.Binding
-	OpenFilter     key.Binding
-	FocusChat      key.Binding
-	Quit           key.Binding
+	CtrlC             key.Binding
+	OverlayPayload    key.Binding
+	OverlayHelp       key.Binding
+	OverlayEsc        key.Binding
+	ToggleDrawer      key.Binding
+	CanvasEsc         key.Binding
+	ChatEsc           key.Binding
+	Enter             key.Binding
+	InsertNewline     key.Binding
+	SwitchFocus       key.Binding
+	PageUp            key.Binding
+	PageDown          key.Binding
+	ScrollDown        key.Binding
+	ScrollUp          key.Binding
+	ScrollTop         key.Binding
+	ScrollBottom      key.Binding
+	Logs              key.Binding
+	Describe          key.Binding
+	YAML              key.Binding
+	Diagnose          key.Binding
+	ToggleTopo        key.Binding
+	Refresh           key.Binding
+	ToggleLive        key.Binding
+	Chip1             key.Binding
+	Chip2             key.Binding
+	Chip3             key.Binding
+	Chip4             key.Binding
+	OpenCommand       key.Binding
+	OpenFilter        key.Binding
+	FocusChat         key.Binding
+	Quit              key.Binding
+	ResizeLeft        key.Binding
+	ResizeRight       key.Binding
+	CanvasResizeLeft  key.Binding
+	CanvasResizeRight key.Binding
+	ResizeReset       key.Binding
+	CommandComplete   key.Binding
 }
 
 // DefaultKeyMap returns the canonical k9s-compatible keybindings with zero intra-mode collisions.
 func DefaultKeyMap() KeyMap {
 	return KeyMap{
-		CtrlC:          key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("ctrl+c", "cancel / quit")),
-		OverlayPayload: key.NewBinding(key.WithKeys("ctrl+v"), key.WithHelp("ctrl+v", "payload inspector")),
-		OverlayHelp:    key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help overlay")),
-		OverlayEsc:     key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "close overlay")),
-		ToggleDrawer:   key.NewBinding(key.WithKeys("ctrl+t"), key.WithHelp("ctrl+t", "toggle kopilot drawer")),
-		CanvasEsc:      key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter / back")),
-		ChatEsc:        key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "blur to canvas")),
-		Enter:          key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "open / submit")),
-		InsertNewline:  key.NewBinding(key.WithKeys("shift+enter", "alt+enter", "ctrl+j"), key.WithHelp("shift+enter", "newline in chat")),
-		SwitchFocus:    key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch canvas/chat")),
-		PageUp:         key.NewBinding(key.WithKeys("pgup", "ctrl+u"), key.WithHelp("pgup/ctrl+u", "page up")),
-		PageDown:       key.NewBinding(key.WithKeys("pgdown", "ctrl+d"), key.WithHelp("pgdown/ctrl+d", "page down")),
-		ScrollDown:     key.NewBinding(key.WithKeys("j", "down"), key.WithHelp("j/down", "down")),
-		ScrollUp:       key.NewBinding(key.WithKeys("k", "up"), key.WithHelp("k/up", "up")),
-		ScrollTop:      key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "top")),
-		ScrollBottom:   key.NewBinding(key.WithKeys("G", "shift+g"), key.WithHelp("G", "bottom")),
-		Logs:           key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "pod/workload logs")),
-		Describe:       key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "describe (redacted)")),
-		YAML:           key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "yaml (redacted)")),
-		Diagnose:       key.NewBinding(key.WithKeys("I", "shift+i"), key.WithHelp("I", "Tier-0 diagnose")),
-		ToggleTopo:     key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "toggle topology dir")),
-		Refresh:        key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh view")),
-		ToggleLive:     key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pause/resume live")),
-		Chip1:          key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "action chip 1")),
-		Chip2:          key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "action chip 2")),
-		Chip3:          key.NewBinding(key.WithKeys("3"), key.WithHelp("3", "action chip 3")),
-		Chip4:          key.NewBinding(key.WithKeys("4"), key.WithHelp("4", "action chip 4")),
-		OpenCommand:    key.NewBinding(key.WithKeys(":"), key.WithHelp(":", "command bar")),
-		OpenFilter:     key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter table")),
-		FocusChat:      key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "focus kopilot chat")),
-		Quit:           key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit")),
+		CtrlC:             key.NewBinding(key.WithKeys("ctrl+c"), key.WithHelp("ctrl+c", "cancel / quit")),
+		OverlayPayload:    key.NewBinding(key.WithKeys("ctrl+v"), key.WithHelp("ctrl+v", "payload inspector")),
+		OverlayHelp:       key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help overlay")),
+		OverlayEsc:        key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "close overlay")),
+		ToggleDrawer:      key.NewBinding(key.WithKeys("ctrl+t"), key.WithHelp("ctrl+t", "toggle kopilot drawer")),
+		CanvasEsc:         key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "clear filter / back")),
+		ChatEsc:           key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "blur to canvas")),
+		Enter:             key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "open / submit")),
+		InsertNewline:     key.NewBinding(key.WithKeys("shift+enter", "alt+enter", "ctrl+j"), key.WithHelp("shift+enter", "newline in chat")),
+		SwitchFocus:       key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "switch canvas/chat")),
+		PageUp:            key.NewBinding(key.WithKeys("pgup", "ctrl+u"), key.WithHelp("pgup/ctrl+u", "page up")),
+		PageDown:          key.NewBinding(key.WithKeys("pgdown", "ctrl+d"), key.WithHelp("pgdown/ctrl+d", "page down")),
+		ScrollDown:        key.NewBinding(key.WithKeys("j", "down"), key.WithHelp("j/down", "down")),
+		ScrollUp:          key.NewBinding(key.WithKeys("k", "up"), key.WithHelp("k/up", "up")),
+		ScrollTop:         key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "top")),
+		ScrollBottom:      key.NewBinding(key.WithKeys("G", "shift+g"), key.WithHelp("G", "bottom")),
+		Logs:              key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "pod/workload logs")),
+		Describe:          key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "describe (redacted)")),
+		YAML:              key.NewBinding(key.WithKeys("y"), key.WithHelp("y", "yaml (redacted)")),
+		Diagnose:          key.NewBinding(key.WithKeys("I", "shift+i"), key.WithHelp("I", "Tier-0 diagnose")),
+		ToggleTopo:        key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "toggle topology dir")),
+		Refresh:           key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "refresh view")),
+		ToggleLive:        key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "pause/resume live")),
+		Chip1:             key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "action chip 1")),
+		Chip2:             key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "action chip 2")),
+		Chip3:             key.NewBinding(key.WithKeys("3"), key.WithHelp("3", "action chip 3")),
+		Chip4:             key.NewBinding(key.WithKeys("4"), key.WithHelp("4", "action chip 4")),
+		OpenCommand:       key.NewBinding(key.WithKeys(":"), key.WithHelp(":", "command bar")),
+		OpenFilter:        key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter table")),
+		FocusChat:         key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "focus kopilot chat")),
+		Quit:              key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit")),
+		ResizeLeft:        key.NewBinding(key.WithKeys("alt+left"), key.WithHelp("alt+←", "shrink left pane")),
+		ResizeRight:       key.NewBinding(key.WithKeys("alt+right"), key.WithHelp("alt+→", "expand left pane")),
+		CanvasResizeLeft:  key.NewBinding(key.WithKeys("["), key.WithHelp("[", "shrink left pane")),
+		CanvasResizeRight: key.NewBinding(key.WithKeys("]"), key.WithHelp("]", "expand left pane")),
+		ResizeReset:       key.NewBinding(key.WithKeys("="), key.WithHelp("=", "reset split preset")),
+		CommandComplete:   key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "complete command")),
 	}
 }
 
@@ -204,8 +224,10 @@ func ResolveKey(overlay OverlayKind, focus FocusMode, msg tea.KeyPressMsg, km Ke
 	}
 
 	switch focus {
-	case FocusCommand, FocusFilter:
-		return resolveSingleLineInputKey(msg, km)
+	case FocusCommand:
+		return resolveSingleLineInputKey(msg, km, true)
+	case FocusFilter:
+		return resolveSingleLineInputKey(msg, km, false)
 	case FocusChat:
 		return resolveChatKey(msg, km)
 	case FocusCanvas:
@@ -234,12 +256,14 @@ func resolveScrollKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 	}
 }
 
-func resolveSingleLineInputKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
+func resolveSingleLineInputKey(msg tea.KeyPressMsg, km KeyMap, allowComplete bool) KeyAction {
 	switch {
 	case key.Matches(msg, km.ChatEsc):
 		return ActionCancelInput
 	case key.Matches(msg, km.Enter):
 		return ActionSubmit
+	case allowComplete && key.Matches(msg, km.CommandComplete):
+		return ActionCommandComplete
 	case key.Matches(msg, km.ToggleDrawer, km.InsertNewline, km.SwitchFocus, km.PageUp, km.PageDown):
 		return ActionIgnore
 	default:
@@ -259,6 +283,10 @@ func resolveChatKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		return ActionInsertNewline
 	case key.Matches(msg, km.SwitchFocus):
 		return ActionSwitchFocus
+	case key.Matches(msg, km.ResizeLeft):
+		return ActionResizeLeft
+	case key.Matches(msg, km.ResizeRight):
+		return ActionResizeRight
 	case key.Matches(msg, km.PageUp):
 		return ActionPageUp
 	case key.Matches(msg, km.PageDown):
@@ -293,6 +321,11 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		{km.FocusChat, ActionFocusChat},
 		{km.OverlayHelp, ActionOverlayHelp},
 		{km.Quit, ActionQuit},
+		{km.ResizeLeft, ActionResizeLeft},
+		{km.CanvasResizeLeft, ActionResizeLeft},
+		{km.ResizeRight, ActionResizeRight},
+		{km.CanvasResizeRight, ActionResizeRight},
+		{km.ResizeReset, ActionResizeReset},
 	}
 	for _, entry := range canvasBindings {
 		if key.Matches(msg, entry.binding) {
@@ -332,6 +365,7 @@ func HelpSections(km KeyMap) []HelpSection {
 				km.FocusChat, km.ToggleDrawer, km.SwitchFocus,
 				km.Enter, km.InsertNewline, km.ChatEsc,
 				key.NewBinding(key.WithKeys("a", "f", "x", "esc"), key.WithHelp("a/f/x,esc", "diff: approve / force / reject")),
+				key.NewBinding(key.WithKeys("alt+left", "alt+right", "[", "]", "="), key.WithHelp("alt+←/→,[/],=", "resize / reset split")),
 			},
 		},
 		{

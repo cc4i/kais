@@ -793,6 +793,9 @@ func (r *Runtime) ConfirmPending(
 		return nil, errors.New("session ID must not be empty")
 	}
 
+	r.beginOp()
+	defer r.endOp()
+
 	r.runMu.Lock()
 	defer r.runMu.Unlock()
 

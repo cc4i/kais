@@ -271,7 +271,7 @@ func TestTUIRootFlagsNamespaceAndUnconfiguredS2(t *testing.T) {
 				t.Fatalf("expected non-nil TUI Model and ActiveView")
 			}
 			plain := tui.SanitizeMultiline(captured.View().Content)
-			for _, want := range []string{"ctx:dev-gke", "ns:all", "mode:observe", "S2:unconfigured", "pay-0"} {
+			for _, want := range []string{"Context: dev-gke", "K8s Rev: v1.34.0", "Pods (all)", "Policy: Observe (RO)", "Kopilot: unconfigured", "pay-0"} {
 				if !strings.Contains(plain, want) {
 					t.Errorf("view missing %q:\n%s", want, plain)
 				}
@@ -397,7 +397,7 @@ ai:
 				t.Fatalf("expected Tier-0 :po load despite missing API key")
 			}
 			plain := tui.SanitizeMultiline(captured.View().Content)
-			for _, want := range []string{"S2:key missing", "cloud", tc.wantToken, "pay-0"} {
+			for _, want := range []string{"Kopilot: key missing", "cloud", tc.wantToken, "pay-0"} {
 				if !strings.Contains(plain, want) {
 					t.Errorf("degraded view missing %q after :po completion:\n%s", want, plain)
 				}
@@ -490,8 +490,8 @@ func TestTUIRootNoLocalContextsFallbackRules(t *testing.T) {
 		if rd.closeCalls.Load() != 1 {
 			t.Fatalf("reader.Close() calls = %d, want 1", rd.closeCalls.Load())
 		}
-		if captured == nil || !strings.Contains(tui.SanitizeMultiline(captured.View().Content), "ctx:in-cluster") {
-			t.Fatalf("expected ctx:in-cluster in view")
+		if captured == nil || !strings.Contains(tui.SanitizeMultiline(captured.View().Content), "Context: in-cluster") || !strings.Contains(tui.SanitizeMultiline(captured.View().Content), "K8s Rev: v1.34.0") {
+			t.Fatalf("expected Context: in-cluster and K8s Rev: v1.34.0 in view")
 		}
 	})
 
@@ -832,7 +832,7 @@ ai:
 		t.Fatalf("configured S1+S2 startup failed: %v", err)
 	}
 	plain := tui.SanitizeMultiline(captured.View().Content)
-	for _, want := range []string{"S1:gemini-decision-1", "S2:gemma-4-26b-a4b-it", "node-1"} {
+	for _, want := range []string{"Router: gemini-decision-1", "Kopilot: gemma-4-26b-a4b-it", "K8s Rev: v1.34.0", "node-1"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("configured S1+S2 view missing %q:\n%s", want, plain)
 		}
@@ -1217,5 +1217,240 @@ mcp:
 	}
 	if strings.Contains(plain, "TEST_UNSET_DK_TUI_KEY") {
 		t.Fatalf("default unconfigured DeveloperKnowledge must not emit startup warning:\n%s", plain)
+	}
+}
+
+func pumpTUI(t *testing.T, m *tui.Model, msgs ...tea.Msg) *tui.Model {
+	t.Helper()
+	queue := append([]tea.Msg(nil), msgs...)
+	for steps := 0; len(queue) > 0; steps++ {
+		if steps > 256 {
+			t.Fatalf("pumpTUI exceeded 256 steps")
+		}
+		cur := queue[0]
+		queue = queue[1:]
+		if _, isQuit := cur.(tea.QuitMsg); isQuit {
+			continue
+		}
+		next, cmd := m.Update(cur)
+		if next != nil {
+			m = next.(*tui.Model)
+		}
+		queue = append(queue, execTUICmd(t, cmd)...)
+	}
+	return m
+}
+
+func TestModelManagerDegradedKopilotLabelsAndRecoveryToLocalProfile(t *testing.T) {
+	isolateTUIEnv(t)
+	t.Setenv("TEST_MISSING_CLOUD_KEY", "")
+	t.Setenv("GO_WANT_TUI_MCP_HELPER", "1")
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	tmp := t.TempDir()
+	pidFile := filepath.Join(tmp, "degraded-recover-mcp.pid")
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+				if p, err := os.FindProcess(pid); err == nil {
+					_ = p.Kill()
+				}
+			}
+		}
+	})
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "recovered-chat-1",
+			"choices": []any{map[string]any{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "Recovered local Kopilot reply"},
+			}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestFile(t, filepath.Join(cfgDir, "kais.yaml"), fmt.Sprintf(`apiVersion: kais.io/v1alpha1
+ai:
+  asyncEnrichment: false
+  system2Profile: cloud
+  profiles:
+    cloud:
+      provider: gemini
+      model: gemini-3.8-flash
+      apiKeyEnv: TEST_MISSING_CLOUD_KEY
+    local:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: %s
+mcp:
+  developerKnowledge:
+    enabled: false
+  servers:
+    - name: prom-stdio
+      preset: prometheus
+      transport: stdio
+      command: %q
+      args: ["-test.run=^TestHelperTUIMCPStdioServer$", "--", "--pid-file", %q]
+      envFrom: ["GO_WANT_TUI_MCP_HELPER"]
+`, llmSrv.URL, exe, pidFile))
+
+	rd := newFakeTUIReader()
+	mgr := &countingContextManager{
+		ContextManager: k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd}),
+	}
+	var degradedPlain, recoveredPlain, chatPlain string
+	deps := tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			m := model.(*tui.Model)
+			m, _ = driveModel(t, m, 120, 36)
+			degradedPlain = tui.SanitizeMultiline(m.View().Content)
+
+			// Recover dynamically via :model kopilot local (and ensure stdio MCP launches on AI turn).
+			m = pumpTUI(t, m, tea.KeyPressMsg{Code: ':', Text: ":"})
+			for _, r := range "model kopilot local" {
+				m = pumpTUI(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+			}
+			m = pumpTUI(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+			recoveredPlain = tui.SanitizeMultiline(m.View().Content)
+
+			m = pumpTUI(t, m, tea.KeyPressMsg{Code: 'i', Text: "i"})
+			for _, r := range "hi" {
+				m = pumpTUI(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+			}
+			m = pumpTUI(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+			chatPlain = tui.SanitizeMultiline(m.View().Content)
+			return nil
+		},
+	}
+
+	if err := runMain(context.Background(), deps, []string{"--config", cfgDir}); err != nil {
+		t.Fatalf("runMain degraded->recovered failed: %v", err)
+	}
+	for _, want := range []string{"Kopilot: key missing", "○ Tier-0 Only", "TEST_MISSING_CLOUD_KEY"} {
+		if !strings.Contains(degradedPlain, want) {
+			t.Errorf("degraded startup view missing %q:\n%s", want, degradedPlain)
+		}
+	}
+	for _, want := range []string{"Kopilot: gemma-4-26b-a4b-it", "● Ready"} {
+		if !strings.Contains(recoveredPlain, want) {
+			t.Errorf("recovered view missing %q:\n%s", want, recoveredPlain)
+		}
+	}
+	if strings.Contains(recoveredPlain, "TEST_MISSING_CLOUD_KEY") {
+		t.Errorf("recovered view should clear missing-key startupNotice:\n%s", recoveredPlain)
+	}
+	if !strings.Contains(chatPlain, "Recovered local Kopilot reply") {
+		t.Errorf("expected AI turn response from recovered runtime:\n%s", chatPlain)
+	}
+
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("recovered AI turn failed to spawn stdio MCP helper (%s): %v", pidFile, err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid helper pid %q: %v", string(rawPID), err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	alive := true
+	for time.Now().Before(deadline) {
+		proc, fErr := os.FindProcess(pid)
+		if fErr != nil {
+			alive = false
+			break
+		}
+		if sigErr := proc.Signal(syscall.Signal(0)); sigErr != nil {
+			alive = false
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if alive {
+		t.Fatalf("recovered stdio MCP subprocess pid=%d leaked after degraded startup cleanup", pid)
+	}
+}
+
+func TestTUIRootMouseFlagAndUIMouseConfigPrecedence(t *testing.T) {
+	isolateTUIEnv(t)
+
+	cases := []struct {
+		name     string
+		yaml     string
+		args     []string
+		wantMode tea.MouseMode
+	}{
+		{
+			name:     "default off when ui.mouse omitted and no flag",
+			yaml:     "apiVersion: kais.io/v1alpha1\n",
+			wantMode: tea.MouseModeNone,
+		},
+		{
+			name:     "ui.mouse true enables CellMotion",
+			yaml:     "apiVersion: kais.io/v1alpha1\nui:\n  mouse: true\n",
+			wantMode: tea.MouseModeCellMotion,
+		},
+		{
+			name:     "explicit --mouse=false overrides ui.mouse true",
+			yaml:     "apiVersion: kais.io/v1alpha1\nui:\n  mouse: true\n",
+			args:     []string{"--mouse=false"},
+			wantMode: tea.MouseModeNone,
+		},
+		{
+			name:     "explicit --mouse overrides ui.mouse false",
+			yaml:     "apiVersion: kais.io/v1alpha1\nui:\n  mouse: false\n",
+			args:     []string{"--mouse"},
+			wantMode: tea.MouseModeCellMotion,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			cfgDir := filepath.Join(tmp, "cfg")
+			writeTestFile(t, filepath.Join(cfgDir, "kais.yaml"), tc.yaml)
+			rd := newFakeTUIReader()
+			mgr := &countingContextManager{
+				ContextManager: k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd}),
+			}
+
+			var gotView tea.View
+			cmd := newRootCmd(tuiDeps{
+				stdout:     io.Discard,
+				stderr:     io.Discard,
+				auditPath:  filepath.Join(tmp, "audit.jsonl"),
+				sessionDir: filepath.Join(tmp, "sessions"),
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					return mgr, nil
+				},
+				runProgram: func(model tea.Model) error {
+					m, _ := driveModel(t, model.(*tui.Model), 100, 24)
+					gotView = m.View()
+					return nil
+				},
+			})
+			fullArgs := append([]string{"--config", cfgDir}, tc.args...)
+			cmd.SetArgs(fullArgs)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("Execute failed: %v", err)
+			}
+			if gotView.MouseMode != tc.wantMode || gotView.ReportFocus != (tc.wantMode != tea.MouseModeNone) {
+				t.Errorf("MouseMode=%v ReportFocus=%v, want %v/%v", gotView.MouseMode, gotView.ReportFocus, tc.wantMode, tc.wantMode != tea.MouseModeNone)
+			}
+		})
 	}
 }

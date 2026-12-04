@@ -18,6 +18,10 @@ const (
 	TableSubModeResourceList TableSubMode = iota
 	// TableSubModeContextList represents the local kubeconfig contexts table (:ctx or list_kube_contexts).
 	TableSubModeContextList
+	// TableSubModeModelList represents the interactive :models profile switcher table.
+	TableSubModeModelList
+	// TableSubModePolicyList represents the interactive :policy / :mode switcher table.
+	TableSubModePolicyList
 	// TableSubModeDetailYAML represents Tier-0 describe summary rows plus YAML or pure YAML output.
 	TableSubModeDetailYAML
 )
@@ -28,6 +32,7 @@ type CanvasState struct {
 	ScrollOffset int
 	Filter       string
 	PolicyMode   engine.PolicyMode
+	Framed       bool
 }
 
 // RenderResult carries bounded ANSI-safe canvas or overlay content plus total scrollable lines.
@@ -44,6 +49,12 @@ func ClassifyDynamicTable(view *engine.ViewSpec) TableSubMode {
 	if isContextListColumns(view.Columns) {
 		return TableSubModeContextList
 	}
+	if isModelListColumns(view.Columns) {
+		return TableSubModeModelList
+	}
+	if isPolicyListColumns(view.Columns) {
+		return TableSubModePolicyList
+	}
 	if view.Tier == engine.TierLocalFast && strings.TrimSpace(view.Narrative) != "" {
 		return TableSubModeDetailYAML
 	}
@@ -51,10 +62,21 @@ func ClassifyDynamicTable(view *engine.ViewSpec) TableSubMode {
 }
 
 func isContextListColumns(cols []engine.TableColumn) bool {
-	if len(cols) != 4 {
+	return matchExactColumnNames(cols, "ACTIVE", "CONTEXT", "CLUSTER", "POLICY")
+}
+
+func isModelListColumns(cols []engine.TableColumn) bool {
+	return matchExactColumnNames(cols, "ACTIVE", "PROFILE", "ROLE", "PROVIDER", "MODEL", "STATUS")
+}
+
+func isPolicyListColumns(cols []engine.TableColumn) bool {
+	return matchExactColumnNames(cols, "ACTIVE", "MODE", "ACCESS", "DESCRIPTION")
+}
+
+func matchExactColumnNames(cols []engine.TableColumn, want ...string) bool {
+	if len(cols) != len(want) {
 		return false
 	}
-	want := [4]string{"ACTIVE", "CONTEXT", "CLUSTER", "POLICY"}
 	for i := range want {
 		if !strings.EqualFold(strings.TrimSpace(cols[i].Name), want[i]) {
 			return false
@@ -129,7 +151,7 @@ func RenderCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, 
 	case engine.ViewDiffConfirmation:
 		return renderDiffConfirmation(view, state, theme, width, height)
 	default:
-		lines := renderViewHeader(view, theme, width)
+		lines := renderViewHeader(view, state.Framed, theme, width)
 		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render(
 			fitPlainCell(fmt.Sprintf("Unsupported view kind %q", SanitizeInline(string(view.Kind))), width),
 		))
@@ -147,7 +169,7 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 
 	pal := theme.Palette()
 	// DynamicTableView in resource-list and context-list modes never renders System 2 Narrative on the canvas.
-	headerLines := renderViewHeader(view, theme, width)
+	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	if filterText := strings.TrimSpace(state.Filter); filterText != "" {
 		headerLines = append(headerLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
 			fitPlainCell("Filter (/): "+filterText+"  [Esc clears filter]", width),
@@ -268,7 +290,7 @@ func classifyColRole(name string) tableColRole {
 		return roleRestarts
 	case "SEV", "SEVERITY":
 		return roleSeverity
-	case "POLICY":
+	case "POLICY", "MODE":
 		return rolePolicy
 	default:
 		return roleFlex
@@ -589,9 +611,11 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 			return pick(st.ok, st.selOK)
 		case "completed":
 			return pick(st.cyan, st.selCyan)
+		case "disabled":
+			return pick(st.muted, st.selMuted)
 		case "pending", "terminating", "containercreating", "podinitializing", "unknown", "init:0/1":
 			return pick(st.warn, st.selWarn)
-		case "crashloopbackoff", "oomkilled", "imagepullbackoff", "errimagepull", "error", "failed", "evicted", "notready", "createcontainerconfigerror", "backoff":
+		case "crashloopbackoff", "oomkilled", "imagepullbackoff", "errimagepull", "error", "failed", "evicted", "notready", "createcontainerconfigerror", "backoff", "missing key", "airgap-blocked":
 			return pick(st.crit, st.selCrit)
 		}
 	case roleSeverity:
@@ -643,7 +667,7 @@ func parseReadyPair(s string) (int, int, bool) {
 }
 
 func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
-	headerLines := renderViewHeader(view, theme, width)
+	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]string, 0, len(view.Rows)+32)
 
 	if len(view.Rows) > 0 {
@@ -671,7 +695,7 @@ func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 }
 
 func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
-	headerLines := renderViewHeader(view, theme, width)
+	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	p := view.Performance
 	if p == nil {
 		body := []string{lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Performance report unavailable (nil data).")}
@@ -808,7 +832,7 @@ func thresholdHighColor(val, warnAt, critAt float64, theme Theme) string {
 }
 
 func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
-	headerLines := renderViewHeader(view, theme, width)
+	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	g := view.Graph
 	if g == nil {
 		body := make([]string, 0, 8)
@@ -1438,7 +1462,7 @@ func renderKaisLogo(theme Theme, version string, maxWidth int) []string {
 }
 
 func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
-	headerLines := renderViewHeader(view, theme, width)
+	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]string, 0, 24)
 	pal := theme.Palette()
 
@@ -1486,7 +1510,7 @@ func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 }
 
 func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
-	headerLines := renderViewHeader(view, theme, width)
+	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]string, 0, 28)
 	pal := theme.Palette()
 
@@ -1836,12 +1860,259 @@ func styleDiffLine(line string, theme Theme) string {
 	}
 }
 
-func renderViewHeader(view *engine.ViewSpec, theme Theme, width int) []string {
-	title := SanitizeInline(view.Title)
-	if title == "" {
-		title = "kais view"
+// FormatPaneTitle converts raw ViewSpec titles into human-readable framed pane titles
+// without mutating orchestrator ViewSpec.Title strings or emitting raw ViewKind slugs.
+func FormatPaneTitle(v *engine.ViewSpec, ws engine.WorkspaceState) string {
+	if v == nil {
+		return "Workspace"
 	}
-	lines := []string{styleTitle(theme).Render(fitPlainCell(title, width))}
+	fallbackNS := strings.TrimSpace(SanitizeInline(ws.Namespace))
+	if fallbackNS == "" {
+		fallbackNS = "all"
+	}
+
+	raw := strings.TrimSpace(SanitizeInline(v.Title))
+	if raw == "" {
+		return defaultPaneTitleForKind(v.Kind, fallbackNS)
+	}
+
+	lowerRaw := strings.ToLower(raw)
+	switch {
+	case lowerRaw == "kube contexts":
+		return "Contexts"
+	case lowerRaw == "ai models":
+		return "AI Models"
+	case lowerRaw == "policy modes":
+		return "Policy Modes"
+	case lowerRaw == "audit log":
+		return "Audit Log"
+	case lowerRaw == "cluster health report":
+		return "Cluster Health"
+	case lowerRaw == "kubernetes upgrade readiness":
+		return "Upgrade Check"
+	}
+
+	if strings.HasPrefix(lowerRaw, "dash net") {
+		if scope, ok := trailingParenScope(raw); ok {
+			return fmt.Sprintf("Dash Net (%s)", normalizePaneScope(scope))
+		}
+		return fmt.Sprintf("Dash Net (%s)", fallbackNS)
+	}
+	if strings.HasPrefix(lowerRaw, "dash sre") {
+		if scope, ok := trailingParenScope(raw); ok {
+			return fmt.Sprintf("Dash SRE (%s)", normalizePaneScope(scope))
+		}
+		return fmt.Sprintf("Dash SRE (%s)", fallbackNS)
+	}
+	if strings.HasPrefix(lowerRaw, "dash compute") {
+		if scope, ok := trailingParenScope(raw); ok {
+			return fmt.Sprintf("Dash Compute (%s)", normalizePaneScope(scope))
+		}
+		return fmt.Sprintf("Dash Compute (%s)", fallbackNS)
+	}
+
+	for _, prefix := range []struct {
+		rawPrefix   string
+		cleanPrefix string
+		refFromView func(*engine.ViewSpec) *engine.ResourceRef
+	}{
+		{"dash topo", "Topology", func(vs *engine.ViewSpec) *engine.ResourceRef {
+			if vs.Graph != nil && vs.Graph.Root.Name != "" {
+				return &vs.Graph.Root
+			}
+			return nil
+		}},
+		{"blast radius", "Topology", func(vs *engine.ViewSpec) *engine.ResourceRef {
+			if vs.Graph != nil && vs.Graph.Root.Name != "" {
+				return &vs.Graph.Root
+			}
+			return nil
+		}},
+		{"performance:", "Performance", func(vs *engine.ViewSpec) *engine.ResourceRef {
+			if vs.Performance != nil && vs.Performance.Target.Name != "" {
+				return &vs.Performance.Target
+			}
+			return nil
+		}},
+		{"log anomalies:", "Logs", func(vs *engine.ViewSpec) *engine.ResourceRef {
+			if vs.LogAnomalies != nil && vs.LogAnomalies.Target.Name != "" {
+				return &vs.LogAnomalies.Target
+			}
+			return nil
+		}},
+		{"diagnosis:", "Diagnosis", func(vs *engine.ViewSpec) *engine.ResourceRef {
+			if vs.Performance != nil && vs.Performance.Target.Name != "" {
+				return &vs.Performance.Target
+			}
+			return nil
+		}},
+		{"describe:", "Describe", nil},
+		{"yaml:", "YAML", nil},
+		{"logs:", "Logs", nil},
+	} {
+		if strings.HasPrefix(lowerRaw, prefix.rawPrefix) {
+			if _, after, found := strings.Cut(raw, ":"); found {
+				var ref *engine.ResourceRef
+				if prefix.refFromView != nil {
+					ref = prefix.refFromView(v)
+				}
+				return formatScopedTargetPaneTitle(prefix.cleanPrefix, strings.TrimSpace(after), ref, fallbackNS)
+			}
+		}
+	}
+
+	base, scope, hasScope := splitTitleAndParen(raw)
+	normBase, clusterScoped, knownResource := normalizeResourceTitleBase(base)
+	if clusterScoped {
+		return normBase
+	}
+	if knownResource {
+		if hasScope {
+			return fmt.Sprintf("%s (%s)", normBase, normalizePaneScope(scope))
+		}
+		return fmt.Sprintf("%s (%s)", normBase, fallbackNS)
+	}
+
+	if hasScope {
+		return fmt.Sprintf("%s (%s)", normBase, normalizePaneScope(scope))
+	}
+	return normBase
+}
+
+func defaultPaneTitleForKind(kind engine.ViewKind, fallbackNS string) string {
+	switch kind {
+	case engine.ViewPerformanceCanvas:
+		return fmt.Sprintf("Performance (%s)", fallbackNS)
+	case engine.ViewTopologyGraph:
+		return fmt.Sprintf("Topology (%s)", fallbackNS)
+	case engine.ViewLogAnomaly:
+		return fmt.Sprintf("Log Anomalies (%s)", fallbackNS)
+	case engine.ViewDiffConfirmation:
+		return "Patch Review"
+	default:
+		return "Workspace"
+	}
+}
+
+func trailingParenScope(s string) (string, bool) {
+	open := strings.LastIndexByte(s, '(')
+	closeIdx := strings.LastIndexByte(s, ')')
+	if open >= 0 && closeIdx > open && closeIdx == len(s)-1 {
+		return strings.TrimSpace(s[open+1 : closeIdx]), true
+	}
+	return "", false
+}
+
+func splitTitleAndParen(s string) (string, string, bool) {
+	open := strings.LastIndexByte(s, '(')
+	closeIdx := strings.LastIndexByte(s, ')')
+	if open > 0 && closeIdx > open && closeIdx == len(s)-1 {
+		return strings.TrimSpace(s[:open]), strings.TrimSpace(s[open+1 : closeIdx]), true
+	}
+	return strings.TrimSpace(s), "", false
+}
+
+func normalizePaneScope(scope string) string {
+	s := strings.TrimSpace(scope)
+	if s == "" || strings.EqualFold(s, "all namespaces") || strings.EqualFold(s, "all") {
+		return "all"
+	}
+	return s
+}
+
+func formatScopedTargetPaneTitle(prefix, rawTarget string, ref *engine.ResourceRef, fallbackNS string) string {
+	if ref != nil && strings.TrimSpace(ref.Name) != "" {
+		shortTarget := SanitizeInline(ref.Name)
+		if res := shortGraphKind(ref.Resource); res != "" && res != "node" {
+			shortTarget = res + "/" + shortTarget
+		}
+		if ns := strings.TrimSpace(SanitizeInline(ref.Namespace)); ns != "" {
+			return fmt.Sprintf("%s · %s (%s)", prefix, shortTarget, ns)
+		}
+		if strings.TrimSpace(ref.Resource) == "nodes" {
+			return fmt.Sprintf("%s · %s", prefix, shortTarget)
+		}
+		return fmt.Sprintf("%s · %s (%s)", prefix, shortTarget, fallbackNS)
+	}
+
+	target := strings.TrimSpace(SanitizeInline(rawTarget))
+	if target == "" || strings.EqualFold(target, "cluster") {
+		return fmt.Sprintf("%s (%s)", prefix, fallbackNS)
+	}
+	parts := strings.Split(target, "/")
+	switch len(parts) {
+	case 3:
+		kind := shortGraphKind(parts[0])
+		ns := parts[1]
+		name := parts[2]
+		return fmt.Sprintf("%s · %s/%s (%s)", prefix, kind, name, ns)
+	case 2:
+		return fmt.Sprintf("%s · %s/%s (%s)", prefix, shortGraphKind(parts[0]), parts[1], fallbackNS)
+	default:
+		return fmt.Sprintf("%s · %s (%s)", prefix, target, fallbackNS)
+	}
+}
+
+func normalizeResourceTitleBase(base string) (normalized string, clusterScoped bool, knownResource bool) {
+	switch strings.ToLower(strings.TrimSpace(base)) {
+	case "po", "pod", "pods":
+		return "Pods", false, true
+	case "deploy", "deployment", "deployments":
+		return "Deployments", false, true
+	case "svc", "service", "services":
+		return "Services", false, true
+	case "sts", "statefulset", "statefulsets":
+		return "StatefulSets", false, true
+	case "ds", "daemonset", "daemonsets":
+		return "DaemonSets", false, true
+	case "rs", "replicaset", "replicasets":
+		return "ReplicaSets", false, true
+	case "job", "jobs":
+		return "Jobs", false, true
+	case "cj", "cronjob", "cronjobs":
+		return "CronJobs", false, true
+	case "ev", "event", "events":
+		return "Events", false, true
+	case "ing", "ingress", "ingresses":
+		return "Ingresses", false, true
+	case "cm", "configmap", "configmaps":
+		return "ConfigMaps", false, true
+	case "sec", "secret", "secrets":
+		return "Secrets", false, true
+	case "pdb", "poddisruptionbudget", "poddisruptionbudgets":
+		return "PDBs", false, true
+	case "hpa", "horizontalpodautoscaler", "horizontalpodautoscalers":
+		return "HPAs", false, true
+	case "ep", "endpoints", "endpointslices":
+		return "Endpoints", false, true
+	case "netpol", "networkpolicy", "networkpolicies":
+		return "NetworkPolicies", false, true
+	case "no", "node", "nodes":
+		return "Nodes", true, true
+	case "ns", "namespace", "namespaces":
+		return "Namespaces", true, true
+	case "pv", "persistentvolume", "persistentvolumes":
+		return "PersistentVolumes", true, true
+	case "clusterrole", "clusterroles":
+		return "ClusterRoles", true, true
+	case "clusterrolebinding", "clusterrolebindings":
+		return "ClusterRoleBindings", true, true
+	case "sc", "storageclass", "storageclasses":
+		return "StorageClasses", true, true
+	default:
+		return strings.TrimSpace(base), false, false
+	}
+}
+
+func renderViewHeader(view *engine.ViewSpec, framed bool, theme Theme, width int) []string {
+	var lines []string
+	if !framed {
+		title := SanitizeInline(view.Title)
+		if title == "" {
+			title = "kais view"
+		}
+		lines = append(lines, styleTitle(theme).Render(fitPlainCell(title, width)))
+	}
 	if sub := strings.TrimSpace(SanitizeInline(view.Subtitle)); sub != "" {
 		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().MutedFg)).Render(fitPlainCell(sub, width)))
 	}

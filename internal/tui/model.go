@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,11 @@ const (
 	maxViewHistory     = 50
 	drawerOpenMinWidth = 100
 	splitMinWidth      = 60
+	defaultSplitPct    = 62
+	minSplitPct        = 25
+	maxSplitPct        = 80
+	minSplitPaneCols   = 24
+	maxSeenNamespaces  = 128
 )
 
 // Compile-time check that *Model implements Bubble Tea v2 tea.Model.
@@ -54,6 +60,30 @@ type Options struct {
 	EnrichTimeout       time.Duration
 	AutoRefreshInterval time.Duration
 	BaseCtx             context.Context
+	MouseEnabled        bool
+}
+
+// HeaderRect describes a clickable zero-based terminal coordinate span on a single header row.
+type HeaderRect struct {
+	X int
+	Y int
+	W int
+}
+
+func (r HeaderRect) contains(x, y int) bool {
+	return r.W > 0 && y == r.Y && x >= r.X && x < r.X+r.W
+}
+
+// HeaderLayoutInfo exposes pure clickable top-bar hit regions for Context, Policy, Kopilot, and Router.
+type HeaderLayoutInfo struct {
+	Context    HeaderRect
+	HasContext bool
+	Policy     HeaderRect
+	HasPolicy  bool
+	Kopilot    HeaderRect
+	HasKopilot bool
+	Router     HeaderRect
+	HasRouter  bool
 }
 
 type toolTraceStep struct {
@@ -96,6 +126,9 @@ type Model struct {
 	height            int
 	drawerOpen        bool
 	userToggledDrawer bool
+	mouseEnabled      bool
+	splitPct          int
+	draggingDivider   bool
 
 	focus         FocusMode
 	overlay       OverlayKind
@@ -110,9 +143,19 @@ type Model struct {
 	originCmd    string
 	originTarget *engine.ResourceRef
 
-	cmdInput    textinput.Model
-	filterInput textinput.Model
-	chatInput   textarea.Model
+	cmdInput       textinput.Model
+	filterInput    textinput.Model
+	chatInput      textarea.Model
+	cmdHistory     CommandHistory
+	paletteCursor  int
+	paletteCache   PaletteCacheData
+	seenNamespaces []string
+
+	prevPolicyMode     engine.PolicyMode
+	prevKopilotProfile string
+	prevKopilotModel   string
+	hasPolicyBaseline  bool
+	hasKopilotBaseline bool
 
 	chatEntries       []chatEntry
 	chatScrollBack    int
@@ -220,19 +263,44 @@ func NewModel(opts Options) *Model {
 	ta.SetStyles(taDark)
 
 	runID := newSessionRunID()
+	s1 := nonEmpty(SanitizeInline(opts.S1Label), "off")
+	s2 := nonEmpty(SanitizeInline(opts.S2Label), "unconfigured")
+	var initPolicy engine.PolicyMode
+	var initKP string
+	initKM := s2
+	var hasPol bool
+	hasKop := s2 != ""
+	if opts.Dispatcher != nil {
+		ws := opts.Dispatcher.Workspace()
+		if ws.PolicyMode != "" {
+			initPolicy = ws.PolicyMode
+			hasPol = true
+		}
+		if ws.ActiveKopilotProfile != "" {
+			initKP = SanitizeInline(ws.ActiveKopilotProfile)
+			hasKop = true
+		}
+		if ws.ActiveKopilotModel != "" {
+			initKM = SanitizeInline(ws.ActiveKopilotModel)
+			hasKop = true
+		}
+	}
+
 	m := &Model{
 		disp:                opts.Dispatcher,
 		baseCtx:             baseCtx,
 		initialView:         initView,
 		redactionMode:       redMode,
-		s1Label:             nonEmpty(SanitizeInline(opts.S1Label), "off"),
-		s2Label:             nonEmpty(SanitizeInline(opts.S2Label), "unconfigured"),
+		s1Label:             s1,
+		s2Label:             s2,
 		version:             nonEmpty(SanitizeInline(opts.Version), DefaultVersion),
 		startupNotice:       SanitizeInline(opts.StartupNotice),
 		tier0Timeout:        t0Timeout,
 		asyncEnrichment:     opts.AsyncEnrichment,
 		enrichTimeout:       enTimeout,
 		autoRefreshInterval: opts.AutoRefreshInterval,
+		mouseEnabled:        opts.MouseEnabled,
+		splitPct:            defaultSplitPct,
 		theme:               LoadTheme(opts.K9sSkinsDir),
 		keyMap:              DefaultKeyMap(),
 		mdCache:             NewMarkdownCache(),
@@ -244,6 +312,11 @@ func NewModel(opts Options) *Model {
 		runID:               runID,
 		sessionSeq:          1,
 		sessionID:           formatSessionID(opts.Dispatcher, runID, 1),
+		prevPolicyMode:      initPolicy,
+		prevKopilotProfile:  initKP,
+		prevKopilotModel:    initKM,
+		hasPolicyBaseline:   hasPol,
+		hasKopilotBaseline:  hasKop,
 	}
 	return m
 }
@@ -331,11 +404,31 @@ func (m *Model) Init() tea.Cmd {
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		if msg.Width != m.width || msg.Height != m.height {
+			m.draggingDivider = false
+		}
 		m.width = msg.Width
 		m.height = msg.Height
 		if !m.userToggledDrawer && msg.Width > 0 {
 			m.drawerOpen = msg.Width >= drawerOpenMinWidth
 		}
+		return m, nil
+
+	case tea.BlurMsg:
+		m.draggingDivider = false
+		return m, nil
+
+	case tea.MouseWheelMsg:
+		return m, nil
+
+	case tea.MouseClickMsg:
+		return m.handleMouseClick(msg)
+
+	case tea.MouseMotionMsg:
+		return m.handleMouseMotion(msg)
+
+	case tea.MouseReleaseMsg:
+		m.draggingDivider = false
 		return m, nil
 
 	case tier0DoneMsg:
@@ -373,7 +466,8 @@ func (m *Model) handleTier0Done(msg tier0DoneMsg) (tea.Model, tea.Cmd) {
 	m.tier0Loading = false
 	m.tier0Cancel = nil
 
-	if m.disp != nil && m.disp.Workspace().ClusterContext != msg.prevCluster {
+	clusterChanged := m.disp != nil && m.disp.Workspace().ClusterContext != msg.prevCluster
+	if clusterChanged {
 		m.onClusterSwitched()
 		msg.pushHistory = false
 	}
@@ -390,6 +484,9 @@ func (m *Model) handleTier0Done(msg tier0DoneMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if m.disp != nil {
+		m.reconcileWorkspaceState(m.disp.Workspace(), clusterChanged)
+	}
 	if msg.view != nil {
 		m.applyView(msg.view, msg.pushHistory, msg.originCmd, msg.originTarget)
 		m.statusMsg = SanitizeInline(msg.view.Title)
@@ -631,6 +728,9 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 	if clusterChanged {
 		m.onClusterSwitched()
 	}
+	if m.disp != nil {
+		m.reconcileWorkspaceState(m.disp.Workspace(), clusterChanged)
+	}
 
 	tools := append([]string(nil), m.streamTools...)
 	steps := append([]toolTraceStep(nil), m.streamToolSteps...)
@@ -793,10 +893,64 @@ func (m *Model) appendChatEntry(e chatEntry) {
 func (m *Model) onClusterSwitched() {
 	m.scrubPendingConfirmations()
 	m.viewHistory = nil
+	m.seenNamespaces = nil
+	m.paletteCache.Namespaces = nil
+	m.paletteCache.Targets = nil
 	m.clearFilterState()
 	m.clearEnrichState()
 	m.liveTickSeq++
 	m.rotateSessionID()
+}
+
+func (m *Model) reconcileWorkspaceState(ws engine.WorkspaceState, clusterChanged bool) {
+	if clusterChanged {
+		m.prevPolicyMode = ws.PolicyMode
+		m.hasPolicyBaseline = ws.PolicyMode != ""
+		m.prevKopilotProfile = SanitizeInline(ws.ActiveKopilotProfile)
+		m.prevKopilotModel = SanitizeInline(ws.ActiveKopilotModel)
+		m.hasKopilotBaseline = m.prevKopilotProfile != "" || m.prevKopilotModel != ""
+		if m.prevKopilotModel != "" {
+			m.s2Label = m.prevKopilotModel
+		}
+		if rm := SanitizeInline(ws.ActiveRouterModel); rm != "" {
+			m.s1Label = rm
+		}
+		return
+	}
+
+	if ws.PolicyMode != "" {
+		if m.hasPolicyBaseline && ws.PolicyMode != m.prevPolicyMode {
+			m.scrubPendingConfirmations()
+		}
+		m.prevPolicyMode = ws.PolicyMode
+		m.hasPolicyBaseline = true
+	}
+
+	kp := SanitizeInline(ws.ActiveKopilotProfile)
+	km := SanitizeInline(ws.ActiveKopilotModel)
+	if kp != "" || km != "" {
+		if m.hasKopilotBaseline && (kp != m.prevKopilotProfile || km != m.prevKopilotModel) {
+			m.rotateSessionID()
+			m.scrubPendingConfirmations()
+			if km != "" && km != "key missing" && km != "unconfigured" {
+				lowNotice := strings.ToLower(m.startupNotice)
+				if strings.Contains(lowNotice, "tier-0 mode: s2 profile") ||
+					strings.Contains(lowNotice, "api key") ||
+					strings.Contains(lowNotice, "system 2 disabled") {
+					m.startupNotice = ""
+				}
+			}
+		}
+		m.prevKopilotProfile = kp
+		m.prevKopilotModel = km
+		m.hasKopilotBaseline = true
+		if km != "" {
+			m.s2Label = km
+		}
+	}
+	if rm := SanitizeInline(ws.ActiveRouterModel); rm != "" {
+		m.s1Label = rm
+	}
 }
 
 func (m *Model) hasPendingConfirmation() bool {
@@ -885,6 +1039,104 @@ func (m *Model) applyView(view *engine.ViewSpec, pushHistory bool, originCmd str
 	m.originCmd = originCmd
 	m.originTarget = cloneResourceRef(originTarget)
 	m.syncActiveResourceForView(view)
+	m.recordViewNamespaces(view)
+}
+
+func (m *Model) recordViewNamespaces(view *engine.ViewSpec) {
+	if m.disp != nil {
+		m.addSeenNamespace(m.disp.Workspace().Namespace)
+	}
+	if view == nil || view.Kind != engine.ViewDynamicTable {
+		return
+	}
+	if ClassifyDynamicTable(view) != TableSubModeResourceList {
+		return
+	}
+	nsCol := -1
+	isNSTable := strings.EqualFold(strings.TrimSpace(SanitizeInline(view.Title)), "Namespaces") ||
+		strings.EqualFold(strings.TrimSpace(SanitizeInline(view.Title)), "NS")
+	for i, c := range view.Columns {
+		up := strings.ToUpper(strings.TrimSpace(c.Name))
+		if up == "NAMESPACE" || up == "NS" || (isNSTable && up == "NAME") {
+			nsCol = i
+			break
+		}
+	}
+	if nsCol < 0 {
+		return
+	}
+	for _, r := range view.Rows {
+		if nsCol < len(r.Cells) {
+			m.addSeenNamespace(r.Cells[nsCol])
+		}
+	}
+}
+
+func (m *Model) addSeenNamespace(raw string) {
+	ns := strings.TrimSpace(SanitizeInline(raw))
+	if ns == "" || strings.EqualFold(ns, "all") || ns == "-" {
+		return
+	}
+	if slices.Contains(m.seenNamespaces, ns) || len(m.seenNamespaces) >= maxSeenNamespaces {
+		return
+	}
+	m.seenNamespaces = append(m.seenNamespaces, ns)
+}
+
+func (m *Model) snapshotPaletteCache() {
+	cache := PaletteCacheData{
+		Namespaces: []string{"all"},
+	}
+	if m.disp != nil {
+		ws := m.disp.Workspace()
+		m.addSeenNamespace(ws.Namespace)
+		if pcp, ok := m.disp.(engine.PaletteCacheProvider); ok && pcp != nil {
+			pc := pcp.CachedPaletteData()
+			cache.Contexts = append([]string(nil), pc.Contexts...)
+			cache.KopilotProfiles = append([]string(nil), pc.KopilotProfiles...)
+			cache.RouterProfiles = append([]string(nil), pc.RouterProfiles...)
+		}
+	}
+	cache.Namespaces = append(cache.Namespaces, m.seenNamespaces...)
+
+	if m.currentView != nil {
+		seenTarget := make(map[string]bool)
+		addTarget := func(ref *engine.ResourceRef, fallbackName string) {
+			var cand string
+			switch {
+			case ref != nil && ref.Name != "":
+				cand = ref.Name
+				if short := shortGraphKind(ref.Resource); short != "" && short != "node" {
+					cand = short + "/" + ref.Name
+				}
+			case fallbackName != "":
+				cand = fallbackName
+			}
+			cand = strings.TrimSpace(SanitizeInline(cand))
+			if cand == "" || seenTarget[cand] {
+				return
+			}
+			seenTarget[cand] = true
+			cache.Targets = append(cache.Targets, cand)
+		}
+		if ClassifyDynamicTable(m.currentView) == TableSubModeResourceList {
+			for _, row := range m.currentView.Rows {
+				if row.Ref != nil {
+					addTarget(row.Ref, "")
+				}
+				if len(cache.Targets) >= 32 {
+					break
+				}
+			}
+		}
+		if m.currentView.Graph != nil {
+			for _, n := range m.currentView.Graph.Nodes {
+				ref := n.Ref
+				addTarget(&ref, n.ID)
+			}
+		}
+	}
+	m.paletteCache = cache
 }
 
 func (m *Model) clampCursorForView(view *engine.ViewSpec, cur int) int {
@@ -917,7 +1169,7 @@ func (m *Model) syncActiveResourceForView(view *engine.ViewSpec) {
 	switch view.Kind {
 	case engine.ViewDynamicTable:
 		switch ClassifyDynamicTable(view) {
-		case TableSubModeContextList:
+		case TableSubModeContextList, TableSubModeModelList, TableSubModePolicyList:
 			m.disp.SetActiveResource(nil)
 		case TableSubModeResourceList:
 			filtered := FilterTableRows(view.Rows, m.activeFilter)
@@ -977,6 +1229,8 @@ func (m *Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case FocusCommand:
 		m.insertSingleLinePaste(&m.cmdInput, msg.Content)
+		m.cmdHistory.ResetBrowse()
+		m.paletteCursor = 0
 		return m, nil
 	case FocusFilter:
 		m.insertSingleLinePaste(&m.filterInput, msg.Content)
@@ -1215,6 +1469,7 @@ func (m *Model) cancelTier0() {
 }
 
 func (m *Model) openOverlay(kind OverlayKind) {
+	m.draggingDivider = false
 	if m.overlay == OverlayNone {
 		m.priorFocus = m.focus
 	}
@@ -1268,29 +1523,199 @@ func (m *Model) handleCommandKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mod
 	switch action {
 	case ActionCancelInput:
 		m.cmdInput.Reset()
+		m.cmdHistory.ResetBrowse()
+		m.paletteCursor = 0
 		m.setFocus(FocusCanvas)
+		return m, nil
+	case ActionCommandComplete:
+		match := MatchPalette(m.cmdInput.Value(), m.paletteCursor, m.paletteCache)
+		if next, ok := AcceptCommandCompletion(m.cmdInput.Value(), match); ok {
+			m.cmdInput.SetValue(next)
+			m.cmdInput.CursorEnd()
+			m.cmdHistory.ResetBrowse()
+			m.paletteCursor = 0
+		}
 		return m, nil
 	case ActionSubmit:
 		raw := strings.TrimSpace(m.cmdInput.Value())
 		m.cmdInput.Reset()
+		m.cmdHistory.ResetBrowse()
+		m.paletteCursor = 0
 		m.setFocus(FocusCanvas)
 		if raw == "" {
 			return m, nil
 		}
-		norm := ":" + strings.TrimPrefix(raw, ":")
-		return m.dispatchTier0(
-			engine.Action{Kind: engine.ActionCLI, Input: norm},
-			norm,
-			nil,
-			true,
-		)
+		m.cmdHistory.Record(raw)
+		return m.dispatchColonCommand(raw, engine.ActionCLI)
 	case ActionDelegateInput:
+		keyStr := msg.String()
+		switch keyStr {
+		case "up", "ctrl+p":
+			curVal := m.cmdInput.Value()
+			if m.cmdHistory.Idx() >= 0 || curVal == "" {
+				if val, ok := m.cmdHistory.StepUp(curVal == ""); ok {
+					m.cmdInput.SetValue(val)
+					m.cmdInput.CursorEnd()
+					m.paletteCursor = 0
+					return m, nil
+				}
+			}
+			match := MatchPalette(curVal, m.paletteCursor, m.paletteCache)
+			if len(match.Candidates) > 0 {
+				m.paletteCursor = clampIndex(m.paletteCursor-1, len(match.Candidates))
+			}
+			return m, nil
+		case "down", "ctrl+n":
+			if m.cmdHistory.Idx() >= 0 {
+				if val, _, handled := m.cmdHistory.StepDown(); handled {
+					m.cmdInput.SetValue(val)
+					m.cmdInput.CursorEnd()
+					m.paletteCursor = 0
+					return m, nil
+				}
+			}
+			match := MatchPalette(m.cmdInput.Value(), m.paletteCursor, m.paletteCache)
+			if len(match.Candidates) > 0 {
+				m.paletteCursor = clampIndex(m.paletteCursor+1, len(match.Candidates))
+			}
+			return m, nil
+		case "right":
+			if m.cmdInput.Position() >= len([]rune(m.cmdInput.Value())) {
+				match := MatchPalette(m.cmdInput.Value(), m.paletteCursor, m.paletteCache)
+				if next, ok := AcceptCommandCompletion(m.cmdInput.Value(), match); ok {
+					m.cmdInput.SetValue(next)
+					m.cmdInput.CursorEnd()
+					m.cmdHistory.ResetBrowse()
+					m.paletteCursor = 0
+					return m, nil
+				}
+			}
+		}
+
+		beforeVal := m.cmdInput.Value()
 		var cmd tea.Cmd
 		m.cmdInput, cmd = m.cmdInput.Update(msg)
+		afterVal := m.cmdInput.Value()
+		isNav := msg.Code == tea.KeyLeft || msg.Code == tea.KeyRight || msg.Code == tea.KeyHome || msg.Code == tea.KeyEnd
+		if beforeVal != afterVal || !isNav {
+			m.cmdHistory.ResetBrowse()
+		}
+		if beforeVal != afterVal {
+			m.paletteCursor = 0
+		}
 		return m, cmd
 	default:
 		return m, nil
 	}
+}
+
+func (m *Model) dispatchColonCommand(raw string, kind engine.ActionKind) (tea.Model, tea.Cmd) {
+	norm := ":" + strings.TrimPrefix(strings.TrimSpace(raw), ":")
+	if handled, next, cmd := m.handleLocalWorkspaceCommand(norm); handled {
+		return next, cmd
+	}
+	originCmd := pickerOriginCommand(norm)
+	return m.dispatchTier0(
+		engine.Action{Kind: kind, Input: norm},
+		originCmd,
+		nil,
+		true,
+	)
+}
+
+func pickerOriginCommand(norm string) string {
+	fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(norm), ":"))
+	if len(fields) == 0 {
+		return norm
+	}
+	switch strings.ToLower(fields[0]) {
+	case "model", "models":
+		return ":models"
+	case "policy", "mode":
+		return ":policy"
+	default:
+		return norm
+	}
+}
+
+func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model, tea.Cmd) {
+	fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(norm), ":"))
+	if len(fields) == 0 {
+		return false, m, nil
+	}
+	switch strings.ToLower(fields[0]) {
+	case "split":
+		for _, f := range fields[1:] {
+			if strings.HasPrefix(f, "-") {
+				m.statusMsg = fmt.Sprintf("Unknown split flag %q (usage: :split <25..80|reset>)", SanitizeInline(f))
+				return true, m, nil
+			}
+		}
+		if len(fields) == 1 {
+			m.statusMsg = fmt.Sprintf("Split: %d%% / %d%% (usage: :split <25..80|reset>)", m.splitPct, 100-m.splitPct)
+			return true, m, nil
+		}
+		if len(fields) > 2 {
+			m.statusMsg = "Usage: :split <25..80|reset>"
+			return true, m, nil
+		}
+		arg := strings.ToLower(strings.TrimSpace(fields[1]))
+		if arg == "reset" {
+			m.splitPct = defaultSplitPct
+			m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
+			return true, m, nil
+		}
+		pct, err := strconv.Atoi(arg)
+		if err != nil || pct < minSplitPct || pct > maxSplitPct {
+			m.statusMsg = fmt.Sprintf("Invalid split ratio %q: expected 25..80 or reset", SanitizeInline(fields[1]))
+			return true, m, nil
+		}
+		m.splitPct = pct
+		m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
+		return true, m, nil
+
+	case "mouse":
+		for _, f := range fields[1:] {
+			if strings.HasPrefix(f, "-") {
+				m.statusMsg = fmt.Sprintf("Unknown mouse flag %q (usage: :mouse [on|off])", SanitizeInline(f))
+				return true, m, nil
+			}
+		}
+		if len(fields) == 1 {
+			m.mouseEnabled = !m.mouseEnabled
+			if !m.mouseEnabled {
+				m.draggingDivider = false
+			}
+			m.statusMsg = fmt.Sprintf("Mouse mode: %s", onOffLabel(m.mouseEnabled))
+			return true, m, nil
+		}
+		if len(fields) > 2 {
+			m.statusMsg = "Usage: :mouse [on|off]"
+			return true, m, nil
+		}
+		switch strings.ToLower(strings.TrimSpace(fields[1])) {
+		case "on":
+			m.mouseEnabled = true
+			m.statusMsg = "Mouse mode: on"
+		case "off":
+			m.mouseEnabled = false
+			m.draggingDivider = false
+			m.statusMsg = "Mouse mode: off"
+		default:
+			m.statusMsg = fmt.Sprintf("Invalid mouse mode %q: expected on or off", SanitizeInline(fields[1]))
+		}
+		return true, m, nil
+
+	default:
+		return false, m, nil
+	}
+}
+
+func onOffLabel(v bool) string {
+	if v {
+		return "on"
+	}
+	return "off"
 }
 
 func (m *Model) handleFilterKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -1323,6 +1748,7 @@ func (m *Model) handleChatKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model,
 	switch action {
 	case ActionToggleDrawer:
 		m.drawerOpen = false
+		m.draggingDivider = false
 		m.userToggledDrawer = true
 		m.setFocus(FocusCanvas)
 		return m, nil
@@ -1332,6 +1758,8 @@ func (m *Model) handleChatKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model,
 	case ActionSwitchFocus:
 		m.setFocus(FocusCanvas)
 		return m, nil
+	case ActionResizeLeft, ActionResizeRight:
+		return m.handleResizeAction(action)
 	case ActionPageUp:
 		m.chatScrollBack += 5
 		return m, nil
@@ -1349,12 +1777,7 @@ func (m *Model) handleChatKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model,
 		}
 		m.chatInput.Reset()
 		if !strings.ContainsRune(trimmed, '\n') && strings.HasPrefix(trimmed, ":") {
-			return m.dispatchTier0(
-				engine.Action{Kind: engine.ActionShortcut, Input: trimmed, Deep: false},
-				trimmed,
-				nil,
-				true,
-			)
+			return m.dispatchColonCommand(trimmed, engine.ActionShortcut)
 		}
 		m.appendChatEntry(chatEntry{
 			id:      fmt.Sprintf("user-%d", len(m.chatEntries)+1),
@@ -1389,6 +1812,9 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 		} else {
 			m.drawerOpen = !m.drawerOpen
 		}
+		if !m.drawerOpen {
+			m.draggingDivider = false
+		}
 		return m, nil
 	case ActionSwitchFocus, ActionFocusChat:
 		m.drawerOpen = true
@@ -1397,8 +1823,13 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 		return m, nil
 	case ActionOpenCommand:
 		m.cmdInput.Reset()
+		m.cmdHistory.ResetBrowse()
+		m.paletteCursor = 0
+		m.snapshotPaletteCache()
 		m.setFocus(FocusCommand)
 		return m, nil
+	case ActionResizeLeft, ActionResizeRight, ActionResizeReset:
+		return m.handleResizeAction(action)
 	case ActionOpenFilter:
 		return m.handleOpenFilter()
 	case ActionCanvasEsc:
@@ -1536,6 +1967,43 @@ func (m *Model) handleCanvasEnter() (tea.Model, tea.Cmd) {
 			)
 		}
 		return m.dispatchTier0Target("describe")
+	case TableSubModeModelList:
+		var profile, role string
+		if len(row.Cells) >= 3 {
+			profile = strings.TrimSpace(row.Cells[1])
+			role = strings.ToLower(strings.TrimSpace(row.Cells[2]))
+		} else if r, p, ok := strings.Cut(row.ID, ":"); ok {
+			role = strings.ToLower(strings.TrimSpace(r))
+			profile = strings.TrimSpace(p)
+		}
+		if profile == "" {
+			return m, nil
+		}
+		cmdText := ":model kopilot " + profile
+		if role == engine.ModelRoleRouter {
+			cmdText = ":model router " + profile
+		}
+		return m.dispatchTier0(
+			engine.Action{Kind: engine.ActionCLI, Input: cmdText},
+			":models",
+			nil,
+			false,
+		)
+	case TableSubModePolicyList:
+		mode := strings.TrimSpace(row.ID)
+		if mode == "" && len(row.Cells) >= 2 {
+			mode = strings.TrimSpace(row.Cells[1])
+		}
+		if mode == "" {
+			return m, nil
+		}
+		cmdText := ":policy " + mode
+		return m.dispatchTier0(
+			engine.Action{Kind: engine.ActionCLI, Input: cmdText},
+			":policy",
+			nil,
+			false,
+		)
 	case TableSubModeDetailYAML:
 		return m, nil
 	default:
@@ -1770,24 +2238,28 @@ func (m *Model) dispatchAI(act engine.Action) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// View renders the complete terminal frame with AltScreen=true and SGR-only sanitized lines.
+// View renders the complete terminal frame with AltScreen=true, mouse reporting state,
+// and SGR-only sanitized lines.
 func (m *Model) View() tea.View {
 	var v tea.View
 	v.AltScreen = true
+	if m.mouseEnabled {
+		v.MouseMode = tea.MouseModeCellMotion
+	} else {
+		v.MouseMode = tea.MouseModeNone
+	}
+	v.ReportFocus = m.mouseEnabled
 
 	if m.width <= 0 || m.height <= 0 {
 		v.SetContent("")
 		return v
 	}
 
-	ws := engine.WorkspaceState{PolicyMode: engine.PolicyObserve}
-	if m.disp != nil {
-		ws = m.disp.Workspace()
-	}
+	ws := m.effectiveHeaderWorkspace()
 
 	var topLines []string
 	topLines = append(topLines, m.renderPersistentHeader(ws)...)
-	if m.enrichBanner != "" && m.height >= 10 {
+	if m.isAlertEnrichBannerVisible() {
 		sevColor := cockpitSeverityColor(m.enrichSev, m.theme)
 		prefix := "✦ S1: "
 		if m.enrichMode != "" {
@@ -1798,8 +2270,15 @@ func (m *Model) View() tea.View {
 			Bold(true).
 			Render(fitPlainCell(prefix+m.enrichBanner, m.width)))
 	}
+	var cmdMatch PaletteMatch
 	if m.focus == FocusCommand {
-		topLines = append(topLines, clipToWidth(SanitizeMultiline(m.cmdInput.View()), m.width))
+		rawCmd := m.cmdInput.Value()
+		cmdMatch = MatchPalette(rawCmd, m.paletteCursor, m.paletteCache)
+		cmdLine := StripNonSGR(strings.ReplaceAll(m.cmdInput.View(), "\r", ""))
+		if cmdMatch.GhostSuffix != "" {
+			cmdLine += FormatGhostSuffix(cmdMatch.GhostSuffix, m.theme)
+		}
+		topLines = append(topLines, clipToWidth(StripNonSGR(cmdLine), m.width))
 	} else if m.focus == FocusFilter {
 		topLines = append(topLines, clipToWidth(SanitizeMultiline(m.filterInput.View()), m.width))
 	}
@@ -1839,6 +2318,14 @@ func (m *Model) View() tea.View {
 		middleLines = strings.Split(res.Content, "\n")
 	} else {
 		middleLines = m.renderWorkspaceBody(ws, bodyH)
+		if m.focus == FocusCommand && len(cmdMatch.Candidates) > 0 {
+			if popup := RenderCommandPalettePopup(cmdMatch, m.theme, m.width, bodyH); len(popup) > 0 {
+				middleLines = padLineSlice(middleLines, m.width, bodyH)
+				for i := 0; i < len(popup) && i < len(middleLines); i++ {
+					middleLines[i] = clipToWidth(popup[i], m.width)
+				}
+			}
+		}
 	}
 
 	all := make([]string, 0, m.height)
@@ -1849,144 +2336,185 @@ func (m *Model) View() tea.View {
 	return v
 }
 
-func (m *Model) renderPersistentHeader(ws engine.WorkspaceState) []string {
-	if m.width < 96 || m.height < 16 {
-		lines := []string{m.renderTopHeader(ws)}
-		if m.height >= 12 {
-			lines = append(lines, m.renderViewStackBar(ws))
+func (m *Model) effectiveHeaderWorkspace() engine.WorkspaceState {
+	ws := engine.WorkspaceState{PolicyMode: engine.PolicyObserve}
+	if m.disp != nil {
+		ws = m.disp.Workspace()
+	}
+	if strings.TrimSpace(ws.ActiveKopilotModel) == "" {
+		ws.ActiveKopilotModel = m.s2Label
+	}
+	if strings.TrimSpace(ws.ActiveRouterModel) == "" {
+		ws.ActiveRouterModel = m.s1Label
+	}
+	return ws
+}
+
+func (m *Model) isAlertEnrichBannerVisible() bool {
+	return m.enrichBanner != "" &&
+		m.height >= 10 &&
+		(m.enrichSev == engine.SeverityWarning || m.enrichSev == engine.SeverityCritical)
+}
+
+func (m *Model) handleResizeAction(action KeyAction) (tea.Model, tea.Cmd) {
+	if !m.drawerOpen || m.width < splitMinWidth {
+		m.statusMsg = "Split resize requires open Kopilot drawer (width >= 60)"
+		return m, nil
+	}
+	cur := m.effectiveSplitPct()
+	minBoundPct, maxBoundPct := m.splitPctBounds()
+	switch action {
+	case ActionResizeLeft:
+		eff := min(max(cur, minBoundPct), maxBoundPct)
+		cur = max(eff-5, minBoundPct)
+	case ActionResizeRight:
+		eff := min(max(cur, minBoundPct), maxBoundPct)
+		cur = min(eff+5, maxBoundPct)
+	case ActionResizeReset:
+		switch cur {
+		case 62:
+			cur = 50
+		case 50:
+			cur = 75
+		default:
+			cur = 62
 		}
-		return lines
 	}
+	m.splitPct = cur
+	m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
+	return m, nil
+}
 
-	pal := m.theme.Palette()
-	barBg := lipgloss.Color(pal.BadgeBg)
-	ctxName := nonEmpty(SanitizeInline(ws.ClusterContext), "none")
-	ns := nonEmpty(SanitizeInline(ws.Namespace), "all")
-	mode := nonEmpty(SanitizeInline(string(ws.PolicyMode)), string(engine.PolicyObserve))
-	red := nonEmpty(SanitizeInline(string(m.redactionMode)), string(engine.RedactionSafeProjection))
-	sel := "none"
-	if ws.ActiveResource != nil && ws.ActiveResource.Name != "" {
-		sel = SanitizeInline(ws.ActiveResource.FQN())
+func (m *Model) splitPctBounds() (minPct, maxPct int) {
+	avail := max(m.width, 1)
+	minPct = max(minSplitPct, (minSplitPaneCols*100+avail-1)/avail)
+	maxPct = min(maxSplitPct, ((avail-1-minSplitPaneCols)*100)/avail)
+	if minPct > maxPct {
+		return minSplitPct, maxSplitPct
 	}
-	modeColor, s2Color := m.headerStatusColors(ws.PolicyMode, pal)
+	return minPct, maxPct
+}
 
-	logoLines, logoW := renderKaisHeaderLogo(m.theme, m.version, pal.BadgeBg)
-	midSep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render(" │ ")
-	sep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render(" │ ")
-	leftW := max(m.width-logoW-3, 12)
-
-	nsSeg := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(barBg).Render("ns:" + ns)
-	modeSeg := lipgloss.NewStyle().Foreground(lipgloss.Color(modeColor)).Background(barBg).Bold(true).Render("mode:" + mode + " ")
-	fixedRow0W := 5 + 3 + lipgloss.Width("ns:"+ns) + 3 + lipgloss.Width("mode:"+mode+" ")
-	maxCtxW := max(leftW-fixedRow0W, 8)
-	ctxLabel := ctxName
-	if lipgloss.Width(ctxLabel) > maxCtxW {
-		ctxLabel = strings.TrimRight(fitPlainCell(ctxLabel, maxCtxW), " ")
+func (m *Model) effectiveSplitPct() int {
+	if m.splitPct >= minSplitPct && m.splitPct <= maxSplitPct {
+		return m.splitPct
 	}
-	row0Left := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.BorderFocus)).Background(barBg).Bold(true).Render(" ctx:"+ctxLabel) +
-		sep + nsSeg + sep + modeSeg
+	return defaultSplitPct
+}
 
-	row1Left := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(barBg).Render(" S1:"+m.s1Label) +
-		sep + lipgloss.NewStyle().Foreground(lipgloss.Color(s2Color)).Background(barBg).Bold(true).Render("S2:"+m.s2Label) +
-		sep + lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render("sel:"+sel) +
-		sep + lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render("red:"+red+" ")
+func (m *Model) computeSplitWidths() (leftW, divX, rightW int) {
+	if !m.drawerOpen {
+		return m.width, -1, 0
+	}
+	if m.width < splitMinWidth {
+		return m.width, -1, m.width
+	}
+	rawLeft := (m.width * m.effectiveSplitPct()) / 100
+	maxLeft := max(m.width-1-minSplitPaneCols, minSplitPaneCols)
+	leftW = min(max(rawLeft, minSplitPaneCols), maxLeft)
+	divX = leftW
+	rightW = max(m.width-leftW-1, 0)
+	return leftW, divX, rightW
+}
 
-	row2Left := m.renderViewStackContent(ws, pal.BadgeBg, true)
+func (m *Model) bodyRowBounds(ws engine.WorkspaceState) (startY, endY int) {
+	hl := buildHeaderSpec(ws, m.version, m.redactionMode, m.pathBreadcrumb(), m.theme, m.width, m.height)
+	topCount := len(hl.lines)
+	if m.isAlertEnrichBannerVisible() {
+		topCount++
+	}
+	if m.focus == FocusCommand || m.focus == FocusFilter {
+		topCount++
+	}
+	if m.startupNotice != "" && m.height >= 6 {
+		topCount++
+	}
+	bottomCount := 1
+	if m.currentView != nil && len(m.currentView.Chips) > 0 && m.height >= 8 {
+		bottomCount++
+	}
+	return topCount, max(m.height-bottomCount, topCount)
+}
 
-	leftRows := [3]string{row0Left, row1Left, row2Left}
-	out := make([]string, 3)
-	for i := range 3 {
-		cell := clipToWidth(leftRows[i], leftW)
-		if lw := lipgloss.Width(cell); lw < leftW {
-			cell += lipgloss.NewStyle().Background(barBg).Render(strings.Repeat(" ", leftW-lw))
+func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	if !m.mouseEnabled || m.overlay != OverlayNone || msg.Button != tea.MouseLeft {
+		return m, nil
+	}
+	ws := m.effectiveHeaderWorkspace()
+	if m.drawerOpen && m.width >= splitMinWidth {
+		_, divX, _ := m.computeSplitWidths()
+		bodyStart, bodyEnd := m.bodyRowBounds(ws)
+		if msg.Y >= bodyStart && msg.Y < bodyEnd && msg.X >= divX-1 && msg.X <= divX+1 {
+			m.draggingDivider = true
+			return m, nil
 		}
-		out[i] = clipToWidth(cell+midSep+logoLines[i], m.width)
-	}
-	return out
-}
-
-func (m *Model) headerStatusColors(policyMode engine.PolicyMode, pal Palette) (string, string) {
-	modeColor := m.theme.StatusAdd
-	switch policyMode {
-	case engine.PolicyPropose:
-		modeColor = m.theme.StatusHighlight
-	case engine.PolicyAutoSafe:
-		modeColor = m.theme.StatusModify
-	}
-	s2Color := pal.AccentCyan
-	if strings.Contains(m.s2Label, "missing") || m.s2Label == "unconfigured" {
-		s2Color = m.theme.StatusHighlight
-	}
-	return modeColor, s2Color
-}
-
-func (m *Model) renderTopHeader(ws engine.WorkspaceState) string {
-	pal := m.theme.Palette()
-	ctxName := nonEmpty(SanitizeInline(ws.ClusterContext), "none")
-	ns := nonEmpty(SanitizeInline(ws.Namespace), "all")
-	mode := nonEmpty(SanitizeInline(string(ws.PolicyMode)), string(engine.PolicyObserve))
-	red := nonEmpty(SanitizeInline(string(m.redactionMode)), string(engine.RedactionSafeProjection))
-	sel := "none"
-	if ws.ActiveResource != nil && ws.ActiveResource.Name != "" {
-		sel = SanitizeInline(ws.ActiveResource.FQN())
 	}
 
-	barBg := lipgloss.Color(pal.BadgeBg)
-	sep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render("│")
-	mutedChip := func(s string) string {
-		return lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(barBg).Render(s)
-	}
-	modeColor, s2Color := m.headerStatusColors(ws.PolicyMode, pal)
-
-	parts := []string{
-		lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.BorderFocus)).Background(barBg).Bold(true).Render(" ctx:" + ctxName + " "),
-		mutedChip(" ns:" + ns + " "),
-		lipgloss.NewStyle().Foreground(lipgloss.Color(modeColor)).Background(barBg).Bold(true).Render(" mode:" + mode + " "),
-		mutedChip(" S1:" + m.s1Label + " "),
-		lipgloss.NewStyle().Foreground(lipgloss.Color(s2Color)).Background(barBg).Bold(true).Render(" S2:" + m.s2Label + " "),
-		lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render(" sel:" + sel + " "),
-		lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render(" red:" + red + " "),
-	}
-	leftLine := strings.Join(parts, sep)
-	if m.width >= 48 {
-		rightBadge := styleTitle(m.theme).Render(" " + m.version + " · " + BrandCredit + " ")
-		rw := lipgloss.Width(rightBadge)
-		leftW := max(m.width-rw, 8)
-		leftClipped := clipToWidth(leftLine, leftW)
-		if lw := lipgloss.Width(leftClipped); lw < leftW {
-			leftClipped += lipgloss.NewStyle().Background(barBg).Render(strings.Repeat(" ", leftW-lw))
-		}
-		return clipToWidth(leftClipped+rightBadge, m.width)
-	}
-	if lw := lipgloss.Width(leftLine); lw < m.width {
-		leftLine += lipgloss.NewStyle().Background(barBg).Render(strings.Repeat(" ", m.width-lw))
-	}
-	return clipToWidth(leftLine, m.width)
-}
-
-func (m *Model) renderViewStackBar(ws engine.WorkspaceState) string {
-	pal := m.theme.Palette()
-	bg := lipgloss.Color(pal.SurfaceBg)
-	line := m.renderViewStackContent(ws, pal.SurfaceBg, false)
-	if lw := lipgloss.Width(line); lw < m.width {
-		line += lipgloss.NewStyle().Background(bg).Render(strings.Repeat(" ", m.width-lw))
-	}
-	return clipToWidth(line, m.width)
-}
-
-func (m *Model) renderViewStackContent(ws engine.WorkspaceState, bgHex string, compactHints bool) string {
-	pal := m.theme.Palette()
-	bg := lipgloss.Color(bgHex)
-	tierBadge := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Background(bg).Bold(true).Render(" ● Tier-0 Local")
+	hl := buildHeaderSpec(ws, m.version, m.redactionMode, m.pathBreadcrumb(), m.theme, m.width, m.height).layout
+	var targetCmd string
 	switch {
-	case m.aiStreaming:
-		tierBadge = lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Background(bg).Bold(true).Render(" ◉ System-2 Thinking")
-	case m.tier0Loading:
-		tierBadge = lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.BorderFocus)).Background(bg).Bold(true).Render(" ◌ Tier-0 Loading")
-	case m.currentView != nil && m.currentView.Tier == engine.TierSystem2Deep:
-		tierBadge = lipgloss.NewStyle().Foreground(lipgloss.Color(pal.AccentCyan)).Background(bg).Bold(true).Render(" ◉ System-2 Active")
+	case hl.HasContext && hl.Context.contains(msg.X, msg.Y):
+		targetCmd = ":ctx"
+	case hl.HasPolicy && hl.Policy.contains(msg.X, msg.Y):
+		targetCmd = ":policy"
+	case (hl.HasKopilot && hl.Kopilot.contains(msg.X, msg.Y)) || (hl.HasRouter && hl.Router.contains(msg.X, msg.Y)):
+		targetCmd = ":models"
+	}
+	if targetCmd == "" {
+		return m, nil
 	}
 
+	if m.focus == FocusCommand {
+		m.cmdInput.Reset()
+		m.cmdHistory.ResetBrowse()
+		m.paletteCursor = 0
+		m.setFocus(FocusCanvas)
+	} else if m.focus == FocusFilter {
+		m.filterInput.Blur()
+		m.setFocus(FocusCanvas)
+	}
+	if m.aiStreaming {
+		m.statusMsg = "AI stream active — press Ctrl-C to cancel first"
+		return m, nil
+	}
+	return m.dispatchTier0(
+		engine.Action{Kind: engine.ActionCLI, Input: targetCmd},
+		targetCmd,
+		nil,
+		true,
+	)
+}
+
+func (m *Model) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
+	if !m.mouseEnabled || !m.draggingDivider {
+		return m, nil
+	}
+	if m.overlay != OverlayNone || !m.drawerOpen || m.width < splitMinWidth || msg.Button != tea.MouseLeft {
+		m.draggingDivider = false
+		return m, nil
+	}
+	avail := max(m.width, 1)
+	pct := (msg.X * 100) / avail
+	minBoundPct, maxBoundPct := m.splitPctBounds()
+	m.splitPct = min(max(pct, minBoundPct), maxBoundPct)
+	m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
+	return m, nil
+}
+
+// HeaderLayout computes the pure clickable header hitboxes for ws within a width x height viewport.
+func HeaderLayout(ws engine.WorkspaceState, width, height int) HeaderLayoutInfo {
+	if width <= 0 || height <= 0 {
+		return HeaderLayoutInfo{}
+	}
+	return buildHeaderSpec(ws, DefaultVersion, engine.RedactionSafeProjection, "", DefaultTheme(), width, height).layout
+}
+
+type headerRenderSpec struct {
+	lines  []string
+	layout HeaderLayoutInfo
+}
+
+func (m *Model) pathBreadcrumb() string {
 	stackNames := make([]string, 0, len(m.viewHistory)+1)
 	for _, h := range m.viewHistory {
 		if h.View != nil {
@@ -2001,31 +2529,318 @@ func (m *Model) renderViewStackContent(ws engine.WorkspaceState, bgHex string, c
 	if len(stackNames) > 4 {
 		stackNames = append([]string{"…"}, stackNames[len(stackNames)-3:]...)
 	}
+	return strings.Join(stackNames, " › ")
+}
 
-	liveText := ""
-	if m.isLiveDashView() {
-		if m.livePaused {
-			liveText = lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Background(bg).Bold(true).Render("  ⏸ PAUSED")
-		} else {
-			liveText = lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Background(bg).Bold(true).Render("  ● LIVE")
+func buildHeaderSpec(
+	ws engine.WorkspaceState,
+	version string,
+	redMode engine.RedactionMode,
+	pathText string,
+	theme Theme,
+	width, height int,
+) headerRenderSpec {
+	if width <= 0 || height <= 0 {
+		return headerRenderSpec{}
+	}
+	pal := theme.Palette()
+	barBg := lipgloss.Color(pal.BadgeBg)
+	ctxName := nonEmpty(SanitizeInline(ws.ClusterContext), "none")
+	serverVer := nonEmpty(SanitizeInline(ws.ServerVersion), "unknown")
+	pathVal := nonEmpty(SanitizeInline(pathText), ":po")
+	kopModel := nonEmpty(SanitizeInline(ws.ActiveKopilotModel), "unconfigured")
+	rtrModel := nonEmpty(SanitizeInline(ws.ActiveRouterModel), "off")
+	modeColor, s2Color := headerStatusColorsFor(ws.PolicyMode, kopModel, theme, pal)
+	verStr := nonEmpty(SanitizeInline(version), DefaultVersion)
+
+	if width < 96 || height < 16 {
+		return buildCompactHeaderSpec(ctxName, serverVer, pathVal, ws.PolicyMode, kopModel, rtrModel, verStr, modeColor, s2Color, theme, pal, width, height)
+	}
+
+	logoLines, logoW := renderKaisHeaderLogo(theme, verStr, pal.BadgeBg)
+	midSep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render(" │ ")
+	leftW := max(width-logoW-3, 12)
+	const gapW = 2
+	colGap := lipgloss.NewStyle().Background(barBg).Render("  ")
+
+	col2Cap := 36
+	compactCol2 := false
+	if width < 110 {
+		col2Cap = 28
+		compactCol2 = true
+	}
+	col2W := min(col2Cap, max(leftW/2, 14))
+	col1W := max(leftW-col2W-gapW, 8)
+	col2X := col1W + gapW
+
+	ctxVal := middleTruncatePlain(ctxName, max(col1W-len("Context: "), 4))
+	verVal := clipWithEllipsis(serverVer, max(col1W-len("K8s Rev: "), 4))
+	pathValFit := clipWithEllipsis(pathVal, max(col1W-len("Path: "), 4))
+
+	polLabel := formatPolicyHeaderSegment(ws.PolicyMode, redMode, compactCol2)
+	kopLabel := "Kopilot: " + kopModel
+	rtrLabel := "Router: " + rtrModel
+
+	c1Row0 := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Background(barBg).Bold(true).Render("Context: " + ctxVal)
+	c1Row1 := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Background(barBg).Render("K8s Rev: " + verVal)
+	c1Row2 := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(barBg).Render("Path: " + pathValFit)
+
+	c2Row0 := lipgloss.NewStyle().Foreground(lipgloss.Color(modeColor)).Background(barBg).Bold(true).Render(clipWithEllipsis(polLabel, col2W))
+	c2Row1 := lipgloss.NewStyle().Foreground(lipgloss.Color(s2Color)).Background(barBg).Bold(true).Render(clipWithEllipsis(kopLabel, col2W))
+	c2Row2 := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Background(barBg).Render(clipWithEllipsis(rtrLabel, col2W))
+
+	padBg := func(s string, targetW int) string {
+		clipped := clipToWidth(s, targetW)
+		if w := lipgloss.Width(clipped); w < targetW {
+			clipped += lipgloss.NewStyle().Background(barBg).Render(strings.Repeat(" ", targetW-w))
+		}
+		return clipped
+	}
+
+	leftRows := [3]string{
+		padBg(c1Row0, col1W) + colGap + padBg(c2Row0, col2W),
+		padBg(c1Row1, col1W) + colGap + padBg(c2Row1, col2W),
+		padBg(c1Row2, col1W) + colGap + padBg(c2Row2, col2W),
+	}
+	out := make([]string, 3)
+	for i := range 3 {
+		out[i] = clipToWidth(padBg(leftRows[i], leftW)+midSep+logoLines[i], width)
+	}
+
+	return headerRenderSpec{
+		lines: out,
+		layout: HeaderLayoutInfo{
+			Context:    HeaderRect{X: 0, Y: 0, W: min(lipgloss.Width(c1Row0), col1W)},
+			HasContext: true,
+			Policy:     HeaderRect{X: col2X, Y: 0, W: min(lipgloss.Width(c2Row0), col2W)},
+			HasPolicy:  true,
+			Kopilot:    HeaderRect{X: col2X, Y: 1, W: min(lipgloss.Width(c2Row1), col2W)},
+			HasKopilot: true,
+			Router:     HeaderRect{X: col2X, Y: 2, W: min(lipgloss.Width(c2Row2), col2W)},
+			HasRouter:  true,
+		},
+	}
+}
+
+func buildCompactHeaderSpec(
+	ctxName, serverVer, pathVal string,
+	policyMode engine.PolicyMode,
+	kopModel, rtrModel, verStr, modeColor, s2Color string,
+	theme Theme,
+	pal Palette,
+	width, height int,
+) headerRenderSpec {
+	barBg := lipgloss.Color(pal.BadgeBg)
+	sepPlain := " │ "
+	sep := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(barBg).Render(sepPlain)
+
+	var rightBadge string
+	rightW := 0
+	if width >= 48 {
+		rightBadge = styleTitle(theme).Render(" " + verStr + " · " + BrandCredit + " ")
+		rightW = lipgloss.Width(rightBadge)
+	}
+	availLeft := max(width-rightW, 0)
+
+	var layout HeaderLayoutInfo
+	polShort := shortPolicyName(policyMode)
+
+	// Row 0 proportionally guarantees Context:, Policy:, Kopilot: visibility at W=80.
+	ctxFull := "Context: " + ctxName
+	polFull := "Policy: " + polShort
+	kopFull := "Kopilot: " + kopModel
+
+	var row0Parts []string
+	var row0Rects []HeaderRect
+	switch {
+	case availLeft >= 48:
+		const twoSeps = 6
+		budget := max(availLeft-twoSeps, 12)
+		pW := min(max(lipgloss.Width(polFull), 13), min(17, budget/3))
+		rem := budget - pW
+		kNat := lipgloss.Width(kopFull)
+		cNat := lipgloss.Width(ctxFull)
+		cW := min(cNat, max(rem/2, 12))
+		kW := min(kNat, max(rem-cW, 12))
+		if cW+kW < rem {
+			extra := rem - (cW + kW)
+			cAdd := min(max(cNat-cW, 0), extra)
+			cW += cAdd
+			kW += extra - cAdd
+		} else if cW+kW > rem {
+			cW = rem / 2
+			kW = rem - cW
+		}
+		cTxt := clipWithEllipsis(ctxFull, cW)
+		pTxt := clipWithEllipsis(polFull, pW)
+		kTxt := clipWithEllipsis(kopFull, kW)
+		row0Parts = []string{
+			lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Background(barBg).Bold(true).Render(cTxt),
+			lipgloss.NewStyle().Foreground(lipgloss.Color(modeColor)).Background(barBg).Bold(true).Render(pTxt),
+			lipgloss.NewStyle().Foreground(lipgloss.Color(s2Color)).Background(barBg).Bold(true).Render(kTxt),
+		}
+		x := 0
+		row0Rects = append(row0Rects, HeaderRect{X: x, Y: 0, W: lipgloss.Width(cTxt)})
+		x += lipgloss.Width(cTxt) + 3
+		row0Rects = append(row0Rects, HeaderRect{X: x, Y: 0, W: lipgloss.Width(pTxt)})
+		x += lipgloss.Width(pTxt) + 3
+		row0Rects = append(row0Rects, HeaderRect{X: x, Y: 0, W: lipgloss.Width(kTxt)})
+	case availLeft >= 24:
+		budget := availLeft - 3
+		pW := min(lipgloss.Width(polFull), max(budget/2, 9))
+		cW := max(budget-pW, 8)
+		cTxt := clipWithEllipsis(ctxFull, cW)
+		pTxt := clipWithEllipsis(polFull, pW)
+		row0Parts = []string{
+			lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Background(barBg).Bold(true).Render(cTxt),
+			lipgloss.NewStyle().Foreground(lipgloss.Color(modeColor)).Background(barBg).Bold(true).Render(pTxt),
+		}
+		x := 0
+		row0Rects = append(row0Rects, HeaderRect{X: x, Y: 0, W: lipgloss.Width(cTxt)})
+		x += lipgloss.Width(cTxt) + 3
+		row0Rects = append(row0Rects, HeaderRect{X: x, Y: 0, W: lipgloss.Width(pTxt)})
+	default:
+		cTxt := clipWithEllipsis(ctxFull, max(availLeft, 1))
+		row0Parts = []string{
+			lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Background(barBg).Bold(true).Render(cTxt),
+		}
+		if availLeft > 0 {
+			row0Rects = append(row0Rects, HeaderRect{X: 0, Y: 0, W: lipgloss.Width(cTxt)})
 		}
 	}
-
-	stackText := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(bg).Render("  ViewStack: ") +
-		lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.Fg)).Background(bg).Render(strings.Join(stackNames, " › "))
-
-	drawerLabel := "Ctrl-T:Kopilot"
-	if m.drawerOpen {
-		drawerLabel = "Tab/Esc:Pane"
+	if len(row0Rects) >= 1 {
+		layout.Context = row0Rects[0]
+		layout.HasContext = layout.Context.W > 0
 	}
-	var hints string
-	if compactHints {
-		hints = fmt.Sprintf("  %s  Ctrl-V  ?:Help", drawerLabel)
-	} else {
-		hints = fmt.Sprintf("   %s  Ctrl-V:Payload  ?:Help  ns:%s", drawerLabel, nonEmpty(SanitizeInline(ws.Namespace), "all"))
+	if len(row0Rects) >= 2 {
+		layout.Policy = row0Rects[1]
+		layout.HasPolicy = layout.Policy.W > 0
 	}
-	hintText := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(bg).Render(hints)
-	return tierBadge + liveText + stackText + hintText
+	if len(row0Rects) >= 3 {
+		layout.Kopilot = row0Rects[2]
+		layout.HasKopilot = layout.Kopilot.W > 0
+	}
+
+	leftClipped := clipToWidth(strings.Join(row0Parts, sep), availLeft)
+	if lw := lipgloss.Width(leftClipped); lw < availLeft {
+		leftClipped += lipgloss.NewStyle().Background(barBg).Render(strings.Repeat(" ", availLeft-lw))
+	}
+	row0 := clipToWidth(leftClipped+rightBadge, width)
+
+	lines := []string{row0}
+	if height >= 12 {
+		surfBg := lipgloss.Color(pal.SurfaceBg)
+		sep2 := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Background(surfBg).Render(sepPlain)
+		kvText := "K8s Rev: " + serverVer
+		ptText := "Path: " + pathVal
+		rtText := "Router: " + rtrModel
+
+		var row1 string
+		if width >= 48 {
+			budget := max(width-6, 12)
+			kvW := min(lipgloss.Width(kvText), max(budget/3, 12))
+			rtW := min(lipgloss.Width(rtText), max(budget/3, 12))
+			ptW := max(budget-kvW-rtW, 8)
+			kvFit := clipWithEllipsis(kvText, kvW)
+			ptFit := clipWithEllipsis(ptText, ptW)
+			rtFit := clipWithEllipsis(rtText, rtW)
+			kvStyled := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Background(surfBg).Render(kvFit)
+			ptStyled := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Background(surfBg).Render(ptFit)
+			rtStyled := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Background(surfBg).Render(rtFit)
+			row1 = kvStyled + sep2 + ptStyled + sep2 + rtStyled
+			rtX := lipgloss.Width(kvFit) + 3 + lipgloss.Width(ptFit) + 3
+			layout.Router = HeaderRect{X: rtX, Y: 1, W: lipgloss.Width(rtFit)}
+			layout.HasRouter = layout.Router.W > 0
+		} else {
+			rtFit := clipWithEllipsis(kvText+" · "+rtText, width)
+			row1 = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Background(surfBg).Render(rtFit)
+		}
+		if lw := lipgloss.Width(row1); lw < width {
+			row1 += lipgloss.NewStyle().Background(surfBg).Render(strings.Repeat(" ", width-lw))
+		}
+		lines = append(lines, clipToWidth(row1, width))
+	}
+
+	return headerRenderSpec{lines: lines, layout: layout}
+}
+
+func (m *Model) renderPersistentHeader(ws engine.WorkspaceState) []string {
+	return buildHeaderSpec(ws, m.version, m.redactionMode, m.pathBreadcrumb(), m.theme, m.width, m.height).lines
+}
+
+func formatPolicyHeaderSegment(policyMode engine.PolicyMode, redMode engine.RedactionMode, compact bool) string {
+	modeTxt := shortPolicyName(policyMode)
+	if !compact && policyMode == engine.PolicyObserve {
+		modeTxt = "Observe (RO)"
+	}
+	priv := "Safe"
+	if redMode == engine.RedactionDeepScrubbed {
+		priv = "Deep"
+	}
+	if compact {
+		return "Policy: " + modeTxt + " · " + priv
+	}
+	return "Policy: " + modeTxt + " · Privacy: " + priv
+}
+
+func shortPolicyName(mode engine.PolicyMode) string {
+	switch mode {
+	case engine.PolicyPropose:
+		return "Propose"
+	case engine.PolicyAutoSafe:
+		return "Auto-Safe"
+	default:
+		return "Observe"
+	}
+}
+
+func middleTruncatePlain(s string, maxW int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	clean := SanitizeInline(s)
+	if lipgloss.Width(clean) <= maxW {
+		return clean
+	}
+	if maxW <= 4 {
+		return clipWithEllipsis(clean, maxW)
+	}
+	runes := []rune(clean)
+	keepLeft := (maxW - 1) / 2
+	keepRight := maxW - 1 - keepLeft
+	if keepLeft+keepRight >= len(runes) {
+		return clean
+	}
+	return string(runes[:keepLeft]) + "…" + string(runes[len(runes)-keepRight:])
+}
+
+func clipWithEllipsis(s string, maxW int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	clean := SanitizeInline(s)
+	if lipgloss.Width(clean) <= maxW {
+		return clean
+	}
+	if maxW == 1 {
+		return clipToWidth(clean, 1)
+	}
+	return clipToWidth(clean, maxW-1) + "…"
+}
+
+func headerStatusColorsFor(policyMode engine.PolicyMode, kopModel string, theme Theme, pal Palette) (string, string) {
+	modeColor := theme.StatusAdd
+	switch policyMode {
+	case engine.PolicyPropose:
+		modeColor = theme.StatusHighlight
+	case engine.PolicyAutoSafe:
+		modeColor = theme.StatusModify
+	}
+	s2Color := pal.AccentCyan
+	if strings.Contains(kopModel, "missing") || kopModel == "unconfigured" {
+		s2Color = theme.StatusHighlight
+	}
+	return modeColor, s2Color
 }
 
 func formatViewBreadcrumb(v *engine.ViewSpec) string {
@@ -2093,26 +2908,20 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 
 	renderCanvasPane := func(w, h int) []string {
 		useFrame := w >= 12 && h >= 5
+		paneState := state
+		paneState.Framed = useFrame
 		iw, ih := w, h
 		if useFrame {
 			iw = w - 2
 			ih = h - 2
 		}
-		res := RenderCanvas(m.currentView, state, m.theme, iw, ih)
+		res := RenderCanvas(m.currentView, paneState, m.theme, iw, ih)
 		inner := strings.Split(res.Content, "\n")
 		if !useFrame {
 			return padLineSlice(inner, w, h)
 		}
-		title := "Workspace"
-		badge := ""
-		if m.currentView != nil {
-			title = string(m.currentView.Kind)
-			if m.currentView.Kind == engine.ViewDynamicTable && len(m.currentView.Rows) > 0 {
-				badge = fmt.Sprintf("%d rows", len(FilterTableRows(m.currentView.Rows, m.activeFilter)))
-			} else if m.currentView.Kind == engine.ViewTopologyGraph && m.currentView.Graph != nil {
-				badge = fmt.Sprintf("%d nodes", len(m.currentView.Graph.Nodes))
-			}
-		}
+		title := FormatPaneTitle(m.currentView, ws)
+		badge := m.formatLeftPaneBadge()
 		return renderFramedPanel(title, badge, inner, m.focus != FocusChat, m.theme, w, h)
 	}
 
@@ -2122,18 +2931,21 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 
 	if m.width < splitMinWidth {
 		if m.focus == FocusChat {
-			return m.renderKopilotPane(m.width, bodyH)
+			return m.renderKopilotPane(ws, m.width, bodyH)
 		}
 		return renderCanvasPane(m.width, bodyH)
 	}
 
-	leftW := (m.width * 60) / 100
-	if m.width >= drawerOpenMinWidth {
-		leftW = (m.width * 62) / 100
-	}
-	rightW := m.width - leftW - 1
+	leftW, _, rightW := m.computeSplitWidths()
 	leftLines := padLineSlice(renderCanvasPane(leftW, bodyH), leftW, bodyH)
-	rightLines := padLineSlice(m.renderKopilotPane(rightW, bodyH), rightW, bodyH)
+	rightLines := padLineSlice(m.renderKopilotPane(ws, rightW, bodyH), rightW, bodyH)
+
+	pal := m.theme.Palette()
+	divStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg))
+	if m.draggingDivider {
+		divStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.BorderFocus)).Bold(true)
+	}
+	divider := divStyle.Render("│")
 
 	joined := make([]string, bodyH)
 	for i := range bodyH {
@@ -2141,12 +2953,36 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 		if lw := lipgloss.Width(left); lw < leftW {
 			left += strings.Repeat(" ", leftW-lw)
 		}
-		joined[i] = left + " " + rightLines[i]
+		joined[i] = left + divider + rightLines[i]
 	}
 	return joined
 }
 
-func (m *Model) renderKopilotPane(width, height int) []string {
+func (m *Model) formatLeftPaneBadge() string {
+	var parts []string
+	switch {
+	case m.isLiveDashView():
+		if m.livePaused {
+			parts = append(parts, "⏸ PAUSED")
+		} else {
+			parts = append(parts, "● LIVE")
+		}
+	case m.tier0Loading:
+		parts = append(parts, "◌ Loading")
+	case m.currentView != nil && m.currentView.Tier == engine.TierSystem2Deep:
+		parts = append(parts, "✦ AI")
+	}
+	if m.currentView != nil {
+		if m.currentView.Kind == engine.ViewDynamicTable && len(m.currentView.Rows) > 0 && ClassifyDynamicTable(m.currentView) != TableSubModeDetailYAML {
+			parts = append(parts, fmt.Sprintf("%d rows", len(FilterTableRows(m.currentView.Rows, m.activeFilter))))
+		} else if m.currentView.Kind == engine.ViewTopologyGraph && m.currentView.Graph != nil {
+			parts = append(parts, fmt.Sprintf("%d nodes", len(m.currentView.Graph.Nodes)))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (m *Model) renderKopilotPane(ws engine.WorkspaceState, width, height int) []string {
 	if width <= 0 || height <= 0 {
 		return nil
 	}
@@ -2158,6 +2994,7 @@ func (m *Model) renderKopilotPane(width, height int) []string {
 	}
 
 	pal := m.theme.Palette()
+	kopModel := nonEmpty(SanitizeInline(ws.ActiveKopilotModel), m.s2Label)
 	badge := "● Ready"
 	switch {
 	case m.aiStreaming && len(m.streamToolSteps) > 0:
@@ -2169,13 +3006,13 @@ func (m *Model) renderKopilotPane(width, height int) []string {
 		}
 	case m.aiStreaming:
 		badge = "◉ Thinking"
-	case m.s2Label == "unconfigured" || strings.Contains(m.s2Label, "missing"):
+	case kopModel == "" || kopModel == "unconfigured" || strings.Contains(kopModel, "missing"):
 		badge = "○ Tier-0 Only"
 	}
 
 	innerLines := m.renderKopilotInner(innerW, innerH, pal)
 	if useFrame {
-		return renderFramedPanel("KOPILOT · ORCHESTRATOR", badge, innerLines, m.focus == FocusChat, m.theme, width, height)
+		return renderFramedPanel("Kopilot", badge, innerLines, m.focus == FocusChat, m.theme, width, height)
 	}
 	titlePrefix := "Kopilot [" + SanitizeInline(m.sessionID) + "]"
 	hdr := styleTitle(m.theme).Render(fitPlainCell(titlePrefix, width))
@@ -2401,28 +3238,38 @@ func renderFramedPanel(title, rightBadge string, bodyLines []string, focused boo
 	cleanTitle := SanitizeInline(title)
 	cleanRight := SanitizeInline(rightBadge)
 
-	// Build top border cleanly without overflowing width: ╭─ <title> ─...─ <badge> ─╮
-	maxTitleW := max(innerW-4, 1)
-	if cleanRight != "" && innerW >= 20 {
-		maxTitleW = max(innerW-lipgloss.Width(cleanRight)-7, 4)
+	// Fit both title and right badge safely inside width so the right corner "─╮" never clips.
+	const minTitleReserve = 6
+	if cleanRight != "" && innerW >= 16 {
+		availRight := innerW - 7 - minTitleReserve
+		if availRight < 4 {
+			cleanRight = ""
+		} else if lipgloss.Width(cleanRight) > availRight {
+			cleanRight = clipWithEllipsis(cleanRight, availRight)
+		}
 	} else {
 		cleanRight = ""
 	}
-	tClip := clipToWidth(cleanTitle, maxTitleW)
-	tw := lipgloss.Width(tClip)
 
 	var top strings.Builder
-	top.WriteString(bStyle.Render("╭─ "))
-	top.WriteString(tStyle.Render(tClip))
-	used := 2 + tw // inside innerW: "─ "(2) + tClip(tw)
 	if cleanRight != "" {
 		rw := lipgloss.Width(cleanRight)
-		fill := max(innerW-used-rw-4, 1) // " "(1) + fill + " "(1) + cleanRight(rw) + " ─"(2)
+		maxTitleW := max(innerW-rw-7, 1)
+		tClip := clipWithEllipsis(cleanTitle, maxTitleW)
+		tw := lipgloss.Width(tClip)
+		fill := max(width-8-tw-rw, 1)
+		top.WriteString(bStyle.Render("╭─ "))
+		top.WriteString(tStyle.Render(tClip))
 		top.WriteString(bStyle.Render(" " + strings.Repeat("─", fill) + " "))
 		top.WriteString(rStyle.Render(cleanRight))
 		top.WriteString(bStyle.Render(" ─╮"))
 	} else {
-		fill := max(innerW-used-1, 1)
+		maxTitleW := max(innerW-4, 1)
+		tClip := clipWithEllipsis(cleanTitle, maxTitleW)
+		tw := lipgloss.Width(tClip)
+		fill := max(width-5-tw, 1)
+		top.WriteString(bStyle.Render("╭─ "))
+		top.WriteString(tStyle.Render(tClip))
 		top.WriteString(bStyle.Render(" " + strings.Repeat("─", fill) + "╮"))
 	}
 

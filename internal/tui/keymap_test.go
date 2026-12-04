@@ -46,6 +46,18 @@ func keyMsg(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyUp}
 	case "down":
 		return tea.KeyPressMsg{Code: tea.KeyDown}
+	case "alt+left":
+		return tea.KeyPressMsg{Code: tea.KeyLeft, Mod: tea.ModAlt}
+	case "alt+right":
+		return tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModAlt}
+	case "ctrl+left":
+		return tea.KeyPressMsg{Code: tea.KeyLeft, Mod: tea.ModCtrl}
+	case "ctrl+right":
+		return tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModCtrl}
+	case "alt+b":
+		return tea.KeyPressMsg{Code: 'b', Mod: tea.ModAlt}
+	case "alt+f":
+		return tea.KeyPressMsg{Code: 'f', Mod: tea.ModAlt}
 	case "shift+i":
 		return tea.KeyPressMsg{Code: 'i', Mod: tea.ModShift}
 	case "shift+g":
@@ -81,10 +93,12 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 		km.ScrollTop, km.ScrollBottom, km.Logs, km.Describe, km.YAML,
 		km.Diagnose, km.ToggleTopo, km.ToggleLive, km.Refresh, km.Chip1, km.Chip2, km.Chip3,
 		km.Chip4, km.OpenCommand, km.OpenFilter, km.FocusChat, km.OverlayHelp, km.Quit,
+		km.ResizeLeft, km.ResizeRight, km.CanvasResizeLeft, km.CanvasResizeRight, km.ResizeReset,
 	)
 	assertNoDuplicateKeys("FocusChat",
 		km.CtrlC, km.OverlayPayload, km.ToggleDrawer, km.ChatEsc,
 		km.Enter, km.InsertNewline, km.SwitchFocus, km.PageUp, km.PageDown,
+		km.ResizeLeft, km.ResizeRight,
 	)
 
 	type stateExpectation struct {
@@ -100,29 +114,34 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 			overlay: tui.OverlayPayload,
 			focus:   tui.FocusCanvas,
 			want: map[string]tui.KeyAction{
-				"ctrl+c":  tui.ActionCtrlC,
-				"ctrl+v":  tui.ActionOverlayClose,
-				"ctrl+t":  tui.ActionIgnore,
-				"esc":     tui.ActionOverlayClose,
-				"enter":   tui.ActionIgnore,
-				"tab":     tui.ActionIgnore,
-				"pgup":    tui.ActionPageUp,
-				"pgdown":  tui.ActionPageDown,
-				"ctrl+u":  tui.ActionPageUp,
-				"ctrl+d":  tui.ActionPageDown,
-				"j":       tui.ActionScrollDown,
-				"k":       tui.ActionScrollUp,
-				"up":      tui.ActionScrollUp,
-				"down":    tui.ActionScrollDown,
-				"g":       tui.ActionScrollTop,
-				"G":       tui.ActionScrollBottom,
-				"shift+g": tui.ActionScrollBottom,
-				"l":       tui.ActionIgnore,
-				"I":       tui.ActionIgnore,
-				"shift+i": tui.ActionIgnore,
-				"?":       tui.ActionIgnore,
-				"q":       tui.ActionOverlayClose,
-				"a":       tui.ActionIgnore,
+				"ctrl+c":    tui.ActionCtrlC,
+				"ctrl+v":    tui.ActionOverlayClose,
+				"ctrl+t":    tui.ActionIgnore,
+				"esc":       tui.ActionOverlayClose,
+				"enter":     tui.ActionIgnore,
+				"tab":       tui.ActionIgnore,
+				"alt+left":  tui.ActionIgnore,
+				"alt+right": tui.ActionIgnore,
+				"[":         tui.ActionIgnore,
+				"]":         tui.ActionIgnore,
+				"=":         tui.ActionIgnore,
+				"pgup":      tui.ActionPageUp,
+				"pgdown":    tui.ActionPageDown,
+				"ctrl+u":    tui.ActionPageUp,
+				"ctrl+d":    tui.ActionPageDown,
+				"j":         tui.ActionScrollDown,
+				"k":         tui.ActionScrollUp,
+				"up":        tui.ActionScrollUp,
+				"down":      tui.ActionScrollDown,
+				"g":         tui.ActionScrollTop,
+				"G":         tui.ActionScrollBottom,
+				"shift+g":   tui.ActionScrollBottom,
+				"l":         tui.ActionIgnore,
+				"I":         tui.ActionIgnore,
+				"shift+i":   tui.ActionIgnore,
+				"?":         tui.ActionIgnore,
+				"q":         tui.ActionOverlayClose,
+				"a":         tui.ActionIgnore,
 			},
 		},
 		{
@@ -164,7 +183,12 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"shift+enter": tui.ActionIgnore,
 				"alt+enter":   tui.ActionIgnore,
 				"ctrl+j":      tui.ActionIgnore,
-				"tab":         tui.ActionIgnore,
+				"tab":         tui.ActionCommandComplete,
+				"alt+left":    tui.ActionDelegateInput,
+				"alt+right":   tui.ActionDelegateInput,
+				"[":           tui.ActionDelegateInput,
+				"]":           tui.ActionDelegateInput,
+				"=":           tui.ActionDelegateInput,
 				"pgup":        tui.ActionIgnore,
 				"pgdown":      tui.ActionIgnore,
 				"ctrl+u":      tui.ActionIgnore,
@@ -182,19 +206,24 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 			overlay: tui.OverlayNone,
 			focus:   tui.FocusFilter,
 			want: map[string]tui.KeyAction{
-				"ctrl+c":  tui.ActionCtrlC,
-				"ctrl+v":  tui.ActionOverlayPayload,
-				"ctrl+t":  tui.ActionIgnore,
-				"esc":     tui.ActionCancelInput,
-				"enter":   tui.ActionSubmit,
-				"tab":     tui.ActionIgnore,
-				"pgup":    tui.ActionIgnore,
-				"pgdown":  tui.ActionIgnore,
-				"j":       tui.ActionDelegateInput,
-				"q":       tui.ActionDelegateInput,
-				"1":       tui.ActionDelegateInput,
-				"shift+i": tui.ActionDelegateInput,
-				"a":       tui.ActionDelegateInput,
+				"ctrl+c":    tui.ActionCtrlC,
+				"ctrl+v":    tui.ActionOverlayPayload,
+				"ctrl+t":    tui.ActionIgnore,
+				"esc":       tui.ActionCancelInput,
+				"enter":     tui.ActionSubmit,
+				"tab":       tui.ActionIgnore,
+				"alt+left":  tui.ActionDelegateInput,
+				"alt+right": tui.ActionDelegateInput,
+				"[":         tui.ActionDelegateInput,
+				"]":         tui.ActionDelegateInput,
+				"=":         tui.ActionDelegateInput,
+				"pgup":      tui.ActionIgnore,
+				"pgdown":    tui.ActionIgnore,
+				"j":         tui.ActionDelegateInput,
+				"q":         tui.ActionDelegateInput,
+				"1":         tui.ActionDelegateInput,
+				"shift+i":   tui.ActionDelegateInput,
+				"a":         tui.ActionDelegateInput,
 			},
 		},
 		{
@@ -228,6 +257,15 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"?":           tui.ActionDelegateInput,
 				"q":           tui.ActionDelegateInput,
 				"a":           tui.ActionDelegateInput,
+				"alt+left":    tui.ActionResizeLeft,
+				"alt+right":   tui.ActionResizeRight,
+				"ctrl+left":   tui.ActionDelegateInput,
+				"ctrl+right":  tui.ActionDelegateInput,
+				"alt+b":       tui.ActionDelegateInput,
+				"alt+f":       tui.ActionDelegateInput,
+				"[":           tui.ActionDelegateInput,
+				"]":           tui.ActionDelegateInput,
+				"=":           tui.ActionDelegateInput,
 			},
 		},
 		{
@@ -273,6 +311,11 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"?":           tui.ActionOverlayHelp,
 				"q":           tui.ActionQuit,
 				"a":           tui.ActionIgnore,
+				"alt+left":    tui.ActionResizeLeft,
+				"alt+right":   tui.ActionResizeRight,
+				"[":           tui.ActionResizeLeft,
+				"]":           tui.ActionResizeRight,
+				"=":           tui.ActionResizeReset,
 			},
 		},
 	}

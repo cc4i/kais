@@ -1306,9 +1306,9 @@ func TestModelUniqueSessionPerLaunchLiveThinkingAndMockupChrome(t *testing.T) {
 	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", S1Label: "gemini-decision-1", S2Label: "gemini-3.8-flash"})
 	initAndResize(t, m, 120, 36)
 
-	// Verify 3-row persistent header, geometric logo, rounded frames, ViewStack breadcrumb, and framed composer before submitting.
+	// Verify 3-row persistent header, geometric logo, rounded frames, Path breadcrumb, and framed composer before submitting.
 	prePlain := tui.SanitizeMultiline(m.View().Content)
-	for _, want := range []string{"▄▀", "v0.2.0-dev", "by CC", "ctx:dev-gke", "S2:gemini-3.8-flash", "ViewStack:", "╭", "╰", "Dispatch"} {
+	for _, want := range []string{"▄▀", "v0.2.0-dev", "by CC", "Context: dev-gke", "Kopilot: gemini-3.8-flash", "Path:", "╭", "╰", "Dispatch"} {
 		if !strings.Contains(prePlain, want) {
 			t.Errorf("mockup chrome missing %q at 120x36:\n%s", want, prePlain)
 		}
@@ -1619,7 +1619,7 @@ func TestPersistentKaisHeaderLogoVersionAndCredit(t *testing.T) {
 		t.Helper()
 		assertRenderBoundsAndClean(t, tag, raw, w, h)
 		plain := tui.SanitizeMultiline(raw)
-		for _, want := range []string{"▄▀", "██▄", ver, "by CC", "ctx:", "ns:", "mode:", "S1:", "S2:", "ViewStack:"} {
+		for _, want := range []string{"▄▀", "██▄", ver, "by CC", "Context:", "K8s Rev:", "Path:", "Policy:", "Kopilot:", "Router:"} {
 			if !strings.Contains(plain, want) {
 				t.Errorf("%s (%dx%d) missing %q:\n%s", tag, w, h, want, plain)
 			}
@@ -1628,8 +1628,8 @@ func TestPersistentKaisHeaderLogoVersionAndCredit(t *testing.T) {
 			t.Errorf("%s leaked ⎈ KAIS pill or copilot string:\n%s", tag, plain)
 		}
 		firstLine := strings.Split(plain, "\n")[0]
-		if ctxIdx, logoIdx := strings.Index(firstLine, "ctx:"), strings.Index(firstLine, "▄▀"); logoIdx >= 0 && logoIdx < ctxIdx {
-			t.Errorf("%s top-right logo appeared at left of ctx: %q", tag, firstLine)
+		if ctxIdx, logoIdx := strings.Index(firstLine, "Context:"), strings.Index(firstLine, "▄▀"); logoIdx >= 0 && logoIdx < ctxIdx {
+			t.Errorf("%s top-right logo appeared at left of Context: %q", tag, firstLine)
 		}
 	}
 
@@ -1665,8 +1665,8 @@ func TestPersistentKaisHeaderLogoVersionAndCredit(t *testing.T) {
 	assertRenderBoundsAndClean(t, "compact-80", raw80, 80, 24)
 	plain80 := tui.SanitizeMultiline(raw80)
 	first80 := strings.Split(plain80, "\n")[0]
-	if !strings.Contains(plain80, "v0.2.0-rc1 · by CC") || strings.Contains(plain80, "⎈ KAIS") || !strings.HasPrefix(strings.TrimSpace(first80), "ctx:") {
-		t.Errorf("80x24 compact header must start with ctx: on left and show right badge without ⎈ KAIS:\n%s", plain80)
+	if !strings.Contains(plain80, "v0.2.0-rc1 · by CC") || strings.Contains(plain80, "⎈ KAIS") || !strings.HasPrefix(strings.TrimSpace(first80), "Context:") {
+		t.Errorf("80x24 compact header must start with Context: on left and show right badge without ⎈ KAIS:\n%s", plain80)
 	}
 
 	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 40, Height: 10})
@@ -2230,4 +2230,562 @@ func TestModelConfirmCtrlCWatchCancelPreservesAuditIDAndSecondEscapes(t *testing
 			t.Fatalf("2nd Ctrl-C escape must scrub PendingConfirmation: %+v", mHung.ActiveView())
 		}
 	})
+}
+
+type paletteTestDispatcher struct {
+	*fakeDispatcher
+	cache engine.PaletteCache
+}
+
+func (p *paletteTestDispatcher) CachedPaletteData() engine.PaletteCache {
+	return engine.PaletteCache{
+		Contexts:        append([]string(nil), p.cache.Contexts...),
+		KopilotProfiles: append([]string(nil), p.cache.KopilotProfiles...),
+		RouterProfiles:  append([]string(nil), p.cache.RouterProfiles...),
+	}
+}
+
+func TestHeaderWidthBudgetsAndMouseHitRegionsAcrossBreakpoints(t *testing.T) {
+	t.Parallel()
+
+	longCtx := "gke_coda-omni-platform_us-central1_prod-cluster" // 47 chars, must fit at W=128
+	disp := newFakeDispatcher(longCtx, "payments")
+	disp.ws.ServerVersion = "v1.34.2"
+	disp.ws.PolicyMode = engine.PolicyPropose
+	disp.ws.ActiveKopilotProfile = "cloud"
+	disp.ws.ActiveKopilotModel = "gemini-3.8-flash"
+	disp.ws.ActiveRouterModel = "gemini-3.5-flash-lite"
+
+	enrichSev := engine.SeverityInfo
+	enrichBanner := "Nominal across 2 item(s)"
+	disp.enrichFunc = func(_ context.Context, _ *engine.ViewSpec) (*engine.EnrichmentResult, error) {
+		disp.mu.Lock()
+		sev := enrichSev
+		ban := enrichBanner
+		disp.mu.Unlock()
+		return &engine.EnrichmentResult{
+			ClusterContext: longCtx,
+			Banner:         ban,
+			Severity:       sev,
+			RouterMode:     "tier1-fast",
+			Chips: []engine.ActionChip{
+				{Hotkey: "1", Label: "NominalChip", Command: ":health", Tier: engine.TierLocalFast},
+			},
+		}, nil
+	}
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch strings.TrimPrefix(act.Input, ":") {
+		case "ctx":
+			return engine.FormatContextsView("Kube Contexts", "", nil, nil, engine.TierLocalFast, "tier0-local"), nil
+		case "policy":
+			return engine.FormatPolicyView("Policy Modes", "", longCtx, disp.ws.PolicyMode, false, engine.TierLocalFast, "tier0-local"), nil
+		case "models":
+			return engine.FormatModelsView("AI Models", "", nil, engine.TierLocalFast, "tier0-local"), nil
+		default:
+			return samplePodsTable(engine.TableRow{ID: "pay-0", Cells: []string{"payments", "pay-0", "Running"}, Ref: samplePodRef("payments", "pay-0")}), nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:      disp,
+		InitialView:     ":po",
+		AsyncEnrichment: true,
+		MouseEnabled:    true,
+		S1Label:         "gemini-3.5-flash-lite",
+		S2Label:         "gemini-3.8-flash",
+	})
+	initAndResize(t, m, 128, 36)
+
+	// W=128: long GKE context untruncated, silent nominal enrichment, ActionChips merged, noise tokens absent.
+	raw128 := m.View().Content
+	assertRenderBoundsAndClean(t, "header-128", raw128, 128, 36)
+	plain128 := tui.SanitizeMultiline(raw128)
+	for _, want := range []string{longCtx, "K8s Rev: v1.34.2", "Policy: Propose · Privacy: Safe", "Kopilot: gemini-3.8-flash", "Router: gemini-3.5-flash-lite", "NominalChip"} {
+		if !strings.Contains(plain128, want) {
+			t.Errorf("128x36 view missing %q:\n%s", want, plain128)
+		}
+	}
+	for _, banned := range []string{"Nominal across 2 item(s)", "sel:", "● Tier-0 Local", "ViewStack:", "Tab/Esc:Pane"} {
+		if strings.Contains(plain128, banned) {
+			t.Errorf("128x36 view must not contain %q:\n%s", banned, plain128)
+		}
+	}
+
+	// Warning/Critical enrichment shows 1-line alert strip when H >= 10.
+	disp.mu.Lock()
+	enrichSev = engine.SeverityWarning
+	enrichBanner = "1 pod pending scheduling"
+	disp.mu.Unlock()
+	sendAndDrain(t, m, keyMsg("r"))
+	if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "1 pod pending scheduling") {
+		t.Errorf("warning enrichment banner must appear when H>=10")
+	}
+
+	// Responsive breakpoints down to 12x10, 16x10, 48x16, 80x24, 100x30.
+	for _, sz := range [][2]int{{100, 30}, {80, 24}, {48, 16}, {40, 12}, {16, 10}, {12, 10}} {
+		sendAndDrain(t, m, tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		assertRenderBoundsAndClean(t, fmt.Sprintf("bp-%dx%d", sz[0], sz[1]), m.View().Content, sz[0], sz[1])
+	}
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 80, Height: 24})
+	plain80 := tui.SanitizeMultiline(m.View().Content)
+	for _, want := range []string{"Context:", "Policy:", "Kopilot:", "K8s Rev:", "Path:", "Router:", "by CC"} {
+		if !strings.Contains(plain80, want) {
+			t.Errorf("80x24 compact view missing %q:\n%s", want, plain80)
+		}
+	}
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 40, Height: 10})
+	if strings.Contains(tui.SanitizeMultiline(m.View().Content), "by CC") {
+		t.Errorf("<48 width must omit right badge")
+	}
+
+	// Escape sequences inside K8s Rev / Kopilot / Router are neutralized via SanitizeInline.
+	disp.mu.Lock()
+	disp.ws.ServerVersion = "v1.34.0\x1b[2J\x1b]52;c;abc\x07"
+	disp.ws.ActiveKopilotModel = "local\x1b[31m"
+	disp.ws.ActiveRouterModel = "router\x1b[2J"
+	disp.mu.Unlock()
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 36})
+	assertRenderBoundsAndClean(t, "header-escape-sanitized", m.View().Content, 120, 36)
+
+	// Pure HeaderLayout hitboxes click-dispatch :ctx, :policy, :models cleanly even exiting FocusCommand/FocusFilter.
+	ws := disp.Workspace()
+	hl := tui.HeaderLayout(ws, 120, 36)
+	if !hl.HasContext || !hl.HasPolicy || !hl.HasKopilot || !hl.HasRouter {
+		t.Fatalf("expected all 4 hitboxes at 120x36: %+v", hl)
+	}
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'p', Text: "p"})
+	sendAndDrain(t, m, tea.MouseClickMsg{X: hl.Context.X + 1, Y: hl.Context.Y, Button: tea.MouseLeft})
+	if m.Focus() != tui.FocusCanvas || m.ActiveView().Title != "Kube Contexts" {
+		t.Errorf("Context click from FocusCommand got focus=%v title=%q", m.Focus(), m.ActiveView().Title)
+	}
+	sendAndDrain(t, m, keyMsg("/"))
+	sendAndDrain(t, m, tea.MouseClickMsg{X: hl.Policy.X + hl.Policy.W - 2, Y: hl.Policy.Y, Button: tea.MouseLeft})
+	if m.Focus() != tui.FocusCanvas || m.ActiveView().Title != "Policy Modes" {
+		t.Errorf("Policy/Privacy click from FocusFilter got focus=%v title=%q", m.Focus(), m.ActiveView().Title)
+	}
+	sendAndDrain(t, m, tea.MouseClickMsg{X: hl.Kopilot.X + 1, Y: hl.Kopilot.Y, Button: tea.MouseLeft})
+	if m.ActiveView().Title != "AI Models" {
+		t.Errorf("Kopilot click got title=%q, want AI Models", m.ActiveView().Title)
+	}
+	// Router hit region omitted when H < 12.
+	if hlLow := tui.HeaderLayout(ws, 80, 10); hlLow.HasRouter {
+		t.Errorf("expected HasRouter=false when H < 12, got %+v", hlLow)
+	}
+
+	// Overlay ignores clicks; aiStreaming guard blocks click dispatches.
+	sendAndDrain(t, m, keyMsg("?"))
+	beforeOverlay := len(disp.snapshotDispatches())
+	sendAndDrain(t, m, tea.MouseClickMsg{X: hl.Context.X + 1, Y: hl.Context.Y, Button: tea.MouseLeft})
+	if len(disp.snapshotDispatches()) != beforeOverlay {
+		t.Errorf("mouse click while OverlayHelp is open must be ignored")
+	}
+	sendAndDrain(t, m, keyMsg("?"))
+
+	blockCh := make(chan struct{})
+	t.Cleanup(func() { close(blockCh) })
+	aiStarted := make(chan struct{})
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind == engine.ActionNaturalLanguage {
+			close(aiStarted)
+			<-blockCh
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "done"}, nil
+		}
+		return samplePodsTable(), nil
+	}
+	sendAndDrain(t, m, keyMsg("i"))
+	for _, r := range "hold stream" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, _ = m.Update(keyMsg("enter"))
+	<-aiStarted
+	beforeStreamClick := len(disp.snapshotDispatches())
+	sendAndDrain(t, m, tea.MouseClickMsg{X: hl.Context.X + 1, Y: hl.Context.Y, Button: tea.MouseLeft})
+	if len(disp.snapshotDispatches()) != beforeStreamClick {
+		t.Errorf("header click must respect aiStreaming guard")
+	}
+}
+
+func TestSplitResizeClampPresetCycleFramedCornerAndMouseDragCancellation(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "prod")
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		rows := make([]engine.TableRow, 20)
+		for i := range rows {
+			rows[i] = engine.TableRow{ID: fmt.Sprintf("p-%d", i), Cells: []string{"prod", fmt.Sprintf("pod-%d", i), "Running"}, Ref: samplePodRef("prod", fmt.Sprintf("pod-%d", i))}
+		}
+		return samplePodsTable(rows...), nil
+	}
+
+	// Default MouseEnabled is false, View.MouseMode is MouseModeNone even at 0x0.
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	if v0 := m.View(); v0.MouseMode != tea.MouseModeNone || v0.ReportFocus {
+		t.Fatalf("0x0 initial View MouseMode=%v ReportFocus=%v, want None/false", v0.MouseMode, v0.ReportFocus)
+	}
+	initAndResize(t, m, 120, 36)
+
+	// Narrow framed border test (e.g. :split 25 at W=100 -> ~24 cols) keeps "─╮" intact and avoids duplicate body title.
+	typeCommand(t, m, "split 25")
+	if dispCount := len(disp.snapshotDispatches()); dispCount != 1 {
+		t.Errorf(":split 25 must run locally (dispatches=%d, want 1 from :po)", dispCount)
+	}
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	rawNarrow := m.View().Content
+	assertRenderBoundsAndClean(t, "narrow-split-100x30", rawNarrow, 100, 30)
+	plainNarrow := tui.SanitizeMultiline(rawNarrow)
+	if !strings.Contains(plainNarrow, "─╮") {
+		t.Errorf("narrow left pane clipped right border corner:\n%s", plainNarrow)
+	}
+	if !strings.Contains(plainNarrow, "│") {
+		t.Errorf("missing 1-col vertical divider rail")
+	}
+	// Deduplicated header: "Pods" in Path & border, NEVER repeated inside framed body below border.
+	narrowLines := strings.Split(plainNarrow, "\n")
+	if len(narrowLines) < 6 || !strings.Contains(narrowLines[3], "Pods") || strings.Contains(narrowLines[4], "Pods") || !strings.Contains(narrowLines[4], "20 pod(s)") {
+		t.Errorf("expected border title once and subtitle-only body row, got:\n%s", plainNarrow)
+	}
+
+	// Invalid :split rejects without mutating splitPct.
+	typeCommand(t, m, "split 99")
+	if !strings.Contains(strings.ToLower(m.StatusMessage()), "invalid") && !strings.Contains(strings.ToLower(m.StatusMessage()), "25..80") {
+		t.Errorf("expected invalid :split error in statusMsg, got %q", m.StatusMessage())
+	}
+
+	// Preset cycle '=' on FocusCanvas: 25->reset(62)->50->75->62.
+	sendAndDrain(t, m, keyMsg("="))
+	if !strings.Contains(m.StatusMessage(), "62% / 38%") {
+		t.Errorf("after '=' expected 62%%/38%%, got %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("="))
+	if !strings.Contains(m.StatusMessage(), "50% / 50%") {
+		t.Errorf("after 2nd '=' expected 50%%/50%%, got %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("="))
+	if !strings.Contains(m.StatusMessage(), "75% / 25%") {
+		t.Errorf("after 3rd '=' expected 75%%/25%%, got %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("="))
+	if !strings.Contains(m.StatusMessage(), "62% / 38%") {
+		t.Errorf("after 4th '=' expected 62%%/38%%, got %q", m.StatusMessage())
+	}
+
+	// '[' / ']' resize in FocusCanvas; Alt+Left/Alt+Right resize in FocusChat without breaking Ctrl-Left/Alt-B.
+	sendAndDrain(t, m, keyMsg("["))
+	if !strings.Contains(m.StatusMessage(), "57% / 43%") {
+		t.Errorf("after '[' expected 57%%/43%%, got %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("]"))
+	if !strings.Contains(m.StatusMessage(), "62% / 38%") {
+		t.Errorf("after ']' expected 62%%/38%%, got %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("i")) // FocusChat
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: tea.KeyLeft, Mod: tea.ModAlt})
+	if !strings.Contains(m.StatusMessage(), "57% / 43%") {
+		t.Errorf("Alt+Left in FocusChat did not resize: %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: tea.KeyRight, Mod: tea.ModAlt})
+	if !strings.Contains(m.StatusMessage(), "62% / 38%") {
+		t.Errorf("Alt+Right in FocusChat did not resize: %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("esc")) // back to FocusCanvas
+
+	// Both panes stay >= 24 cols even at W=60 (splitMinWidth), and '['/']' adjust effective [40..58]% while '=' still cycles presets.
+	typeCommand(t, m, "split 80")
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 60, Height: 24})
+	assertRenderBoundsAndClean(t, "clamp-60x24", m.View().Content, 60, 24)
+	sendAndDrain(t, m, keyMsg("]"))
+	if !strings.Contains(m.StatusMessage(), "58% / 42%") {
+		t.Errorf("at W=60 ']' should clamp to effective max 58%%/42%%, got %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("["))
+	if !strings.Contains(m.StatusMessage(), "53% / 47%") {
+		t.Errorf("at W=60 '[' from effective 58%% should step to 53%%/47%% without deadlock, got %q", m.StatusMessage())
+	}
+	for range 4 {
+		sendAndDrain(t, m, keyMsg("["))
+	}
+	if !strings.Contains(m.StatusMessage(), "40% / 60%") {
+		t.Errorf("at W=60 repeated '[' should clamp at effective min 40%%/60%%, got %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("="))
+	if !strings.Contains(m.StatusMessage(), "62% / 38%") {
+		t.Errorf("at W=60 '=' expected 62%%/38%%, got %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("="))
+	if !strings.Contains(m.StatusMessage(), "50% / 50%") {
+		t.Errorf("at W=60 2nd '=' expected 50%%/50%%, got %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("="))
+	if !strings.Contains(m.StatusMessage(), "75% / 25%") {
+		t.Errorf("at W=60 3rd '=' expected 75%%/25%%, got %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, keyMsg("="))
+	if !strings.Contains(m.StatusMessage(), "62% / 38%") {
+		t.Errorf("at W=60 4th '=' expected 62%%/38%%, got %q", m.StatusMessage())
+	}
+	assertRenderBoundsAndClean(t, "clamp-preset-60x24", m.View().Content, 60, 24)
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// ":mouse on" enables MouseModeCellMotion + ReportFocus, ":mouse off" restores MouseModeNone.
+	typeCommand(t, m, "mouse on")
+	if vOn := m.View(); vOn.MouseMode != tea.MouseModeCellMotion || !vOn.ReportFocus {
+		t.Fatalf("after :mouse on MouseMode=%v ReportFocus=%v, want CellMotion/true", vOn.MouseMode, vOn.ReportFocus)
+	}
+	// MouseWheelMsg is ignored cleanly.
+	sendAndDrain(t, m, tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelDown})
+
+	// Divider drag works and cancels on release, Button!=MouseLeft, BlurMsg, overlay, collapse, resize, and ":mouse off".
+	divX := (100 * 62) / 100
+	sendAndDrain(t, m, tea.MouseClickMsg{X: divX, Y: 10, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: 40, Y: 10, Button: tea.MouseLeft})
+	if !strings.Contains(m.StatusMessage(), "40% / 60%") {
+		t.Errorf("drag motion did not update split: %q", m.StatusMessage())
+	}
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: 40, Y: 10, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: 70, Y: 10, Button: tea.MouseLeft})
+	if strings.Contains(m.StatusMessage(), "70% / 30%") {
+		t.Errorf("drag persisted past MouseReleaseMsg: %q", m.StatusMessage())
+	}
+
+	// Non-left button motion cancels active drag.
+	sendAndDrain(t, m, tea.MouseClickMsg{X: 40, Y: 10, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: 70, Y: 10, Button: tea.MouseNone})
+	if strings.Contains(m.StatusMessage(), "70% / 30%") {
+		t.Errorf("motion with Button!=MouseLeft must cancel drag: %q", m.StatusMessage())
+	}
+
+	// BlurMsg cancels active drag.
+	sendAndDrain(t, m, tea.MouseClickMsg{X: 40, Y: 10, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.BlurMsg{})
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: 72, Y: 10, Button: tea.MouseLeft})
+	if strings.Contains(m.StatusMessage(), "72% / 28%") {
+		t.Errorf("BlurMsg must cancel drag: %q", m.StatusMessage())
+	}
+
+	// Overlay open, drawer close, resize, and ":mouse off" cancel active drag.
+	sendAndDrain(t, m, tea.MouseClickMsg{X: 40, Y: 10, Button: tea.MouseLeft})
+	sendAndDrain(t, m, keyMsg("?"))
+	sendAndDrain(t, m, keyMsg("?"))
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: 72, Y: 10, Button: tea.MouseLeft})
+	if strings.Contains(m.StatusMessage(), "72% / 28%") {
+		t.Errorf("opening overlay must cancel drag: %q", m.StatusMessage())
+	}
+
+	sendAndDrain(t, m, tea.MouseClickMsg{X: 40, Y: 10, Button: tea.MouseLeft})
+	typeCommand(t, m, "mouse off")
+	if vOff := m.View(); vOff.MouseMode != tea.MouseModeNone || vOff.ReportFocus {
+		t.Fatalf("after :mouse off MouseMode=%v ReportFocus=%v, want None/false", vOff.MouseMode, vOff.ReportFocus)
+	}
+}
+
+func TestModelPalettePopupBoundsHistoryModeAndCrossClusterNamespaceClear(t *testing.T) {
+	t.Parallel()
+
+	rawDisp := newFakeDispatcher("dev-gke", "payments")
+	disp := &paletteTestDispatcher{
+		fakeDispatcher: rawDisp,
+		cache: engine.PaletteCache{
+			Contexts:        []string{"dev-gke", "prod-gke"},
+			KopilotProfiles: []string{"gemini-fast", "local"},
+			RouterProfiles:  []string{"router-fast"},
+		},
+	}
+	rawDisp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch strings.TrimPrefix(act.Input, ":") {
+		case "ctx prod-gke":
+			rawDisp.mu.Lock()
+			rawDisp.ws.ClusterContext = "prod-gke"
+			rawDisp.ws.Namespace = ""
+			rawDisp.mu.Unlock()
+			return samplePodsTable(engine.TableRow{ID: "p-prod", Cells: []string{"default", "api-1", "Running"}, Ref: samplePodRef("default", "api-1")}), nil
+		default:
+			return samplePodsTable(engine.TableRow{ID: "p-dev", Cells: []string{"payments", "pay-0", "Running"}, Ref: samplePodRef("payments", "pay-0")}), nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 100, 30)
+
+	// Open ":" palette -> type "mo" -> verify dim SGR ghost text preserved via StripNonSGR & 0 dispatches while typing.
+	beforeType := len(rawDisp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'm', Text: "m"})
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'o', Text: "o"})
+	if len(rawDisp.snapshotDispatches()) != beforeType {
+		t.Fatalf("typing inside command palette must make 0 dispatches")
+	}
+	rawCmdView := m.View().Content
+	if tui.StripNonSGR(rawCmdView) != rawCmdView || !strings.Contains(tui.SanitizeMultiline(rawCmdView), "dels") {
+		t.Errorf("command bar must preserve SGR dim ghost suffix 'dels':\n%s", tui.SanitizeMultiline(rawCmdView))
+	}
+
+	// Short viewport 40x10 keeps popup bounded and footer visible!
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 40, Height: 10})
+	assertRenderBoundsAndClean(t, "palette-40x10", m.View().Content, 40, 10)
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// Down moves popup selection to "model"; Tab completes "model " with trailing space; ":model router " shows router-fast + off.
+	sendAndDrain(t, m, keyMsg("down"))
+	sendAndDrain(t, m, keyMsg("tab"))
+	for _, r := range "router o" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "off") {
+		t.Errorf("expected ':model router o' popup/ghost to suggest 'off'")
+	}
+
+	// Esc closes command palette cleanly WITHOUT popping ViewHistory.
+	typeCommand(t, m, "no") // push 1 view history entry
+	histBeforeEsc := m.HistoryLen()
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.Focus() != tui.FocusCanvas || m.HistoryLen() != histBeforeEsc {
+		t.Errorf("Esc in FocusCommand popped ViewHistory (%d -> %d)", histBeforeEsc, m.HistoryLen())
+	}
+
+	// History cycling & handlePaste resetting historyIdx = -1.
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, keyMsg("up")) // enters historyIdx at newest (":no")
+	if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "no") {
+		t.Errorf("Up on empty prompt did not recall ':no'")
+	}
+	sendAndDrain(t, m, tea.PasteMsg{Content: "po"}) // paste resets historyIdx = -1!
+	sendAndDrain(t, m, keyMsg("down"))              // with historyIdx == -1, Down moves popup cursor instead of wiping input
+	sendAndDrain(t, m, keyMsg("enter"))
+	last := rawDisp.snapshotDispatches()[len(rawDisp.snapshotDispatches())-1]
+	if !strings.Contains(last.act.Input, "po") {
+		t.Errorf("Enter did not dispatch cmdInput after paste: %q", last.act.Input)
+	}
+
+	// Cross-cluster switch clears seenNamespaces ("payments" from dev-gke must not leak after switching to prod-gke).
+	typeCommand(t, m, "ctx prod-gke")
+	sendAndDrain(t, m, keyMsg(":"))
+	for _, r := range "ns " {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	if strings.Contains(tui.SanitizeMultiline(m.View().Content), "payments") {
+		t.Errorf("seenNamespaces from dev-gke leaked after switching cluster to prod-gke:\n%s", tui.SanitizeMultiline(m.View().Content))
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+}
+
+func TestModelsAndPolicyPickersScrubPendingRoleDispatchRefreshAndLiveBadgeRecovery(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "prod")
+	disp.ws.PolicyMode = engine.PolicyObserve
+	disp.ws.ActiveKopilotProfile = ""
+	disp.ws.ActiveKopilotModel = "key missing"
+	disp.ws.ActiveRouterModel = "off"
+
+	modelsView := func() *engine.ViewSpec {
+		kp, km := disp.ws.ActiveKopilotProfile, disp.ws.ActiveKopilotModel
+		ready := kp != ""
+		return engine.FormatModelsView("AI Models", fmt.Sprintf("Kopilot: %s (%s) | Router: %s", kp, km, disp.ws.ActiveRouterModel), []engine.ModelProfileInfo{
+			{Profile: "local", Role: engine.ModelRoleKopilot, Provider: "openai-compat", Model: "gemma-4-26b-a4b-it", Active: ready, Ready: true, Status: "ready"},
+			{Profile: "router-fast", Role: engine.ModelRoleRouter, Provider: "gemini-decision", Model: "gemini-3.5-flash-lite", Active: disp.ws.ActiveRouterModel != "off", Ready: true, Status: "ready"},
+		}, engine.TierLocalFast, "tier0-local")
+	}
+
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		disp.mu.Lock()
+		defer disp.mu.Unlock()
+		norm := strings.TrimPrefix(act.Input, ":")
+		switch {
+		case act.Kind == engine.ActionNaturalLanguage:
+			return makePendingDiffView("conf-1", "sess-1", "dev-gke", false), nil
+		case norm == "models":
+			return modelsView(), nil
+		case norm == "model kopilot local":
+			disp.ws.ActiveKopilotProfile = "local"
+			disp.ws.ActiveKopilotModel = "gemma-4-26b-a4b-it"
+			return modelsView(), nil
+		case norm == "model router router-fast":
+			disp.ws.ActiveRouterModel = "gemini-3.5-flash-lite"
+			return modelsView(), nil
+		case norm == "policy":
+			return engine.FormatPolicyView("Policy Modes", "", "dev-gke", disp.ws.PolicyMode, false, engine.TierLocalFast, "tier0-local"), nil
+		case norm == "policy propose":
+			disp.ws.PolicyMode = engine.PolicyPropose
+			return engine.FormatPolicyView("Policy Modes", "", "dev-gke", disp.ws.PolicyMode, false, engine.TierLocalFast, "tier0-local"), nil
+		default:
+			return samplePodsTable(engine.TableRow{ID: "p-0", Cells: []string{"prod", "pod-0", "Running"}, Ref: samplePodRef("prod", "pod-0")}), nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:    disp,
+		InitialView:   ":po",
+		S1Label:       "off",
+		S2Label:       "key missing",
+		StartupNotice: "System 2 disabled: missing GEMINI_API_KEY (using Tier-0 local mode)",
+	})
+	initAndResize(t, m, 120, 36)
+	if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "○ Tier-0 Only") {
+		t.Fatalf("expected initial '○ Tier-0 Only' badge on Kopilot pane")
+	}
+
+	// Stage pending confirmation in ViewHistory via AI turn -> open :policy -> Enter on 'propose'.
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "scale deployment")
+	sessBeforePolicy := m.SessionID()
+	typeCommand(t, m, "policy")
+	if disp.Workspace().ActiveResource != nil {
+		t.Errorf("TableSubModePolicyList must clear ActiveResource")
+	}
+	histBeforePolicyEnter := m.HistoryLen()
+	sendAndDrain(t, m, keyMsg("j")) // select 'propose'
+	sendAndDrain(t, m, keyMsg("enter"))
+	if m.HistoryLen() != histBeforePolicyEnter {
+		t.Errorf("Enter on Policy picker must use pushHistory=false")
+	}
+	if m.SessionID() != sessBeforePolicy {
+		t.Errorf("Policy change must NOT rotate SessionID (%q -> %q)", sessBeforePolicy, m.SessionID())
+	}
+	// 'r' refresh must re-dispatch ":policy" (NOT ":policy propose").
+	sendAndDrain(t, m, keyMsg("r"))
+	lastRef := disp.snapshotDispatches()[len(disp.snapshotDispatches())-1]
+	if lastRef.act.Input != ":policy" {
+		t.Errorf("'r' on Policy picker dispatched %q, want ':policy'", lastRef.act.Input)
+	}
+	// Popping Esc back to Diff view shows PendingConfirmation scrubbed!
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.ActiveView() == nil || m.ActiveView().Kind != engine.ViewDiffConfirmation || m.ActiveView().PendingConfirmation != nil {
+		t.Errorf("Policy change did not scrub PendingConfirmation in ViewHistory: %+v", m.ActiveView())
+	}
+
+	// Router swap preserves SessionID, while Kopilot recovery rotates SessionID, clears missing-key notice, and turns Kopilot badge "● Ready".
+	typeCommand(t, m, "models")
+	if disp.Workspace().ActiveResource != nil {
+		t.Errorf("TableSubModeModelList must clear ActiveResource")
+	}
+	sessBeforeRouter := m.SessionID()
+	histBeforeModelsEnter := m.HistoryLen()
+	sendAndDrain(t, m, keyMsg("j")) // row 1 = router-fast
+	sendAndDrain(t, m, keyMsg("enter"))
+	if m.SessionID() != sessBeforeRouter {
+		t.Errorf("Router swap must preserve SessionID")
+	}
+	if m.HistoryLen() != histBeforeModelsEnter {
+		t.Errorf("Enter on Models picker must use pushHistory=false")
+	}
+	sendAndDrain(t, m, keyMsg("r"))
+	lastModelRef := disp.snapshotDispatches()[len(disp.snapshotDispatches())-1]
+	if lastModelRef.act.Input != ":models" {
+		t.Errorf("'r' on Models picker dispatched %q, want ':models'", lastModelRef.act.Input)
+	}
+
+	sendAndDrain(t, m, keyMsg("g")) // row 0 = local kopilot
+	sendAndDrain(t, m, keyMsg("enter"))
+	if m.SessionID() == sessBeforeRouter {
+		t.Errorf("Kopilot swap must rotate SessionID")
+	}
+	afterPlain := tui.SanitizeMultiline(m.View().Content)
+	if strings.Contains(afterPlain, "System 2 disabled") {
+		t.Errorf("Kopilot recovery should clear missing-key StartupNotice:\n%s", afterPlain)
+	}
+	if !strings.Contains(afterPlain, "● Ready") || !strings.Contains(afterPlain, "Kopilot: gemma-4-26b-a4b-it") {
+		t.Errorf("expected '● Ready' badge and live Kopilot model in header:\n%s", afterPlain)
+	}
 }

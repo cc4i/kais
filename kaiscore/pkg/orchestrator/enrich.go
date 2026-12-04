@@ -32,8 +32,9 @@ func (o *Orchestrator) EnrichView(ctx context.Context, view *engine.ViewSpec) (*
 		view.Kind, view.Title, crit, warn, len(view.Rows), ws.ClusterContext, ws.Namespace,
 	))
 
-	if o.deps.DecisionRouter != nil && o.deps.DecisionRouter.Mode() != "unavailable" {
-		dec, err := o.deps.DecisionRouter.Route(ctx, engine.DecisionRequest{
+	dr := o.decisionRouter()
+	if dr != nil && dr.Mode() != "unavailable" {
+		dec, err := dr.Route(ctx, engine.DecisionRequest{
 			Query:             summaryQuery,
 			Workspace:         ws,
 			AvailableTools:    system2ToolNames,

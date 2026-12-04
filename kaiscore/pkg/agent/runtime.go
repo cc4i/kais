@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	adkagent "google.golang.org/adk/v2/agent"
@@ -61,9 +62,27 @@ type Runtime struct {
 	mcpClosers      []mcpToolsetCloser
 	startupWarnings []string
 
-	closeMu sync.Mutex
-	closed  bool
-	runMu   sync.Mutex
+	closeMu  sync.Mutex
+	closed   bool
+	runMu    sync.Mutex
+	inFlight atomic.Int64
+}
+
+func (r *Runtime) beginOp() {
+	if r != nil {
+		r.inFlight.Add(1)
+	}
+}
+
+func (r *Runtime) endOp() {
+	if r != nil {
+		r.inFlight.Add(-1)
+	}
+}
+
+// IsBusy reports whether an Analyze or ConfirmPending call is currently active on this Runtime.
+func (r *Runtime) IsBusy() bool {
+	return r != nil && r.inFlight.Load() > 0
 }
 
 const maxLLMCallsPerTurn = 8
@@ -114,7 +133,7 @@ func airgapCheck(profile engine.ModelProfile) error {
 		return fmt.Errorf("airgapped: profile %q must set an explicit local baseURL", profile.Name)
 	}
 	if ep := resolveDefaultEndpoint(profile); !isLocalURL(ep) {
-		return fmt.Errorf("airgapped: profile %q endpoint %q is not a local or private address", profile.Name, ep)
+		return fmt.Errorf("airgapped: profile %q endpoint %q is not a local or private address", profile.Name, sanitizeEndpointURL(ep))
 	}
 	return nil
 }
@@ -263,6 +282,9 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 // and default namespace are reset at the start, and any prior pending confirmation is invalidated.
 // Exhausting the LLM-call budget is not an error: any captured view (or a step-limit notice) is returned.
 func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, onDelta func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
+	r.beginOp()
+	defer r.endOp()
+
 	r.runMu.Lock()
 	defer r.runMu.Unlock()
 
@@ -532,7 +554,7 @@ func ListConfiguredModels(aiCfg config.AIConfig, airgapped bool) []engine.ModelH
 			Profile:          name,
 			Provider:         p.Provider,
 			Model:            p.Model,
-			Endpoint:         ep,
+			Endpoint:         sanitizeEndpointURL(ep),
 			Healthy:          airOK,
 			AirgappedAllowed: airOK,
 			Message:          msg,
@@ -579,7 +601,7 @@ func CheckConfiguredModels(ctx context.Context, aiCfg config.AIConfig, airgapped
 			Profile:          name,
 			Provider:         p.Provider,
 			Model:            p.Model,
-			Endpoint:         ep,
+			Endpoint:         sanitizeEndpointURL(ep),
 			AirgappedAllowed: airOK,
 		}
 		if !airOK {

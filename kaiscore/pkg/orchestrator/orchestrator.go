@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -53,6 +54,7 @@ type Dependencies struct {
 	// ClusterContext are then ignored.
 	ContextManager    engine.ContextManager
 	Reader            engine.ClusterReader
+	ModelManager      engine.ModelManager
 	DecisionRouter    engine.DecisionRouter
 	DeepAgent         engine.DeepAgent
 	PolicyGate        *policy.Gate
@@ -66,13 +68,18 @@ type Dependencies struct {
 type Orchestrator struct {
 	deps Dependencies
 
-	mu             sync.RWMutex
-	workspace      engine.WorkspaceState
-	contextEpoch   uint64
-	nextTurnID     uint64
-	inFlightTurnID uint64
-	inFlightCtx    string
+	mu              sync.RWMutex
+	workspace       engine.WorkspaceState
+	contextEpoch    uint64
+	serverVerCtx    string
+	serverVerEpoch  uint64
+	nextTurnID      uint64
+	inFlightTurnID  uint64
+	inFlightCtx     string
+	confirmInFlight int64
 }
+
+var _ engine.PaletteCacheProvider = (*Orchestrator)(nil)
 
 // New constructs a centralized Orchestrator; the workspace policy mode follows PolicyGate.
 func New(deps Dependencies) *Orchestrator {
@@ -89,11 +96,19 @@ func New(deps Dependencies) *Orchestrator {
 		ctxName = deps.ContextManager.CurrentContext()
 	}
 	o.contextEpoch = o.liveContextEpoch()
-	o.workspace = engine.WorkspaceState{
+	ws := engine.WorkspaceState{
 		ClusterContext: ctxName,
 		Namespace:      deps.Namespace,
 		PolicyMode:     o.policyFor(ctxName),
 	}
+	if deps.ModelManager != nil {
+		kp, km, _ := deps.ModelManager.ActiveKopilot()
+		_, rm, _ := deps.ModelManager.ActiveRouter()
+		ws.ActiveKopilotProfile = kp
+		ws.ActiveKopilotModel = km
+		ws.ActiveRouterModel = rm
+	}
+	o.workspace = ws
 	return o
 }
 
@@ -109,22 +124,95 @@ func (o *Orchestrator) Workspace() engine.WorkspaceState {
 		cp.ViewStack = append([]engine.ViewKind(nil), o.workspace.ViewStack...)
 	}
 	turnID, startedCtx := o.inFlightTurnID, o.inFlightCtx
+	wsEpoch := o.contextEpoch
+	svCtx, svEpoch := o.serverVerCtx, o.serverVerEpoch
 	o.mu.RUnlock()
 
+	if o.deps.ModelManager != nil {
+		if kp, km, kStatus := o.deps.ModelManager.ActiveKopilot(); kStatus != "closed" {
+			cp.ActiveKopilotProfile = kp
+			cp.ActiveKopilotModel = km
+		}
+		if _, rm, rStatus := o.deps.ModelManager.ActiveRouter(); rStatus != "closed" {
+			cp.ActiveRouterModel = rm
+		}
+	}
+
 	liveCtx := cp.ClusterContext
+	liveEpoch := wsEpoch
 	if o.deps.ContextManager != nil {
 		liveCtx = o.deps.ContextManager.CurrentContext()
+		liveEpoch = o.liveContextEpoch()
 	}
-	if liveCtx != cp.ClusterContext {
+	if o.deps.PolicyGate != nil {
+		cp.PolicyMode = o.policyFor(liveCtx)
+	}
+	if liveCtx != cp.ClusterContext || liveEpoch != wsEpoch {
 		cp.LastPayload = ""
+		cp.ServerVersion = ""
 		return cp
 	}
-	if turnID > 0 && startedCtx == liveCtx && o.deps.DeepAgent != nil {
-		if live := o.deps.DeepAgent.LastOutboundPayload(); live != "" {
+	if cp.ServerVersion != "" && (svCtx != liveCtx || svEpoch != wsEpoch) {
+		cp.ServerVersion = ""
+	}
+	if da := o.deepAgent(); turnID > 0 && startedCtx == liveCtx && da != nil {
+		if live := da.LastOutboundPayload(); live != "" {
 			cp.LastPayload = live
 		}
 	}
 	return cp
+}
+
+// CachedPaletteData returns strictly in-memory context and model profile snapshots for TUI completion
+// without issuing any network or Kubernetes API calls.
+func (o *Orchestrator) CachedPaletteData() engine.PaletteCache {
+	var out engine.PaletteCache
+	if o.deps.ContextManager != nil {
+		if infos, err := o.deps.ContextManager.ListContexts(); err == nil {
+			seen := make(map[string]struct{}, len(infos))
+			for _, info := range infos {
+				name := strings.TrimSpace(info.Name)
+				if name == "" {
+					continue
+				}
+				if _, dup := seen[name]; dup {
+					continue
+				}
+				seen[name] = struct{}{}
+				out.Contexts = append(out.Contexts, name)
+			}
+			sort.Strings(out.Contexts)
+		}
+	}
+	if o.deps.ModelManager != nil {
+		models := o.deps.ModelManager.ListModels()
+		seenK := make(map[string]struct{}, len(models))
+		seenR := make(map[string]struct{}, len(models))
+		for _, m := range models {
+			prof := strings.TrimSpace(m.Profile)
+			if prof == "" {
+				continue
+			}
+			switch m.Role {
+			case engine.ModelRoleKopilot:
+				if _, dup := seenK[prof]; !dup {
+					seenK[prof] = struct{}{}
+					out.KopilotProfiles = append(out.KopilotProfiles, prof)
+				}
+			case engine.ModelRoleRouter:
+				if prof == "off" {
+					continue
+				}
+				if _, dup := seenR[prof]; !dup {
+					seenR[prof] = struct{}{}
+					out.RouterProfiles = append(out.RouterProfiles, prof)
+				}
+			}
+		}
+		sort.Strings(out.KopilotProfiles)
+		sort.Strings(out.RouterProfiles)
+	}
+	return out
 }
 
 // SetActiveResource updates the tracked active Kubernetes resource target.
@@ -180,26 +268,49 @@ func (o *Orchestrator) liveContextEpoch() uint64 {
 	return 0
 }
 
+func (o *Orchestrator) deepAgent() engine.DeepAgent {
+	if o.deps.ModelManager != nil {
+		return o.deps.ModelManager.DeepAgent()
+	}
+	return o.deps.DeepAgent
+}
+
+func (o *Orchestrator) decisionRouter() engine.DecisionRouter {
+	if o.deps.ModelManager != nil {
+		return o.deps.ModelManager.DecisionRouter()
+	}
+	return o.deps.DecisionRouter
+}
+
+func (o *Orchestrator) isModelSwapBusy() bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.inFlightTurnID != 0 || o.confirmInFlight > 0
+}
+
 func (o *Orchestrator) resetAgentOutbound() {
-	if r, ok := o.deps.DeepAgent.(payloadResetter); ok && r != nil {
+	if r, ok := o.deepAgent().(payloadResetter); ok && r != nil {
 		r.ResetOutboundPayload()
 	}
 }
 
-func (o *Orchestrator) invalidatePending() {
-	if ca, ok := o.deps.DeepAgent.(engine.ConfirmationAgent); ok && ca != nil {
-		ca.InvalidatePending("superseded-by-new-prompt")
+func (o *Orchestrator) invalidatePending(reason string) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "superseded-by-new-prompt"
+	}
+	if ca, ok := o.deepAgent().(engine.ConfirmationAgent); ok && ca != nil {
+		ca.InvalidatePending(reason)
 	}
 }
 
 func (o *Orchestrator) invalidatePendingIfStale(liveCtx string, liveEpoch uint64) {
-	if ca, ok := o.deps.DeepAgent.(engine.ConfirmationAgent); ok && ca != nil {
+	if ca, ok := o.deepAgent().(engine.ConfirmationAgent); ok && ca != nil {
 		ca.InvalidatePendingIfStale(liveCtx, liveEpoch, "context-switched")
 	}
 }
 
 func (o *Orchestrator) beginAITurn(sessionID string) (uint64, string) {
-	o.invalidatePending()
+	o.invalidatePending("superseded-by-new-prompt")
 	startedCtx := o.liveContext()
 	o.mu.Lock()
 	o.workspace.LastPayload = ""
@@ -271,6 +382,9 @@ func (o *Orchestrator) syncContext() bool {
 		o.workspace.ActiveView = ""
 		o.workspace.LastPayload = ""
 		o.workspace.SessionID = ""
+		o.workspace.ServerVersion = ""
+		o.serverVerCtx = ""
+		o.serverVerEpoch = 0
 		o.inFlightTurnID = 0
 		o.inFlightCtx = ""
 	}
@@ -313,7 +427,8 @@ func (o *Orchestrator) Dispatch(ctx context.Context, act engine.Action, onDelta 
 
 func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 	o.syncContext()
-	confAgent, ok := o.deps.DeepAgent.(engine.ConfirmationAgent)
+	da := o.deepAgent()
+	confAgent, ok := da.(engine.ConfirmationAgent)
 	if !ok || confAgent == nil {
 		return nil, errors.New("HITL confirmation unavailable: active AI agent does not support confirmations")
 	}
@@ -336,6 +451,15 @@ func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onD
 	if sessID == "" {
 		sessID = strings.TrimSpace(o.Workspace().SessionID)
 	}
+
+	o.mu.Lock()
+	o.confirmInFlight++
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		o.confirmInFlight--
+		o.mu.Unlock()
+	}()
 
 	res, err := confAgent.ConfirmPending(ctx, sessID, *act.Confirm, onDelta)
 	o.syncContext()
@@ -528,6 +652,12 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 			return o.handleAuditList()
 		}
 		return o.executeUndo(ctx, args.auditID, args.dryRun)
+	case "models":
+		return o.handleModelsList(act.Input)
+	case "model":
+		return o.handleModelCommand(ctx, act.Input)
+	case "policy", "mode":
+		return o.handlePolicyCommand(act.Input)
 	}
 
 	cmd := parseCommand(act.Input, ns)
@@ -546,6 +676,15 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 		return nil, err
 	}
 
+	view, execErr := o.dispatchActiveClusterCommand(ctx, act, cmd, ns, ctxName, reader, onDelta)
+	if execErr != nil {
+		return nil, execErr
+	}
+	o.refreshServerVersionIfNeeded(ctx, ctxName, reader)
+	return view, nil
+}
+
+func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act engine.Action, cmd parsedCommand, ns, ctxName string, reader engine.ClusterReader, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 	switch cmd.verb {
 	case "ns", "namespace", "namespaces":
 		return o.handleNS(ctx, cmd, reader)
@@ -640,6 +779,211 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 	}
 }
 
+func (o *Orchestrator) refreshServerVersionIfNeeded(ctx context.Context, ctxName string, reader engine.ClusterReader) {
+	if reader == nil {
+		return
+	}
+	epoch := o.liveContextEpoch()
+	if o.liveContext() != ctxName {
+		return
+	}
+	o.mu.RLock()
+	cached := o.workspace.ServerVersion != "" &&
+		o.serverVerCtx == ctxName &&
+		o.serverVerEpoch == epoch &&
+		o.workspace.ClusterContext == ctxName &&
+		o.contextEpoch == epoch
+	o.mu.RUnlock()
+	if cached {
+		return
+	}
+	caps, err := reader.Capabilities(ctx)
+	if err != nil || caps == nil {
+		return
+	}
+	ver := strings.TrimSpace(caps.ServerVersion)
+	if ver == "" {
+		return
+	}
+	if o.liveContext() != ctxName || o.liveContextEpoch() != epoch {
+		return
+	}
+	o.mu.Lock()
+	if o.workspace.ClusterContext == ctxName && o.contextEpoch == epoch {
+		o.workspace.ServerVersion = ver
+		o.serverVerCtx = ctxName
+		o.serverVerEpoch = epoch
+	}
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) handleModelsList(input string) (*engine.ViewSpec, error) {
+	fields := strings.Fields(strings.TrimSpace(input))
+	for _, f := range fields[1:] {
+		if strings.HasPrefix(f, "-") {
+			return nil, fmt.Errorf("unknown models flag %q", f)
+		}
+		return nil, fmt.Errorf("models accepts no arguments (unexpected %q)", f)
+	}
+	if o.deps.ModelManager == nil {
+		return nil, errors.New("live model management unavailable: no ModelManager configured")
+	}
+	models := o.deps.ModelManager.ListModels()
+	kp, km, _ := o.deps.ModelManager.ActiveKopilot()
+	_, rm, _ := o.deps.ModelManager.ActiveRouter()
+	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | Session-only", nonEmptyModelLabel(kp, km), km, rm)
+	view := engine.FormatModelsView("AI Models", subtitle, models, engine.TierLocalFast, tier0Mode)
+	o.syncWorkspaceView(view)
+	return view, nil
+}
+
+func nonEmptyModelLabel(profile, model string) string {
+	if strings.TrimSpace(profile) != "" {
+		return profile
+	}
+	if strings.TrimSpace(model) != "" {
+		return model
+	}
+	return "unconfigured"
+}
+
+func (o *Orchestrator) handleModelCommand(ctx context.Context, input string) (*engine.ViewSpec, error) {
+	fields := strings.Fields(strings.TrimSpace(input))
+	for _, f := range fields[1:] {
+		if strings.HasPrefix(f, "-") {
+			return nil, fmt.Errorf("unknown model flag %q", f)
+		}
+	}
+	if len(fields) == 1 {
+		return o.handleModelsList(input)
+	}
+	if o.deps.ModelManager == nil {
+		return nil, errors.New("live model management unavailable: no ModelManager configured")
+	}
+	if len(fields) > 3 {
+		return nil, fmt.Errorf("usage: :model [kopilot <profile> | router <profile|off> | <profile>]")
+	}
+
+	if len(fields) == 2 {
+		arg := fields[1]
+		switch strings.ToLower(arg) {
+		case "off":
+			return nil, errors.New("bare ':model off' is unsupported (use ':model router off' to disable System 1 routing)")
+		case "kopilot":
+			return nil, errors.New("usage: :model kopilot <profile>")
+		case "router":
+			return nil, errors.New("usage: :model router <profile|off>")
+		}
+		if o.isModelSwapBusy() {
+			return nil, errors.New("cannot switch Kopilot model while an AI turn or confirmation is in progress")
+		}
+		return o.switchKopilotAndView(ctx, arg)
+	}
+
+	role := strings.ToLower(fields[1])
+	target := fields[2]
+	switch role {
+	case engine.ModelRoleKopilot:
+		if strings.EqualFold(target, "off") {
+			return nil, errors.New("':model kopilot off' is unsupported (select a configured kopilot profile)")
+		}
+		if o.isModelSwapBusy() {
+			return nil, errors.New("cannot switch Kopilot model while an AI turn or confirmation is in progress")
+		}
+		return o.switchKopilotAndView(ctx, target)
+	case engine.ModelRoleRouter:
+		if o.isModelSwapBusy() {
+			return nil, errors.New("cannot switch router model while an AI turn or confirmation is in progress")
+		}
+		return o.switchRouterAndView(target)
+	default:
+		return nil, fmt.Errorf("unknown model role %q (expected kopilot or router)", fields[1])
+	}
+}
+
+func (o *Orchestrator) switchKopilotAndView(ctx context.Context, profile string) (*engine.ViewSpec, error) {
+	prevProf, prevModel, prevStatus := o.deps.ModelManager.ActiveKopilot()
+	if err := o.deps.ModelManager.SwitchKopilot(ctx, profile); err != nil {
+		return nil, err
+	}
+	afterProf, afterModel, afterStatus := o.deps.ModelManager.ActiveKopilot()
+	changed := prevProf != afterProf || prevModel != afterModel || prevStatus != afterStatus
+	o.mu.Lock()
+	o.workspace.ActiveKopilotProfile = afterProf
+	o.workspace.ActiveKopilotModel = afterModel
+	if changed {
+		o.workspace.LastPayload = ""
+		o.workspace.SessionID = ""
+	}
+	o.mu.Unlock()
+	if changed {
+		o.resetAgentOutbound()
+	}
+
+	_, rm, _ := o.deps.ModelManager.ActiveRouter()
+	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | Session-only", nonEmptyModelLabel(afterProf, afterModel), afterModel, rm)
+	view := engine.FormatModelsView("AI Models", subtitle, o.deps.ModelManager.ListModels(), engine.TierLocalFast, tier0Mode)
+	o.syncWorkspaceView(view)
+	return view, nil
+}
+
+func (o *Orchestrator) switchRouterAndView(target string) (*engine.ViewSpec, error) {
+	if err := o.deps.ModelManager.SwitchRouter(target); err != nil {
+		return nil, err
+	}
+	_, rm, _ := o.deps.ModelManager.ActiveRouter()
+	kp, km, _ := o.deps.ModelManager.ActiveKopilot()
+	o.mu.Lock()
+	o.workspace.ActiveRouterModel = rm
+	o.mu.Unlock()
+
+	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | Session-only", nonEmptyModelLabel(kp, km), km, rm)
+	view := engine.FormatModelsView("AI Models", subtitle, o.deps.ModelManager.ListModels(), engine.TierLocalFast, tier0Mode)
+	o.syncWorkspaceView(view)
+	return view, nil
+}
+
+func (o *Orchestrator) handlePolicyCommand(input string) (*engine.ViewSpec, error) {
+	fields := strings.Fields(strings.TrimSpace(input))
+	for _, f := range fields[1:] {
+		if strings.HasPrefix(f, "-") {
+			return nil, fmt.Errorf("unknown policy flag %q", f)
+		}
+	}
+	if len(fields) > 2 {
+		return nil, fmt.Errorf("usage: :policy [observe|propose|auto-safe]")
+	}
+	if o.deps.PolicyGate == nil {
+		return nil, errors.New("policy management unavailable: no PolicyGate configured")
+	}
+	activeCtx := strings.TrimSpace(o.liveContext())
+	if len(fields) == 1 {
+		eff := o.deps.PolicyGate.EffectiveMode(activeCtx)
+		view := engine.FormatPolicyView("Policy Modes", "", activeCtx, eff, o.deps.PolicyGate.ReadOnly(), engine.TierLocalFast, tier0Mode)
+		o.syncWorkspaceView(view)
+		return view, nil
+	}
+
+	targetMode := engine.PolicyMode(strings.ToLower(fields[1]))
+	if !targetMode.Valid() {
+		return nil, fmt.Errorf("unknown policy mode %q (expected observe, propose, or auto-safe)", fields[1])
+	}
+	prevEff := o.deps.PolicyGate.EffectiveMode(activeCtx)
+	if err := o.deps.PolicyGate.SetContextMode(activeCtx, targetMode); err != nil {
+		return nil, err
+	}
+	newEff := o.deps.PolicyGate.EffectiveMode(activeCtx)
+	o.mu.Lock()
+	o.workspace.PolicyMode = newEff
+	o.mu.Unlock()
+	if prevEff != newEff {
+		o.invalidatePending("policy-changed")
+	}
+	view := engine.FormatPolicyView("Policy Modes", "", activeCtx, newEff, o.deps.PolicyGate.ReadOnly(), engine.TierLocalFast, tier0Mode)
+	o.syncWorkspaceView(view)
+	return view, nil
+}
+
 func tier0Title(verb string, gvr engine.GVR, ns, ctxName string) string {
 	label := strings.ToUpper(verb)
 	switch {
@@ -677,7 +1021,8 @@ func (o *Orchestrator) handleCtx(cmd parsedCommand) (*engine.ViewSpec, error) {
 }
 
 func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cmd parsedCommand, ns, ctxName string, reader engine.ClusterReader, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
-	if act.Deep && o.deps.DeepAgent == nil {
+	da := o.deepAgent()
+	if act.Deep && da == nil {
 		return nil, &AINotConfiguredError{Query: o.deps.Scrubber.ScrubText(act.Input)}
 	}
 	targetRef, rawTarget, err := o.resolveTarget(ctx, reader, act, cmd, ns, "deployments", false)
@@ -713,7 +1058,7 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 	turnID, startedCtx := o.beginAITurn(act.SessionID)
 	defer o.endAITurn(turnID)
 
-	deepRes, err := o.deps.DeepAgent.Analyze(ctx, engine.DeepAnalysisRequest{
+	deepRes, err := da.Analyze(ctx, engine.DeepAnalysisRequest{
 		Query:       fmt.Sprintf("Diagnose %s/%s in namespace %s", targetRef.Resource, targetRef.Name, targetRef.Namespace),
 		Workspace:   o.Workspace(),
 		Turn0Health: healthRep,
@@ -721,7 +1066,7 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 		Turn0Graph:  bv,
 	}, onDelta)
 	changed := o.syncContext()
-	s2Payload := o.outbound(deepRes)
+	s2Payload := o.outbound(deepRes, da)
 	if !changed {
 		o.persistTurnPayload(turnID, startedCtx, s2Payload)
 	}
@@ -771,7 +1116,8 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 
 func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Action, ns string, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 	query := o.deps.Scrubber.ScrubText(act.Input)
-	if o.deps.DeepAgent == nil {
+	da := o.deepAgent()
+	if da == nil {
 		return nil, &AINotConfiguredError{Query: query}
 	}
 
@@ -784,14 +1130,14 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 	}
 
 	var dec *engine.DecisionResult
-	if o.deps.DecisionRouter != nil {
-		res, err := o.deps.DecisionRouter.Route(ctx, engine.DecisionRequest{
+	if dr := o.decisionRouter(); dr != nil {
+		res, err := dr.Route(ctx, engine.DecisionRequest{
 			Query:             query,
 			Workspace:         ws,
 			AvailableTools:    system2ToolNames,
 			EscalateThreshold: o.deps.EscalateThreshold,
 		})
-		s1Payload := o.s1Outbound(res)
+		s1Payload := o.s1Outbound(res, dr)
 		o.persistTurnPayload(turnID, startedCtx, s1Payload)
 		switch {
 		case err == nil:
@@ -811,9 +1157,9 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 		}
 	}
 
-	deepRes, err := o.deps.DeepAgent.Analyze(ctx, engine.DeepAnalysisRequest{Query: query, Workspace: ws}, onDelta)
+	deepRes, err := da.Analyze(ctx, engine.DeepAnalysisRequest{Query: query, Workspace: ws}, onDelta)
 	changed := o.syncContext()
-	s2Payload := o.outbound(deepRes)
+	s2Payload := o.outbound(deepRes, da)
 	if !changed {
 		o.persistTurnPayload(turnID, startedCtx, s2Payload)
 	}
@@ -875,22 +1221,22 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 	return view, nil
 }
 
-func (o *Orchestrator) s1Outbound(res *engine.DecisionResult) string {
+func (o *Orchestrator) s1Outbound(res *engine.DecisionResult, dr engine.DecisionRouter) string {
 	if res != nil && res.OutboundPayload != "" {
 		return res.OutboundPayload
 	}
-	if or, ok := o.deps.DecisionRouter.(outboundReader); ok && or != nil {
+	if or, ok := dr.(outboundReader); ok && or != nil {
 		return or.LastOutboundPayload()
 	}
 	return ""
 }
 
-func (o *Orchestrator) outbound(res *engine.DeepAnalysisResult) string {
+func (o *Orchestrator) outbound(res *engine.DeepAnalysisResult, da engine.DeepAgent) string {
 	if res != nil && res.OutboundPayload != "" {
 		return res.OutboundPayload
 	}
-	if o.deps.DeepAgent != nil {
-		return o.deps.DeepAgent.LastOutboundPayload()
+	if da != nil {
+		return da.LastOutboundPayload()
 	}
 	return ""
 }

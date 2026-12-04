@@ -55,6 +55,11 @@ type rawConfig struct {
 	AI          rawAIConfig          `yaml:"ai"`
 	MCP         rawMCPConfig         `yaml:"mcp"`
 	K9sFallback rawK9sFallbackConfig `yaml:"k9sFallback"`
+	UI          rawUIConfig          `yaml:"ui"`
+}
+
+type rawUIConfig struct {
+	Mouse *bool `yaml:"mouse"`
 }
 
 type rawMCPConfig struct {
@@ -279,6 +284,9 @@ func parseAndValidateYAML(data []byte, cfg *Config) error {
 		cfg.K9sFallback.Enabled = *raw.K9sFallback.Enabled
 	}
 	cfg.K9sFallback.ConfigDir = raw.K9sFallback.ConfigDir
+	if raw.UI.Mouse != nil {
+		cfg.UI.Mouse = *raw.UI.Mouse
+	}
 
 	return nil
 }
@@ -571,6 +579,7 @@ func isValidHTTPHeaderName(name string) bool {
 var (
 	reURLUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s'"]+@`)
 	reURLQuery    = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]+?)\?[^\s'"]*`)
+	reURLFragment = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]*?)#[^\s'"]*`)
 )
 
 func sanitizeURLForError(raw string) string {
@@ -582,6 +591,8 @@ func sanitizeURLForError(raw string) string {
 		if clone.RawQuery != "" {
 			clone.RawQuery = "<redacted>"
 		}
+		clone.Fragment = ""
+		clone.RawFragment = ""
 		return clone.String()
 	}
 	return sanitizeURLsInText(raw)
@@ -590,6 +601,7 @@ func sanitizeURLForError(raw string) string {
 func sanitizeURLsInText(s string) string {
 	s = reURLUserinfo.ReplaceAllString(s, "${1}<redacted>@")
 	s = reURLQuery.ReplaceAllString(s, "${1}?<redacted>")
+	s = reURLFragment.ReplaceAllString(s, "${1}")
 	return s
 }
 
@@ -675,7 +687,7 @@ func validateAirgappedProfiles(profiles map[string]engine.ModelProfile) error {
 		if err != nil || u.Hostname() == "" {
 			return &AirgappedViolationError{
 				Profile:  name,
-				Endpoint: prof.BaseURL,
+				Endpoint: sanitizeURLForError(prof.BaseURL),
 				Reason:   "invalid baseURL or missing hostname",
 			}
 		}

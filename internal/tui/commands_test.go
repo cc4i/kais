@@ -1,0 +1,260 @@
+package tui_test
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	"charm.land/lipgloss/v2"
+	"github.com/cc4i/kais/internal/tui"
+)
+
+func TestCommandPaletteGhostSGRThreeTokenModelArgsAndHistoryState(t *testing.T) {
+	t.Parallel()
+
+	specs := tui.CommandSpecs()
+	if len(specs) < 20 {
+		t.Fatalf("expected rich single CommandSpecs registry, got %d specs", len(specs))
+	}
+	verbSet := make(map[string]bool, len(specs))
+	for _, sp := range specs {
+		verbSet[sp.Verb] = true
+		if sp.Usage == "" || sp.Summary == "" {
+			t.Errorf("CommandSpec %q missing usage or summary", sp.Verb)
+		}
+	}
+	for _, wantVerb := range []string{"po", "models", "model", "policy", "split", "mouse", "dash", "ctx", "ns", "topo"} {
+		if !verbSet[wantVerb] {
+			t.Errorf("CommandSpecs missing %q", wantVerb)
+		}
+	}
+
+	cache := tui.PaletteCacheData{
+		Contexts:        []string{"prod-gke", "staging-eks"},
+		KopilotProfiles: []string{"gemini-fast", "local"},
+		RouterProfiles:  []string{"router-gemini"},
+		Namespaces:      []string{"all", "payments", "kube-system"},
+		Targets:         []string{"svc/payments", "deploy/api"},
+	}
+
+	t.Run("prefix-first then fuzzy and prefix-only SGR ghost text", func(t *testing.T) {
+		t.Parallel()
+
+		moMatch := tui.MatchPalette("mo", 0, cache)
+		if moMatch.Stage != 1 {
+			t.Fatalf("Stage = %d, want 1", moMatch.Stage)
+		}
+		var got []string
+		for _, c := range moMatch.Candidates {
+			got = append(got, c.Text)
+		}
+		wantPrefix := []string{"models", "model", "mode", "mouse"}
+		if len(got) < len(wantPrefix) || !slices.Equal(got[:len(wantPrefix)], wantPrefix) {
+			t.Fatalf("MatchPalette(\"mo\") = %v, want prefix order %v", got, wantPrefix)
+		}
+		if moMatch.GhostSuffix != "dels" {
+			t.Errorf("GhostSuffix for \"mo\" = %q, want \"dels\"", moMatch.GhostSuffix)
+		}
+
+		ghostRendered := tui.FormatGhostSuffix(moMatch.GhostSuffix, tui.DefaultTheme())
+		if tui.StripNonSGR(ghostRendered) != ghostRendered {
+			t.Errorf("FormatGhostSuffix contains non-SGR escape: %q", ghostRendered)
+		}
+		if !strings.Contains(ghostRendered, "\x1b[") || !strings.Contains(ghostRendered, "dels") {
+			t.Errorf("expected dim SGR styling + ghost text, got %q", ghostRendered)
+		}
+
+		moNext := tui.MatchPalette("mo", 1, cache)
+		if moNext.GhostSuffix != "del" {
+			t.Errorf("GhostSuffix at cursor=1 for \"mo\" = %q, want \"del\"", moNext.GhostSuffix)
+		}
+
+		// Fuzzy non-prefix match ("mdl" -> "models"/"model") must NOT naively slice GhostSuffix.
+		fuzzy := tui.MatchPalette("mdl", 0, cache)
+		if len(fuzzy.Candidates) == 0 {
+			t.Fatal("expected fuzzy subsequence matches for \"mdl\"")
+		}
+		if fuzzy.Candidates[0].Text != "models" && fuzzy.Candidates[0].Text != "model" {
+			t.Errorf("unexpected top fuzzy match for \"mdl\": %q", fuzzy.Candidates[0].Text)
+		}
+		if fuzzy.GhostSuffix != "" {
+			t.Errorf("fuzzy non-prefix match must have empty GhostSuffix, got %q", fuzzy.GhostSuffix)
+		}
+
+		// Accepting Stage-1 verb appends trailing space only for argument-taking verbs.
+		accModels, ok := tui.AcceptCommandCompletion("mo", moMatch)
+		if !ok || accModels != "models" {
+			t.Errorf("accept \"models\" = (%q, %v), want (\"models\", true)", accModels, ok)
+		}
+		accModel, ok := tui.AcceptCommandCompletion("mo", moNext)
+		if !ok || accModel != "model " {
+			t.Errorf("accept \"model\" = (%q, %v), want (\"model \", true)", accModel, ok)
+		}
+	})
+
+	t.Run("three-token model role filtering and Stage-2 cached args", func(t *testing.T) {
+		t.Parallel()
+
+		// ":model " -> kopilot, router, and Kopilot profiles ONLY (never "off", never Router profiles).
+		m1 := tui.MatchPalette("model ", 0, cache)
+		var c1 []string
+		for _, c := range m1.Candidates {
+			c1 = append(c1, c.Text)
+		}
+		for _, want := range []string{"kopilot", "router", "gemini-fast", "local"} {
+			if !slices.Contains(c1, want) {
+				t.Errorf(":model stage-2 missing %q in %v", want, c1)
+			}
+		}
+		if slices.Contains(c1, "off") || slices.Contains(c1, "router-gemini") {
+			t.Errorf(":model stage-2 must exclude 'off' and Router profiles, got %v", c1)
+		}
+
+		// Accepting "kopilot" -> "model kopilot " with trailing space.
+		accKop, ok := tui.AcceptCommandCompletion("model ", m1)
+		if !ok || accKop != "model kopilot " {
+			t.Errorf("accepting first candidate on \":model \" = (%q, %v), want (\"model kopilot \", true)", accKop, ok)
+		}
+
+		// ":model kopilot " -> Kopilot profiles ONLY.
+		mKop := tui.MatchPalette("model kopilot ", 0, cache)
+		var cKop []string
+		for _, c := range mKop.Candidates {
+			cKop = append(cKop, c.Text)
+		}
+		if !slices.Equal(cKop, []string{"gemini-fast", "local"}) {
+			t.Errorf(":model kopilot candidates = %v, want [gemini-fast local]", cKop)
+		}
+		mKopLocal := tui.MatchPalette("model kopilot lo", 0, cache)
+		if mKopLocal.GhostSuffix != "cal" {
+			t.Errorf(":model kopilot lo GhostSuffix = %q, want \"cal\"", mKopLocal.GhostSuffix)
+		}
+		accLocal, ok := tui.AcceptCommandCompletion("model kopilot lo", mKopLocal)
+		if !ok || accLocal != "model kopilot local" {
+			t.Errorf("accepting local = (%q, %v), want (\"model kopilot local\", true)", accLocal, ok)
+		}
+
+		// ":model router " -> Router profiles + "off" ONLY (never Kopilot profiles).
+		mRtr := tui.MatchPalette("model router ", 0, cache)
+		var cRtr []string
+		for _, c := range mRtr.Candidates {
+			cRtr = append(cRtr, c.Text)
+		}
+		if !slices.Contains(cRtr, "router-gemini") || !slices.Contains(cRtr, "off") {
+			t.Errorf(":model router candidates missing router-gemini/off: %v", cRtr)
+		}
+		if slices.Contains(cRtr, "local") || slices.Contains(cRtr, "gemini-fast") {
+			t.Errorf(":model router must not suggest Kopilot profiles: %v", cRtr)
+		}
+
+		// Verify other Stage-2 commands (:dash, :policy, :mode, :split, :mouse, :ctx, :ns, :topo).
+		argExpectations := map[string][]string{
+			"dash ":   {"sre", "compute", "topo", "net"},
+			"policy ": {"observe", "propose", "auto-safe"},
+			"mode ":   {"observe", "propose", "auto-safe"},
+			"split ":  {"reset", "50", "62", "70", "75"},
+			"mouse ":  {"on", "off"},
+			"ctx ":    {"prod-gke", "staging-eks"},
+			"ns ":     {"all", "payments", "kube-system"},
+			"topo ":   {"svc/payments", "deploy/api"},
+			"po -n ":  {"all", "payments", "kube-system"},
+		}
+		for in, wants := range argExpectations {
+			res := tui.MatchPalette(in, 0, cache)
+			var texts []string
+			for _, c := range res.Candidates {
+				texts = append(texts, c.Text)
+			}
+			for _, w := range wants {
+				if !slices.Contains(texts, w) {
+					t.Errorf("MatchPalette(%q) = %v, missing %q", in, texts, w)
+				}
+			}
+		}
+	})
+
+	t.Run("popup bounding and categorized Help Commands lines", func(t *testing.T) {
+		t.Parallel()
+
+		theme := tui.DefaultTheme()
+		m := tui.MatchPalette("po", 0, cache)
+		popup := tui.RenderCommandPalettePopup(m, theme, 40, 4)
+		if len(popup) > 4 || len(popup) > 6 {
+			t.Fatalf("popup exceeded maxRows bound (4): got %d lines", len(popup))
+		}
+		for i, line := range popup {
+			if lipgloss.Width(line) > 40 {
+				t.Errorf("popup line %d width %d > 40: %q", i, lipgloss.Width(line), line)
+			}
+		}
+
+		helpLines := tui.RenderHelpCommands(theme, 40, 34)
+		if len(helpLines) > 34 || len(helpLines) == 0 {
+			t.Fatalf("RenderHelpCommands len = %d, want 1..34", len(helpLines))
+		}
+		joined := tui.SanitizeMultiline(strings.Join(helpLines, "\n"))
+		for _, want := range []string{"Commands (:)", "models", "policy", "dash", "split", "mouse"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("RenderHelpCommands missing %q in:\n%s", want, joined)
+			}
+		}
+	})
+
+	t.Run("CommandHistory 50-cap and historyIdx state machine", func(t *testing.T) {
+		t.Parallel()
+
+		var h tui.CommandHistory
+		if h.Idx() != -1 {
+			t.Fatalf("initial Idx = %d, want -1", h.Idx())
+		}
+
+		// Record 55 distinct entries -> capped to 50 keeping most recent 50.
+		for i := 1; i <= 55; i++ {
+			h.Record(fmt.Sprintf(":cmd-%d", i))
+		}
+		if h.Len() != 50 {
+			t.Fatalf("history Len = %d, want 50", h.Len())
+		}
+		// Consecutive duplicate ignored.
+		h.Record("cmd-55")
+		if h.Len() != 50 {
+			t.Fatalf("duplicate Record grew history to %d", h.Len())
+		}
+
+		// Up with non-empty input when historyIdx == -1 does NOT activate history mode.
+		if _, entered := h.StepUp(false); entered || h.Idx() != -1 {
+			t.Fatalf("StepUp on non-empty input must not enter history (idx=%d)", h.Idx())
+		}
+
+		// Up on empty input activates history mode at newest entry (idx=49 -> "cmd-55").
+		val, entered := h.StepUp(true)
+		if !entered || val != "cmd-55" || h.Idx() != 49 {
+			t.Fatalf("StepUp(empty) = (%q, %v, idx=%d), want (\"cmd-55\", true, 49)", val, entered, h.Idx())
+		}
+		val, ok := h.StepUp(false)
+		if !ok || val != "cmd-54" || h.Idx() != 48 {
+			t.Fatalf("second StepUp = (%q, %v, idx=%d), want (\"cmd-54\", true, 48)", val, ok, h.Idx())
+		}
+
+		// Down cycles newer and stepping past newest clears input & resets idx = -1.
+		val, exited, handled := h.StepDown()
+		if !handled || exited || val != "cmd-55" || h.Idx() != 49 {
+			t.Fatalf("StepDown to newest = (%q, exited=%v, handled=%v, idx=%d)", val, exited, handled, h.Idx())
+		}
+		val, exited, handled = h.StepDown()
+		if !handled || !exited || val != "" || h.Idx() != -1 {
+			t.Fatalf("StepDown past newest = (%q, exited=%v, handled=%v, idx=%d), want (\"\", true, true, -1)", val, exited, handled, h.Idx())
+		}
+
+		// Character edit / completion / paste exits history immediately.
+		h.StepUp(true)
+		if h.Idx() != 49 {
+			t.Fatalf("expected idx=49, got %d", h.Idx())
+		}
+		h.ResetBrowse()
+		if h.Idx() != -1 {
+			t.Fatalf("ResetBrowse left idx=%d, want -1", h.Idx())
+		}
+	})
+}

@@ -156,6 +156,95 @@ func FormatContextsView(title, subtitle string, ctxs []ContextInfo, policyLookup
 	}
 }
 
+// FormatModelsView renders configured AI profiles and router status as a DynamicTableView.
+func FormatModelsView(title, subtitle string, models []ModelProfileInfo, tier RoutingTier, routerMode string) *ViewSpec {
+	if strings.TrimSpace(title) == "" {
+		title = "AI Models"
+	}
+	rows := make([]TableRow, 0, len(models))
+	for _, m := range models {
+		active := ""
+		if m.Active {
+			active = "*"
+		}
+		var sev Severity
+		if !m.Ready {
+			sev = SeverityWarning
+		}
+		rows = append(rows, TableRow{
+			ID:       m.Role + ":" + m.Profile,
+			Cells:    []string{active, m.Profile, m.Role, m.Provider, m.Model, m.Status},
+			Severity: sev,
+		})
+	}
+	return &ViewSpec{
+		Kind:       ViewDynamicTable,
+		Title:      title,
+		Subtitle:   subtitle,
+		Tier:       tier,
+		RouterMode: routerMode,
+		Columns:    tableColumns("ACTIVE", "PROFILE", "ROLE", "PROVIDER", "MODEL", "STATUS"),
+		Rows:       rows,
+	}
+}
+
+// FormatPolicyView renders session-selectable PolicyModes with active highlight and --readonly status.
+func FormatPolicyView(title, subtitle, activeCtx string, activeMode PolicyMode, readOnly bool, tier RoutingTier, routerMode string) *ViewSpec {
+	if strings.TrimSpace(title) == "" {
+		title = "Policy Modes"
+	}
+	eff := activeMode
+	if readOnly || !eff.Valid() {
+		eff = PolicyObserve
+	}
+	if strings.TrimSpace(subtitle) == "" {
+		switch {
+		case strings.TrimSpace(activeCtx) != "" && readOnly:
+			subtitle = fmt.Sprintf("Context: %s | Effective: %s (--readonly locked)", activeCtx, eff)
+		case strings.TrimSpace(activeCtx) != "":
+			subtitle = fmt.Sprintf("Context: %s | Effective: %s (session-only)", activeCtx, eff)
+		case readOnly:
+			subtitle = "Effective: observe (--readonly locked)"
+		default:
+			subtitle = fmt.Sprintf("Effective: %s (session-only)", eff)
+		}
+	}
+	type policyDesc struct {
+		mode   PolicyMode
+		access string
+		desc   string
+	}
+	defs := []policyDesc{
+		{mode: PolicyObserve, access: "Read-only", desc: "Inspect cluster state only; all mutations blocked"},
+		{mode: PolicyPropose, access: "Dry-run + HITL", desc: "Server-Side DryRunAll preview with human confirmation"},
+		{mode: PolicyAutoSafe, access: "Safe auto", desc: "Low-risk remediation with HITL confirmation and rollback audit"},
+	}
+	rows := make([]TableRow, 0, len(defs))
+	for _, d := range defs {
+		active := ""
+		if d.mode == eff {
+			active = "*"
+		}
+		access := d.access
+		if readOnly && d.mode != PolicyObserve {
+			access = "Locked (--readonly)"
+		}
+		rows = append(rows, TableRow{
+			ID:    string(d.mode),
+			Cells: []string{active, string(d.mode), access, d.desc},
+		})
+	}
+	return &ViewSpec{
+		Kind:       ViewDynamicTable,
+		Title:      title,
+		Subtitle:   subtitle,
+		Tier:       tier,
+		RouterMode: routerMode,
+		Columns:    tableColumns("ACTIVE", "MODE", "ACCESS", "DESCRIPTION"),
+		Rows:       rows,
+	}
+}
+
 func severityCount(findings []EngineSeverityCarrier) (crit, warn int) {
 	for _, f := range findings {
 		switch f.Sev {

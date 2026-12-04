@@ -120,6 +120,11 @@ type FallbackPaths struct {
 	JumpsFile   string
 }
 
+// UIConfig configures optional TUI interaction settings.
+type UIConfig struct {
+	Mouse bool `json:"mouse" yaml:"mouse"`
+}
+
 // Config is the immutable, validated runtime configuration returned by Load.
 type Config struct {
 	APIVersion  string
@@ -129,6 +134,7 @@ type Config struct {
 	AI          AIConfig
 	MCP         MCPConfig
 	K9sFallback K9sFallbackConfig
+	UI          UIConfig
 	Fallback    FallbackPaths
 	SourceFile  string
 }

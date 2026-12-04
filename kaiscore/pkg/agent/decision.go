@@ -8,13 +8,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
@@ -256,27 +257,56 @@ func selectChips(req engine.DecisionRequest, ids []string) []engine.ActionChip {
 	return chosen
 }
 
-// isLocalURL matches config's airgap host rules: localhost, loopback/private IPs, .local, .internal.
+// isLocalURL requires an http/https scheme and delegates host checks to config.IsAllowedAirgappedHost,
+// blocking cloud metadata SSRF and IPv4-mapped IPv6 bypasses.
 func isLocalURL(raw string) bool {
-	if raw == "" {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return false
 	}
-	u, err := url.Parse(raw)
+	u, err := url.Parse(trimmed)
 	if err != nil {
 		return false
 	}
-	h := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if h == "" {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	if h == "localhost" {
-		return true
+	return config.IsAllowedAirgappedHost(u.Hostname())
+}
+
+var (
+	reAgentURLUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s'"]+@`)
+	reAgentURLQuery    = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]*?)\?[^\s'"]*`)
+	reAgentURLFragment = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]*?)#[^\s'"]*`)
+)
+
+func sanitizeEndpointURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
 	}
-	if addr, err := netip.ParseAddr(h); err == nil {
-		return addr.IsLoopback() || addr.IsPrivate()
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" {
+		clone := *u
+		clone.User = nil
+		clone.RawQuery = ""
+		clone.ForceQuery = false
+		clone.Fragment = ""
+		clone.RawFragment = ""
+		return clone.String()
 	}
-	return (strings.HasSuffix(h, ".local") && len(h) > len(".local")) ||
-		(strings.HasSuffix(h, ".internal") && len(h) > len(".internal"))
+	out := reAgentURLUserinfo.ReplaceAllString(trimmed, "${1}")
+	if idx := strings.IndexAny(out, "?#"); idx >= 0 {
+		out = out[:idx]
+	}
+	return out
+}
+
+func sanitizeURLsInErrorText(s string) string {
+	s = reAgentURLUserinfo.ReplaceAllString(s, "${1}")
+	s = reAgentURLQuery.ReplaceAllString(s, "${1}")
+	s = reAgentURLFragment.ReplaceAllString(s, "${1}")
+	return s
 }
 
 func resolveProfileAPIKey(profile engine.ModelProfile, overrides map[string]string) string {
@@ -311,12 +341,12 @@ func checkEndpointReachable(ctx context.Context, client *http.Client, endpoint s
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
 	if err != nil {
-		return false, 0, fmt.Sprintf("invalid endpoint URL: %v", err)
+		return false, 0, fmt.Sprintf("invalid endpoint URL: %s", sanitizeURLsInErrorText(err.Error()))
 	}
 	resp, err := client.Do(req)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
-		return false, lat, err.Error()
+		return false, lat, sanitizeURLsInErrorText(err.Error())
 	}
 	_ = resp.Body.Close()
 	// Any HTTP response (including 401/404/405 on HEAD) confirms network reachability to the host.

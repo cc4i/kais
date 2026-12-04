@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cc4i/kais/kaiscore/pkg/config"
@@ -705,4 +706,88 @@ func TestPolicyGateRecordDecisionAllowlistAndInlineKVScrub(t *testing.T) {
 	if err != nil || len(recs) != 3 {
 		t.Fatalf("expected 3 persisted records, got len=%d err=%v", len(recs), err)
 	}
+}
+
+func TestPolicyGateSetContextModeSessionOverrideReadOnlyHardBlockAndConcurrentSafety(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	store := policy.NewAuditStore(filepath.Join(dir, "audit.jsonl"))
+	callerOverrides := map[string]engine.PolicyMode{
+		"prod-gke": engine.PolicyObserve,
+	}
+	cfg := config.PolicyConfig{
+		DefaultMode:      engine.PolicyObserve,
+		ContextOverrides: callerOverrides,
+	}
+	gate := policy.NewGate(cfg, false, store)
+
+	// Empty context and invalid mode fail closed.
+	if err := gate.SetContextMode("   ", engine.PolicyPropose); err == nil {
+		t.Errorf("SetContextMode with empty context must fail")
+	}
+	if err := gate.SetContextMode("dev-gke", engine.PolicyMode("unsafe")); err == nil {
+		t.Errorf("SetContextMode with invalid mode must fail")
+	}
+
+	// Session override trims context name and never mutates caller's PolicyConfig map or disk.
+	if err := gate.SetContextMode("  dev-gke  ", engine.PolicyPropose); err != nil {
+		t.Fatalf("SetContextMode(dev-gke, propose): %v", err)
+	}
+	if got := gate.EffectiveMode("dev-gke"); got != engine.PolicyPropose {
+		t.Errorf("EffectiveMode(dev-gke) = %q, want propose", got)
+	}
+	if got := gate.EffectiveMode(" dev-gke "); got != engine.PolicyPropose {
+		t.Errorf("EffectiveMode(' dev-gke ') = %q, want propose", got)
+	}
+	if _, leaked := callerOverrides["dev-gke"]; leaked {
+		t.Errorf("SetContextMode mutated caller ContextOverrides map: %+v", callerOverrides)
+	}
+	if err := gate.SetContextMode("prod-gke", engine.PolicyAutoSafe); err != nil {
+		t.Fatalf("SetContextMode(prod-gke, auto-safe): %v", err)
+	}
+	if callerOverrides["prod-gke"] != engine.PolicyObserve {
+		t.Errorf("SetContextMode mutated caller prod-gke override: %+v", callerOverrides)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Errorf("SetContextMode must not write to disk, dir entries=%v err=%v", entries, err)
+	}
+
+	// Nil ContextOverrides input map must not panic on SetContextMode.
+	nilMapGate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, store)
+	if err := nilMapGate.SetContextMode("ctx-a", engine.PolicyPropose); err != nil {
+		t.Fatalf("SetContextMode on nil-map Gate failed: %v", err)
+	}
+
+	// --readonly hard-blocks any elevation above observe with *policy.DeniedError.
+	roGate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, true, store)
+	for _, target := range []engine.PolicyMode{engine.PolicyPropose, engine.PolicyAutoSafe} {
+		err := roGate.SetContextMode("dev-gke", target)
+		var denied *policy.DeniedError
+		if !errors.As(err, &denied) {
+			t.Fatalf("SetContextMode(%s) under --readonly = %T (%v), want *policy.DeniedError", target, err, err)
+		}
+		if got := roGate.EffectiveMode("dev-gke"); got != engine.PolicyObserve {
+			t.Errorf("EffectiveMode(dev-gke) under --readonly = %q, want observe", got)
+		}
+	}
+	if err := roGate.SetContextMode("dev-gke", engine.PolicyObserve); err != nil {
+		t.Errorf("SetContextMode(observe) under --readonly = %v, want nil", err)
+	}
+
+	// Concurrent SetContextMode + EffectiveMode must pass cleanly under -race.
+	var wg sync.WaitGroup
+	modes := []engine.PolicyMode{engine.PolicyObserve, engine.PolicyPropose, engine.PolicyAutoSafe}
+	for i := range 16 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 50 {
+				m := modes[(idx+j)%len(modes)]
+				_ = gate.SetContextMode("race-ctx", m)
+				_ = gate.EffectiveMode("race-ctx")
+			}
+		}(i)
+	}
+	wg.Wait()
 }

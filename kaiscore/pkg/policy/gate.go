@@ -42,6 +42,13 @@ func NewGate(cfg config.PolicyConfig, readOnly bool, store *AuditStore) *Gate {
 	if !cfg.DefaultMode.Valid() {
 		cfg.DefaultMode = engine.PolicyObserve
 	}
+	overrides := make(map[string]engine.PolicyMode, len(cfg.ContextOverrides))
+	for k, v := range cfg.ContextOverrides {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			overrides[trimmed] = v
+		}
+	}
+	cfg.ContextOverrides = overrides
 	return &Gate{
 		cfg:      cfg,
 		readOnly: readOnly,
@@ -192,14 +199,43 @@ func (g *Gate) Store() *AuditStore {
 
 // EffectiveMode returns the active PolicyMode for clusterContext, forcing PolicyObserve under --readonly.
 func (g *Gate) EffectiveMode(clusterContext string) engine.PolicyMode {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
 	if g.readOnly {
 		return engine.PolicyObserve
 	}
-	mode := g.cfg.ModeForContext(clusterContext)
+	mode := g.cfg.ModeForContext(strings.TrimSpace(clusterContext))
 	if !mode.Valid() {
 		return engine.PolicyObserve
 	}
 	return mode
+}
+
+// SetContextMode updates the in-memory session PolicyMode override for clusterContext.
+// Under --readonly, any attempt to elevate above PolicyObserve fails closed with *DeniedError.
+func (g *Gate) SetContextMode(clusterContext string, mode engine.PolicyMode) error {
+	ctxName := strings.TrimSpace(clusterContext)
+	if ctxName == "" {
+		return errors.New("policy mode update requires a non-empty cluster context")
+	}
+	if !mode.Valid() {
+		return fmt.Errorf("invalid policy mode %q (expected observe, propose, or auto-safe)", mode)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.readOnly && mode != engine.PolicyObserve {
+		return &DeniedError{
+			Context: ctxName,
+			Mode:    engine.PolicyObserve,
+			Action:  "set-policy-mode",
+			Reason:  "--readonly flag enforces read-only observe mode",
+		}
+	}
+	if g.cfg.ContextOverrides == nil {
+		g.cfg.ContextOverrides = make(map[string]engine.PolicyMode)
+	}
+	g.cfg.ContextOverrides[ctxName] = mode
+	return nil
 }
 
 // CheckMutation rejects writes whenever EffectiveMode is PolicyObserve.

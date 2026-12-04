@@ -403,6 +403,123 @@
         "\"github.com/cc4i/kais/kaiscore/pkg/agent\"",
         "\"github.com/cc4i/kais/kaiscore/pkg/k8s\""
       ]
+    },
+    {
+      "id": "eval-phase4b-config-schema",
+      "name": "Milestone 005b Config Schema ui.mouse Optional Property",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/config/schema/kais.v1alpha1.json"],
+      "must_contain": [
+        "\"ui\"",
+        "\"mouse\""
+      ]
+    },
+    {
+      "id": "eval-phase4b-config-ui",
+      "name": "Milestone 005b UIConfig Decoding & Mouse Opt-In Flag",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/config/"],
+      "must_contain": [
+        "UIConfig",
+        "Mouse"
+      ]
+    },
+    {
+      "id": "eval-phase4b-engine-models",
+      "name": "Milestone 005b Engine ModelManager, PaletteCacheProvider & View Formatters",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/engine/"],
+      "must_contain": [
+        "ModelManager",
+        "ModelProfileInfo",
+        "PaletteCacheProvider",
+        "FormatModelsView",
+        "FormatPolicyView",
+        "json:\"serverVersion,omitempty\"",
+        "json:\"activeKopilotModel,omitempty\""
+      ]
+    },
+    {
+      "id": "eval-phase4b-policy-session",
+      "name": "Milestone 005b PolicyGate Session Override & ReadOnly Hard-Block",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/policy/"],
+      "must_contain": [
+        "SetContextMode",
+        "PolicyObserve",
+        "DeniedError"
+      ]
+    },
+    {
+      "id": "eval-phase4b-agent-manager",
+      "name": "Milestone 005b Agent ModelManager, Airgap Hardening & IsBusy",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/agent/"],
+      "must_contain": [
+        "NewModelManager",
+        "SwitchKopilot",
+        "SwitchRouter",
+        "IsBusy",
+        "IsAllowedAirgappedHost",
+        "sanitizeEndpointURL",
+        "kopilot-model-switched"
+      ],
+      "must_not_contain": [
+        "DeterministicRoute",
+        "\"github.com/cc4i/kais/kaiscore/pkg/orchestrator\""
+      ]
+    },
+    {
+      "id": "eval-phase4b-orchestrator-runtime",
+      "name": "Milestone 005b Orchestrator Model/Policy Switching, Lazy ServerVersion & PaletteCache",
+      "type": "directive",
+      "targets": ["kaiscore/pkg/orchestrator/"],
+      "must_contain": [
+        "ModelManager",
+        "CachedPaletteData",
+        "ServerVersion",
+        "policy-changed",
+        "FormatModelsView",
+        "FormatPolicyView"
+      ],
+      "must_not_contain": [
+        "\"github.com/cc4i/kais/kaiscore/pkg/agent\""
+      ]
+    },
+    {
+      "id": "eval-phase4b-cmd-tui-wiring",
+      "name": "Milestone 005b cmd/kais-tui ModelManager Lifecycle & Mouse Wiring",
+      "type": "directive",
+      "targets": ["cmd/kais-tui/"],
+      "must_contain": [
+        "NewModelManager",
+        "MouseEnabled",
+        "ErrMissingAPIKey",
+        "StartupWarnings",
+        ".Close()"
+      ]
+    },
+    {
+      "id": "eval-phase4b-tui-ux-palette",
+      "name": "Milestone 005b TUI Dynamic Resize, Tidy Header, Pickers & 2-Stage Command Palette",
+      "type": "directive",
+      "targets": ["internal/tui/"],
+      "must_contain": [
+        "MouseModeCellMotion",
+        "MouseClickMsg",
+        "ActionResizeLeft",
+        "ActionCommandComplete",
+        "TableSubModeModelList",
+        "TableSubModePolicyList",
+        "PaletteCacheProvider",
+        "K8s Rev:"
+      ],
+      "must_not_contain": [
+        "\"google.golang.org/adk",
+        "\"k8s.io/api",
+        "\"github.com/cc4i/kais/kaiscore/pkg/agent\"",
+        "\"github.com/cc4i/kais/kaiscore/pkg/k8s\""
+      ]
     }
   ]
 }

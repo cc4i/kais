@@ -43,6 +43,7 @@ type tuiFlags struct {
 	configDir  string
 	readOnly   bool
 	airgapped  bool
+	mouse      bool
 	view       string
 }
 
@@ -72,6 +73,7 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 	root.Flags().StringVar(&flags.configDir, "config", "", "kais config directory containing kais.yaml")
 	root.Flags().BoolVar(&flags.readOnly, "readonly", false, "enforce read-only observe policy mode")
 	root.Flags().BoolVar(&flags.airgapped, "airgapped", false, "block non-local AI endpoints (local Ollama remains allowed)")
+	root.Flags().BoolVar(&flags.mouse, "mouse", false, "enable terminal mouse mode (overrides ui.mouse)")
 	root.Flags().StringVar(&flags.view, "view", ":po", "initial Tier-0 view command (overridden to :ctx if current-context is unset)")
 
 	return root
@@ -108,86 +110,81 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	}
 	gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath)).WithScrubber(scrubber)
 
-	var s1 engine.DecisionRouter
-	s1Label := "off"
-	if p, ok := cfg.AI.Profiles[cfg.AI.System1Profile]; ok && p.Provider == engine.ProviderGeminiDecision {
-		s1 = agent.NewDecisionRouter(agent.DecisionConfig{
-			Profile:   p,
-			Airgapped: cfg.Airgapped,
-			Scrubber:  scrubber,
-		})
-		if label := strings.TrimSpace(p.Model); label != "" {
-			s1Label = label
-		} else {
-			s1Label = cfg.AI.System1Profile
-		}
+	sessDir := deps.sessionDir
+	if sessDir == "" {
+		sessDir = agent.DefaultSessionDir()
 	}
-
-	var s2 engine.DeepAgent
-	s2Label := "unconfigured"
-	var startupNotice string
+	var userSkills string
+	if cfg.SourceFile != "" {
+		userSkills = filepath.Join(filepath.Dir(cfg.SourceFile), "skills")
+	}
 
 	s2Profile := cfg.AI.System2Profile
 	if s2Profile == "" {
 		s2Profile = cfg.AI.DefaultProfile
 	}
-	if s2Profile != "" {
-		sessDir := deps.sessionDir
-		if sessDir == "" {
-			sessDir = agent.DefaultSessionDir()
+
+	modelMgr, mgrErr := agent.NewModelManager(cmd.Context(), agent.ModelManagerConfig{
+		AIConfig:       cfg.AI,
+		MCPConfig:      cfg.MCP,
+		Airgapped:      cfg.Airgapped,
+		ContextManager: mgr,
+		Reader:         reader,
+		PolicyGate:     gate,
+		Scrubber:       scrubber,
+		ClusterContext: ctxName,
+		SessionDir:     sessDir,
+		UserSkillsDir:  userSkills,
+	})
+	if modelMgr != nil {
+		prevCleanup := cleanup
+		cleanup = func() {
+			_ = modelMgr.Close()
+			prevCleanup()
 		}
-		var userSkills string
-		if cfg.SourceFile != "" {
-			userSkills = filepath.Join(filepath.Dir(cfg.SourceFile), "skills")
-		}
-		rt, rErr := agent.NewRuntime(cmd.Context(), agent.RuntimeConfig{
-			AIConfig:       cfg.AI,
-			MCPConfig:      cfg.MCP,
-			Airgapped:      cfg.Airgapped,
-			ContextManager: mgr,
-			Reader:         reader,
-			PolicyGate:     gate,
-			Scrubber:       scrubber,
-			ClusterContext: ctxName,
-			SessionDir:     sessDir,
-			UserSkillsDir:  userSkills,
-		})
-		switch {
-		case rErr == nil:
-			prevCleanup := cleanup
-			cleanup = func() {
-				_ = rt.Close()
-				prevCleanup()
+	}
+
+	var startupNotice string
+	appendNotice := func(parts ...string) {
+		for _, p := range parts {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
 			}
-			if ws := rt.StartupWarnings(); len(ws) > 0 {
-				joined := strings.Join(ws, "; ")
-				if startupNotice == "" {
-					startupNotice = joined
-				} else {
-					startupNotice += "; " + joined
-				}
-			}
-			s2 = rt
-			if label := strings.TrimSpace(cfg.AI.Profiles[s2Profile].Model); label != "" {
-				s2Label = label
+			if startupNotice == "" {
+				startupNotice = p
 			} else {
-				s2Label = s2Profile
+				startupNotice += "; " + p
 			}
-		case errors.Is(rErr, agent.ErrMissingAPIKey):
-			s2 = nil
-			s2Label = "key missing"
-			envName := missingAPIKeyEnv(cfg.AI.Profiles[s2Profile])
-			startupNotice = fmt.Sprintf("Tier-0 mode: S2 profile %q disabled (set %s)", s2Profile, envName)
-		default:
-			return fmt.Errorf("initialize System 2 model profile %q: %w", s2Profile, rErr)
 		}
+	}
+
+	switch {
+	case mgrErr == nil:
+		appendNotice(modelMgr.StartupWarnings()...)
+	case errors.Is(mgrErr, agent.ErrMissingAPIKey):
+		envName := missingAPIKeyEnv(cfg.AI.Profiles[s2Profile])
+		appendNotice(fmt.Sprintf("Tier-0 mode: S2 profile %q disabled (set %s)", s2Profile, envName))
+		if modelMgr != nil {
+			appendNotice(modelMgr.StartupWarnings()...)
+		}
+	default:
+		return fmt.Errorf("initialize System 2 model profile %q: %w", s2Profile, mgrErr)
+	}
+
+	_, s1Label, _ := modelMgr.ActiveRouter()
+	_, s2Label, _ := modelMgr.ActiveKopilot()
+	if strings.TrimSpace(s1Label) == "" {
+		s1Label = "off"
+	}
+	if strings.TrimSpace(s2Label) == "" {
+		s2Label = "unconfigured"
 	}
 
 	orch := orchestrator.New(orchestrator.Dependencies{
 		ContextManager: mgr,
 		Reader:         reader,
-		DecisionRouter: s1,
-		DeepAgent:      s2,
+		ModelManager:   modelMgr,
 		PolicyGate:     gate,
 		Scrubber:       scrubber,
 		ClusterContext: ctxName,
@@ -202,6 +199,11 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		initialView = ":ctx"
 	}
 
+	mouseEnabled := cfg.UI.Mouse
+	if cmd.Flags().Changed("mouse") {
+		mouseEnabled = flags.mouse
+	}
+
 	model := tui.NewModel(tui.Options{
 		Dispatcher:          orch,
 		InitialView:         initialView,
@@ -214,6 +216,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		AsyncEnrichment:     cfg.AI.AsyncEnrichment,
 		AutoRefreshInterval: tui.DefaultLiveRefreshInterval,
 		BaseCtx:             cmd.Context(),
+		MouseEnabled:        mouseEnabled,
 	})
 
 	runFn := deps.runProgram

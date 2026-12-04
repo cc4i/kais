@@ -551,3 +551,90 @@ func TestActionConfirmValidateAllowsEmptyInputAndRejectsInvalidDecision(t *testi
 		}
 	}
 }
+
+func TestWorkspaceStateAndModelProfileInfoJSONOmitempty(t *testing.T) {
+	t.Parallel()
+
+	if engine.ModelRoleKopilot != "kopilot" || engine.ModelRoleRouter != "router" {
+		t.Fatalf("unexpected role constants: kopilot=%q router=%q", engine.ModelRoleKopilot, engine.ModelRoleRouter)
+	}
+
+	emptyWS := engine.WorkspaceState{
+		ClusterContext: "dev-gke",
+		Namespace:      "all",
+		PolicyMode:     engine.PolicyObserve,
+		ActiveView:     engine.ViewDynamicTable,
+	}
+	emptyRaw, err := json.Marshal(emptyWS)
+	if err != nil {
+		t.Fatalf("marshal empty WorkspaceState: %v", err)
+	}
+	for _, omit := range []string{`"serverVersion"`, `"activeKopilotProfile"`, `"activeKopilotModel"`, `"activeRouterModel"`} {
+		if strings.Contains(string(emptyRaw), omit) {
+			t.Errorf("empty WorkspaceState JSON should omit %s: %s", omit, string(emptyRaw))
+		}
+	}
+
+	popWS := emptyWS
+	popWS.ServerVersion = "v1.34.0"
+	popWS.ActiveKopilotProfile = "local"
+	popWS.ActiveKopilotModel = "gemma-4-26b-a4b-it"
+	popWS.ActiveRouterModel = "gemini-decision-1"
+	popRaw, err := json.Marshal(popWS)
+	if err != nil {
+		t.Fatalf("marshal populated WorkspaceState: %v", err)
+	}
+	var rtWS engine.WorkspaceState
+	if err := json.Unmarshal(popRaw, &rtWS); err != nil {
+		t.Fatalf("unmarshal WorkspaceState: %v", err)
+	}
+	if rtWS.ServerVersion != "v1.34.0" || rtWS.ActiveKopilotProfile != "local" || rtWS.ActiveKopilotModel != "gemma-4-26b-a4b-it" || rtWS.ActiveRouterModel != "gemini-decision-1" {
+		t.Fatalf("WorkspaceState round-trip mismatch: %+v", rtWS)
+	}
+
+	info := engine.ModelProfileInfo{
+		Profile:          "local",
+		Role:             engine.ModelRoleKopilot,
+		Provider:         "openai-compat",
+		Model:            "gemma-4-26b-a4b-it",
+		Endpoint:         "http://127.0.0.1:11434/v1",
+		Active:           true,
+		Ready:            true,
+		AirgappedAllowed: true,
+		Status:           "ready",
+	}
+	infoRaw, err := json.Marshal(info)
+	if err != nil {
+		t.Fatalf("marshal ModelProfileInfo: %v", err)
+	}
+	var rtInfo engine.ModelProfileInfo
+	if err := json.Unmarshal(infoRaw, &rtInfo); err != nil {
+		t.Fatalf("unmarshal ModelProfileInfo: %v", err)
+	}
+	if rtInfo != info {
+		t.Fatalf("ModelProfileInfo round-trip mismatch: %+v != %+v", rtInfo, info)
+	}
+
+	emptyEndpointInfo := engine.ModelProfileInfo{Profile: "off", Role: engine.ModelRoleRouter, Provider: "none", Model: "off", Status: "disabled"}
+	eeRaw, _ := json.Marshal(emptyEndpointInfo)
+	if strings.Contains(string(eeRaw), `"endpoint"`) {
+		t.Errorf("ModelProfileInfo should omit empty endpoint: %s", string(eeRaw))
+	}
+
+	pc := engine.PaletteCache{
+		Contexts:        []string{"dev-gke"},
+		KopilotProfiles: []string{"local"},
+		RouterProfiles:  []string{"s1"},
+	}
+	pcRaw, err := json.Marshal(pc)
+	if err != nil {
+		t.Fatalf("marshal PaletteCache: %v", err)
+	}
+	var rtPC engine.PaletteCache
+	if err := json.Unmarshal(pcRaw, &rtPC); err != nil {
+		t.Fatalf("unmarshal PaletteCache: %v", err)
+	}
+	if len(rtPC.Contexts) != 1 || len(rtPC.KopilotProfiles) != 1 || len(rtPC.RouterProfiles) != 1 {
+		t.Fatalf("PaletteCache round-trip mismatch: %+v", rtPC)
+	}
+}

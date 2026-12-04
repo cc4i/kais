@@ -101,21 +101,48 @@ func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height i
 	if width >= 12 && height >= 5 {
 		innerW = width - 2
 	}
-	if height >= 18 && innerW >= 78 && len(bodyLines) >= 5 {
-		logo := renderKaisLogo(theme, DefaultVersion, 38)
-		if len(logo) > 0 && len(logo) <= len(bodyLines) {
-			leftW := innerW - 40
-			for i, lLine := range logo {
-				bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
+	if innerW >= 92 {
+		rightW := min(max(innerW-54, 34), 40)
+		leftW := innerW - rightW - 2
+		var rightLines []string
+		if height >= 18 {
+			rightLines = append(rightLines, renderKaisLogo(theme, DefaultVersion, min(rightW, 38))...)
+			rightLines = append(rightLines, "")
+		}
+		cmdBudget := max(len(bodyLines)-len(rightLines), 0)
+		rightLines = append(rightLines, RenderHelpCommands(theme, rightW, cmdBudget)...)
+		if len(rightLines) > len(bodyLines) {
+			rightLines = rightLines[:len(bodyLines)]
+		}
+		for i := range bodyLines {
+			left := fitANSICell(bodyLines[i], leftW)
+			if i < len(rightLines) {
+				bodyLines[i] = left + "  " + fitANSICell(rightLines[i], rightW)
+			} else {
+				bodyLines[i] = left
 			}
 		}
-	} else if height >= 18 && innerW >= 74 && len(bodyLines) >= 5 {
-		logo := renderKaisLogo(theme, DefaultVersion, 32)
-		if len(logo) > 0 && len(logo) <= len(bodyLines) {
-			leftW := innerW - 34
-			for i, lLine := range logo {
-				bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
+	} else {
+		if height >= 18 && innerW >= 78 && len(bodyLines) >= 5 {
+			logo := renderKaisLogo(theme, DefaultVersion, 38)
+			if len(logo) > 0 && len(logo) <= len(bodyLines) {
+				leftW := innerW - 40
+				for i, lLine := range logo {
+					bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
+				}
 			}
+		} else if height >= 18 && innerW >= 74 && len(bodyLines) >= 5 {
+			logo := renderKaisLogo(theme, DefaultVersion, 32)
+			if len(logo) > 0 && len(logo) <= len(bodyLines) {
+				leftW := innerW - 34
+				for i, lLine := range logo {
+					bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
+				}
+			}
+		}
+		if cmdLines := RenderHelpCommands(theme, innerW, 64); len(cmdLines) > 0 {
+			bodyLines = append(bodyLines, "")
+			bodyLines = append(bodyLines, cmdLines...)
 		}
 	}
 

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
@@ -2089,5 +2090,547 @@ func TestOrchestratorHITLDispatchDiagnosePromotionAndSelectiveInvalidation(t *te
 	}
 	if !sawInvWarn {
 		t.Fatalf(":audit did not map invalidated decision to SeverityWarning: %+v", auditView.Rows)
+	}
+}
+
+type capCountingReader struct {
+	*orchFakeReader
+	capCalls  atomic.Int32
+	serverVer string
+}
+
+func (c *capCountingReader) Capabilities(ctx context.Context) (*engine.ServerCapabilities, error) {
+	c.capCalls.Add(1)
+	if c.serverVer != "" {
+		return &engine.ServerCapabilities{ServerVersion: c.serverVer, Major: 1, Minor: 34}, nil
+	}
+	return c.orchFakeReader.Capabilities(ctx)
+}
+
+type fakeModelManager struct {
+	mu            sync.RWMutex
+	kopilotProf   string
+	kopilotModel  string
+	kopilotStatus string
+	kopilotAgent  engine.DeepAgent
+	routerProf    string
+	routerModel   string
+	routerStatus  string
+	router        engine.DecisionRouter
+	models        []engine.ModelProfileInfo
+	switchKFn     func(profile string) error
+}
+
+func (m *fakeModelManager) ListModels() []engine.ModelProfileInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]engine.ModelProfileInfo, len(m.models))
+	copy(out, m.models)
+	for i := range out {
+		if out[i].Role == engine.ModelRoleKopilot {
+			out[i].Active = m.kopilotAgent != nil && out[i].Profile == m.kopilotProf
+		} else if out[i].Role == engine.ModelRoleRouter {
+			if m.router == nil {
+				out[i].Active = out[i].Profile == "off"
+			} else {
+				out[i].Active = out[i].Profile == m.routerProf
+			}
+		}
+	}
+	return out
+}
+
+func (m *fakeModelManager) ActiveKopilot() (string, string, string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.kopilotProf, m.kopilotModel, m.kopilotStatus
+}
+
+func (m *fakeModelManager) ActiveRouter() (string, string, string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.routerProf, m.routerModel, m.routerStatus
+}
+
+func (m *fakeModelManager) SwitchKopilot(_ context.Context, profileName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.switchKFn != nil {
+		return m.switchKFn(profileName)
+	}
+	if profileName == m.kopilotProf && m.kopilotAgent != nil {
+		return nil
+	}
+	for _, info := range m.models {
+		if info.Role == engine.ModelRoleKopilot && info.Profile == profileName {
+			m.kopilotProf = profileName
+			m.kopilotModel = info.Model
+			m.kopilotStatus = "active"
+			return nil
+		}
+	}
+	return fmt.Errorf("unknown model profile %q", profileName)
+}
+
+func (m *fakeModelManager) SwitchRouter(profileName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if profileName == "off" {
+		m.routerProf = ""
+		m.routerModel = "off"
+		m.routerStatus = "disabled"
+		m.router = nil
+		return nil
+	}
+	for _, info := range m.models {
+		if info.Role == engine.ModelRoleRouter && info.Profile == profileName {
+			m.routerProf = profileName
+			m.routerModel = info.Model
+			m.routerStatus = "active"
+			return nil
+		}
+	}
+	return fmt.Errorf("unknown router profile %q", profileName)
+}
+
+func (m *fakeModelManager) DeepAgent() engine.DeepAgent {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.kopilotAgent
+}
+
+func (m *fakeModelManager) DecisionRouter() engine.DecisionRouter {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.router
+}
+
+func (m *fakeModelManager) Close() error { return nil }
+
+func TestOrchestratorCtxOfflineAndLazyServerVersionCrossContextParity(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dev := &capCountingReader{orchFakeReader: newTestFixtureReader("dev"), serverVer: "v1.34.1"}
+	prod := &capCountingReader{orchFakeReader: newTestFixtureReader("prod"), serverVer: "v1.33.5"}
+	mgr := &epochFakeCtxMgr{
+		current: "dev-gke",
+		readers: map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod},
+	}
+	degradedMgr := &fakeModelManager{
+		kopilotModel:  "key missing",
+		kopilotStatus: "missing key",
+		kopilotAgent:  nil,
+		routerModel:   "off",
+	}
+
+	orch := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: mgr,
+		ModelManager:   degradedMgr,
+		ClusterContext: "dev-gke",
+		Namespace:      "prod",
+	})
+
+	// 1. :ctx and :ctx <target> are strictly offline (0 Capabilities calls).
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":ctx"}, nil); err != nil {
+		t.Fatalf(":ctx failed: %v", err)
+	}
+	if dev.capCalls.Load() != 0 {
+		t.Fatalf(":ctx called Capabilities %d times, want 0", dev.capCalls.Load())
+	}
+
+	// 2. diagnose --deep with degraded Kopilot keeps 0 cluster calls before *AINotConfiguredError.
+	var notCfg *orchestrator.AINotConfiguredError
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "diagnose deployment/checkout-api -n prod", Deep: true}, nil); !errors.As(err, &notCfg) {
+		t.Fatalf("diagnose --deep degraded = %v, want *AINotConfiguredError", err)
+	}
+	if dev.calls() != 0 || dev.capCalls.Load() != 0 {
+		t.Fatalf("degraded diagnose --deep touched cluster: list=%d cap=%d", dev.calls(), dev.capCalls.Load())
+	}
+
+	// 3. First active cluster command (:po) lazily caches ServerVersion once; second :po makes 0 extra Capabilities calls.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":po -n prod"}, nil); err != nil {
+		t.Fatalf(":po #1: %v", err)
+	}
+	if got := orch.Workspace().ServerVersion; got != "v1.34.1" {
+		t.Fatalf("Workspace.ServerVersion = %q, want v1.34.1", got)
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":deploy -n prod"}, nil); err != nil {
+		t.Fatalf(":deploy: %v", err)
+	}
+	if dev.capCalls.Load() != 1 {
+		t.Fatalf("dev Capabilities calls = %d, want 1 cached call", dev.capCalls.Load())
+	}
+
+	// 4. :ctx prod-gke stays strictly offline, clears ServerVersion, and next :po refreshes prod version.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":ctx prod-gke"}, nil); err != nil {
+		t.Fatalf(":ctx prod-gke: %v", err)
+	}
+	if prod.capCalls.Load() != 0 || orch.Workspace().ServerVersion != "" {
+		t.Fatalf("offline :ctx prod-gke must clear ServerVersion with 0 Capabilities calls: cap=%d ver=%q", prod.capCalls.Load(), orch.Workspace().ServerVersion)
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":po -n prod"}, nil); err != nil {
+		t.Fatalf(":po on prod: %v", err)
+	}
+	if got := orch.Workspace().ServerVersion; got != "v1.33.5" || prod.capCalls.Load() != 1 {
+		t.Fatalf("prod ServerVersion=%q capCalls=%d, want v1.33.5 / 1", got, prod.capCalls.Load())
+	}
+
+	// 5. External A -> B -> A round-trip (epoch drift on same name "prod-gke") clears stale ServerVersion in Workspace().
+	_, _ = mgr.SwitchContext("dev-gke")
+	_, _ = mgr.SwitchContext("prod-gke")
+	if got := orch.Workspace().ServerVersion; got != "" {
+		t.Fatalf("external A->B->A epoch drift must clear stale ServerVersion in Workspace(), got %q", got)
+	}
+}
+
+func TestOrchestratorModelAndPolicyRejectUnknownFlagsExtraArgsAndNilDeps(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	gate, _ := devProdGate(t)
+	mm := &fakeModelManager{
+		kopilotProf:   "p1",
+		kopilotModel:  "model-1",
+		kopilotStatus: "active",
+		kopilotAgent:  &stubDeepAgent{},
+		models: []engine.ModelProfileInfo{
+			{Profile: "p1", Role: engine.ModelRoleKopilot, Provider: engine.ProviderOpenAICompat, Model: "model-1", Active: true, Ready: true, Status: "active"},
+			{Profile: "s1", Role: engine.ModelRoleRouter, Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", Ready: true, Status: "ready"},
+		},
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         newTestFixtureReader("prod"),
+		ModelManager:   mm,
+		PolicyGate:     gate,
+		ClusterContext: "dev-gke",
+	})
+
+	badInputs := []string{
+		":models extra",
+		":models --json",
+		":model --bogus",
+		":model off",
+		":model kopilot",
+		":model router",
+		":model kopilot off",
+		":model kopilot p1 --force",
+		":model router s1 extra",
+		":model unknownrole p1",
+		":policy --bogus",
+		":policy propose --force",
+		":policy bogus",
+		":policy propose extra",
+		":mode --flag",
+	}
+	for _, in := range badInputs {
+		if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: in}, nil); err == nil {
+			t.Errorf("expected validation error for %q", in)
+		}
+	}
+
+	// Empty active context on :policy propose must fail cleanly.
+	emptyCtxOrch := orchestrator.New(orchestrator.Dependencies{
+		PolicyGate: gate,
+		Reader:     newTestFixtureReader("prod"),
+	})
+	if _, err := emptyCtxOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":policy propose"}, nil); err == nil {
+		t.Errorf("expected error for :policy propose with empty active context")
+	}
+
+	// Nil ModelManager and nil PolicyGate fail cleanly without panicking.
+	nilDepsOrch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         newTestFixtureReader("prod"),
+		ClusterContext: "dev-gke",
+	})
+	for _, in := range []string{":models", ":model", ":model p1", ":policy", ":mode", ":policy propose"} {
+		if _, err := nilDepsOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: in}, nil); err == nil {
+			t.Errorf("nil deps must fail cleanly on %q", in)
+		}
+	}
+}
+
+func TestOrchestratorPolicyChangeInvalidatesPendingWithReasonOnlyOnChange(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	gate := policy.NewGate(config.PolicyConfig{
+		DefaultMode:      engine.PolicyObserve,
+		ContextOverrides: map[string]engine.PolicyMode{"dev-gke": engine.PolicyObserve},
+	}, false, policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl")))
+
+	var invReasons []string
+	var mu sync.Mutex
+	s2 := &stubConfirmationAgent{hasPending: true, pendingCtx: "dev-gke"}
+	// Wrap s2 via custom ConfirmationAgent to record invalidation reason strings.
+	reasonAgent := &reasonTrackingConfirmAgent{
+		stubConfirmationAgent: s2,
+		onInvalidate: func(reason string) {
+			mu.Lock()
+			invReasons = append(invReasons, reason)
+			mu.Unlock()
+		},
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         newTestFixtureReader("prod"),
+		DeepAgent:      reasonAgent,
+		PolicyGate:     gate,
+		ClusterContext: "dev-gke",
+	})
+
+	// 1. Bare :policy renders Policy Modes table with Ref == nil and active "*" on observe.
+	pv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":policy"}, nil)
+	if err != nil {
+		t.Fatalf(":policy failed: %v", err)
+	}
+	if len(pv.Columns) != 4 || pv.Columns[1].Name != "MODE" || pv.Rows[0].Cells[0] != "*" || pv.Rows[0].Ref != nil {
+		t.Fatalf("unexpected :policy table: %+v", pv)
+	}
+
+	// 2. Setting same effective mode (observe -> observe) does NOT invalidate pending.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":mode observe"}, nil); err != nil {
+		t.Fatalf(":mode observe: %v", err)
+	}
+	if !s2.hasPending || len(invReasons) != 0 {
+		t.Fatalf("same-mode :mode observe must not invalidate pending: hasPending=%v reasons=%v", s2.hasPending, invReasons)
+	}
+
+	// 3. Changing mode (observe -> propose) invalidates pending with reason "policy-changed" while keeping SessionID.
+	_, _ = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "hello", SessionID: "keep-sess-1"}, nil)
+	mu.Lock()
+	invReasons = nil
+	mu.Unlock()
+	reasonAgent.mu.Lock()
+	reasonAgent.hasPending = true
+	reasonAgent.mu.Unlock()
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":policy propose"}, nil); err != nil {
+		t.Fatalf(":policy propose: %v", err)
+	}
+	if reasonAgent.hasPending || len(invReasons) != 1 || invReasons[0] != "policy-changed" {
+		t.Fatalf("mode change must invalidate with policy-changed: hasPending=%v reasons=%v", reasonAgent.hasPending, invReasons)
+	}
+	if ws := orch.Workspace(); ws.PolicyMode != engine.PolicyPropose || ws.SessionID != "keep-sess-1" {
+		t.Fatalf("policy switch must update PolicyMode without clearing SessionID: %+v", ws)
+	}
+
+	// 4. --readonly hard-blocks :policy propose and :mode auto-safe with *policy.DeniedError.
+	roGate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, true, nil)
+	roOrch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         newTestFixtureReader("prod"),
+		PolicyGate:     roGate,
+		ClusterContext: "dev-gke",
+	})
+	var denied *policy.DeniedError
+	for _, cmd := range []string{":policy propose", ":mode auto-safe"} {
+		if _, err := roOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: cmd}, nil); !errors.As(err, &denied) {
+			t.Errorf("%s under --readonly = %v, want *policy.DeniedError", cmd, err)
+		}
+	}
+	roTable, err := roOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":mode"}, nil)
+	if err != nil || !strings.Contains(roTable.Subtitle, "--readonly") {
+		t.Fatalf("expected --readonly subtitle on :mode table, got %+v err=%v", roTable, err)
+	}
+}
+
+type reasonTrackingConfirmAgent struct {
+	*stubConfirmationAgent
+	onInvalidate func(reason string)
+}
+
+func (r *reasonTrackingConfirmAgent) InvalidatePending(reason string) bool {
+	if r.onInvalidate != nil {
+		r.onInvalidate(reason)
+	}
+	return r.stubConfirmationAgent.InvalidatePending(reason)
+}
+
+func TestOrchestratorRefusesModelAndRouterSwapDuringInFlightConfirmPendingAndDegradedAINotConfigured(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	confirmStarted := make(chan struct{})
+	confirmRelease := make(chan struct{})
+	s2 := &stubConfirmationAgent{
+		confirmFn: func(string, engine.ConfirmationDecision) (*engine.DeepAnalysisResult, error) {
+			close(confirmStarted)
+			<-confirmRelease
+			return &engine.DeepAnalysisResult{ConfirmOutcome: "applied", AuditID: "aud-1", Narrative: "ok"}, nil
+		},
+	}
+	s1 := &stubDecisionRouter{result: &engine.DecisionResult{ViewKind: engine.ViewDynamicTable, RouterMode: "gemini-decision"}}
+	mm := &fakeModelManager{
+		kopilotProf:   "p1",
+		kopilotModel:  "model-1",
+		kopilotStatus: "active",
+		kopilotAgent:  s2,
+		routerProf:    "s1",
+		routerModel:   "gemini-decision-1",
+		routerStatus:  "active",
+		router:        s1,
+		models: []engine.ModelProfileInfo{
+			{Profile: "p1", Role: engine.ModelRoleKopilot, Provider: engine.ProviderOpenAICompat, Model: "model-1"},
+			{Profile: "p2", Role: engine.ModelRoleKopilot, Provider: engine.ProviderOpenAICompat, Model: "model-2"},
+			{Profile: "s1", Role: engine.ModelRoleRouter, Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1"},
+		},
+	}
+	gate, _ := devProdGate(t)
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         newTestFixtureReader("prod"),
+		ModelManager:   mm,
+		PolicyGate:     gate,
+		ClusterContext: "dev-gke",
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := orch.Dispatch(ctx, engine.Action{
+			Kind:      engine.ActionConfirm,
+			SessionID: "sess-1",
+			Confirm:   &engine.ConfirmationDecision{ConfirmationID: "c1", Approved: true},
+		}, nil)
+		done <- err
+	}()
+	<-confirmStarted
+
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":model p2"}, nil); err == nil {
+		t.Errorf("expected :model p2 to fail while ConfirmPending is in flight")
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":model router off"}, nil); err == nil {
+		t.Errorf("expected :model router off to fail while ConfirmPending is in flight")
+	}
+
+	close(confirmRelease)
+	if err := <-done; err != nil {
+		t.Fatalf("ConfirmPending failed: %v", err)
+	}
+
+	// Now swap router off concurrently with EnrichView to verify snapshot safety.
+	var wg sync.WaitGroup
+	sampleView := &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "PO", Tier: engine.TierLocalFast}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			_, _ = orch.EnrichView(ctx, sampleView)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":model router off"}, nil)
+		_, _ = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":model router s1"}, nil)
+	}()
+	wg.Wait()
+
+	// Degraded ModelManager (DeepAgent() == nil) preserves *AINotConfiguredError fail-fast, and :model recovers it.
+	mm.mu.Lock()
+	mm.kopilotProf = ""
+	mm.kopilotModel = "key missing"
+	mm.kopilotStatus = "missing key"
+	mm.kopilotAgent = nil
+	mm.mu.Unlock()
+	var notCfg *orchestrator.AINotConfiguredError
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "why"}, nil); !errors.As(err, &notCfg) {
+		t.Fatalf("expected *AINotConfiguredError when degraded, got %v", err)
+	}
+	mm.switchKFn = func(profile string) error {
+		mm.kopilotProf = profile
+		mm.kopilotModel = "model-2"
+		mm.kopilotStatus = "active"
+		mm.kopilotAgent = s2
+		return nil
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":model kopilot p2"}, nil); err != nil {
+		t.Fatalf(":model kopilot p2 recovery failed: %v", err)
+	}
+	if ws := orch.Workspace(); ws.ActiveKopilotProfile != "p2" || ws.ActiveKopilotModel != "model-2" {
+		t.Fatalf("expected recovered Workspace model fields, got %+v", ws)
+	}
+}
+
+func TestOrchestratorKopilotSwapClearsLastPayloadAndSessionIDOnlyOnChange(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	s2 := &stubResettableDeepAgent{
+		result: &engine.DeepAnalysisResult{
+			Narrative:       "done",
+			Provider:        engine.ProviderOpenAICompat,
+			Model:           "model-1",
+			OutboundPayload: `{"turn":"one"}`,
+		},
+	}
+	s1 := &stubDecisionRouter{result: &engine.DecisionResult{ViewKind: engine.ViewDynamicTable, RouterMode: "gemini-decision"}}
+	mm := &fakeModelManager{
+		kopilotProf:   "p1",
+		kopilotModel:  "model-1",
+		kopilotStatus: "active",
+		kopilotAgent:  s2,
+		routerProf:    "s1",
+		routerModel:   "gemini-decision-1",
+		routerStatus:  "active",
+		router:        s1,
+		models: []engine.ModelProfileInfo{
+			{Profile: "p1", Role: engine.ModelRoleKopilot, Provider: engine.ProviderOpenAICompat, Model: "model-1"},
+			{Profile: "p2", Role: engine.ModelRoleKopilot, Provider: engine.ProviderOpenAICompat, Model: "model-2"},
+			{Profile: "s1", Role: engine.ModelRoleRouter, Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1"},
+		},
+	}
+	rd := newTestFixtureReader("prod")
+	ctxMgr := newFakeCtxMgr("dev-gke", map[string]engine.ClusterReader{"dev-gke": rd, "prod-gke": rd})
+	orch := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: ctxMgr,
+		ModelManager:   mm,
+		Namespace:      "prod",
+	})
+
+	// 1. Run NL turn to populate LastPayload and SessionID.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "check pods", SessionID: "sess-keep"}, nil); err != nil {
+		t.Fatalf("NL turn: %v", err)
+	}
+	if ws := orch.Workspace(); ws.LastPayload != `{"turn":"one"}` || ws.SessionID != "sess-keep" {
+		t.Fatalf("expected populated LastPayload and SessionID, got %+v", ws)
+	}
+
+	// 2. Same-profile Kopilot no-op preserves LastPayload & SessionID.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":model kopilot p1"}, nil); err != nil {
+		t.Fatalf("same-profile :model kopilot p1: %v", err)
+	}
+	if ws := orch.Workspace(); ws.LastPayload != `{"turn":"one"}` || ws.SessionID != "sess-keep" {
+		t.Fatalf("same-profile swap must preserve LastPayload & SessionID, got %+v", ws)
+	}
+
+	// 3. Router swap preserves LastPayload & SessionID while updating ActiveRouterModel.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":model router off"}, nil); err != nil {
+		t.Fatalf(":model router off: %v", err)
+	}
+	if ws := orch.Workspace(); ws.LastPayload != `{"turn":"one"}` || ws.SessionID != "sess-keep" || ws.ActiveRouterModel != "off" {
+		t.Fatalf("router off swap broke LastPayload/SessionID/ActiveRouterModel: %+v", ws)
+	}
+
+	// 4. Different Kopilot swap clears LastPayload, clears SessionID, resets agent outbound, updates Workspace.
+	resetsBefore := s2.resets
+	mv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":model p2"}, nil)
+	if err != nil {
+		t.Fatalf(":model p2: %v", err)
+	}
+	if ws := orch.Workspace(); ws.LastPayload != "" || ws.SessionID != "" || ws.ActiveKopilotProfile != "p2" || ws.ActiveKopilotModel != "model-2" {
+		t.Fatalf("kopilot swap did not clear LastPayload/SessionID or update labels: %+v", ws)
+	}
+	if s2.resets <= resetsBefore {
+		t.Errorf("kopilot swap must call ResetOutboundPayload")
+	}
+	if len(mv.Columns) != 6 || mv.Columns[1].Name != "PROFILE" || mv.Rows[0].Ref != nil {
+		t.Fatalf("unexpected :models view returned by :model p2: %+v", mv)
+	}
+
+	// 5. CachedPaletteData returns in-memory contexts and separated kopilot/router profiles with 0 cluster calls.
+	listBefore := rd.calls()
+	var pcp engine.PaletteCacheProvider = orch
+	cache := pcp.CachedPaletteData()
+	if rd.calls() != listBefore {
+		t.Fatalf("CachedPaletteData triggered cluster calls")
+	}
+	if len(cache.Contexts) != 2 || len(cache.KopilotProfiles) != 2 || len(cache.RouterProfiles) != 1 || cache.RouterProfiles[0] != "s1" {
+		t.Fatalf("unexpected CachedPaletteData: %+v", cache)
 	}
 }

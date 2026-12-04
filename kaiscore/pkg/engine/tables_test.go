@@ -404,3 +404,86 @@ func TestFormatDashViewsAndCockpitValidation(t *testing.T) {
 		t.Fatalf("unexpected Net cockpit: %+v", netView)
 	}
 }
+
+func TestFormatModelsAndPolicyViews(t *testing.T) {
+	t.Parallel()
+
+	models := []engine.ModelProfileInfo{
+		{
+			Profile:  "deep-neon",
+			Role:     engine.ModelRoleKopilot,
+			Provider: "gemini",
+			Model:    "gemini-3.8-flash",
+			Active:   true,
+			Ready:    true,
+			Status:   "active",
+		},
+		{
+			Profile:  "local",
+			Role:     engine.ModelRoleKopilot,
+			Provider: "openai-compat",
+			Model:    "gemma-4-26b-a4b-it",
+			Active:   false,
+			Ready:    true,
+			Status:   "ready",
+		},
+		{
+			Profile:  "off",
+			Role:     engine.ModelRoleRouter,
+			Provider: "none",
+			Model:    "off",
+			Active:   false,
+			Ready:    true,
+			Status:   "disabled",
+		},
+	}
+	mv := engine.FormatModelsView("", "Configured kais.yaml profiles", models, engine.TierLocalFast, "tier0-local")
+	if mv.Title != "AI Models" {
+		t.Errorf("default FormatModelsView title = %q, want AI Models", mv.Title)
+	}
+	if got, want := columnNames(mv), []string{"ACTIVE", "PROFILE", "ROLE", "PROVIDER", "MODEL", "STATUS"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("FormatModelsView columns = %v, want %v", got, want)
+	}
+	wantModelCells := [][]string{
+		{"*", "deep-neon", "kopilot", "gemini", "gemini-3.8-flash", "active"},
+		{"", "local", "kopilot", "openai-compat", "gemma-4-26b-a4b-it", "ready"},
+		{"", "off", "router", "none", "off", "disabled"},
+	}
+	if got := rowCells(t, mv); !reflect.DeepEqual(got, wantModelCells) {
+		t.Fatalf("FormatModelsView rows = %v, want %v", got, wantModelCells)
+	}
+	for i, r := range mv.Rows {
+		if r.Ref != nil {
+			t.Errorf("FormatModelsView row[%d].Ref = %+v, want nil", i, r.Ref)
+		}
+	}
+
+	pv := engine.FormatPolicyView("", "", "prod-gke", engine.PolicyPropose, false, engine.TierLocalFast, "tier0-local")
+	if pv.Title != "Policy Modes" {
+		t.Errorf("default FormatPolicyView title = %q, want Policy Modes", pv.Title)
+	}
+	if got, want := columnNames(pv), []string{"ACTIVE", "MODE", "ACCESS", "DESCRIPTION"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("FormatPolicyView columns = %v, want %v", got, want)
+	}
+	cells := rowCells(t, pv)
+	if len(cells) != 3 {
+		t.Fatalf("FormatPolicyView row count = %d, want 3", len(cells))
+	}
+	if cells[0][0] != "" || cells[1][0] != "*" || cells[1][1] != "propose" || cells[2][0] != "" {
+		t.Fatalf("FormatPolicyView active highlight unexpected: %v", cells)
+	}
+	for i, r := range pv.Rows {
+		if r.Ref != nil {
+			t.Errorf("FormatPolicyView row[%d].Ref = %+v, want nil", i, r.Ref)
+		}
+	}
+
+	roPV := engine.FormatPolicyView("Policy Modes", "", "prod-gke", engine.PolicyObserve, true, engine.TierLocalFast, "tier0-local")
+	if !strings.Contains(roPV.Subtitle, "--readonly") {
+		t.Errorf("readOnly FormatPolicyView subtitle = %q, want --readonly note", roPV.Subtitle)
+	}
+	roCells := rowCells(t, roPV)
+	if roCells[0][0] != "*" || !strings.Contains(strings.ToLower(roCells[1][2]), "readonly") {
+		t.Fatalf("readOnly FormatPolicyView rows = %v, want observe active & readonly lock note", roCells)
+	}
+}

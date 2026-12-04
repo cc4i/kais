@@ -569,14 +569,18 @@ func (v ViewSpec) Validate() error {
 
 // WorkspaceState is the single shared state synchronized across Tier 0, Tier 1, and Tier 2.
 type WorkspaceState struct {
-	ClusterContext string       `json:"clusterContext"`
-	Namespace      string       `json:"namespace"`
-	PolicyMode     PolicyMode   `json:"policyMode"`
-	ActiveResource *ResourceRef `json:"activeResource,omitempty"`
-	ActiveView     ViewKind     `json:"activeView"`
-	ViewStack      []ViewKind   `json:"viewStack,omitempty"`
-	LastPayload    string       `json:"lastPayload,omitempty"`
-	SessionID      string       `json:"sessionId,omitempty"`
+	ClusterContext       string       `json:"clusterContext"`
+	Namespace            string       `json:"namespace"`
+	PolicyMode           PolicyMode   `json:"policyMode"`
+	ActiveResource       *ResourceRef `json:"activeResource,omitempty"`
+	ActiveView           ViewKind     `json:"activeView"`
+	ViewStack            []ViewKind   `json:"viewStack,omitempty"`
+	LastPayload          string       `json:"lastPayload,omitempty"`
+	SessionID            string       `json:"sessionId,omitempty"`
+	ServerVersion        string       `json:"serverVersion,omitempty"`
+	ActiveKopilotProfile string       `json:"activeKopilotProfile,omitempty"`
+	ActiveKopilotModel   string       `json:"activeKopilotModel,omitempty"`
+	ActiveRouterModel    string       `json:"activeRouterModel,omitempty"`
 }
 
 const maxViewStackDepth = 50
@@ -739,4 +743,47 @@ type ConfirmationAgent interface {
 	ConfirmPending(ctx context.Context, sessionID string, decision ConfirmationDecision, onDelta func(StreamDelta)) (*DeepAnalysisResult, error)
 	InvalidatePending(reason string) bool
 	InvalidatePendingIfStale(liveContext string, liveEpoch uint64, reason string) bool
+}
+
+// Model role identifiers used across ModelProfileInfo and live model switching.
+const (
+	ModelRoleKopilot = "kopilot"
+	ModelRoleRouter  = "router"
+)
+
+// ModelProfileInfo describes a configured AI profile without exposing credentials or URL secrets.
+type ModelProfileInfo struct {
+	Profile          string `json:"profile"`
+	Role             string `json:"role"`
+	Provider         string `json:"provider"`
+	Model            string `json:"model"`
+	Endpoint         string `json:"endpoint,omitempty"`
+	Active           bool   `json:"active"`
+	Ready            bool   `json:"ready"`
+	AirgappedAllowed bool   `json:"airgappedAllowed"`
+	Status           string `json:"status"`
+}
+
+// ModelManager owns the live System 1 DecisionRouter and System 2 DeepAgent runtimes.
+type ModelManager interface {
+	ListModels() []ModelProfileInfo
+	ActiveKopilot() (profile, model, status string)
+	ActiveRouter() (profile, model, status string)
+	SwitchKopilot(ctx context.Context, profileName string) error
+	SwitchRouter(profileName string) error
+	DeepAgent() DeepAgent
+	DecisionRouter() DecisionRouter
+	Close() error
+}
+
+// PaletteCache holds strictly in-memory snapshots used by TUI command-palette completion.
+type PaletteCache struct {
+	Contexts        []string `json:"contexts,omitempty"`
+	KopilotProfiles []string `json:"kopilotProfiles,omitempty"`
+	RouterProfiles  []string `json:"routerProfiles,omitempty"`
+}
+
+// PaletteCacheProvider optionally supplies cached context and profile names without network calls.
+type PaletteCacheProvider interface {
+	CachedPaletteData() PaletteCache
 }

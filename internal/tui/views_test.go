@@ -1133,3 +1133,251 @@ func TestRenderDiffConfirmationHITLOutcomesAndRolloutCard(t *testing.T) {
 		assertRenderBoundsAndClean(t, "hitl-outcome-"+outcome, res.Content, 100, 24)
 	}
 }
+
+func TestRenderHelpOverlayTwoColumnNoClipAnd96x12ScrollOverlays(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+	km := tui.DefaultKeyMap()
+
+	if sections := tui.HelpSections(km); len(sections) != 4 {
+		t.Fatalf("HelpSections count = %d, want 4", len(sections))
+	}
+
+	// >= 94 width (innerW >= 92): two-column layout preserving >= 52 cols for left bindings and <= 40 right lines.
+	wide := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
+	assertRenderBoundsAndClean(t, "help-two-col-96x44", wide.Content, 96, 44)
+	plainWide := tui.SanitizeMultiline(wide.Content)
+	for _, want := range []string{
+		"diff: approve / force / reject",
+		"resize / reset split",
+		"Commands (:)",
+		"models",
+		"policy / mode",
+		"dash",
+		"split",
+		"mouse",
+		"▄▀",
+		"by CC",
+	} {
+		if !strings.Contains(plainWide, want) {
+			t.Errorf("96x44 HelpOverlay missing %q in:\n%s", want, plainWide)
+		}
+	}
+
+	// 96x12 scrolled must still end on Overlays/ctrl+v (right col must not extend left col past 40 lines).
+	scrolled := tui.RenderHelpOverlay(km, 99, theme, 96, 12)
+	assertRenderBoundsAndClean(t, "help-two-col-scrolled-96x12", scrolled.Content, 96, 12)
+	plainScrolled := tui.SanitizeMultiline(scrolled.Content)
+	for _, want := range []string{"Overlays", "ctrl+v", "q"} {
+		if !strings.Contains(plainScrolled, want) {
+			t.Errorf("96x12 scrolled HelpOverlay missing %q in:\n%s", want, plainScrolled)
+		}
+	}
+
+	// 80x24 (< 94 width): stacked fallback keeps full bindings unclipped and places Commands (:) below Overlays.
+	stackedTop := tui.RenderHelpOverlay(km, 0, theme, 80, 24)
+	assertRenderBoundsAndClean(t, "help-stacked-top-80x24", stackedTop.Content, 80, 24)
+	if !strings.Contains(tui.SanitizeMultiline(stackedTop.Content), "Navigation") {
+		t.Errorf("80x24 top missing Navigation")
+	}
+	stackedMid := tui.RenderHelpOverlay(km, 26, theme, 80, 24)
+	assertRenderBoundsAndClean(t, "help-stacked-mid-80x24", stackedMid.Content, 80, 24)
+	plainMid := tui.SanitizeMultiline(stackedMid.Content)
+	for _, want := range []string{"diff: approve / force / reject", "resize / reset split", "Overlays", "Commands (:)", "models"} {
+		if !strings.Contains(plainMid, want) {
+			t.Errorf("80x24 mid HelpOverlay missing %q in:\n%s", want, plainMid)
+		}
+	}
+	stackedBot := tui.RenderHelpOverlay(km, 99, theme, 80, 24)
+	assertRenderBoundsAndClean(t, "help-stacked-bot-80x24", stackedBot.Content, 80, 24)
+	plainBot := tui.SanitizeMultiline(stackedBot.Content)
+	for _, want := range []string{"dash", "split", "mouse", "Resources"} {
+		if !strings.Contains(plainBot, want) {
+			t.Errorf("80x24 scrolled HelpOverlay missing %q in:\n%s", want, plainBot)
+		}
+	}
+
+	// Tiny / degenerate viewports never panic and stay bounded.
+	assertRenderBoundsAndClean(t, "help-40x10", tui.RenderHelpOverlay(km, 0, theme, 40, 10).Content, 40, 10)
+	assertRenderBoundsAndClean(t, "help-0x0", tui.RenderHelpOverlay(km, 0, theme, 0, 0).Content, 0, 0)
+}
+
+func TestFormatCanvasPaneTitleNormalizationAndNamespaceOverride(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	cases := []struct {
+		name string
+		view *engine.ViewSpec
+		ws   engine.WorkspaceState
+		want string
+	}{
+		{
+			name: "nil view",
+			view: nil,
+			ws:   engine.WorkspaceState{Namespace: "coda-omni"},
+			want: "Workspace",
+		},
+		{
+			name: "empty title avoids raw ViewKind slug",
+			view: &engine.ViewSpec{Kind: engine.ViewPerformanceCanvas, Title: ""},
+			ws:   engine.WorkspaceState{Namespace: "coda-omni"},
+			want: "Performance (coda-omni)",
+		},
+		{
+			name: "explicit :po -n payments overrides ws.Namespace without double append",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "PO (payments)"},
+			ws:   engine.WorkspaceState{Namespace: "coda-omni"},
+			want: "Pods (payments)",
+		},
+		{
+			name: "all namespaces normalizes to (all)",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "PO (all namespaces)"},
+			ws:   engine.WorkspaceState{Namespace: "coda-omni"},
+			want: "Pods (all)",
+		},
+		{
+			name: "namespaced title without parens appends ws.Namespace",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Pods"},
+			ws:   engine.WorkspaceState{Namespace: "coda-omni"},
+			want: "Pods (coda-omni)",
+		},
+		{
+			name: "DEPLOY normalizes to Deployments",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "DEPLOY (all namespaces)"},
+			ws:   engine.WorkspaceState{},
+			want: "Deployments (all)",
+		},
+		{
+			name: "cluster-scoped nodes strips cluster context noise",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "NO (prod-gke)"},
+			ws:   engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "coda-omni"},
+			want: "Nodes",
+		},
+		{
+			name: "cluster-scoped namespaces clean title",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "NS (prod-gke)"},
+			ws:   engine.WorkspaceState{ClusterContext: "prod-gke"},
+			want: "Namespaces",
+		},
+		{
+			name: "contexts/models/policy/audit clean global titles",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Kube Contexts"},
+			want: "Contexts",
+		},
+		{
+			name: "AI Models preserved",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "AI Models"},
+			want: "AI Models",
+		},
+		{
+			name: "Policy Modes preserved",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Policy Modes"},
+			want: "Policy Modes",
+		},
+		{
+			name: "Audit Log preserved",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Audit Log"},
+			want: "Audit Log",
+		},
+		{
+			name: "Dash SRE normalizes all namespaces",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Dash SRE (all namespaces)"},
+			want: "Dash SRE (all)",
+		},
+		{
+			name: "Dash Compute preserves namespace",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Dash Compute (coda-omni)"},
+			want: "Dash Compute (coda-omni)",
+		},
+		{
+			name: "Dash Net shortens verbose label",
+			view: &engine.ViewSpec{Kind: engine.ViewTopologyGraph, Title: "Dash Net — NetworkPolicy & L4/L7 Topology (coda-omni)"},
+			want: "Dash Net (coda-omni)",
+		},
+		{
+			name: "Dash Topo formats Topology target with ws.Namespace",
+			view: &engine.ViewSpec{
+				Kind:  engine.ViewTopologyGraph,
+				Title: "Dash Topo (top-down): svc/payments",
+			},
+			ws:   engine.WorkspaceState{Namespace: "coda-omni"},
+			want: "Topology · svc/payments (coda-omni)",
+		},
+		{
+			name: "Blast Radius honors embedded root namespace without double-appending ws.Namespace",
+			view: &engine.ViewSpec{
+				Kind:  engine.ViewTopologyGraph,
+				Title: "Blast Radius (top-down): services/payments/api",
+				Graph: &engine.BlastRadiusView{
+					Root: engine.ResourceRef{Resource: "services", Namespace: "payments", Name: "api"},
+				},
+			},
+			ws:   engine.WorkspaceState{Namespace: "coda-omni"},
+			want: "Topology · svc/api (payments)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := tui.FormatPaneTitle(tc.view, tc.ws)
+			if got != tc.want {
+				t.Errorf("FormatPaneTitle() = %q, want %q", got, tc.want)
+			}
+			for _, slug := range []string{"dynamic-table", "performance-canvas", "topology-graph", "log-anomaly", "diff-confirmation"} {
+				if strings.Contains(strings.ToLower(got), slug) {
+					t.Errorf("FormatPaneTitle leaked raw slug %q in %q", slug, got)
+				}
+			}
+		})
+	}
+
+	t.Run("CanvasState Framed deduplicates title while preserving subtitle", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:     engine.ViewDynamicTable,
+			Title:    "UNIQUE_FRAME_TITLE_MARKER",
+			Subtitle: "Kopilot: local (gemma-4-26b-a4b-it) | Router: off",
+			Tier:     engine.TierLocalFast,
+			Columns: []engine.TableColumn{
+				{Name: "ACTIVE", Key: "active"},
+				{Name: "PROFILE", Key: "profile"},
+				{Name: "ROLE", Key: "role"},
+				{Name: "PROVIDER", Key: "provider"},
+				{Name: "MODEL", Key: "model"},
+				{Name: "STATUS", Key: "status"},
+			},
+			Rows: []engine.TableRow{
+				{ID: "kopilot:local", Cells: []string{"*", "local", "kopilot", "openai-compat", "gemma-4-26b-a4b-it", "ready"}},
+			},
+		}
+		if got := tui.ClassifyDynamicTable(view); got != tui.TableSubModeModelList {
+			t.Fatalf("ClassifyDynamicTable(models) = %v, want TableSubModeModelList", got)
+		}
+		if ref := tui.TableRowRef(view, view.Rows, 0); ref != nil {
+			t.Errorf("TableRowRef(models) = %+v, want nil", ref)
+		}
+
+		policyView := engine.FormatPolicyView("Policy Modes", "", "prod-gke", engine.PolicyObserve, false, engine.TierLocalFast, "tier0-local")
+		if got := tui.ClassifyDynamicTable(policyView); got != tui.TableSubModePolicyList {
+			t.Fatalf("ClassifyDynamicTable(policy) = %v, want TableSubModePolicyList", got)
+		}
+		if ref := tui.TableRowRef(policyView, policyView.Rows, 0); ref != nil {
+			t.Errorf("TableRowRef(policy) = %+v, want nil", ref)
+		}
+
+		unframed := tui.RenderCanvas(view, tui.CanvasState{Framed: false}, theme, 100, 14)
+		if !strings.Contains(tui.SanitizeMultiline(unframed.Content), "UNIQUE_FRAME_TITLE_MARKER") {
+			t.Errorf("unframed RenderCanvas dropped title")
+		}
+		framed := tui.RenderCanvas(view, tui.CanvasState{Framed: true}, theme, 100, 14)
+		plainFramed := tui.SanitizeMultiline(framed.Content)
+		if strings.Contains(plainFramed, "UNIQUE_FRAME_TITLE_MARKER") {
+			t.Errorf("framed RenderCanvas duplicated title in body:\n%s", plainFramed)
+		}
+		if !strings.Contains(plainFramed, "Kopilot: local") {
+			t.Errorf("framed RenderCanvas dropped non-empty Subtitle:\n%s", plainFramed)
+		}
+	})
+}
