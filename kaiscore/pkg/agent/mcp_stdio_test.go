@@ -55,7 +55,7 @@ func TestHelperMCPStdioServer(_ *testing.T) {
 		}
 	}
 	if pidFile != "" {
-		_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d,%d\n", os.Getpid(), grandchildPID)), 0o600)
+		_ = os.WriteFile(pidFile, []byte(fmt.Sprintf("%d,%d\n", os.Getpid(), grandchildPID)), 0o600) //nolint:gosec // test helper writes pid file from explicit test arg
 	}
 
 	var outMu sync.Mutex
@@ -294,7 +294,7 @@ func stdioHelperArgs(extra ...string) []string {
 func registerPIDCleanup(t *testing.T, pidFile string) {
 	t.Helper()
 	t.Cleanup(func() {
-		raw, err := os.ReadFile(pidFile)
+		raw, err := os.ReadFile(pidFile) //nolint:gosec // test cleanup reads temp helper pid file
 		if err != nil {
 			return
 		}
@@ -308,7 +308,7 @@ func registerPIDCleanup(t *testing.T, pidFile string) {
 
 func readHelperPIDs(t *testing.T, pidFile string) (childPID, grandchildPID int) {
 	t.Helper()
-	raw, err := os.ReadFile(pidFile)
+	raw, err := os.ReadFile(pidFile) //nolint:gosec // test reads temp helper pid file
 	if err != nil {
 		t.Fatalf("read pid file %s: %v", pidFile, err)
 	}
@@ -644,11 +644,11 @@ func TestStdioMCPEnvIsolationAndDefaultHOMEOmission(t *testing.T) {
 		AIConfig: config.AIConfig{
 			System2Profile: "PROMETHEUS_URL",
 			Profiles: map[string]engine.ModelProfile{
-				"PROMETHEUS_URL": {Name: "PROMETHEUS_URL", Provider: engine.ProviderGemini, Model: "gemini-3-flash", APIKeyEnv: "CUSTOM_TEAM_LLM_KEY"},
+				"PROMETHEUS_URL": {Name: "PROMETHEUS_URL", Provider: engine.ProviderGemini, Model: "gemini-3-flash", APIKeyEnv: "CUSTOM_TEAM_LLM_KEY"}, //nolint:gosec // env var name fixture
 			},
 		},
 		MCPConfig: config.MCPConfig{
-			DeveloperKnowledge: config.DeveloperKnowledgeConfig{Enabled: false, APIKeyEnv: "CUSTOM_DK_KEY"},
+			DeveloperKnowledge: config.DeveloperKnowledgeConfig{Enabled: false, APIKeyEnv: "CUSTOM_DK_KEY"}, //nolint:gosec // env var name fixture
 			Servers: []config.MCPServerConfig{
 				{
 					Name:      "iso-default",
@@ -746,7 +746,7 @@ func TestStdioMCPScrubsShortSecretsWithoutCorruptingBenignEnvFrom(t *testing.T) 
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	const shortSecret = "prom_tok_7x9K2mPqR"
+	const shortSecret = "prom_tok_7x9K2mPqR" //nolint:gosec // synthetic test secret for scrubbing test
 	cfg := RuntimeConfig{
 		MCPConfig: config.MCPConfig{
 			Servers: []config.MCPServerConfig{

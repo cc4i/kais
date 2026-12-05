@@ -290,7 +290,7 @@ func TestAuditStoreAppendDisablesHTMLEscapingForRedactedMarkers(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // test reads temp audit.jsonl path
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestAuditWarningsAndPolicyErrorsNeverLeakRawSecrets(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	store := policy.NewAuditStore(path)
 	_ = store.Append(policy.AuditRecord{ID: "aud-ok", Context: "dev", Decision: "applied", PreApplyYAML: "spec:\n  replicas: 2\n"})
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600) //nolint:gosec // test appends corrupt line to temp audit file
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}

@@ -70,7 +70,7 @@ func TestAgentAirgapSanitizationAndRuntimeIsBusy(t *testing.T) {
 	}
 
 	// 3. airgapCheck, BuildModel, ListConfiguredModels, CheckConfiguredModels never leak URL secrets.
-	secretProf := engine.ModelProfile{
+	secretProf := engine.ModelProfile{ //nolint:gosec // synthetic test URL verifying credential redaction
 		Name:     "meta",
 		Provider: engine.ProviderGemini,
 		Model:    "gemini-3.8-flash",
@@ -273,7 +273,7 @@ func TestAgentAirgapBlocksCloudMetadataAndSanitizesEndpointErrors(t *testing.T) 
 					Model:    "gemma-4",
 					BaseURL:  localSrv.URL + "/v1",
 				},
-				"local-with-secret-url": {
+				"local-with-secret-url": { //nolint:gosec // synthetic test URL verifying credential redaction
 					Name:     "local-with-secret-url",
 					Provider: engine.ProviderOpenAICompat,
 					Model:    "gemma-4",
@@ -286,13 +286,13 @@ func TestAgentAirgapBlocksCloudMetadataAndSanitizesEndpointErrors(t *testing.T) 
 					BaseURL:         localSrv.URL + "/v1",
 					FallbackProfile: "cloud-fb",
 				},
-				"cloud-fb": {
+				"cloud-fb": { //nolint:gosec // synthetic test URL verifying credential redaction
 					Name:     "cloud-fb",
 					Provider: engine.ProviderOpenAICompat,
 					Model:    "gpt-cloud",
 					BaseURL:  "https://bob:fb_pw_2@metadata.google.internal/v1?token=fb_q_2#fb_frag_2",
 				},
-				"router-meta": {
+				"router-meta": { //nolint:gosec // synthetic test URL verifying credential redaction
 					Name:     "router-meta",
 					Provider: engine.ProviderGeminiDecision,
 					Model:    "gemini-decision-1",
@@ -391,7 +391,7 @@ func TestModelManagerDegradedNilDeepAgentReturnsErrMissingAPIKeyAndStartupWarnin
 	}
 
 	// 2. Healthy local startup surfaces explicit user MCP startup warnings through ModelManager.
-	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	localSrv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
 	defer localSrv.Close()
 	mgrWarn, warnErr := NewModelManager(context.Background(), ModelManagerConfig{
 		AIConfig: config.AIConfig{

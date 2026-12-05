@@ -819,7 +819,8 @@ func (o *Orchestrator) refreshServerVersionIfNeeded(ctx context.Context, ctxName
 
 func (o *Orchestrator) handleModelsList(input string) (*engine.ViewSpec, error) {
 	fields := strings.Fields(strings.TrimSpace(input))
-	for _, f := range fields[1:] {
+	if len(fields) > 1 {
+		f := fields[1]
 		if strings.HasPrefix(f, "-") {
 			return nil, fmt.Errorf("unknown models flag %q", f)
 		}

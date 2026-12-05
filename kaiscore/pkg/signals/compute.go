@@ -185,8 +185,8 @@ func computeWorkloadRow(
 			continue
 		}
 		status, _ := h.Raw["status"].(map[string]any)
-		row.HPACurrent = int32(toInt(status["currentReplicas"]))
-		row.HPAMax = int32(toInt(spec["maxReplicas"]))
+		row.HPACurrent = clampInt32(toInt(status["currentReplicas"]))
+		row.HPAMax = clampInt32(toInt(spec["maxReplicas"]))
 		if row.HPAMax > 0 {
 			row.HPASaturationPct = math.Round((float64(row.HPACurrent)/float64(row.HPAMax)*100.0)*100) / 100
 		}
@@ -202,7 +202,7 @@ func computeWorkloadRow(
 		if matchesAnyPod(matched, selMap) || strings.Contains(pdb.Ref.Name, w.Ref.Name) {
 			status, _ := pdb.Raw["status"].(map[string]any)
 			row.HasPDB = true
-			row.PDBDisruptionsAllowed = int32(toInt(status["disruptionsAllowed"]))
+			row.PDBDisruptionsAllowed = clampInt32(toInt(status["disruptionsAllowed"]))
 			break
 		}
 	}

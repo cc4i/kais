@@ -94,7 +94,7 @@ func TestSanitizeManifestAndDiffPreserveStandardK8sSchemaKeys(t *testing.T) {
 					"volumes": []any{
 						map[string]any{
 							"name": "tls",
-							"secret": map[string]any{
+							"secret": map[string]any{ //nolint:gosec // synthetic K8s Secret fixture for redaction test
 								"secretName": "app-tls-cert",
 								"items":      []any{map[string]any{"key": "tls.crt", "path": "tls.crt"}},
 							},
@@ -407,7 +407,7 @@ func TestStructuralSecretDetectionContainersCronJobsAndBinaryData(t *testing.T) 
 				"spec": map[string]any{
 					"template": map[string]any{
 						"metadata": map[string]any{
-							"annotations": map[string]any{
+							"annotations": map[string]any{ //nolint:gosec // synthetic CronJob annotation fixture for redaction test
 								"kubectl.kubernetes.io/last-applied-configuration": `{"secret":"drop"}`,
 								"auth-token": "cron-raw-token",
 							},
