@@ -1444,3 +1444,178 @@ func TestRenderHelpOverlayWithVersionAndSanitization(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderLineWrappingAndHelpBudget(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+	km := tui.DefaultKeyMap()
+
+	t.Run("LogAnomaly wraps metrics, error clusters card, and scrubbed tail; NoWrap clips", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:  engine.ViewLogAnomaly,
+			Title: "Logs: payments/checkout",
+			Tier:  engine.TierLocalFast,
+			LogAnomalies: &engine.LogAnomalyReport{
+				Target:          engine.ResourceRef{Namespace: "payments", Name: "checkout-api-v2-very-long-pod-name"},
+				TotalLines:      200,
+				ErrorLines:      18,
+				ErrorRatePerMin: 9.5,
+				P50Ms:           11.2,
+				P95Ms:           140.4,
+				P99Ms:           420.8,
+				Clusters: []engine.LogAnomalyCluster{
+					{
+						Level:      "ERROR",
+						Count:      12,
+						Signature:  "cluster-signature-alpha beta-gamma delta-epsilon zeta-eta theta-iota",
+						SampleLine: "    sample-token-one sample-token-two sample-token-three https://example.com/very/long/path/without/spaces/that/exceeds/width",
+					},
+				},
+			},
+			Narrative: "2026-12-05T10:00:00Z ERROR first-part-of-tail\n    indented-tail-alpha indented-tail-beta indented-tail-gamma\n\n    after-blank-line 日本語テストメッセージCjkWrappingToken\x1b[31m\x1b]0;pwn\x07",
+		}
+
+		for _, w := range []int{44, 20, 4, 1} {
+			wrapped := tui.RenderCanvas(view, tui.CanvasState{NoWrap: false}, theme, w, 40)
+			assertRenderBoundsAndClean(t, fmt.Sprintf("log-wrap-w%d", w), wrapped.Content, w, 40)
+		}
+
+		wrapped := tui.RenderCanvas(view, tui.CanvasState{NoWrap: false}, theme, 44, 40)
+		wrappedPlain := tui.SanitizeMultiline(wrapped.Content)
+		for _, want := range []string{
+			"p99=420.8ms",
+			"theta-iota",
+			"sample-token-three",
+			"exceeds/width",
+			"indented-tail-gamma",
+			"日本語テストメッセージCjkWrappingToken",
+		} {
+			if !strings.Contains(wrappedPlain, want) {
+				t.Errorf("wrapped LogAnomaly missing %q:\n%s", want, wrappedPlain)
+			}
+		}
+
+		wrapped20 := tui.RenderCanvas(view, tui.CanvasState{NoWrap: false}, theme, 20, 40)
+		assertRenderBoundsAndClean(t, "log-wrap-20-detail", wrapped20.Content, 20, 40)
+		wrapped20Plain := tui.SanitizeMultiline(wrapped20.Content)
+		for _, want := range []string{"日本語テスト", "oken", "exceeds/width"} {
+			if !strings.Contains(wrapped20Plain, want) {
+				t.Errorf("wrapped width=20 single-token split missing %q:\n%s", want, wrapped20Plain)
+			}
+		}
+		if strings.Contains(wrappedPlain, "pwn") {
+			t.Errorf("unsafe OSC payload leaked into wrapped LogAnomaly:\n%s", wrappedPlain)
+		}
+		if wrapped.MaxScroll <= 0 && wrapped.TotalLines > 35 {
+			t.Errorf("expected positive MaxScroll when wrapped lines exceed viewport")
+		}
+
+		noWrap := tui.RenderCanvas(view, tui.CanvasState{NoWrap: true}, theme, 44, 40)
+		assertRenderBoundsAndClean(t, "log-nowrap", noWrap.Content, 44, 40)
+		if noWrap.TotalLines >= wrapped.TotalLines {
+			t.Errorf("expected wrapping to increase TotalLines: wrapped=%d noWrap=%d", wrapped.TotalLines, noWrap.TotalLines)
+		}
+		noWrapPlain := tui.SanitizeMultiline(noWrap.Content)
+		if strings.Contains(noWrapPlain, "theta-iota") {
+			t.Errorf("NoWrap=true should clip overflowing cluster token, got:\n%s", noWrapPlain)
+		}
+	})
+
+	t.Run("PerformanceCanvas and Detail/YAML wrap and respect NoWrap", func(t *testing.T) {
+		t.Parallel()
+		perfView := &engine.ViewSpec{
+			Kind:  engine.ViewPerformanceCanvas,
+			Title: "Perf: checkout",
+			Tier:  engine.TierLocalFast,
+			Performance: &engine.AppPerformanceReport{
+				Summary:    "summary-alpha summary-beta summary-gamma summary-delta-end",
+				LogSamples: []string{"sample-word-one sample-word-two sample-word-three sample-word-four-end"},
+			},
+		}
+		perfWrap := tui.RenderCanvas(perfView, tui.CanvasState{NoWrap: false}, theme, 42, 30)
+		assertRenderBoundsAndClean(t, "perf-wrap", perfWrap.Content, 42, 30)
+		for _, want := range []string{"summary-delta-end", "sample-word-four-end"} {
+			if !strings.Contains(tui.SanitizeMultiline(perfWrap.Content), want) {
+				t.Errorf("wrapped PerformanceCanvas missing %q:\n%s", want, tui.SanitizeMultiline(perfWrap.Content))
+			}
+		}
+		perfNoWrap := tui.RenderCanvas(perfView, tui.CanvasState{NoWrap: true}, theme, 42, 30)
+		assertRenderBoundsAndClean(t, "perf-nowrap", perfNoWrap.Content, 42, 30)
+		if perfNoWrap.TotalLines >= perfWrap.TotalLines {
+			t.Errorf("PerformanceCanvas NoWrap=%d should have fewer lines than wrapped=%d", perfNoWrap.TotalLines, perfWrap.TotalLines)
+		}
+
+		yamlView := &engine.ViewSpec{
+			Kind:  engine.ViewDynamicTable,
+			Title: "YAML: Pod payments/api",
+			Tier:  engine.TierLocalFast,
+			Columns: []engine.TableColumn{
+				{Name: "FIELD", Key: "field"},
+				{Name: "VALUE", Key: "value"},
+			},
+			Rows: []engine.TableRow{
+				{ID: "pod-summary", Cells: []string{"Summary", "yaml-summary-one yaml-summary-two yaml-summary-three yaml-summary-end"}},
+			},
+			Narrative: "spec:\n  containers:\n    - args: [\"--first-flag=alpha\", \"--second-flag=beta\", \"--third-flag=gamma-end\"]",
+		}
+		yamlWrap := tui.RenderCanvas(yamlView, tui.CanvasState{NoWrap: false}, theme, 40, 20)
+		assertRenderBoundsAndClean(t, "yaml-wrap", yamlWrap.Content, 40, 20)
+		yamlPlain := tui.SanitizeMultiline(yamlWrap.Content)
+		for _, want := range []string{"yaml-summary-end", "gamma-end"} {
+			if !strings.Contains(yamlPlain, want) {
+				t.Errorf("wrapped Detail/YAML missing %q:\n%s", want, yamlPlain)
+			}
+		}
+		yamlNoWrap := tui.RenderCanvas(yamlView, tui.CanvasState{NoWrap: true}, theme, 40, 20)
+		assertRenderBoundsAndClean(t, "yaml-nowrap", yamlNoWrap.Content, 40, 20)
+		if yamlNoWrap.TotalLines >= yamlWrap.TotalLines {
+			t.Errorf("Detail/YAML NoWrap=%d should have fewer lines than wrapped=%d", yamlNoWrap.TotalLines, yamlWrap.TotalLines)
+		}
+	})
+
+	t.Run("HelpOverlay documents w and Kopilot scroll within 40 body lines", func(t *testing.T) {
+		t.Parallel()
+		res96 := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
+		assertRenderBoundsAndClean(t, "help-96x44", res96.Content, 96, 44)
+		plain := tui.SanitizeMultiline(res96.Content)
+		if !strings.Contains(plain, "toggle line wrap") || !strings.Contains(plain, "scroll transcript") {
+			t.Errorf("Help overlay missing wrap or Kopilot scroll help:\n%s", plain)
+		}
+		if res96.TotalLines > 40 {
+			t.Errorf("Help overlay at 96x44 expected TotalLines <= 40, got %d", res96.TotalLines)
+		}
+		res46 := tui.RenderHelpOverlay(km, 0, theme, 96, 46)
+		assertRenderBoundsAndClean(t, "help-96x46", res46.Content, 96, 46)
+		if res46.MaxScroll != 0 {
+			t.Errorf("Help overlay at 96x46 expected MaxScroll=0, got %d (TotalLines=%d)", res46.MaxScroll, res46.TotalLines)
+		}
+		res12 := tui.RenderHelpOverlay(km, 0, theme, 96, 12)
+		assertRenderBoundsAndClean(t, "help-96x12", res12.Content, 96, 12)
+		if res12.MaxScroll <= 0 {
+			t.Errorf("Help overlay at 96x12 expected MaxScroll > 0, got %d", res12.MaxScroll)
+		}
+	})
+
+	t.Run("Deep indentation caps continuation indent at floor(W/3) and W<=0 yields zero lines", func(t *testing.T) {
+		t.Parallel()
+		deepView := &engine.ViewSpec{
+			Kind:      engine.ViewLogAnomaly,
+			Title:     "Logs: indent",
+			Tier:      engine.TierLocalFast,
+			Narrative: strings.Repeat(" ", 20) + "deep-token-one deep-token-two deep-token-three",
+		}
+		res := tui.RenderCanvas(deepView, tui.CanvasState{NoWrap: false}, theme, 36, 20)
+		assertRenderBoundsAndClean(t, "deep-indent-36", res.Content, 36, 20)
+		plain := tui.SanitizeMultiline(res.Content)
+		wantCont := "\n" + strings.Repeat(" ", 12) + "deep-token-"
+		if !strings.Contains(plain, wantCont) {
+			t.Errorf("expected continuation line capped at 12 spaces (%q):\n%s", wantCont, plain)
+		}
+
+		zeroRes := tui.RenderCanvas(deepView, tui.CanvasState{NoWrap: false}, theme, 0, 10)
+		if zeroRes.Content != "" {
+			t.Errorf("expected empty content for width=0, got %q", zeroRes.Content)
+		}
+	})
+}

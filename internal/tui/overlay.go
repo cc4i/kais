@@ -224,6 +224,7 @@ func renderOverlayBox(title, subtitle string, bodyLines []string, footer string,
 	return RenderResult{
 		Content:    wrapOverlayBorder(content, useBorder, theme, width, height),
 		TotalLines: total,
+		MaxScroll:  max(total-bodyH, 0),
 	}
 }
 

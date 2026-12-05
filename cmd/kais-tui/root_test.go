@@ -1396,8 +1396,13 @@ func TestTUIRootMouseFlagAndUIMouseConfigPrecedence(t *testing.T) {
 		wantMode tea.MouseMode
 	}{
 		{
-			name:     "default off when ui.mouse omitted and no flag",
+			name:     "default on when ui.mouse omitted and no flag",
 			yaml:     "apiVersion: kais.io/v1alpha1\n",
+			wantMode: tea.MouseModeCellMotion,
+		},
+		{
+			name:     "ui.mouse false disables CellMotion",
+			yaml:     "apiVersion: kais.io/v1alpha1\nui:\n  mouse: false\n",
 			wantMode: tea.MouseModeNone,
 		},
 		{

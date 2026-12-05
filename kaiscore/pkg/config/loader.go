@@ -186,6 +186,9 @@ func defaultConfig() *Config {
 		K9sFallback: K9sFallbackConfig{
 			Enabled: true,
 		},
+		UI: UIConfig{
+			Mouse: true,
+		},
 	}
 }
 

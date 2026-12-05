@@ -109,7 +109,9 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 
 | Artifact | Kind | Status | Shipped |
 |---|---|---|---|
-| [2026-12-04-tui-log-wrap-mouse-resize-chat-scroll-intent.md](intent/2026-12-04-tui-log-wrap-mouse-resize-chat-scroll-intent.md) | intent | proposed | - |
+| [2026-12-04-tui-log-wrap-mouse-resize-chat-scroll-intent.md](intent/2026-12-04-tui-log-wrap-mouse-resize-chat-scroll-intent.md) | intent | accepted | - |
+| [2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-design.md](specs/2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-design.md) | spec | approved | - |
+| [2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-plan.md](plans/2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-plan.md) | plan | in-progress | - |
 
 ## tui-ux-resize-header-models-palette
 

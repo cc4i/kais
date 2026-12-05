@@ -2519,8 +2519,9 @@ func TestSplitResizeClampPresetCycleFramedCornerAndMouseDragCancellation(t *test
 	if vOn := m.View(); vOn.MouseMode != tea.MouseModeCellMotion || !vOn.ReportFocus {
 		t.Fatalf("after :mouse on MouseMode=%v ReportFocus=%v, want CellMotion/true", vOn.MouseMode, vOn.ReportFocus)
 	}
-	// MouseWheelMsg is ignored cleanly.
+	// MouseWheelMsg on body rows scrolls the hovered pane cleanly without altering split state.
 	sendAndDrain(t, m, tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelDown})
+	assertRenderBoundsAndClean(t, "mouse-wheel-down", m.View().Content, 100, 30)
 
 	// Divider drag works and cancels on release, Button!=MouseLeft, BlurMsg, overlay, collapse, resize, and ":mouse off".
 	divX := (100 * 62) / 100
@@ -2801,5 +2802,476 @@ func TestModelHelpOverlayPropagatesInjectedVersion(t *testing.T) {
 	}
 	if strings.Contains(plain, "v0.2.0-dev") {
 		t.Errorf("Help overlay leaked hardcoded v0.2.0-dev when Options.Version=v0.2.0:\n%s", plain)
+	}
+}
+
+func makeTranscriptDispatcher(view *engine.ViewSpec, transcriptLines int) *fakeDispatcher {
+	disp := newFakeDispatcher("dev-gke", "payments")
+	var sb strings.Builder
+	for i := range transcriptLines {
+		fmt.Fprintf(&sb, "transcript-line-%02d explanation\n", i)
+	}
+	reply := strings.TrimRight(sb.String(), "\n")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind == engine.ActionNaturalLanguage {
+			if onDelta != nil {
+				onDelta(engine.StreamDelta{Text: reply})
+			}
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "kais AI Response",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: reply,
+			}, nil
+		}
+		if view != nil {
+			return view, nil
+		}
+		return samplePodsTable(engine.TableRow{ID: "p0", Cells: []string{"payments", "p0", "Running"}, Ref: samplePodRef("payments", "p0")}), nil
+	}
+	return disp
+}
+
+func TestModelWrapToggleAndBadge(t *testing.T) {
+	t.Parallel()
+
+	logView := &engine.ViewSpec{
+		Kind:      engine.ViewLogAnomaly,
+		Title:     "Logs: payments/checkout",
+		Tier:      engine.TierLocalFast,
+		Narrative: "2026-12-05T10:00:00Z ERROR wrap-token-one wrap-token-two wrap-token-three wrap-tail-sentinel",
+		LogAnomalies: &engine.LogAnomalyReport{
+			Target: engine.ResourceRef{Namespace: "payments", Name: "checkout"},
+		},
+	}
+	disp := makeTranscriptDispatcher(logView, 2)
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 100, 30)
+
+	// Default wrapLines=true shows wrapped sentinel without nowrap badge.
+	plainOn := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(plainOn, "wrap-tail-sentinel") {
+		t.Fatalf("expected wrapped log sentinel by default:\n%s", plainOn)
+	}
+	if strings.Contains(plainOn, "nowrap") {
+		t.Fatalf("did not expect nowrap badge when wrap is on:\n%s", plainOn)
+	}
+
+	// 'w' in FocusCanvas toggles wrapLines off, adds nowrap badge, and clips trailing tokens.
+	sendAndDrain(t, m, keyMsg("w"))
+	if m.StatusMessage() != "Line wrap: off" {
+		t.Errorf("StatusMessage() = %q, want %q", m.StatusMessage(), "Line wrap: off")
+	}
+	plainOff := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(plainOff, "nowrap") {
+		t.Errorf("expected nowrap badge when wrap is off:\n%s", plainOff)
+	}
+	if strings.Contains(plainOff, "wrap-tail-sentinel") {
+		t.Errorf("expected long log line to clip trailing sentinel with wrap off:\n%s", plainOff)
+	}
+
+	// Pressing 'w' in FocusChat, FocusCommand, or FocusFilter types 'w' without toggling wrap back on.
+	sendAndDrain(t, m, keyMsg("i"))
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'w', Text: "w"})
+	if m.ChatDraft() != "w" {
+		t.Errorf("ChatDraft() = %q, want %q", m.ChatDraft(), "w")
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'w', Text: "w"})
+	sendAndDrain(t, m, keyMsg("esc"))
+	if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "nowrap") {
+		t.Errorf("typing 'w' in FocusChat/FocusCommand toggled wrap unexpectedly")
+	}
+
+	// 'w' in FocusCanvas toggles wrap back on cleanly.
+	sendAndDrain(t, m, keyMsg("w"))
+	if m.StatusMessage() != "Line wrap: on" {
+		t.Errorf("StatusMessage() = %q, want %q", m.StatusMessage(), "Line wrap: on")
+	}
+	plainReOn := tui.SanitizeMultiline(m.View().Content)
+	if strings.Contains(plainReOn, "nowrap") || !strings.Contains(plainReOn, "wrap-tail-sentinel") {
+		t.Errorf("expected wrap restored cleanly:\n%s", plainReOn)
+	}
+}
+
+func TestModelRoundedDividerDragAndPaneClickFocus(t *testing.T) {
+	t.Parallel()
+
+	disp := makeTranscriptDispatcher(nil, 2)
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", MouseEnabled: true})
+	initAndResize(t, m, 120, 30)
+
+	// At W=120 default split=62% -> divX=74. Dragging +1 column to X=75 rounds to (75*100+60)/120 = 63%.
+	divX := (120 * 62) / 100
+	sendAndDrain(t, m, tea.MouseClickMsg{X: divX, Y: 10, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: divX + 1, Y: 10, Button: tea.MouseLeft})
+	if m.StatusMessage() != "Split: 63% / 37%" {
+		t.Errorf("rounded drag at X=75/120 got %q, want %q", m.StatusMessage(), "Split: 63% / 37%")
+	}
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: divX + 1, Y: 10, Button: tea.MouseLeft})
+
+	newDivX := (120 * 63) / 100
+	// Left-click right pane body switches FocusCanvas -> FocusChat.
+	sendAndDrain(t, m, tea.MouseClickMsg{X: newDivX + 4, Y: 10, Button: tea.MouseLeft})
+	if m.Focus() != tui.FocusChat {
+		t.Fatalf("clicking right pane gave focus %v, want FocusChat", m.Focus())
+	}
+
+	// Type an unsent draft, then left-click left pane body -> FocusCanvas with draft preserved.
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'h', Text: "h"})
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'i', Text: "i"})
+	sendAndDrain(t, m, tea.MouseClickMsg{X: 10, Y: 10, Button: tea.MouseLeft})
+	if m.Focus() != tui.FocusCanvas {
+		t.Fatalf("clicking left pane gave focus %v, want FocusCanvas", m.Focus())
+	}
+	if m.ChatDraft() != "hi" {
+		t.Errorf("ChatDraft() = %q, want preserved %q", m.ChatDraft(), "hi")
+	}
+
+	// Header click still dispatches :ctx cleanly without falling through to pane focus change.
+	hdr := tui.HeaderLayout(disp.Workspace(), 120, 30)
+	if hdr.HasContext {
+		dispatchesBefore := len(disp.snapshotDispatches())
+		sendAndDrain(t, m, tea.MouseClickMsg{X: hdr.Context.X + 1, Y: hdr.Context.Y, Button: tea.MouseLeft})
+		if len(disp.snapshotDispatches()) <= dispatchesBefore {
+			t.Errorf("clicking Context header hitbox did not dispatch :ctx")
+		}
+	}
+
+	// Click inside overlay ignores pane focus/divider completely.
+	sendAndDrain(t, m, keyMsg("?"))
+	sendAndDrain(t, m, tea.MouseClickMsg{X: newDivX + 4, Y: 10, Button: tea.MouseLeft})
+	if m.Overlay() != tui.OverlayHelp {
+		t.Errorf("overlay click unexpectedly closed overlay")
+	}
+}
+
+func TestModelMouseWheelRoutingAcrossRegions(t *testing.T) {
+	t.Parallel()
+
+	var logSB strings.Builder
+	for i := range 60 {
+		fmt.Fprintf(&logSB, "2026-12-05 log-entry-%02d\n", i)
+	}
+	logView := &engine.ViewSpec{
+		Kind:         engine.ViewLogAnomaly,
+		Title:        "Logs: payments/checkout",
+		Tier:         engine.TierLocalFast,
+		Narrative:    logSB.String(),
+		LogAnomalies: &engine.LogAnomalyReport{Target: engine.ResourceRef{Namespace: "payments", Name: "checkout"}},
+	}
+	disp := makeTranscriptDispatcher(logView, 35)
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", MouseEnabled: true})
+	initAndResize(t, m, 120, 30)
+
+	// Populate multi-line Kopilot transcript while leaving FocusCanvas active.
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "explain failure")
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.Focus() != tui.FocusCanvas {
+		t.Fatalf("precondition Focus = %v, want FocusCanvas", m.Focus())
+	}
+
+	// Wheel in footer/header chrome outside body bounds is a no-op.
+	beforeChrome := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, tea.MouseWheelMsg{X: 10, Y: 0, Button: tea.MouseWheelDown})
+	sendAndDrain(t, m, tea.MouseWheelMsg{X: 10, Y: 29, Button: tea.MouseWheelDown})
+	if tui.SanitizeMultiline(m.View().Content) != beforeChrome {
+		t.Errorf("wheel outside body rows should not scroll canvas")
+	}
+
+	// Wheel on left canvas pane scrolls logs without moving Kopilot.
+	sendAndDrain(t, m, tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelDown})
+	afterLeftWheel := tui.SanitizeMultiline(m.View().Content)
+	if afterLeftWheel == beforeChrome {
+		t.Errorf("wheel down over left log canvas should scroll log lines")
+	}
+
+	// Wheel on right Kopilot pane scrolls transcript WITHOUT stealing FocusCanvas.
+	divX := (120 * 62) / 100
+	sendAndDrain(t, m, tea.MouseWheelMsg{X: divX + 5, Y: 10, Button: tea.MouseWheelUp})
+	afterRightWheel := tui.SanitizeMultiline(m.View().Content)
+	if m.Focus() != tui.FocusCanvas {
+		t.Errorf("wheel over Kopilot changed focus to %v, want FocusCanvas", m.Focus())
+	}
+	if afterRightWheel == afterLeftWheel || !strings.Contains(afterRightWheel, "transcript-line-") {
+		t.Errorf("wheel up over Kopilot pane did not scroll transcript:\n%s", afterRightWheel)
+	}
+
+	// Wheel in OverlayHelp scrolls overlay body by 3 lines per tick.
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 96, Height: 12})
+	sendAndDrain(t, m, keyMsg("?"))
+	helpTop := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, tea.MouseWheelMsg{X: 20, Y: 6, Button: tea.MouseWheelDown})
+	helpScrolled := tui.SanitizeMultiline(m.View().Content)
+	if helpScrolled == helpTop {
+		t.Errorf("wheel down in Help overlay did not scroll")
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
+
+	// MouseEnabled=false ignores wheel events cleanly.
+	typeCommand(t, m, "mouse off")
+	beforeOff := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelDown})
+	if tui.SanitizeMultiline(m.View().Content) != beforeOff {
+		t.Errorf("wheel should be ignored when mouseEnabled is false")
+	}
+}
+
+func TestModelChatArrowScrollBoundaryAndSoftWrap(t *testing.T) {
+	t.Parallel()
+
+	disp := makeTranscriptDispatcher(nil, 35)
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 120, 30)
+
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "check logs")
+
+	// Empty composer: Up scrolls transcript up 1 line, Down scrolls down 1 line.
+	atBottom := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, keyMsg("up"))
+	up1 := tui.SanitizeMultiline(m.View().Content)
+	if up1 == atBottom {
+		t.Fatalf("empty composer Up did not scroll transcript")
+	}
+	sendAndDrain(t, m, keyMsg("down"))
+	if back0 := tui.SanitizeMultiline(m.View().Content); back0 != atBottom {
+		t.Errorf("empty composer Down did not return transcript to bottom")
+	}
+
+	// Multi-line composer: interior Up/Down move within draft; boundary Up/Down scroll transcript.
+	sendAndDrain(t, m, keyMsg("up"))
+	sendAndDrain(t, m, keyMsg("up"))
+	scrolledView := tui.SanitizeMultiline(m.View().Content)
+
+	for _, r := range "line1" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	sendAndDrain(t, m, keyMsg("shift+enter"))
+	for _, r := range "line2" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	sendAndDrain(t, m, keyMsg("shift+enter"))
+	for _, r := range "line3" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+
+	// Bottom boundary Down scrolls transcript back toward bottom.
+	viewBeforeBoundaryDown := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, keyMsg("down"))
+	viewAfterBoundaryDown := tui.SanitizeMultiline(m.View().Content)
+	if viewAfterBoundaryDown == viewBeforeBoundaryDown || viewAfterBoundaryDown == scrolledView {
+		t.Errorf("bottom-boundary Down did not scroll transcript")
+	}
+
+	// Two Up presses move internally from line3 -> line2 -> line1 without changing transcript scroll;
+	// 3rd Up press hits top boundary (Line==0 && RowOffset==0) and scrolls transcript up.
+	sendAndDrain(t, m, keyMsg("up")) // cursor on line2
+	sendAndDrain(t, m, keyMsg("up")) // cursor on line1 (RowOffset==0)
+	atTopDraft := tui.SanitizeMultiline(m.View().Content)
+	// Scroll transcript only happens on the 3rd Up press; transcript lines above composer only change on 3rd Up.
+	sendAndDrain(t, m, keyMsg("up"))
+	if tui.SanitizeMultiline(m.View().Content) == atTopDraft {
+		t.Errorf("top-boundary Up from multi-line line1 did not scroll transcript")
+	}
+
+	// Soft-wrapped single line exceeding composer width without calling View() beforehand.
+	typeChatAndSubmit(t, m, "clear draft")
+	sendAndDrain(t, m, keyMsg("up"))
+	sendAndDrain(t, m, keyMsg("up"))
+	longText := strings.Repeat("softwrap ", 14) // > 120 chars, guarantees >= 3 visual rows in right pane
+	for _, r := range longText {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	// First Up moves internally up one soft-wrapped visual row (proving cursor moved before end);
+	// inserting 'X' lands mid-draft rather than at the end.
+	sendAndDrain(t, m, keyMsg("up"))
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'X', Text: "X"})
+	if strings.HasSuffix(m.ChatDraft(), "X") {
+		t.Errorf("Up on soft-wrapped single line did not move cursor into prior visual row: draft=%q", m.ChatDraft())
+	}
+	// Moving Up to RowOffset==0 and pressing Up again scrolls transcript cleanly without View().
+	for range 8 {
+		sendAndDrain(t, m, keyMsg("up"))
+	}
+	afterSoftUp := tui.SanitizeMultiline(m.View().Content)
+	// Moving Down to bottom visual row and pressing Down again scrolls back toward bottom.
+	for range 6 {
+		sendAndDrain(t, m, keyMsg("down"))
+	}
+	if afterSoftDown := tui.SanitizeMultiline(m.View().Content); afterSoftDown == afterSoftUp {
+		t.Errorf("Down from soft-wrapped draft did not scroll transcript back down")
+	}
+
+	// Verify literal 'j' and 'k' always type into composer.
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'j', Text: "j"})
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'k', Text: "k"})
+	if !strings.Contains(m.ChatDraft(), "jk") {
+		t.Errorf("expected j/k typed literally into composer, got %q", m.ChatDraft())
+	}
+}
+
+func TestModelScrollClampingAndKopilotIndicator(t *testing.T) {
+	t.Parallel()
+
+	var logSB strings.Builder
+	for i := range 35 {
+		fmt.Fprintf(&logSB, "2026-12-05 log-clamp-%02d wrap-alpha wrap-beta wrap-gamma wrap-delta\n", i)
+	}
+	logView := &engine.ViewSpec{
+		Kind:         engine.ViewLogAnomaly,
+		Title:        "Logs: payments/checkout",
+		Tier:         engine.TierLocalFast,
+		Narrative:    logSB.String(),
+		LogAnomalies: &engine.LogAnomalyReport{Target: engine.ResourceRef{Namespace: "payments", Name: "checkout"}},
+	}
+	disp := makeTranscriptDispatcher(logView, 35)
+	var payloadSB strings.Builder
+	for i := range 60 {
+		fmt.Fprintf(&payloadSB, "\"line_%02d\": \"redacted-value\",\n", i)
+	}
+	disp.ws.ClusterContext = "very-long-kubernetes-context-name-prod-us-central1"
+	disp.ws.LastPayload = payloadSB.String()
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", MouseEnabled: true})
+	initAndResize(t, m, 100, 20)
+
+	// 1. Canvas G -> single k moves immediately (scrollOffset clamped to MaxScroll, not 1<<20).
+	sendAndDrain(t, m, keyMsg("G"))
+	atCanvasBottom := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, keyMsg("k"))
+	if afterSingleK := tui.SanitizeMultiline(m.View().Content); afterSingleK == atCanvasBottom {
+		t.Errorf("single 'k' after 'G' on LogAnomaly did not scroll up immediately")
+	}
+
+	// Pressing G then 'w' (wrap off) shrinks MaxScroll; a single 'k' must still move immediately.
+	sendAndDrain(t, m, keyMsg("G"))
+	sendAndDrain(t, m, keyMsg("w"))
+	atNoWrapBottom := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, keyMsg("k"))
+	if afterNoWrapK := tui.SanitizeMultiline(m.View().Content); afterNoWrapK == atNoWrapBottom {
+		t.Errorf("single 'k' after 'G' + 'w' toggle did not scroll up immediately (unwrapped MaxScroll clamp failed)")
+	}
+	sendAndDrain(t, m, keyMsg("w")) // restore wrap on
+
+	// 2. Window resize expanding viewport past content height clamps scrollOffset to 0.
+	sendAndDrain(t, m, keyMsg("G"))
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 120})
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 100, Height: 20})
+	afterResizeClamp := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(afterResizeClamp, "log-clamp-00") {
+		t.Errorf("expected scrollOffset clamped to 0 when expanding viewport to 120x120 then restoring:\n%s", afterResizeClamp)
+	}
+
+	// 3. Help overlay (96x12) and Payload overlay (96x16): G -> single k moves immediately.
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 96, Height: 12})
+	sendAndDrain(t, m, keyMsg("?"))
+	sendAndDrain(t, m, keyMsg("G"))
+	helpBottom := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, keyMsg("k"))
+	if helpAfterK := tui.SanitizeMultiline(m.View().Content); helpAfterK == helpBottom {
+		t.Errorf("single 'k' after 'G' in Help overlay did not scroll up immediately")
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 96, Height: 16})
+	sendAndDrain(t, m, keyMsg("ctrl+v"))
+	sendAndDrain(t, m, keyMsg("G"))
+	payloadBottom := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, keyMsg("k"))
+	if payloadAfterK := tui.SanitizeMultiline(m.View().Content); payloadAfterK == payloadBottom {
+		t.Errorf("single 'k' after 'G' in Payload overlay did not scroll up immediately")
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+
+	// 4. FocusChat: 20x PgUp clamps chatScrollBack at maxBack, single PgDn moves immediately,
+	// and session row displays "· ↑<back>" (preserved even when Kopilot pane is narrow), clearing at back==0.
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "clamp transcript")
+	for range 20 {
+		sendAndDrain(t, m, keyMsg("pgup"))
+	}
+	topPlain := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(topPlain, "Session: ") || !strings.Contains(topPlain, " · ↑") {
+		t.Errorf("expected Kopilot session row with scroll indicator ' · ↑<back>':\n%s", topPlain)
+	}
+	sendAndDrain(t, m, keyMsg("pgdown"))
+	afterPgDn := tui.SanitizeMultiline(m.View().Content)
+	if afterPgDn == topPlain {
+		t.Errorf("single PgDn after 20 PgUp presses did not scroll transcript down immediately")
+	}
+
+	// Narrow split Kopilot pane keeps " · ↑<back>" intact without clipping the indicator.
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 68, Height: 24})
+	for range 4 {
+		sendAndDrain(t, m, keyMsg("alt+right")) // shrink right Kopilot pane toward ~24 cols
+	}
+	narrowPlain := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(narrowPlain, "· ↑") {
+		t.Errorf("narrow Kopilot pane clipped '· ↑<back>' indicator:\n%s", narrowPlain)
+	}
+
+	// Scroll back down to bottom (back == 0) removes "· ↑".
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
+	for range 20 {
+		sendAndDrain(t, m, keyMsg("pgdown"))
+	}
+	bottomPlain := tui.SanitizeMultiline(m.View().Content)
+	if strings.Contains(bottomPlain, "· ↑") {
+		t.Errorf("expected '· ↑' indicator removed when chatScrollBack == 0:\n%s", bottomPlain)
+	}
+
+	// 5. :split <pct|reset> and in-place 'r' refresh clamp scroll offsets tightly.
+	sendAndDrain(t, m, keyMsg("esc")) // FocusCanvas
+	sendAndDrain(t, m, keyMsg("G"))
+	typeCommand(t, m, "split 80") // widen left pane -> smaller wrapped MaxScroll
+	beforeSplitK := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, keyMsg("k"))
+	if afterSplitK := tui.SanitizeMultiline(m.View().Content); afterSplitK == beforeSplitK {
+		t.Errorf("single 'k' after 'G' + ':split 80' did not scroll up immediately")
+	}
+
+	sendAndDrain(t, m, keyMsg("i"))
+	for range 20 {
+		sendAndDrain(t, m, keyMsg("pgup"))
+	}
+	typeCommand(t, m, "split 25") // widen Kopilot pane -> smaller wrapped chatMaxScrollBack
+	beforeSplitPgDn := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, keyMsg("pgdown"))
+	if afterSplitPgDn := tui.SanitizeMultiline(m.View().Content); afterSplitPgDn == beforeSplitPgDn {
+		t.Errorf("single PgDn after PgUp x 20 + ':split 25' did not scroll transcript down immediately")
+	}
+
+	// In-place refresh shrinking log length from 35 lines -> 16 lines clamps scrollOffset to new MaxScroll.
+	sendAndDrain(t, m, keyMsg("esc"))
+	sendAndDrain(t, m, keyMsg("G"))
+	var shortSB strings.Builder
+	for i := range 16 {
+		fmt.Fprintf(&shortSB, "2026-12-05 short-log-%02d\n", i)
+	}
+	shortLogView := &engine.ViewSpec{
+		Kind:         engine.ViewLogAnomaly,
+		Title:        "Logs: payments/checkout",
+		Tier:         engine.TierLocalFast,
+		Narrative:    shortSB.String(),
+		LogAnomalies: &engine.LogAnomalyReport{Target: engine.ResourceRef{Namespace: "payments", Name: "checkout"}},
+	}
+	origDispatch := disp.dispatchFunc
+	disp.dispatchFunc = func(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind == engine.ActionNaturalLanguage {
+			return origDispatch(ctx, act, onDelta)
+		}
+		return shortLogView, nil
+	}
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 100, Height: 16})
+	sendAndDrain(t, m, keyMsg("r"))
+	beforeRefreshK := tui.SanitizeMultiline(m.View().Content)
+	sendAndDrain(t, m, keyMsg("k"))
+	if afterRefreshK := tui.SanitizeMultiline(m.View().Content); afterRefreshK == beforeRefreshK {
+		t.Errorf("single 'k' after shrinking in-place 'r' refresh did not scroll up immediately")
 	}
 }

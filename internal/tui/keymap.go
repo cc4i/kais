@@ -113,6 +113,12 @@ const (
 	ActionResizeReset
 	// ActionCommandComplete accepts the active command palette completion candidate ("Tab" in FocusCommand).
 	ActionCommandComplete
+	// ActionToggleWrap toggles left-pane line wrapping ("w" in FocusCanvas).
+	ActionToggleWrap
+	// ActionChatArrowUp scrolls the Kopilot transcript up on Bare Up arrow at the top boundary of chatInput.
+	ActionChatArrowUp
+	// ActionChatArrowDown scrolls the Kopilot transcript down on Bare Down arrow at the bottom boundary of chatInput.
+	ActionChatArrowDown
 )
 
 // KeyMap holds the collision-free keybindings across all canvas, input, and overlay modes.
@@ -154,6 +160,9 @@ type KeyMap struct {
 	CanvasResizeRight key.Binding
 	ResizeReset       key.Binding
 	CommandComplete   key.Binding
+	ToggleWrap        key.Binding
+	ChatArrowUp       key.Binding
+	ChatArrowDown     key.Binding
 }
 
 // DefaultKeyMap returns the canonical k9s-compatible keybindings with zero intra-mode collisions.
@@ -196,6 +205,9 @@ func DefaultKeyMap() KeyMap {
 		CanvasResizeRight: key.NewBinding(key.WithKeys("]"), key.WithHelp("]", "expand left pane")),
 		ResizeReset:       key.NewBinding(key.WithKeys("="), key.WithHelp("=", "reset split preset")),
 		CommandComplete:   key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "complete command")),
+		ToggleWrap:        key.NewBinding(key.WithKeys("w"), key.WithHelp("w", "toggle line wrap")),
+		ChatArrowUp:       key.NewBinding(key.WithKeys("up"), key.WithHelp("up", "scroll transcript up")),
+		ChatArrowDown:     key.NewBinding(key.WithKeys("down"), key.WithHelp("down", "scroll transcript down")),
 	}
 }
 
@@ -291,6 +303,10 @@ func resolveChatKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		return ActionPageUp
 	case key.Matches(msg, km.PageDown):
 		return ActionPageDown
+	case key.Matches(msg, km.ChatArrowUp):
+		return ActionChatArrowUp
+	case key.Matches(msg, km.ChatArrowDown):
+		return ActionChatArrowDown
 	default:
 		return ActionDelegateInput
 	}
@@ -310,6 +326,7 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		{km.YAML, ActionYAML},
 		{km.Diagnose, ActionDiagnose},
 		{km.ToggleTopo, ActionToggleTopo},
+		{km.ToggleWrap, ActionToggleWrap},
 		{km.Refresh, ActionRefresh},
 		{km.ToggleLive, ActionToggleLive},
 		{km.Chip1, ActionChip1},
@@ -356,7 +373,8 @@ func HelpSections(km KeyMap) []HelpSection {
 			Title: "Inspection",
 			Bindings: []key.Binding{
 				km.Logs, km.Describe, km.YAML, km.Diagnose,
-				km.ToggleTopo, km.Refresh, km.ToggleLive, km.Chip1, km.Chip2, km.Chip3, km.Chip4,
+				km.ToggleTopo, km.ToggleWrap, km.Refresh, km.ToggleLive,
+				key.NewBinding(key.WithKeys("1", "2", "3", "4"), key.WithHelp("1-4", "action chips 1-4")),
 			},
 		},
 		{
@@ -364,6 +382,7 @@ func HelpSections(km KeyMap) []HelpSection {
 			Bindings: []key.Binding{
 				km.FocusChat, km.ToggleDrawer, km.SwitchFocus,
 				km.Enter, km.InsertNewline, km.ChatEsc,
+				key.NewBinding(key.WithKeys("up", "down", "pgup", "pgdown"), key.WithHelp("↑/↓,pgup/dn", "scroll transcript")),
 				key.NewBinding(key.WithKeys("a", "f", "x", "esc"), key.WithHelp("a/f/x,esc", "diff: approve / force / reject")),
 				key.NewBinding(key.WithKeys("alt+left", "alt+right", "[", "]", "="), key.WithHelp("alt+←/→,[/],=", "resize / reset split")),
 			},

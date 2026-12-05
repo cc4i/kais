@@ -65,7 +65,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "mouse": { "type": "boolean", "default": false }
+        "mouse": { "type": "boolean", "default": true }
       }
     },
     "mcp": {
