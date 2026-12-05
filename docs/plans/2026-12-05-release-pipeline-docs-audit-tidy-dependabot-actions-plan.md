@@ -1,7 +1,8 @@
 ---
 slug: release-pipeline-docs-audit-tidy
 kind: plan
-status: in-progress
+status: shipped
+shipped: c79bbea
 parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 **Linked Spec**: [`docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md`](../specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-05  
-**Status**: In Progress
+**Status**: Shipped
 
 ---
 
@@ -40,4 +41,4 @@ Dependabot PRs `#1`–`#5` (`actions/checkout@v7`, `actions/attest-build-provena
 - [x] Relax `@v2` action assertions in `evals/eval-config.json` and `cmd/kais-tui/release_pipeline_test.go` to `@v`
 - [x] Refresh `evals/manifest.json` SHA-256 lock and update `docs/FEATURE-MAP.md` (`2de8794` for Commit 1; `<commit1-sha>` for Commit 2)
 - [x] Verify `make docs-index && GOPROXY=off make verify && GOPROXY=off make eval && make check-bands` pass
-- [ ] Ship Two-Commit PR to `main`, merge (`--merge`), trigger `@dependabot rebase` on PRs `#1`–`#5`, and verify all 5 pass CI
+- [x] Ship Two-Commit PR to `main`, merge (`--merge`), trigger `@dependabot rebase` on PRs `#1`–`#5`, and verify all 5 pass CI
