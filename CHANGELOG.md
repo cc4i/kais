@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1](https://github.com/cc4i/kais/compare/v0.2.0...v0.2.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **ci:** allow major action upgrades in release eval and test assertions ([3c30440](https://github.com/cc4i/kais/commit/3c30440f990bef9a2ca4fee36132fa0ff6f8408a))
+* **ci:** allow major action upgrades in release eval and test assertions ([c79bbea](https://github.com/cc4i/kais/commit/c79bbea284bed239b792e12f17c62211d5be1795))
+
 ## [0.2.0](https://github.com/cc4i/kais/compare/v0.1.0...v0.2.0) (2026-12-04)
 
 
