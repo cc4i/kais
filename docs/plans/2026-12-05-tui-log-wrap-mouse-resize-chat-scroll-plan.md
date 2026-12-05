@@ -1,7 +1,8 @@
 ---
 slug: tui-log-wrap-mouse-resize-chat-scroll
 kind: plan
-status: in-progress
+status: shipped
+shipped: 5b37fd4
 parent: docs/specs/2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-design.md
 **Linked Spec**: [`docs/specs/2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-design.md`](../specs/2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-05  
-**Status**: In Progress
+**Status**: Shipped
 
 ---
 
@@ -63,7 +64,7 @@ All Go and schema files below are `Modify` (zero new or deleted source files).
 ### Execution Group 4: Tight Bounds Clamping, `↑N` Indicator, Surface Map & Full Proof (TDD)
 - [x] **Step 4.1 (Red)**: Add tests in `internal/tui/model_test.go` asserting repeated `PgUp` stops at `maxBack` so the first `PgDn` moves immediately, `G` -> `k` in scrollable canvas and overlays reverses on the first `k`/`Up` (no `1 << 20` overshoot), `WindowSizeMsg`/drawer/`w` toggles clamp stale offsets, and `Session: <id> · ↑<back>` renders when scrolled above bottom and clears when returned to `0`. Verify Red failure.
 - [x] **Step 4.2 (Green)**: Implement shared viewport/bound helpers (`canvasViewportDims`, `canvasMaxScrollOffset`, `kopilotViewportMetrics`, `overlayMaxScrollOffset`, `clampAllScrollOffsets`) and `Session: <id> · ↑<back>` formatting inside `internal/tui/model.go`, eliminating all `1 << 20` and unclamped `+= 5` assignments. Verify all tests pass.
-- [ ] **Step 4.3 (Docs, Governance & Full Proof)**: Update `docs/FEATURE-MAP.md`, tick plan tasks, update `docs/plans/00-ROADMAP.md`, regenerate `docs/INDEX.md`, run `GOPROXY=off make verify && GOPROXY=off make eval && make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./...) && GOPROXY=off GOOS=windows go vet ./... && python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, and ensure uncapped `golangci-lint` reports `0 issues.` across both modules.
+- [x] **Step 4.3 (Docs, Governance & Full Proof)**: Update `docs/FEATURE-MAP.md`, tick plan tasks, update `docs/plans/00-ROADMAP.md`, regenerate `docs/INDEX.md`, run `GOPROXY=off make verify && GOPROXY=off make eval && make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./...) && GOPROXY=off GOOS=windows go vet ./... && python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, and ensure uncapped `golangci-lint` reports `0 issues.` across both modules.
 
 ---
 
@@ -81,10 +82,10 @@ All Go and schema files below are `Modify` (zero new or deleted source files).
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `GOPROXY=off make verify` exits code `0` (includes `golangci-lint` `0 issues.` across both Go modules, `-race` unit/integration tests, `check_docs_chain.py`, `check_feature_map.py`, zero `TODO`/`FIXME` stubs).
-- [ ] **Command**: `GOPROXY=off make eval` exits code `0` (`47/47` regression checks, SHA-256 dataset lock, `3/3` mutant graders caught).
-- [ ] **Command**: `make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./...) && GOPROXY=off GOOS=windows go vet ./...` exits code `0`.
-- [ ] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
+- [x] **Command**: `GOPROXY=off make verify` exits code `0` (includes `golangci-lint` `0 issues.` across both Go modules, `-race` unit/integration tests, `check_docs_chain.py`, `check_feature_map.py`, zero `TODO`/`FIXME` stubs).
+- [x] **Command**: `GOPROXY=off make eval` exits code `0` (`47/47` regression checks, SHA-256 dataset lock, `3/3` mutant graders caught).
+- [x] **Command**: `make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./...) && GOPROXY=off GOOS=windows go vet ./...` exits code `0`.
+- [x] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
 
 ---
 
