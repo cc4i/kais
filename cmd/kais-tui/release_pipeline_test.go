@@ -501,7 +501,7 @@ func TestReleaseWorkflowTokensForkGuardAndSyftPath(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"actions/create-github-app-token@v2",
+		"actions/create-github-app-token@v",
 		"vars.RELEASE_PLEASE_APP_ID != ''",
 		"permission-contents: write",
 		"permission-pull-requests: write",
@@ -520,7 +520,7 @@ func TestReleaseWorkflowTokensForkGuardAndSyftPath(t *testing.T) {
 		"repositories: homebrew-tap",
 		"HOMEBREW_TAP_TOKEN",
 		"goreleaser/goreleaser-action@v6",
-		"actions/attest-build-provenance@v2",
+		"actions/attest-build-provenance@v",
 		"dist/*.tar.gz",
 		"dist/checksums.txt",
 		"macos-latest",
