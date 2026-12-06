@@ -33,12 +33,14 @@ type CanvasState struct {
 	Filter       string
 	PolicyMode   engine.PolicyMode
 	Framed       bool
+	NoWrap       bool
 }
 
 // RenderResult carries bounded ANSI-safe canvas or overlay content plus total scrollable lines.
 type RenderResult struct {
 	Content    string
 	TotalLines int
+	MaxScroll  int
 }
 
 // ClassifyDynamicTable determines the interaction sub-mode of view using explicit §3.4 predicates.
@@ -681,14 +683,14 @@ func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 			if len(row.Cells) > 1 {
 				value = SanitizeInline(strings.Join(row.Cells[1:], " "))
 			}
-			body = append(body, fmt.Sprintf("  %-14s %s", field+":", value))
+			body = append(body, wrapOrSplitLines(fmt.Sprintf("  %-14s %s", field+":", value), width, state.NoWrap)...)
 		}
 		body = append(body, "")
 	}
 
 	if narr := strings.TrimRight(SanitizeMultiline(view.Narrative), "\n"); narr != "" {
 		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Projected Manifest:"))
-		body = append(body, strings.Split(narr, "\n")...)
+		body = append(body, wrapOrSplitLines(narr, width, state.NoWrap)...)
 	}
 
 	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
@@ -807,13 +809,13 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 	if summary := strings.TrimSpace(SanitizeMultiline(p.Summary)); summary != "" {
 		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Summary:"))
 		for _, line := range strings.Split(summary, "\n") {
-			body = append(body, "  "+line)
+			body = append(body, wrapOrSplitLines("  "+line, width, state.NoWrap)...)
 		}
 	}
 	if len(p.LogSamples) > 0 {
 		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Log Samples:"))
 		for _, sample := range p.LogSamples {
-			body = append(body, "  "+SanitizeInline(sample))
+			body = append(body, wrapOrSplitLines("  "+SanitizeInline(sample), width, state.NoWrap)...)
 		}
 	}
 
@@ -1473,20 +1475,21 @@ func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 		} else if rep.ErrorRatePerMin > 0 {
 			rateColor = theme.StatusHighlight
 		}
-		body = append(body,
-			lipgloss.NewStyle().Foreground(lipgloss.Color(rateColor)).Bold(true).Render(
-				fmt.Sprintf("Target: %s | Total: %d | Errors: %d (%.1f/min) | p50=%.1fms p95=%.1fms p99=%.1fms",
-					SanitizeInline(rep.Target.FQN()), rep.TotalLines, rep.ErrorLines, rep.ErrorRatePerMin,
-					rep.P50Ms, rep.P95Ms, rep.P99Ms),
-			),
-		)
+		metricsLine := fmt.Sprintf("Target: %s | Total: %d | Errors: %d (%.1f/min) | p50=%.1fms p95=%.1fms p99=%.1fms",
+			SanitizeInline(rep.Target.FQN()), rep.TotalLines, rep.ErrorLines, rep.ErrorRatePerMin,
+			rep.P50Ms, rep.P95Ms, rep.P99Ms)
+		body = append(body, wrapAndStyleLines(metricsLine, width, state.NoWrap, lipgloss.NewStyle().Foreground(lipgloss.Color(rateColor)).Bold(true))...)
 		if len(rep.Clusters) > 0 {
+			clusterWrapW := max(width, 1)
+			if width >= 24 {
+				clusterWrapW = max(width-4, 1)
+			}
 			clusterLines := make([]string, 0, len(rep.Clusters)*2)
 			for _, cl := range rep.Clusters {
 				line := fmt.Sprintf("[%s x%d] %s", SanitizeInline(cl.Level), cl.Count, SanitizeInline(cl.Signature))
-				clusterLines = append(clusterLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(line))
+				clusterLines = append(clusterLines, wrapAndStyleLines(line, clusterWrapW, state.NoWrap, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true))...)
 				if sample := strings.TrimSpace(SanitizeInline(cl.SampleLine)); sample != "" {
-					clusterLines = append(clusterLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("  sample: "+sample))
+					clusterLines = append(clusterLines, wrapAndStyleLines("  sample: "+sample, clusterWrapW, state.NoWrap, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)))...)
 				}
 			}
 			if width >= 24 {
@@ -1503,7 +1506,7 @@ func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 	if view.Tier == engine.TierLocalFast && strings.TrimSpace(view.Narrative) != "" {
 		tail := strings.TrimRight(SanitizeMultiline(view.Narrative), "\n")
 		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Scrubbed Log Tail:"))
-		body = append(body, strings.Split(tail, "\n")...)
+		body = append(body, wrapOrSplitLines(tail, width, state.NoWrap)...)
 	}
 
 	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
@@ -2149,7 +2152,160 @@ func renderScrollableCanvas(headerLines, bodyLines []string, scrollOffset int, t
 	return RenderResult{
 		Content:    clipLines(all, width, height),
 		TotalLines: total,
+		MaxScroll:  max(total-bodyH, 0),
 	}
+}
+
+func wrapAndStyleLines(text string, width int, noWrap bool, style lipgloss.Style) []string {
+	lines := wrapOrSplitLines(text, width, noWrap)
+	styled := make([]string, len(lines))
+	for i, l := range lines {
+		styled[i] = style.Render(l)
+	}
+	return styled
+}
+
+func wrapOrSplitLines(text string, width int, noWrap bool) []string {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	if noWrap {
+		if width <= 0 {
+			return nil
+		}
+		return strings.Split(normalized, "\n")
+	}
+	return wrapTextPreserveIndent(normalized, width)
+}
+
+func wrapTextPreserveIndent(text string, width int) []string {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	if width <= 0 {
+		return nil
+	}
+	paragraphs := strings.Split(normalized, "\n")
+	out := make([]string, 0, len(paragraphs))
+	for _, rawLine := range paragraphs {
+		if rawLine == "" {
+			out = append(out, "")
+			continue
+		}
+		if lipgloss.Width(rawLine) <= width {
+			out = append(out, rawLine)
+			continue
+		}
+
+		indentEnd := 0
+		for indentEnd < len(rawLine) && rawLine[indentEnd] == ' ' {
+			indentEnd++
+		}
+		if indentEnd == len(rawLine) {
+			out = append(out, "")
+			continue
+		}
+		indent := rawLine[:indentEnd]
+		if lipgloss.Width(indent) >= width {
+			indent = ""
+		}
+		contIndent := indent
+		if maxContIndent := width / 3; len(contIndent) > maxContIndent {
+			contIndent = contIndent[:maxContIndent]
+		}
+		contW := lipgloss.Width(contIndent)
+
+		words := strings.Fields(rawLine[indentEnd:])
+		if len(words) == 0 {
+			out = append(out, "")
+			continue
+		}
+
+		cur := indent
+		curW := lipgloss.Width(cur)
+		hasWord := false
+		for _, w := range words {
+			ww := lipgloss.Width(w)
+			if hasWord {
+				if curW+1+ww <= width {
+					cur += " " + w
+					curW += 1 + ww
+					continue
+				}
+				out = append(out, cur)
+				cur = contIndent
+				curW = contW
+				hasWord = false
+			}
+			if curW+ww <= width {
+				cur += w
+				curW += ww
+				hasWord = true
+				continue
+			}
+
+			rem := w
+			for rem != "" {
+				avail := width - curW
+				if avail <= 0 {
+					if hasWord {
+						out = append(out, cur)
+					}
+					cur = contIndent
+					curW = contW
+					avail = width - curW
+					hasWord = false
+				}
+				head, rest, headW := takeWidthPrefix(rem, avail)
+				if head == "" && curW > 0 {
+					if hasWord {
+						out = append(out, cur)
+					}
+					cur = ""
+					curW = 0
+					head, rest, headW = takeWidthPrefix(rem, width)
+				}
+				if head == "" {
+					// Single wide rune (e.g. CJK on width==1); emit one rune so loop always advances.
+					for _, r := range rem {
+						head = string(r)
+						rest = rem[len(head):]
+						headW = lipgloss.Width(head)
+						break
+					}
+				}
+				cur += head
+				curW += headW
+				hasWord = true
+				rem = rest
+				if rem != "" {
+					out = append(out, cur)
+					cur = contIndent
+					curW = contW
+					hasWord = false
+				}
+			}
+		}
+		if hasWord {
+			out = append(out, cur)
+		}
+	}
+	return out
+}
+
+func takeWidthPrefix(s string, maxW int) (head string, rest string, width int) {
+	if maxW <= 0 || s == "" {
+		return "", s, 0
+	}
+	cut := 0
+	for i, r := range s {
+		rw := lipgloss.Width(string(r))
+		if width+rw > maxW {
+			break
+		}
+		width += rw
+		cut = i + len(string(r))
+	}
+	if cut == 0 {
+		return "", s, 0
+	}
+	return s[:cut], s[cut:], width
 }
 
 func viewportSlice(lines []string, scrollOffset, height int) ([]string, int) {

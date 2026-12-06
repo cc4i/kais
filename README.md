@@ -21,7 +21,7 @@
 
 ## Capabilities
 
-- **Generative Dual-Pane TUI (`kais`) & Headless CLI (`kais-cli`)**: `k9s`-compatible keymap, mutable split resizing (`Alt+←/→`, `[`/`]`/`=`, `:split`, opt-in `--mouse`), tidy 3-row header with lazy `K8s Rev`, progressive 2-stage `:` command palette, live `:models`/`:model` and `:policy`/`:mode` pickers, plus a standalone `< 35 MiB` headless CLI (`health`, `upgrade-check`, `perf`, `diagnose`, `ask`, `ctx`, `dash`, `models`, `audit`, `undo`).
+- **Generative Dual-Pane TUI (`kais`) & Headless CLI (`kais-cli`)**: `k9s`-compatible keymap, mutable split resizing (`Alt+←/→`, `[`/`]`/`=`, `:split`, mouse drag/click/wheel enabled by default with `--mouse=false` / `:mouse off` opt-out), default log/YAML line wrapping (`w` toggle), boundary-aware Kopilot transcript scrolling (`Up`/`Down`, `PgUp`/`PgDn`, mouse wheel), tidy 3-row header with lazy `K8s Rev`, progressive 2-stage `:` command palette, live `:models`/`:model` and `:policy`/`:mode` pickers, plus a standalone `< 35 MiB` headless CLI (`health`, `upgrade-check`, `perf`, `diagnose`, `ask`, `ctx`, `dash`, `models`, `audit`, `undo`).
 - **Four Zero-Token SRE Cockpits (`:dash`)**: `:dash sre`, `:dash compute`, `:dash topo`, and `:dash net` backed by 13 RBAC/API-isolated deterministic analyzers, deep Kubernetes performance signals (CFS throttling, OOM velocity, HPA/PDB headroom, scrubbed log 5xx/latency), and a live 2D blast-radius & NetworkPolicy/Gateway graph.
 - **Model-Agnostic System 1 + `ADK-Go v2` System 2 (`Kopilot`)**: Non-blocking System 1 async view enrichment paired with multi-provider System 2 deep reasoning (Gemini, Anthropic Claude, and OpenAI-compatible/local Ollama endpoints), embedded SRE `SKILL.md` runbooks, and optional read-only MCP connectors (Streamable HTTP & pure-Go `stdio`).
 - **Privacy & Policy Safety by Default**: Mandatory `SafeProjection` allowlist redaction (`Ctrl-V` outbound payload inspector, structural Secret/Helm/ConfigMap/log scrubbing) and read-only `observe` default mode. Cluster writes require `propose` mode, Server-Side Dry-Run (`DryRunAll`), PDB blocker checks, explicit human approval, a 60s rollout watch, and local rollback via `:audit` / `undo`.
@@ -84,7 +84,7 @@ ai:
 - **Live Session Controls**:
   - `:models` / `:model [kopilot|router] <profile|off>` — switch AI profiles live without restarting (blocked cleanly during active streams).
   - `:policy` / `:mode [observe|propose|auto-safe]` — toggle session policy mode (`--readonly` stays strictly read-only).
-  - `Alt+←/→`, `[` / `]` / `=`, `:split <pct|reset>`, `--mouse` — adjust pane split or opt into mouse drag and header-picker clicks.
+  - `Alt+←/→`, `[` / `]` / `=`, `:split <pct|reset>`, `w`, `--mouse=false` / `:mouse off` — adjust pane split, toggle left-pane line wrapping, or opt out of mouse drag, click-to-focus, header clicks, and wheel scrolling.
   - `Ctrl-V` — inspect the exact redacted JSON payload sent to System 2.
 
 ---

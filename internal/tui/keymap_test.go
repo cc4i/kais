@@ -246,8 +246,9 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"ctrl+d":      tui.ActionPageDown,
 				"j":           tui.ActionDelegateInput,
 				"k":           tui.ActionDelegateInput,
-				"up":          tui.ActionDelegateInput,
-				"down":        tui.ActionDelegateInput,
+				"up":          tui.ActionChatArrowUp,
+				"down":        tui.ActionChatArrowDown,
+				"w":           tui.ActionDelegateInput,
 				"g":           tui.ActionDelegateInput,
 				"G":           tui.ActionDelegateInput,
 				"l":           tui.ActionDelegateInput,
@@ -299,6 +300,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"I":           tui.ActionDiagnose,
 				"shift+i":     tui.ActionDiagnose,
 				"t":           tui.ActionToggleTopo,
+				"w":           tui.ActionToggleWrap,
 				"p":           tui.ActionToggleLive,
 				"r":           tui.ActionRefresh,
 				"1":           tui.ActionChip1,
@@ -597,4 +599,30 @@ func TestLoadThemeReadOnlyAndFallbacks(t *testing.T) {
 			t.Errorf("Status got %q / %q / %q", got.StatusError, got.StatusHighlight, got.StatusAdd)
 		}
 	})
+}
+
+func TestResolveKeyWrapAndChatArrows(t *testing.T) {
+	t.Parallel()
+	km := tui.DefaultKeyMap()
+
+	cases := []struct {
+		focus tui.FocusMode
+		key   string
+		want  tui.KeyAction
+	}{
+		{tui.FocusCanvas, "w", tui.ActionToggleWrap},
+		{tui.FocusCommand, "w", tui.ActionDelegateInput},
+		{tui.FocusFilter, "w", tui.ActionDelegateInput},
+		{tui.FocusChat, "w", tui.ActionDelegateInput},
+		{tui.FocusChat, "up", tui.ActionChatArrowUp},
+		{tui.FocusChat, "down", tui.ActionChatArrowDown},
+		{tui.FocusChat, "j", tui.ActionDelegateInput},
+		{tui.FocusChat, "k", tui.ActionDelegateInput},
+	}
+
+	for _, tc := range cases {
+		if got := tui.ResolveKey(tui.OverlayNone, tc.focus, keyMsg(tc.key), km); got != tc.want {
+			t.Errorf("ResolveKey(OverlayNone, %v, %q) = %v, want %v", tc.focus, tc.key, got, tc.want)
+		}
+	}
 }

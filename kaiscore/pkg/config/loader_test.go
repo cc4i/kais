@@ -1203,13 +1203,13 @@ mcp:
 func TestLoadUIMouseAndInvalidAirgapURLSanitization(t *testing.T) {
 	t.Parallel()
 
-	// 1. Default ui.mouse is false when config is absent or ui block is omitted.
+	// 1. Default ui.mouse is true when config is absent or ui block is omitted.
 	missingCfg, err := config.Load(config.LoadOptions{ConfigDir: t.TempDir(), K9sConfigDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("Load() missing config failed: %v", err)
 	}
-	if missingCfg.UI.Mouse {
-		t.Errorf("default UI.Mouse = true, want false")
+	if !missingCfg.UI.Mouse {
+		t.Errorf("default UI.Mouse = false, want true")
 	}
 
 	omittedDir := t.TempDir()
@@ -1218,11 +1218,21 @@ func TestLoadUIMouseAndInvalidAirgapURLSanitization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() omitted ui failed: %v", err)
 	}
-	if omittedCfg.UI.Mouse {
-		t.Errorf("omitted UI.Mouse = true, want false")
+	if !omittedCfg.UI.Mouse {
+		t.Errorf("omitted UI.Mouse = false, want true")
 	}
 
-	// 2. Explicit ui.mouse: true decodes cleanly.
+	// 2. Explicit ui.mouse: false and ui.mouse: true both decode cleanly.
+	falseDir := t.TempDir()
+	writeKaisYAML(t, falseDir, "apiVersion: kais.io/v1alpha1\nui:\n  mouse: false\n")
+	falseCfg, err := config.Load(config.LoadOptions{ConfigDir: falseDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load() ui.mouse=false failed: %v", err)
+	}
+	if falseCfg.UI.Mouse {
+		t.Errorf("UI.Mouse = true, want false")
+	}
+
 	trueDir := t.TempDir()
 	writeKaisYAML(t, trueDir, "apiVersion: kais.io/v1alpha1\nui:\n  mouse: true\n")
 	trueCfg, err := config.Load(config.LoadOptions{ConfigDir: trueDir, K9sConfigDir: t.TempDir()})

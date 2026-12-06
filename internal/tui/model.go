@@ -30,6 +30,7 @@ const (
 	maxSplitPct        = 80
 	minSplitPaneCols   = 24
 	maxSeenNamespaces  = 128
+	mouseWheelStep     = 3
 )
 
 // Compile-time check that *Model implements Bubble Tea v2 tea.Model.
@@ -127,6 +128,7 @@ type Model struct {
 	drawerOpen        bool
 	userToggledDrawer bool
 	mouseEnabled      bool
+	wrapLines         bool
 	splitPct          int
 	draggingDivider   bool
 
@@ -300,6 +302,7 @@ func NewModel(opts Options) *Model {
 		enrichTimeout:       enTimeout,
 		autoRefreshInterval: opts.AutoRefreshInterval,
 		mouseEnabled:        opts.MouseEnabled,
+		wrapLines:           true,
 		splitPct:            defaultSplitPct,
 		theme:               LoadTheme(opts.K9sSkinsDir),
 		keyMap:              DefaultKeyMap(),
@@ -412,6 +415,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.userToggledDrawer && msg.Width > 0 {
 			m.drawerOpen = msg.Width >= drawerOpenMinWidth
 		}
+		m.syncChatInputDimensions()
+		m.clampAllScrollOffsets()
 		return m, nil
 
 	case tea.BlurMsg:
@@ -419,7 +424,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.MouseWheelMsg:
-		return m, nil
+		return m.handleMouseWheel(msg)
 
 	case tea.MouseClickMsg:
 		return m.handleMouseClick(msg)
@@ -1040,6 +1045,7 @@ func (m *Model) applyView(view *engine.ViewSpec, pushHistory bool, originCmd str
 	m.originTarget = cloneResourceRef(originTarget)
 	m.syncActiveResourceForView(view)
 	m.recordViewNamespaces(view)
+	m.clampAllScrollOffsets()
 }
 
 func (m *Model) recordViewNamespaces(view *engine.ViewSpec) {
@@ -1222,6 +1228,8 @@ func (m *Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		m.drawerOpen = true
 		m.userToggledDrawer = true
 		m.setFocus(FocusChat)
+		m.syncChatInputDimensions()
+		m.clampAllScrollOffsets()
 		m.insertChatPaste(msg.Content)
 		return m, nil
 	case FocusChat:
@@ -1454,6 +1462,7 @@ func (m *Model) cancelAI(appendChatNote bool) {
 	m.streamingText = ""
 	m.streamTools = nil
 	m.streamToolSteps = nil
+	m.clampAllScrollOffsets()
 }
 
 func (m *Model) cancelTier0() {
@@ -1486,17 +1495,109 @@ func (m *Model) closeOverlay() {
 func (m *Model) scrollOverlay(action KeyAction) {
 	switch action {
 	case ActionScrollDown:
-		m.overlayScroll++
+		m.scrollOverlayDelta(1)
 	case ActionScrollUp:
-		m.overlayScroll = max(m.overlayScroll-1, 0)
+		m.scrollOverlayDelta(-1)
 	case ActionPageDown:
-		m.overlayScroll += max(m.height/2, 5)
+		m.scrollOverlayDelta(max(m.height/2, 5))
 	case ActionPageUp:
-		m.overlayScroll = max(m.overlayScroll-max(m.height/2, 5), 0)
+		m.scrollOverlayDelta(-max(m.height/2, 5))
 	case ActionScrollTop:
 		m.overlayScroll = 0
 	case ActionScrollBottom:
-		m.overlayScroll = 1 << 20
+		m.overlayScroll = m.overlayMaxScrollOffset()
+	}
+}
+
+func (m *Model) scrollOverlayDelta(delta int) {
+	m.overlayScroll = min(max(m.overlayScroll+delta, 0), m.overlayMaxScrollOffset())
+}
+
+func (m *Model) adjustChatScrollBack(delta int) {
+	m.chatScrollBack = min(max(m.chatScrollBack+delta, 0), m.kopilotMaxScrollBack())
+}
+
+func (m *Model) adjustCanvasScroll(delta int) {
+	m.scrollOffset = min(max(m.scrollOffset+delta, 0), m.canvasMaxScrollOffset())
+}
+
+func (m *Model) clampAllScrollOffsets() {
+	m.chatScrollBack = min(max(m.chatScrollBack, 0), m.kopilotMaxScrollBack())
+	m.scrollOffset = min(max(m.scrollOffset, 0), m.canvasMaxScrollOffset())
+	m.overlayScroll = min(max(m.overlayScroll, 0), m.overlayMaxScrollOffset())
+}
+
+func (m *Model) kopilotMaxScrollBack() int {
+	innerW, innerH := m.kopilotInnerDims()
+	if innerW <= 0 || innerH <= 0 {
+		return 0
+	}
+	_, transH, _, _, _ := kopilotLayoutMetrics(innerW, innerH)
+	totalTrans := len(m.renderTranscriptLines(innerW))
+	return max(totalTrans-transH, 0)
+}
+
+func (m *Model) canvasPaneLayout() (innerW, innerH int, framed bool) {
+	if m.width <= 0 || m.height <= 0 {
+		return 0, 0, false
+	}
+	ws := m.effectiveHeaderWorkspace()
+	bodyStart, bodyEnd := m.bodyRowBounds(ws)
+	bodyH := max(bodyEnd-bodyStart, 0)
+	if bodyH <= 0 {
+		return 0, 0, false
+	}
+	paneW := m.width
+	if m.drawerOpen && m.width >= splitMinWidth {
+		paneW, _, _ = m.computeSplitWidths()
+	}
+	if paneW >= 12 && bodyH >= 5 {
+		return paneW - 2, bodyH - 2, true
+	}
+	return paneW, bodyH, false
+}
+
+func (m *Model) canvasMaxScrollOffset() int {
+	if m.currentView == nil || m.isTableListMode() || m.isGraphNodeSelectMode() {
+		return 0
+	}
+	iw, ih, framed := m.canvasPaneLayout()
+	if iw <= 0 || ih <= 0 {
+		return 0
+	}
+	ws := m.effectiveHeaderWorkspace()
+	res := RenderCanvas(m.currentView, CanvasState{
+		Cursor:     m.cursor,
+		Filter:     m.activeFilter,
+		PolicyMode: ws.PolicyMode,
+		Framed:     framed,
+		NoWrap:     !m.wrapLines,
+	}, m.theme, iw, ih)
+	return res.MaxScroll
+}
+
+func (m *Model) overlayMaxScrollOffset() int {
+	if m.width <= 0 || m.height <= 0 || m.overlay == OverlayNone {
+		return 0
+	}
+	ws := m.effectiveHeaderWorkspace()
+	bodyStart, bodyEnd := m.bodyRowBounds(ws)
+	bodyH := max(bodyEnd-bodyStart, 0)
+	if bodyH <= 0 {
+		return 0
+	}
+	switch m.overlay {
+	case OverlayPayload:
+		return RenderPayloadOverlay(PayloadOverlayData{
+			Payload:       ws.LastPayload,
+			RedactionMode: m.redactionMode,
+			PolicyMode:    ws.PolicyMode,
+			ClusterCtx:    ws.ClusterContext,
+		}, m.theme, m.width, bodyH).MaxScroll
+	case OverlayHelp:
+		return RenderHelpOverlayWithVersion(m.keyMap, 0, m.version, m.theme, m.width, bodyH).MaxScroll
+	default:
+		return 0
 	}
 }
 
@@ -1513,6 +1614,7 @@ func (m *Model) setFocus(next FocusMode) {
 		m.filterInput.Blur()
 	}
 	if next == FocusChat {
+		m.syncChatInputDimensions()
 		m.chatInput.Focus()
 	} else {
 		m.chatInput.Blur()
@@ -1662,6 +1764,8 @@ func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model) {
 		arg := strings.ToLower(strings.TrimSpace(fields[1]))
 		if arg == "reset" {
 			m.splitPct = defaultSplitPct
+			m.syncChatInputDimensions()
+			m.clampAllScrollOffsets()
 			m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
 			return true, m
 		}
@@ -1671,6 +1775,8 @@ func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model) {
 			return true, m
 		}
 		m.splitPct = pct
+		m.syncChatInputDimensions()
+		m.clampAllScrollOffsets()
 		m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
 		return true, m
 
@@ -1751,6 +1857,7 @@ func (m *Model) handleChatKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model,
 		m.draggingDivider = false
 		m.userToggledDrawer = true
 		m.setFocus(FocusCanvas)
+		m.clampAllScrollOffsets()
 		return m, nil
 	case ActionBlurToCanvas:
 		m.setFocus(FocusCanvas)
@@ -1761,11 +1868,27 @@ func (m *Model) handleChatKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model,
 	case ActionResizeLeft, ActionResizeRight:
 		return m.handleResizeAction(action)
 	case ActionPageUp:
-		m.chatScrollBack += 5
+		m.adjustChatScrollBack(5)
 		return m, nil
 	case ActionPageDown:
-		m.chatScrollBack = max(m.chatScrollBack-5, 0)
+		m.adjustChatScrollBack(-5)
 		return m, nil
+	case ActionChatArrowUp:
+		if m.canScrollChatArrow(true) {
+			m.adjustChatScrollBack(1)
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.chatInput, cmd = m.chatInput.Update(msg)
+		return m, cmd
+	case ActionChatArrowDown:
+		if m.canScrollChatArrow(false) {
+			m.adjustChatScrollBack(-1)
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.chatInput, cmd = m.chatInput.Update(msg)
+		return m, cmd
 	case ActionInsertNewline:
 		m.chatInput.InsertString("\n")
 		return m, nil
@@ -1815,11 +1938,15 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 		if !m.drawerOpen {
 			m.draggingDivider = false
 		}
+		m.syncChatInputDimensions()
+		m.clampAllScrollOffsets()
 		return m, nil
 	case ActionSwitchFocus, ActionFocusChat:
 		m.drawerOpen = true
 		m.userToggledDrawer = true
 		m.setFocus(FocusChat)
+		m.syncChatInputDimensions()
+		m.clampAllScrollOffsets()
 		return m, nil
 	case ActionOpenCommand:
 		m.cmdInput.Reset()
@@ -1858,6 +1985,15 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 		return m.dispatchTier0Target("diagnose")
 	case ActionToggleTopo:
 		return m.handleToggleTopo()
+	case ActionToggleWrap:
+		m.wrapLines = !m.wrapLines
+		if m.wrapLines {
+			m.statusMsg = "Line wrap: on"
+		} else {
+			m.statusMsg = "Line wrap: off"
+		}
+		m.clampAllScrollOffsets()
+		return m, nil
 	case ActionRefresh:
 		return m.handleRefresh()
 	case ActionToggleLive:
@@ -1916,6 +2052,7 @@ func (m *Model) handleCanvasEsc() (tea.Model, tea.Cmd) {
 	m.scrollOffset = snap.ScrollOffset
 	m.originCmd = snap.OriginCmd
 	m.originTarget = cloneResourceRef(snap.OriginTarget)
+	m.clampAllScrollOffsets()
 
 	if m.disp != nil {
 		m.disp.SetActiveResource(cloneResourceRef(snap.ActiveResource))
@@ -2044,7 +2181,7 @@ func (m *Model) moveCanvasCursorOrScroll(delta int) (tea.Model, tea.Cmd) {
 		m.syncActiveResourceForView(m.currentView)
 		return m, nil
 	}
-	m.scrollOffset = max(m.scrollOffset+delta, 0)
+	m.adjustCanvasScroll(delta)
 	return m, nil
 }
 
@@ -2074,7 +2211,7 @@ func (m *Model) jumpCanvasTopOrBottom(top bool) (tea.Model, tea.Cmd) {
 	if top {
 		m.scrollOffset = 0
 	} else {
-		m.scrollOffset = 1 << 20
+		m.scrollOffset = m.canvasMaxScrollOffset()
 	}
 	return m, nil
 }
@@ -2163,6 +2300,8 @@ func (m *Model) handleChip(idx int) (tea.Model, tea.Cmd) {
 	}
 	m.drawerOpen = true
 	m.userToggledDrawer = true
+	m.syncChatInputDimensions()
+	m.clampAllScrollOffsets()
 	m.appendChatEntry(chatEntry{
 		id:      fmt.Sprintf("chip-%d", len(m.chatEntries)+1),
 		role:    "user",
@@ -2383,6 +2522,8 @@ func (m *Model) handleResizeAction(action KeyAction) (tea.Model, tea.Cmd) {
 		}
 	}
 	m.splitPct = cur
+	m.syncChatInputDimensions()
+	m.clampAllScrollOffsets()
 	m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
 	return m, nil
 }
@@ -2463,17 +2604,24 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		targetCmd = ":models"
 	}
 	if targetCmd == "" {
+		if m.drawerOpen && m.width >= splitMinWidth {
+			_, divX, _ := m.computeSplitWidths()
+			bodyStart, bodyEnd := m.bodyRowBounds(ws)
+			if msg.Y >= bodyStart && msg.Y < bodyEnd {
+				switch {
+				case msg.X >= 0 && msg.X < divX-1:
+					m.dismissCommandOrFilter()
+					m.setFocus(FocusCanvas)
+				case msg.X > divX+1 && msg.X < m.width:
+					m.dismissCommandOrFilter()
+					m.setFocus(FocusChat)
+				}
+			}
+		}
 		return m, nil
 	}
 
-	switch m.focus {
-	case FocusCommand:
-		m.cmdInput.Reset()
-		m.cmdHistory.ResetBrowse()
-		m.paletteCursor = 0
-		m.setFocus(FocusCanvas)
-	case FocusFilter:
-		m.filterInput.Blur()
+	if m.dismissCommandOrFilter() {
 		m.setFocus(FocusCanvas)
 	}
 	if m.aiStreaming {
@@ -2488,6 +2636,67 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	)
 }
 
+func (m *Model) dismissCommandOrFilter() bool {
+	switch m.focus {
+	case FocusCommand:
+		m.cmdInput.Reset()
+		m.cmdHistory.ResetBrowse()
+		m.paletteCursor = 0
+		return true
+	case FocusFilter:
+		m.filterInput.Blur()
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
+	if !m.mouseEnabled {
+		return m, nil
+	}
+	var up bool
+	switch msg.Button {
+	case tea.MouseWheelUp:
+		up = true
+	case tea.MouseWheelDown:
+		up = false
+	default:
+		return m, nil
+	}
+	if m.overlay != OverlayNone {
+		delta := mouseWheelStep
+		if up {
+			delta = -mouseWheelStep
+		}
+		m.scrollOverlayDelta(delta)
+		return m, nil
+	}
+	ws := m.effectiveHeaderWorkspace()
+	bodyStart, bodyEnd := m.bodyRowBounds(ws)
+	if msg.Y < bodyStart || msg.Y >= bodyEnd || msg.X < 0 || msg.X >= m.width {
+		return m, nil
+	}
+	_, divX, _ := m.computeSplitWidths()
+	inKopilot := m.drawerOpen && ((m.width >= splitMinWidth && msg.X > divX) || (m.width < splitMinWidth && m.focus == FocusChat))
+	if inKopilot {
+		if up {
+			m.adjustChatScrollBack(mouseWheelStep)
+		} else {
+			m.adjustChatScrollBack(-mouseWheelStep)
+		}
+		return m, nil
+	}
+	if m.drawerOpen && m.width >= splitMinWidth && msg.X == divX {
+		return m, nil
+	}
+	delta := mouseWheelStep
+	if up {
+		delta = -mouseWheelStep
+	}
+	return m.moveCanvasCursorOrScroll(delta)
+}
+
 func (m *Model) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
 	if !m.mouseEnabled || !m.draggingDivider {
 		return m, nil
@@ -2497,9 +2706,11 @@ func (m *Model) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	avail := max(m.width, 1)
-	pct := (msg.X * 100) / avail
+	pct := (msg.X*100 + avail/2) / avail
 	minBoundPct, maxBoundPct := m.splitPctBounds()
 	m.splitPct = min(max(pct, minBoundPct), maxBoundPct)
+	m.syncChatInputDimensions()
+	m.clampAllScrollOffsets()
 	m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
 	return m, nil
 }
@@ -2907,6 +3118,7 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 		ScrollOffset: m.scrollOffset,
 		Filter:       m.activeFilter,
 		PolicyMode:   ws.PolicyMode,
+		NoWrap:       !m.wrapLines,
 	}
 
 	renderCanvasPane := func(w, h int) []string {
@@ -2982,6 +3194,9 @@ func (m *Model) formatLeftPaneBadge() string {
 			parts = append(parts, fmt.Sprintf("%d nodes", len(m.currentView.Graph.Nodes)))
 		}
 	}
+	if !m.wrapLines {
+		parts = append(parts, "nowrap")
+	}
 	return strings.Join(parts, " · ")
 }
 
@@ -3023,14 +3238,33 @@ func (m *Model) renderKopilotPane(ws engine.WorkspaceState, width, height int) [
 	return padLineSlice(out, width, height)
 }
 
-func (m *Model) renderKopilotInner(innerW, innerH int, pal Palette) []string {
-	if innerW <= 0 || innerH <= 0 {
-		return nil
+func (m *Model) kopilotInnerDims() (innerW, innerH int) {
+	if !m.drawerOpen || m.width <= 0 || m.height <= 0 {
+		return 0, 0
 	}
+	ws := m.effectiveHeaderWorkspace()
+	bodyStart, bodyEnd := m.bodyRowBounds(ws)
+	bodyH := max(bodyEnd-bodyStart, 0)
+	if bodyH <= 0 {
+		return 0, 0
+	}
+	paneW := m.width
+	if m.width >= splitMinWidth {
+		_, _, paneW = m.computeSplitWidths()
+	}
+	if paneW <= 0 {
+		return 0, 0
+	}
+	if paneW >= 12 && bodyH >= 5 {
+		return paneW - 2, bodyH - 2
+	}
+	return paneW, bodyH
+}
 
-	framedComposer := innerW >= 20 && innerH >= 8
+func kopilotLayoutMetrics(innerW, innerH int) (sessHeaderH, transH, taW, taH int, framedComposer bool) {
+	framedComposer = innerW >= 20 && innerH >= 8
 	composerTotalH := 1
-	taH := 1
+	taH = 1
 	switch {
 	case framedComposer:
 		taH = min(max(innerH/5, 1), 2)
@@ -3039,12 +3273,50 @@ func (m *Model) renderKopilotInner(innerW, innerH int, pal Palette) []string {
 		taH = 2
 		composerTotalH = 3 // 2 input lines + 1 action bar
 	}
-
-	sessHeaderH := 0
 	if innerH >= 6 {
 		sessHeaderH = 1
 	}
-	transH := max(innerH-sessHeaderH-composerTotalH, 1)
+	transH = max(innerH-sessHeaderH-composerTotalH, 1)
+	taW = max(innerW-1, 4)
+	if framedComposer {
+		taW = max(innerW-4, 4)
+	}
+	return sessHeaderH, transH, taW, taH, framedComposer
+}
+
+func (m *Model) syncChatInputDimensions() {
+	innerW, innerH := m.kopilotInnerDims()
+	if innerW <= 0 || innerH <= 0 {
+		return
+	}
+	_, _, taW, taH, _ := kopilotLayoutMetrics(innerW, innerH)
+	if m.chatInput.Width() != taW {
+		m.chatInput.SetWidth(taW)
+	}
+	if m.chatInput.Height() != taH {
+		m.chatInput.SetHeight(taH)
+	}
+}
+
+func (m *Model) canScrollChatArrow(up bool) bool {
+	if m.chatInput.Value() == "" {
+		return true
+	}
+	m.syncChatInputDimensions()
+	li := m.chatInput.LineInfo()
+	if up {
+		return m.chatInput.Line() == 0 && li.RowOffset == 0
+	}
+	lastLine := max(m.chatInput.LineCount()-1, 0)
+	return m.chatInput.Line() >= lastLine && li.RowOffset >= max(li.Height-1, 0)
+}
+
+func (m *Model) renderKopilotInner(innerW, innerH int, pal Palette) []string {
+	if innerW <= 0 || innerH <= 0 {
+		return nil
+	}
+
+	sessHeaderH, transH, taW, taH, framedComposer := kopilotLayoutMetrics(innerW, innerH)
 
 	transLines := m.renderTranscriptLines(innerW)
 	totalTrans := len(transLines)
@@ -3055,17 +3327,24 @@ func (m *Model) renderKopilotInner(innerW, innerH int, pal Palette) []string {
 
 	out := make([]string, 0, innerH)
 	if sessHeaderH > 0 {
-		sessLine := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(
-			fitPlainCell("Session: "+SanitizeInline(m.sessionID), innerW),
-		)
+		prefix := "Session: " + SanitizeInline(m.sessionID)
+		var text string
+		if back > 0 {
+			suffix := fmt.Sprintf(" · ↑%d", back)
+			if sufW := lipgloss.Width(suffix); sufW >= innerW {
+				text = fitPlainCell(fmt.Sprintf("↑%d", back), innerW)
+			} else {
+				head := clipWithEllipsis(prefix, innerW-sufW)
+				text = fitPlainCell(head+suffix, innerW)
+			}
+		} else {
+			text = fitPlainCell(prefix, innerW)
+		}
+		sessLine := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(text)
 		out = append(out, sessLine)
 	}
 	out = append(out, padLineSlice(visibleTrans, innerW, transH)...)
 
-	taW := max(innerW-1, 4)
-	if framedComposer {
-		taW = max(innerW-4, 4)
-	}
 	m.chatInput.SetWidth(taW)
 	m.chatInput.SetHeight(taH)
 	compRaw := strings.Split(StripNonSGR(strings.ReplaceAll(m.chatInput.View(), "\r", "")), "\n")

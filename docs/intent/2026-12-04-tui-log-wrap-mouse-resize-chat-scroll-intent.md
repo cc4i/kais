@@ -1,14 +1,14 @@
 ---
 slug: tui-log-wrap-mouse-resize-chat-scroll
 kind: intent
-status: proposed
+status: accepted
 ---
 
 # Intent: TUI Log Line Wrapping, Mouse Divider Resize & Kopilot Transcript Scrolling (Milestone 009)
 
 **Author**: @cc4i  
 **Date**: 2026-12-04  
-**Status**: Proposed (Backlog — No Action)  
+**Status**: Accepted (Prioritized by @cc4i)  
 **Target Milestone**: v0.2-generative-tui-and-sre (`009` — TUI Log Wrap, Mouse Resize & Kopilot Transcript Scroll)
 
 ---
@@ -75,16 +75,16 @@ Interactive troubleshooting in `cmd/kais-tui` suffers from three verified UX fri
 
 ---
 
-## 5. Open Questions & Assumptions
+## 5. Open Questions & Resolved Decisions
 
-1. Should `ui.mouse` default to `true` in `kais.yaml` / `cmd/kais-tui` (enabling mouse divider drag and wheel scroll out of the box, with `Option`/`Shift`+drag or `:mouse off` / `--mouse=false` for native selection), or remain opt-in `false` per Milestone `005b`?
-2. Should left-pane log wrapping be always-on or toggleable via `w` (matching `k9s`), and should `d` / `y` (`renderDetailYAML`) also wrap long manifest/summary lines?
-3. Should `Up` / `Down` in `FocusChat` scroll the Kopilot transcript only when the composer is empty, or also when the cursor is on the first/last line of a multi-line draft?
-4. What wheel scroll step size (`3` vs `5` lines per tick) and left/right pane click-to-focus semantics feel best across terminal emulators?
+1. **Resolved (`ui.mouse` default = `true`)**: `ui.mouse` defaults to `true` in `kais.yaml` / `cmd/kais-tui` (`--mouse` default `true`) so mouse divider drag, pane click-to-focus, and wheel scroll work out of the box; `Option`/`Shift`+drag, `--mouse=false`, `ui.mouse: false`, and `:mouse off` preserve native terminal text selection.
+2. **Resolved (Default wrapping + `w` toggle)**: Left-pane log views (`renderLogAnomaly` and `renderPerformanceCanvas` `Summary:` / `Log Samples:`) AND `d`/`y` detail/YAML views (`renderDetailYAML`) wrap by default (`CanvasState.NoWrap == false`), toggleable via `w` (`ActionToggleWrap`, matching `k9s`).
+3. **Resolved (Boundary-aware `Up`/`Down` in `FocusChat`)**: Bare `Up`/`Down` in `FocusChat` scrolls the Kopilot transcript when the composer is empty OR when the cursor sits on the top/bottom visual row of a multi-line/soft-wrapped draft (`Line()` + `LineInfo().RowOffset`/`Height`), leaving `j`/`k` and interior draft navigation inside `m.chatInput`.
+4. **Resolved (Wheel step & pane focus)**: `tea.MouseWheelMsg` scrolls by `3` lines per wheel tick per hovered region (overlay, Kopilot drawer without stealing focus, or left canvas cursor/scroll), and left-clicking inside the left or right workspace pane body focuses `FocusCanvas` or `FocusChat`.
 
 ---
 
 ## 6. Approval & Handover
 
-- **Product Owner Review**: [ ] Proposed (Backlog — awaiting prioritization by @cc4i)
-- **Ready for Stage 2 (Design)**: `docs/specs/YYYY-MM-DD-tui-log-wrap-mouse-resize-chat-scroll-design.md`
+- **Product Owner Review**: [x] Approved & Prioritized by @cc4i (2026-12-05)
+- **Ready for Stage 2 (Design)**: [`docs/specs/2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-design.md`](../specs/2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-design.md)

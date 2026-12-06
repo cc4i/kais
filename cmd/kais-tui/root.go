@@ -73,7 +73,7 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 	root.Flags().StringVar(&flags.configDir, "config", "", "kais config directory containing kais.yaml")
 	root.Flags().BoolVar(&flags.readOnly, "readonly", false, "enforce read-only observe policy mode")
 	root.Flags().BoolVar(&flags.airgapped, "airgapped", false, "block non-local AI endpoints (local Ollama remains allowed)")
-	root.Flags().BoolVar(&flags.mouse, "mouse", false, "enable terminal mouse mode (overrides ui.mouse)")
+	root.Flags().BoolVar(&flags.mouse, "mouse", true, "enable terminal mouse mode (overrides ui.mouse)")
 	root.Flags().StringVar(&flags.view, "view", ":po", "initial Tier-0 view command (overridden to :ctx if current-context is unset)")
 
 	return root
