@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.0](https://github.com/cc4i/kais/compare/v0.2.1...v0.3.0) (2026-12-06)
+
+
+### Features
+
+* **agent:** embed conditional retrieving-developer-knowledge skill and fallback API key ([8dd160a](https://github.com/cc4i/kais/commit/8dd160a0ca7ef8000548e8b11e35669b2efa6432))
+* **agent:** embed conditional retrieving-developer-knowledge skill and fallback API key ([ca7bb01](https://github.com/cc4i/kais/commit/ca7bb01f2f0a36295291b745882d23addcce4387))
+* **tui:** add log/YAML line wrapping, default mouse controls, and clamped Kopilot scroll ([5734ef2](https://github.com/cc4i/kais/commit/5734ef266f1f7deb39d5d50ef0395fa9f4f0e5f2))
+* **tui:** add log/YAML line wrapping, default mouse controls, and clamped Kopilot scroll ([5b37fd4](https://github.com/cc4i/kais/commit/5b37fd4a4b4ed3089ce9fd9f47c18669d609d40f))
+
 ## [0.2.1](https://github.com/cc4i/kais/compare/v0.2.0...v0.2.1) (2026-12-05)
 
 
