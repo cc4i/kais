@@ -1,7 +1,8 @@
 ---
 slug: gateway-api-prebaked-views
 kind: plan
-status: in-progress
+status: shipped
+shipped: 163db8d
 parent: docs/specs/2026-12-06-gateway-api-prebaked-views-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-06-gateway-api-prebaked-views-design.md
 **Linked Spec**: [`docs/specs/2026-12-06-gateway-api-prebaked-views-design.md`](../specs/2026-12-06-gateway-api-prebaked-views-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-06  
-**Status**: In Progress  
+**Status**: Shipped  
 
 ---
 
@@ -72,7 +73,7 @@ parent: docs/specs/2026-12-06-gateway-api-prebaked-views-design.md
 ### Execution Group 3: TUI Palette, Greedy Help Wrap, Condition Styling, Titles & Full Proof (`internal/tui`, `docs/`)
 - [x] **Step 3.1 (Red)**: Add `TestRenderHelpCommandsGreedyWrapIncludesGatewayAPIVerbsUnder40x34` in `internal/tui/commands_test.go` and `TestFormatPaneTitleGatewayAPIConditionStylingAndSplitLayout` in `internal/tui/views_test.go` (Scenario 4.1 + `I-4`). Confirm Red failures.
 - [x] **Step 3.2 (Green)**: Update `internal/tui/commands.go` (5 Gateway API entries in `commandSpecs` `L65-88` and width-aware greedy wrapping in `RenderHelpCommands` `L682-698` guarding `curW == 0`) and `internal/tui/views.go` (`roleCondition` in `tableColRole`/`classifyColRole`/`styleForCell` `L274-318, L603-726`, compact width floors in `computeTableLayout` `L386-419`, `shortGraphKind` `L1245-1270`, and `normalizeResourceTitleBase` `L2129-2184` with `.gateway.networking.k8s.io` stripping and cluster-scoped `GatewayClasses`). Confirm `GOPROXY=off go test -race ./internal/tui/... ./cmd/kais-tui/...` passes with `TestRenderHelpOverlayExact40LineCeiling` intact (`40/40`).
-- [ ] **Step 3.3 (Docs, Governance & Full Proof)**: Expand Milestone 012 in `docs/FEATURE-MAP.md` (Sections 3–4), update `docs/plans/00-ROADMAP.md`, regenerate `docs/INDEX.md`, and run all Section 5 proof commands cleanly (`0 issues.`).
+- [x] **Step 3.3 (Docs, Governance & Full Proof)**: Expand Milestone 012 in `docs/FEATURE-MAP.md` (Sections 3–4), update `docs/plans/00-ROADMAP.md`, regenerate `docs/INDEX.md`, and run all Section 5 proof commands cleanly (`0 issues.`).
 
 ---
 
@@ -90,10 +91,10 @@ parent: docs/specs/2026-12-06-gateway-api-prebaked-views-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `GOPROXY=off GEMINI_API_KEY=leak GOOGLE_API_KEY=leak make verify` exits code `0` (`0 issues.` across both Go modules, `-race` tests green, `check_docs_chain.py`, `check_feature_map.py`, zero TODO/FIXME stubs).
-- [ ] **Command**: `GOPROXY=off make eval && make check-bands` exits code `0` (`47/47` checks, SHA-256 dataset lock verified, `3/3` mutant graders caught).
-- [ ] **Command**: `(cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...) && GOPROXY=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...` exits code `0`.
-- [ ] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
+- [x] **Command**: `GOPROXY=off GEMINI_API_KEY=leak GOOGLE_API_KEY=leak make verify` exits code `0` (`0 issues.` across both Go modules, `-race` tests green, `check_docs_chain.py`, `check_feature_map.py`, zero TODO/FIXME stubs).
+- [x] **Command**: `GOPROXY=off make eval && make check-bands` exits code `0` (`47/47` checks, SHA-256 dataset lock verified, `3/3` mutant graders caught).
+- [x] **Command**: `(cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...) && GOPROXY=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...` exits code `0`.
+- [x] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
 
 ---
 
