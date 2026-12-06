@@ -1,7 +1,8 @@
 ---
 slug: customizable-table-columns-views
 kind: plan
-status: in-progress
+status: shipped
+shipped: 6cc87a7
 parent: docs/specs/2026-12-06-customizable-table-columns-views-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-06-customizable-table-columns-views-design.md
 **Linked Spec**: [`docs/specs/2026-12-06-customizable-table-columns-views-design.md`](../specs/2026-12-06-customizable-table-columns-views-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-06  
-**Status**: In Progress  
+**Status**: Shipped  
 
 ---
 
@@ -96,7 +97,7 @@ parent: docs/specs/2026-12-06-customizable-table-columns-views-design.md
 ### Execution Group 5: TUI Controls, Alignment/Threshold Coloring, Docs & Full Proof
 - [x] **Step 5.1 (Red)**: Add tests in `internal/tui/keymap_test.go` (`TestKeyMapColumnsWideSortAndOverlayMatrix`), `internal/tui/commands_test.go`, `internal/tui/views_test.go` (`TestRenderDynamicTableSortIndicatorWidthRightAlignAndMutedDash`, `TestRenderHelpOverlayExact40LineCeiling`, `TestFormatPaneTitleCoversAll21AliasedResources`), `internal/tui/model_test.go` (`TestModelColonColsSortWidePreserveOriginCmdFilterAndCursor`, `Esc` pop + `W`/`s`/`c`, fixed sortable `:health` `s` test, `OverlayColumns` `Space` `(fixed)` guard + `J`/`K`/`Enter`/`S`/`R`), and `cmd/kais-tui/root_test.go` (`views.yaml` wiring & warnings). Confirm Red failures.
 - [x] **Step 5.2 (Green)**: Update `internal/tui/{keymap.go,commands.go,views.go,model.go}`, create `internal/tui/overlay_columns.go`, and update `cmd/kais-tui/root.go`. Confirm `GOPROXY=off go test -race ./internal/tui/... ./cmd/kais-tui/...` passes.
-- [ ] **Step 5.3 (Docs, Governance & Full Proof)**: Update `docs/FEATURE-MAP.md` and `docs/plans/00-ROADMAP.md`, regenerate `docs/INDEX.md` (`make docs-index`), run `GOPROXY=off make verify && GOPROXY=off make eval && make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...) && GOPROXY=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./... && python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, and confirm `0 issues.` across both Go modules.
+- [x] **Step 5.3 (Docs, Governance & Full Proof)**: Update `docs/FEATURE-MAP.md` and `docs/plans/00-ROADMAP.md`, regenerate `docs/INDEX.md` (`make docs-index`), run `GOPROXY=off make verify && GOPROXY=off make eval && make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...) && GOPROXY=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./... && python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, and confirm `0 issues.` across both Go modules.
 
 ---
 
@@ -116,10 +117,10 @@ parent: docs/specs/2026-12-06-customizable-table-columns-views-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `GOPROXY=off make verify` exits code `0` (includes uncapped `golangci-lint` `0 issues.` across both Go modules, `-race` unit/integration tests, `check_docs_chain.py`, `check_feature_map.py`, zero unapproved shortcut markers).
-- [ ] **Command**: `GOPROXY=off make eval` exits code `0` (`47/47` regression checks, SHA-256 dataset lock verified, `3/3` mutant graders caught).
-- [ ] **Command**: `make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...) && GOPROXY=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...` exits code `0`.
-- [ ] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
+- [x] **Command**: `GOPROXY=off make verify` exits code `0` (includes uncapped `golangci-lint` `0 issues.` across both Go modules, `-race` unit/integration tests, `check_docs_chain.py`, `check_feature_map.py`, zero unapproved shortcut markers).
+- [x] **Command**: `GOPROXY=off make eval` exits code `0` (`47/47` regression checks, SHA-256 dataset lock verified, `3/3` mutant graders caught).
+- [x] **Command**: `make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...) && GOPROXY=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...` exits code `0`.
+- [x] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
 
 ---
 

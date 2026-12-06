@@ -13,7 +13,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 |---|---|---|---|
 | [2026-12-06-customizable-table-columns-views-intent.md](intent/2026-12-06-customizable-table-columns-views-intent.md) | intent | accepted | - |
 | [2026-12-06-customizable-table-columns-views-design.md](specs/2026-12-06-customizable-table-columns-views-design.md) | spec | approved | - |
-| [2026-12-06-customizable-table-columns-views-plan.md](plans/2026-12-06-customizable-table-columns-views-plan.md) | plan | in-progress | - |
+| [2026-12-06-customizable-table-columns-views-plan.md](plans/2026-12-06-customizable-table-columns-views-plan.md) | plan | shipped | 6cc87a7 |
 
 ## devknowledge-retrieval-skill
 
