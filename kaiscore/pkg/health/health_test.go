@@ -608,20 +608,30 @@ type dpv2FakeReader struct {
 }
 
 func (d *dpv2FakeReader) NetworkSignals(_ context.Context, _ engine.NetworkSignalsQuery) (*engine.NetworkSignals, error) {
-	if d.sigErr != nil {
-		return nil, d.sigErr
+	d.mu.Lock()
+	sig, err := d.sig, d.sigErr
+	d.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
-	return d.sig, nil
+	return sig, nil
 }
 
 func (d *dpv2FakeReader) DetectHubbleRelay(_ context.Context) (bool, error) {
 	d.mu.Lock()
 	d.hubbleCalls++
+	ok, err := d.hubbleDetected, d.hubbleErr
 	d.mu.Unlock()
-	if d.hubbleErr != nil {
-		return false, d.hubbleErr
+	if err != nil {
+		return false, err
 	}
-	return d.hubbleDetected, nil
+	return ok, nil
+}
+
+func (d *dpv2FakeReader) probeCallCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.hubbleCalls
 }
 
 func TestDPv2AnalyzersCrossNamespaceAndNonDPv2Skip(t *testing.T) {
@@ -984,7 +994,7 @@ func TestDPv2AnalyzersPositiveFindingsAndCorrelation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
-		if reader.hubbleCalls == 0 {
+		if reader.probeCallCount() == 0 {
 			t.Fatalf("expected dpv2_observability_readiness to invoke DetectHubbleRelay when HubbleRelay==false")
 		}
 
@@ -1133,8 +1143,8 @@ func TestDPv2AnalyzersPositiveFindingsAndCorrelation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("RunAnalyzers: %v", err)
 		}
-		if reader.hubbleCalls != 1 {
-			t.Errorf("DetectHubbleRelay calls = %d, want 1", reader.hubbleCalls)
+		if calls := reader.probeCallCount(); calls != 1 {
+			t.Errorf("DetectHubbleRelay calls = %d, want 1", calls)
 		}
 		byName := make(map[string]engine.AnalyzerSummary, len(rep.Analyzers))
 		for _, a := range rep.Analyzers {

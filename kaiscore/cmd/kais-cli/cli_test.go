@@ -1741,6 +1741,7 @@ func TestCLIGatewayAPISubcommandsWideSortColsAndClusterScope(t *testing.T) {
 
 type dpv2CLIFakeReader struct {
 	*gatewayCLIFakeReader
+	dpv2Mu         sync.Mutex
 	dpv2Caps       bool
 	hubbleDetected bool
 	hubbleErr      error
@@ -1751,38 +1752,63 @@ type dpv2CLIFakeReader struct {
 	lastFlowQuery  engine.FlowQuery
 }
 
+func (d *dpv2CLIFakeReader) setSignals(hubbleDetected bool, signals *engine.NetworkSignals) {
+	d.dpv2Mu.Lock()
+	d.hubbleDetected = hubbleDetected
+	d.signals = signals
+	d.dpv2Mu.Unlock()
+}
+
+func (d *dpv2CLIFakeReader) lastQuery() engine.FlowQuery {
+	d.dpv2Mu.Lock()
+	defer d.dpv2Mu.Unlock()
+	return d.lastFlowQuery
+}
+
 func (d *dpv2CLIFakeReader) Capabilities(ctx context.Context) (*engine.ServerCapabilities, error) {
 	caps, err := d.gatewayCLIFakeReader.Capabilities(ctx)
 	if err != nil {
 		return nil, err
 	}
-	caps.DataplaneV2 = d.dpv2Caps
-	caps.FQDNNetworkPolicy = d.dpv2Caps
-	caps.NetworkLogging = d.dpv2Caps
+	d.dpv2Mu.Lock()
+	dpv2 := d.dpv2Caps
+	d.dpv2Mu.Unlock()
+	caps.DataplaneV2 = dpv2
+	caps.FQDNNetworkPolicy = dpv2
+	caps.NetworkLogging = dpv2
 	return caps, nil
 }
 
 func (d *dpv2CLIFakeReader) NetworkSignals(context.Context, engine.NetworkSignalsQuery) (*engine.NetworkSignals, error) {
-	if d.signalsErr != nil {
-		return nil, d.signalsErr
+	d.dpv2Mu.Lock()
+	sig, err := d.signals, d.signalsErr
+	d.dpv2Mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
-	if d.signals != nil {
-		return d.signals, nil
+	if sig != nil {
+		return sig, nil
 	}
 	return &engine.NetworkSignals{Available: false, Source: "unavailable"}, nil
 }
 
 func (d *dpv2CLIFakeReader) DetectHubbleRelay(context.Context) (bool, error) {
-	return d.hubbleDetected, d.hubbleErr
+	d.dpv2Mu.Lock()
+	ok, err := d.hubbleDetected, d.hubbleErr
+	d.dpv2Mu.Unlock()
+	return ok, err
 }
 
 func (d *dpv2CLIFakeReader) GetFlows(_ context.Context, q engine.FlowQuery) (*engine.FlowSnapshot, error) {
+	d.dpv2Mu.Lock()
 	d.lastFlowQuery = q
-	if d.flowsErr != nil {
-		return nil, d.flowsErr
+	snap, err := d.flowsSnap, d.flowsErr
+	d.dpv2Mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
-	if d.flowsSnap != nil {
-		return d.flowsSnap, nil
+	if snap != nil {
+		return snap, nil
 	}
 	return &engine.FlowSnapshot{Available: false, Source: "unavailable"}, nil
 }
@@ -1881,8 +1907,7 @@ func TestCLIDashNetAndPerfDegradedSources(t *testing.T) {
 	}
 
 	// Live eBPF signals with L7 off -> perf renders n/a (L7 off) in table & md, JSON embeds NetworkSignals.
-	rd.hubbleDetected = true
-	rd.signals = &engine.NetworkSignals{
+	rd.setSignals(true, &engine.NetworkSignals{
 		Available:         true,
 		Source:            "anetd-metrics",
 		EgressFlowsPerS:   120.5,
@@ -1897,7 +1922,7 @@ func TestCLIDashNetAndPerfDegradedSources(t *testing.T) {
 		DNSAvailable:      false,
 		HTTPL7Available:   false,
 		TopDropReasons:    []engine.DropReasonCount{{Reason: "POLICY_DENIED", Total: 112}},
-	}
+	})
 	for _, fmtName := range []string{"table", "md"} {
 		outPerf, err := h.run(cfgDir, "perf", "checkout-api", "-n", "prod", "--format", fmtName)
 		if err != nil {
@@ -2056,9 +2081,9 @@ func TestCLIDPv2ResourceSubcommandsAndFlowsCLI(t *testing.T) {
 	}
 	outFlows, err := h.run(cfgDir, "flows", "checkout-api", "-n", "prod", "--verdict", "DROPPED", "--limit", "10", "--sort", "VERDICT:asc", "--format", "table")
 	if err != nil || !strings.Contains(outFlows, "POLICY_DENIED") || !strings.Contains(outFlows, "VERDICT ▲") {
-		t.Fatalf("flows CLI unexpected: err=%v query=%+v out=%s", err, rd.lastFlowQuery, outFlows)
+		t.Fatalf("flows CLI unexpected: err=%v query=%+v out=%s", err, rd.lastQuery(), outFlows)
 	}
-	if rd.lastFlowQuery.Verdict != "DROPPED" || rd.lastFlowQuery.Limit != 10 || rd.lastFlowQuery.Pod != "checkout-api" {
-		t.Errorf("flows FlowQuery = %+v", rd.lastFlowQuery)
+	if q := rd.lastQuery(); q.Verdict != "DROPPED" || q.Limit != 10 || q.Pod != "checkout-api" {
+		t.Errorf("flows FlowQuery = %+v", q)
 	}
 }

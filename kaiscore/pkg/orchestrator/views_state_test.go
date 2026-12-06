@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -511,20 +512,36 @@ func TestGatewayAPITier0ClusterScopeViewsYAMLOverrideAndErrorPropagation(t *test
 
 type flowsFakeReader struct {
 	*orchFakeReader
+	mu        sync.Mutex
 	lastQuery engine.FlowQuery
 	flowCalls atomic.Int32
 	snap      *engine.FlowSnapshot
 	flowErr   error
 }
 
+func (f *flowsFakeReader) setSnap(s *engine.FlowSnapshot) {
+	f.mu.Lock()
+	f.snap = s
+	f.mu.Unlock()
+}
+
+func (f *flowsFakeReader) lastFlowQuery() engine.FlowQuery {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastQuery
+}
+
 func (f *flowsFakeReader) GetFlows(_ context.Context, q engine.FlowQuery) (*engine.FlowSnapshot, error) {
 	f.flowCalls.Add(1)
+	f.mu.Lock()
 	f.lastQuery = q
-	if f.flowErr != nil {
-		return nil, f.flowErr
+	snap, err := f.snap, f.flowErr
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
-	if f.snap != nil {
-		return f.snap, nil
+	if snap != nil {
+		return snap, nil
 	}
 	return &engine.FlowSnapshot{}, nil
 }
@@ -578,8 +595,8 @@ func TestFlowsCommandParsingAndTableMeta(t *testing.T) {
 	if err != nil {
 		t.Fatalf(":flows dispatch failed: %v", err)
 	}
-	if reader.lastQuery.Namespace != "prod" || reader.lastQuery.Pod != "checkout-api" || reader.lastQuery.Verdict != "DROPPED" || reader.lastQuery.Limit != 10 {
-		t.Fatalf("unexpected FlowQuery: %+v", reader.lastQuery)
+	if got := reader.lastFlowQuery(); got.Namespace != "prod" || got.Pod != "checkout-api" || got.Verdict != "DROPPED" || got.Limit != 10 {
+		t.Fatalf("unexpected FlowQuery: %+v", got)
 	}
 	if v.Kind != engine.ViewDynamicTable || v.TableMeta == nil || v.TableMeta.ViewKey != "flows" || v.TableMeta.Customizable {
 		t.Fatalf("expected fixed ViewDynamicTable with TableMeta.ViewKey=flows Customizable=false, got kind=%v meta=%+v", v.Kind, v.TableMeta)
@@ -612,8 +629,8 @@ func TestFlowsCommandParsingAndTableMeta(t *testing.T) {
 	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":flows staging/web-1 --verdict=forwarded --limit=25"}, nil); err != nil {
 		t.Fatalf(":flows = flag dispatch failed: %v", err)
 	}
-	if reader.lastQuery.Namespace != "staging" || reader.lastQuery.Pod != "web-1" || reader.lastQuery.Verdict != "FORWARDED" || reader.lastQuery.Limit != 25 {
-		t.Errorf("unexpected ns/pod + = flag FlowQuery: %+v", reader.lastQuery)
+	if got := reader.lastFlowQuery(); got.Namespace != "staging" || got.Pod != "web-1" || got.Verdict != "FORWARDED" || got.Limit != 25 {
+		t.Errorf("unexpected ns/pod + = flag FlowQuery: %+v", got)
 	}
 
 	// 4. Invalid --verdict / --limit validation errors.
@@ -630,11 +647,11 @@ func TestFlowsCommandParsingAndTableMeta(t *testing.T) {
 	}
 
 	// 5. Degraded Hubble failure returns graceful ViewSpec with scrubbed Warnings (no panic/hard error).
-	reader.snap = &engine.FlowSnapshot{
+	reader.setSnap(&engine.FlowSnapshot{
 		Available:      false,
 		Source:         "unavailable",
 		DegradedReason: "hubble unreachable token=leakme123",
-	}
+	})
 	degV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":flows -n prod"}, nil)
 	if err != nil {
 		t.Fatalf("degraded :flows should not error: %v", err)

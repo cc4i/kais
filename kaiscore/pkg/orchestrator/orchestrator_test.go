@@ -2639,6 +2639,7 @@ func TestOrchestratorKopilotSwapClearsLastPayloadAndSessionIDOnlyOnChange(t *tes
 
 type dpv2DashReader struct {
 	*orchFakeReader
+	dpv2Mu          sync.Mutex
 	dpv2Caps        bool
 	hubbleDetected  bool
 	hubbleProbeErr  error
@@ -2648,25 +2649,41 @@ type dpv2DashReader struct {
 	signalQuerySeen engine.NetworkSignalsQuery
 }
 
+func (d *dpv2DashReader) setState(hubbleDetected bool, signals *engine.NetworkSignals) {
+	d.dpv2Mu.Lock()
+	d.hubbleDetected = hubbleDetected
+	d.signals = signals
+	d.dpv2Mu.Unlock()
+}
+
 func (d *dpv2DashReader) Capabilities(ctx context.Context) (*engine.ServerCapabilities, error) {
 	caps, err := d.orchFakeReader.Capabilities(ctx)
 	if err != nil {
 		return nil, err
 	}
-	caps.DataplaneV2 = d.dpv2Caps
-	caps.FQDNNetworkPolicy = d.dpv2Caps
-	caps.NetworkLogging = d.dpv2Caps
+	d.dpv2Mu.Lock()
+	dpv2 := d.dpv2Caps
+	d.dpv2Mu.Unlock()
+	caps.DataplaneV2 = dpv2
+	caps.FQDNNetworkPolicy = dpv2
+	caps.NetworkLogging = dpv2
 	return caps, nil
 }
 
 func (d *dpv2DashReader) NetworkSignals(_ context.Context, q engine.NetworkSignalsQuery) (*engine.NetworkSignals, error) {
+	d.dpv2Mu.Lock()
 	d.signalQuerySeen = q
-	return d.signals, d.signalsErr
+	sig, err := d.signals, d.signalsErr
+	d.dpv2Mu.Unlock()
+	return sig, err
 }
 
 func (d *dpv2DashReader) DetectHubbleRelay(context.Context) (bool, error) {
 	d.probeCalls.Add(1)
-	return d.hubbleDetected, d.hubbleProbeErr
+	d.dpv2Mu.Lock()
+	ok, err := d.hubbleDetected, d.hubbleProbeErr
+	d.dpv2Mu.Unlock()
+	return ok, err
 }
 
 type capturingToolRouter struct {
@@ -2766,12 +2783,11 @@ func TestOrchestratorDashNetDPv2SignalsHubbleProbeAndSystem2ToolNames(t *testing
 	}
 
 	// 2. Autopilot pods/proxy 403 degraded signals + Hubble unavailable -> DegradedSources populated & scrubbed, chip 4 falls back to :svc.
-	reader.hubbleDetected = false
-	reader.signals = &engine.NetworkSignals{
+	reader.setState(false, &engine.NetworkSignals{
 		Available:      false,
 		Source:         "unavailable",
 		DegradedReason: "kube-system pods/proxy denied (Autopilot RBAC); token=abcsecret99",
-	}
+	})
 	degView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash net -n prod"}, nil)
 	if err != nil {
 		t.Fatalf(":dash net degraded DPv2 failed: %v", err)

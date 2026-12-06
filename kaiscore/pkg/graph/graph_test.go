@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -560,15 +561,19 @@ func TestBlastRadiusGraphDPv2FQDNNetworkPolicyAndAnetdOutage(t *testing.T) {
 
 type flowFakeReader struct {
 	*graphFakeReader
+	mu      sync.Mutex
 	snap    *engine.FlowSnapshot
 	flowErr error
 }
 
 func (f *flowFakeReader) GetFlows(_ context.Context, _ engine.FlowQuery) (*engine.FlowSnapshot, error) {
-	if f.flowErr != nil {
-		return nil, f.flowErr
+	f.mu.Lock()
+	snap, err := f.snap, f.flowErr
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
-	return f.snap, nil
+	return snap, nil
 }
 
 func TestBlastRadiusGraphRuntimeFlowAndFQDNOverlayBounded(t *testing.T) {

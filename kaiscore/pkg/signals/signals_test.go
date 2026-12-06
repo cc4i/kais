@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -484,14 +485,26 @@ func TestAnalyzeNamespaceComputeWorstFirstAndDegraded(t *testing.T) {
 
 type networkTelemetryFakeReader struct {
 	*fakeClusterReader
+	mu      sync.Mutex
 	queries []engine.NetworkSignalsQuery
 	netSig  *engine.NetworkSignals
 	netErr  error
 }
 
 func (n *networkTelemetryFakeReader) NetworkSignals(_ context.Context, q engine.NetworkSignalsQuery) (*engine.NetworkSignals, error) {
+	n.mu.Lock()
 	n.queries = append(n.queries, q)
-	return n.netSig, n.netErr
+	sig, err := n.netSig, n.netErr
+	n.mu.Unlock()
+	return sig, err
+}
+
+func (n *networkTelemetryFakeReader) recordedQueries() []engine.NetworkSignalsQuery {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]engine.NetworkSignalsQuery, len(n.queries))
+	copy(out, n.queries)
+	return out
 }
 
 func newDPv2WorkloadReader(sig *engine.NetworkSignals, netErr error) *networkTelemetryFakeReader {
@@ -599,10 +612,11 @@ func TestAnalyzeWorkloadNetworkSignalsNodeResolutionAndSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AnalyzeWorkload: %v", err)
 	}
-	if len(reader.queries) != 1 {
-		t.Fatalf("NetworkSignals called %d times, want 1", len(reader.queries))
+	recorded := reader.recordedQueries()
+	if len(recorded) != 1 {
+		t.Fatalf("NetworkSignals called %d times, want 1", len(recorded))
 	}
-	gotQuery := reader.queries[0]
+	gotQuery := recorded[0]
 	if gotQuery.Namespace != "prod" {
 		t.Errorf("NetworkSignalsQuery.Namespace = %q, want %q", gotQuery.Namespace, "prod")
 	}

@@ -2478,6 +2478,7 @@ func TestListResourcesGatewayAPIPrebakedTableAndRBACError(t *testing.T) {
 
 type dpv2AgentReader struct {
 	*agentReader
+	dpv2Mu      sync.Mutex
 	netSig      *engine.NetworkSignals
 	netErr      error
 	gotNetQuery []engine.NetworkSignalsQuery
@@ -2487,13 +2488,27 @@ type dpv2AgentReader struct {
 }
 
 func (d *dpv2AgentReader) NetworkSignals(_ context.Context, q engine.NetworkSignalsQuery) (*engine.NetworkSignals, error) {
+	d.dpv2Mu.Lock()
 	d.gotNetQuery = append(d.gotNetQuery, q)
-	return d.netSig, d.netErr
+	sig, err := d.netSig, d.netErr
+	d.dpv2Mu.Unlock()
+	return sig, err
 }
 
 func (d *dpv2AgentReader) GetFlows(_ context.Context, q engine.FlowQuery) (*engine.FlowSnapshot, error) {
+	d.dpv2Mu.Lock()
 	d.gotFlowQ = append(d.gotFlowQ, q)
-	return d.flowSnap, d.flowErr
+	snap, err := d.flowSnap, d.flowErr
+	d.dpv2Mu.Unlock()
+	return snap, err
+}
+
+func (d *dpv2AgentReader) recordedQueries() ([]engine.NetworkSignalsQuery, []engine.FlowQuery) {
+	d.dpv2Mu.Lock()
+	defer d.dpv2Mu.Unlock()
+	nq := append([]engine.NetworkSignalsQuery(nil), d.gotNetQuery...)
+	fq := append([]engine.FlowQuery(nil), d.gotFlowQ...)
+	return nq, fq
 }
 
 func TestScrubViewSpecAndPromptRedactsDPv2SignalsAndFlows(t *testing.T) {
@@ -2677,14 +2692,15 @@ func TestSystem2DataplaneSignalsAndNetworkFlowsTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Analyze: %v", err)
 	}
-	if len(dpv2.gotNetQuery) != 1 || dpv2.gotNetQuery[0].Namespace != "prod" {
-		t.Fatalf("unexpected get_dataplane_signals queries: %+v", dpv2.gotNetQuery)
+	gotNetQ, gotFlowQ := dpv2.recordedQueries()
+	if len(gotNetQ) != 1 || gotNetQ[0].Namespace != "prod" {
+		t.Fatalf("unexpected get_dataplane_signals queries: %+v", gotNetQ)
 	}
-	if len(dpv2.gotNetQuery[0].NodeNames) != 1 || dpv2.gotNetQuery[0].NodeNames[0] != "gke-node-1" {
-		t.Fatalf("expected workload node gke-node-1 resolved, got %v", dpv2.gotNetQuery[0].NodeNames)
+	if len(gotNetQ[0].NodeNames) != 1 || gotNetQ[0].NodeNames[0] != "gke-node-1" {
+		t.Fatalf("expected workload node gke-node-1 resolved, got %v", gotNetQ[0].NodeNames)
 	}
-	if len(dpv2.gotFlowQ) != 1 || dpv2.gotFlowQ[0].Verdict != "DROPPED" || dpv2.gotFlowQ[0].Limit != 200 {
-		t.Fatalf("unexpected get_network_flows query (limit should clamp <=200): %+v", dpv2.gotFlowQ)
+	if len(gotFlowQ) != 1 || gotFlowQ[0].Verdict != "DROPPED" || gotFlowQ[0].Limit != 200 {
+		t.Fatalf("unexpected get_network_flows query (limit should clamp <=200): %+v", gotFlowQ)
 	}
 	if res.CapturedView == nil || res.CapturedView.TableMeta == nil || res.CapturedView.TableMeta.ViewKey != "flows" || res.CapturedView.TableMeta.Customizable {
 		t.Fatalf("expected captured :flows ViewSpec, got %+v", res.CapturedView)

@@ -1,8 +1,7 @@
 ---
 slug: gke-dataplane-v2-ebpf-observability
 kind: plan
-status: shipped
-shipped: c8bcce3
+status: in-progress
 parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
 ---
 
@@ -11,7 +10,7 @@ parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
 **Linked Spec**: [`docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md`](../specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md)  
 **Author**: @architect  
 **Date**: 2026-12-06  
-**Status**: Shipped  
+**Status**: In Progress  
 
 ---
 
@@ -181,7 +180,7 @@ parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
   - In `kaiscore/cmd/kais-cli/cli_test.go`, update `cli_test.go:342` (`13 -> 17`) and add `TestHealthAnalyzers17CountAndCLIJSON` (Carry-Over `health-analyzers-17-count-cli-json`), `TestCLIDashNetAndPerfDegradedSources` (Carry-Over `dash-net-perf-degraded-sources` CLI slice), `TestCLIAirgapPropagatesToDirectReader` (Carry-Over `airgapped-hubble-relay-non-local-block` CLI slice), and `fqdnnp`/`netlog`/`sneg`/`flows` CLI rendering tests. Confirm Red failure.
 - [x] **Step 4.2 (Green)**:
   - Update `kaiscore/cmd/kais-cli/root.go` and `kaiscore/cmd/kais-cli/format.go` per Spec Section 3.3.E.3 & `AirgapConfigurable` wiring.
-- [x] **Step 4.3 (Refactor, Docs & Full Verification Proof)**:
+- [ ] **Step 4.3 (Refactor, Docs & Full Verification Proof)**:
   - Update `docs/FEATURE-MAP.md` (Sections 3 & 4), stamp `docs/plans/2026-12-06-gke-dataplane-v2-ebpf-observability-plan.md` `status: in-progress -> shipped` with `shipped: <sha>`, update `docs/plans/00-ROADMAP.md` (`IN_CONSTRUCTION -> COMPLETED`), tick all Carry-Over and Plan checkboxes, regenerate `docs/INDEX.md` (`make docs-index`), and verify every Section 5 command exits `0` including `CGO_ENABLED=0 make build-cli` (`< 35 MiB`).
 
 ---
