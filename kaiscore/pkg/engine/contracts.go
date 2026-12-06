@@ -464,8 +464,40 @@ func (a Action) Validate() error {
 
 // TableColumn defines a column header on DynamicTableView.
 type TableColumn struct {
-	Name string `json:"name"`
-	Key  string `json:"key"`
+	Name  string `json:"name"`
+	Key   string `json:"key"`
+	Align string `json:"align,omitempty"` // "" | "left" | "right"
+}
+
+// ColumnOption describes an available, default, wide, or custom column on a customizable table view.
+type ColumnOption struct {
+	Name         string `json:"name"`
+	Key          string `json:"key"`
+	Align        string `json:"align,omitempty"`
+	Visible      bool   `json:"visible"`
+	Fixed        bool   `json:"fixed,omitempty"`
+	NeedsMetrics bool   `json:"needsMetrics,omitempty"`
+	CustomSpec   string `json:"customSpec,omitempty"`
+}
+
+// SortSpec specifies the active column name/key and sort direction on a DynamicTableView.
+type SortSpec struct {
+	Column    string `json:"column"`
+	Ascending bool   `json:"ascending"`
+}
+
+// TableMetadata carries view identity, customization state, sort state, and column options for TUI/CLI controls.
+type TableMetadata struct {
+	ViewKey      string         `json:"viewKey,omitempty"` // optional fixed-view discriminator: "health" | "upgrade-check" | "dash-sre"
+	GVR          GVR            `json:"gvr"`
+	Namespace    string         `json:"namespace,omitempty"`
+	AllNS        bool           `json:"allNamespaces,omitempty"`
+	Customizable bool           `json:"customizable,omitempty"`
+	IsAudit      bool           `json:"isAudit,omitempty"`
+	HasMetrics   bool           `json:"hasMetrics,omitempty"`
+	Wide         bool           `json:"wide,omitempty"`
+	Sort         *SortSpec      `json:"sort,omitempty"`
+	Available    []ColumnOption `json:"available,omitempty"`
 }
 
 // TableRow defines a row rendered in DynamicTableView.
@@ -544,6 +576,7 @@ type ViewSpec struct {
 	AuditID             string                `json:"auditId,omitempty"`
 	ConfirmOutcome      string                `json:"confirmOutcome,omitempty"`
 	Warnings            []string              `json:"warnings,omitempty"`
+	TableMeta           *TableMetadata        `json:"tableMeta,omitempty"`
 }
 
 // Validate checks ViewSpec invariants, including bounded [1..4] ActionChips and Cockpit KPIs.

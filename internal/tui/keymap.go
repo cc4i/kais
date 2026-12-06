@@ -29,6 +29,8 @@ const (
 	OverlayPayload
 	// OverlayHelp displays the "?" categorized keybinding cheat sheet.
 	OverlayHelp
+	// OverlayColumns displays the "c" interactive table column visibility and reorder modal.
+	OverlayColumns
 )
 
 // KeyAction identifies the normalized intent resolved from a key press in a given focus/overlay.
@@ -119,6 +121,24 @@ const (
 	ActionChatArrowUp
 	// ActionChatArrowDown scrolls the Kopilot transcript down on Bare Down arrow at the bottom boundary of chatInput.
 	ActionChatArrowDown
+	// ActionOpenColumns opens the "c" column picker modal on customizable tables.
+	ActionOpenColumns
+	// ActionToggleWide toggles extended Wide columns ("W" / "shift+w" in FocusCanvas).
+	ActionToggleWide
+	// ActionCycleSort cycles table sorting on sortable views ("s" in FocusCanvas).
+	ActionCycleSort
+	// ActionColumnsToggle toggles visibility of the selected column inside OverlayColumns ("Space").
+	ActionColumnsToggle
+	// ActionColumnsMoveUp moves the selected column earlier inside OverlayColumns ("K").
+	ActionColumnsMoveUp
+	// ActionColumnsMoveDown moves the selected column later inside OverlayColumns ("J").
+	ActionColumnsMoveDown
+	// ActionColumnsApply applies the column draft to the active session ("Enter" in OverlayColumns).
+	ActionColumnsApply
+	// ActionColumnsSave applies and saves the column draft to views.yaml ("S" in OverlayColumns).
+	ActionColumnsSave
+	// ActionColumnsReset resets column customization to defaults ("R" in OverlayColumns).
+	ActionColumnsReset
 )
 
 // KeyMap holds the collision-free keybindings across all canvas, input, and overlay modes.
@@ -161,6 +181,9 @@ type KeyMap struct {
 	ResizeReset       key.Binding
 	CommandComplete   key.Binding
 	ToggleWrap        key.Binding
+	OpenColumns       key.Binding
+	ToggleWide        key.Binding
+	CycleSort         key.Binding
 	ChatArrowUp       key.Binding
 	ChatArrowDown     key.Binding
 }
@@ -206,6 +229,9 @@ func DefaultKeyMap() KeyMap {
 		ResizeReset:       key.NewBinding(key.WithKeys("="), key.WithHelp("=", "reset split preset")),
 		CommandComplete:   key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "complete command")),
 		ToggleWrap:        key.NewBinding(key.WithKeys("w"), key.WithHelp("w", "toggle line wrap")),
+		OpenColumns:       key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "column picker")),
+		ToggleWide:        key.NewBinding(key.WithKeys("W", "shift+w"), key.WithHelp("W", "toggle wide table")),
+		CycleSort:         key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "cycle column sort")),
 		ChatArrowUp:       key.NewBinding(key.WithKeys("up"), key.WithHelp("up", "scroll transcript up")),
 		ChatArrowDown:     key.NewBinding(key.WithKeys("down"), key.WithHelp("down", "scroll transcript down")),
 	}
@@ -228,6 +254,8 @@ func ResolveKey(overlay OverlayKind, focus FocusMode, msg tea.KeyPressMsg, km Ke
 			return ActionOverlayClose
 		}
 		return resolveScrollKey(msg, km)
+	case OverlayColumns:
+		return resolveColumnsOverlayKey(msg, km)
 	case OverlayNone:
 	}
 
@@ -327,6 +355,9 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		{km.Diagnose, ActionDiagnose},
 		{km.ToggleTopo, ActionToggleTopo},
 		{km.ToggleWrap, ActionToggleWrap},
+		{km.OpenColumns, ActionOpenColumns},
+		{km.ToggleWide, ActionToggleWide},
+		{km.CycleSort, ActionCycleSort},
 		{km.Refresh, ActionRefresh},
 		{km.ToggleLive, ActionToggleLive},
 		{km.Chip1, ActionChip1},
@@ -352,6 +383,27 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 	return resolveScrollKey(msg, km)
 }
 
+func resolveColumnsOverlayKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
+	switch {
+	case key.Matches(msg, km.OverlayEsc, km.OpenColumns, km.Quit):
+		return ActionOverlayClose
+	case key.Matches(msg, km.Enter):
+		return ActionColumnsApply
+	case msg.Code == tea.KeySpace || msg.String() == " " || msg.String() == "space":
+		return ActionColumnsToggle
+	case msg.String() == "K" || msg.String() == "shift+k":
+		return ActionColumnsMoveUp
+	case msg.String() == "J" || msg.String() == "shift+j":
+		return ActionColumnsMoveDown
+	case msg.String() == "S" || msg.String() == "shift+s":
+		return ActionColumnsSave
+	case msg.String() == "R" || msg.String() == "shift+r":
+		return ActionColumnsReset
+	default:
+		return resolveScrollKey(msg, km)
+	}
+}
+
 // HelpSection groups related keybindings for display in OverlayHelp.
 type HelpSection struct {
 	Title    string
@@ -374,6 +426,7 @@ func HelpSections(km KeyMap) []HelpSection {
 			Bindings: []key.Binding{
 				km.Logs, km.Describe, km.YAML, km.Diagnose,
 				km.ToggleTopo, km.ToggleWrap, km.Refresh, km.ToggleLive,
+				key.NewBinding(key.WithKeys("c", "W", "s"), key.WithHelp("c/W/s", "cols / wide / sort")),
 				key.NewBinding(key.WithKeys("1", "2", "3", "4"), key.WithHelp("1-4", "action chips 1-4")),
 			},
 		},

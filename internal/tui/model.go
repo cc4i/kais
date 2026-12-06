@@ -55,6 +55,7 @@ type Options struct {
 	S2Label             string
 	Version             string
 	K9sSkinsDir         string
+	ViewsDir            string
 	StartupNotice       string
 	Tier0Timeout        time.Duration
 	AsyncEnrichment     bool
@@ -136,6 +137,9 @@ type Model struct {
 	overlay       OverlayKind
 	priorFocus    FocusMode
 	overlayScroll int
+	viewsDir      string
+	columnsDraft  []engine.ColumnOption
+	columnsCursor int
 
 	currentView  *engine.ViewSpec
 	viewHistory  []ViewHistoryEntry
@@ -302,6 +306,7 @@ func NewModel(opts Options) *Model {
 		enrichTimeout:       enTimeout,
 		autoRefreshInterval: opts.AutoRefreshInterval,
 		mouseEnabled:        opts.MouseEnabled,
+		viewsDir:            SanitizeInline(opts.ViewsDir),
 		wrapLines:           true,
 		splitPct:            defaultSplitPct,
 		theme:               LoadTheme(opts.K9sSkinsDir),
@@ -1027,6 +1032,14 @@ func (m *Model) applyView(view *engine.ViewSpec, pushHistory bool, originCmd str
 	}
 
 	nonInPlace := pushHistory || (m.currentView == nil) || (view.Kind != m.currentView.Kind) || (originCmd != m.originCmd)
+	var prevRowID string
+	if !nonInPlace && m.currentView != nil && m.currentView.Kind == engine.ViewDynamicTable {
+		prevFiltered := FilterTableRows(m.currentView.Rows, m.activeFilter)
+		if idx := clampIndex(m.cursor, len(prevFiltered)); len(prevFiltered) > 0 && idx < len(prevFiltered) {
+			prevRowID = prevFiltered[idx].ID
+		}
+	}
+
 	if nonInPlace {
 		m.clearFilterState()
 		m.clearEnrichState()
@@ -1038,6 +1051,15 @@ func (m *Model) applyView(view *engine.ViewSpec, pushHistory bool, originCmd str
 		m.scrollOffset = 0
 	} else {
 		m.cursor = m.clampCursorForView(view, m.cursor)
+		if prevRowID != "" && view != nil && view.Kind == engine.ViewDynamicTable {
+			nextFiltered := FilterTableRows(view.Rows, m.activeFilter)
+			for i, r := range nextFiltered {
+				if r.ID == prevRowID {
+					m.cursor = i
+					break
+				}
+			}
+		}
 	}
 
 	m.currentView = view
@@ -1295,6 +1317,9 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.overlay != OverlayNone {
+		if m.overlay == OverlayColumns {
+			return m.handleColumnsOverlayAction(action)
+		}
 		if action == ActionIgnore {
 			return m, nil
 		}
@@ -1596,6 +1621,12 @@ func (m *Model) overlayMaxScrollOffset() int {
 		}, m.theme, m.width, bodyH).MaxScroll
 	case OverlayHelp:
 		return RenderHelpOverlayWithVersion(m.keyMap, 0, m.version, m.theme, m.width, bodyH).MaxScroll
+	case OverlayColumns:
+		title := ""
+		if m.currentView != nil {
+			title = m.currentView.Title
+		}
+		return RenderColumnsOverlay(title, m.viewsDir, m.columnsDraft, m.columnsCursor, 0, m.theme, m.width, bodyH).MaxScroll
 	default:
 		return 0
 	}
@@ -1715,6 +1746,32 @@ func (m *Model) dispatchColonCommand(raw string, kind engine.ActionKind) (tea.Mo
 	norm := ":" + strings.TrimPrefix(strings.TrimSpace(raw), ":")
 	if handled, next := m.handleLocalWorkspaceCommand(norm); handled {
 		return next, nil
+	}
+	if fields := strings.Fields(strings.TrimPrefix(norm, ":")); len(fields) > 0 {
+		switch strings.ToLower(fields[0]) {
+		case "cols", "sort", "wide":
+			if m.currentView != nil && m.currentView.TableMeta != nil {
+				input := norm
+				if !hasExplicitViewScopeFlag(norm) {
+					if scope := tableMetaScopeFlags(m.currentView.TableMeta); scope != "" {
+						input = ":" + fields[0] + " " + scope
+						if len(fields) > 1 {
+							input += " " + strings.Join(fields[1:], " ")
+						}
+					}
+				}
+				originCmd := m.originCmd
+				if originCmd == "" {
+					originCmd = norm
+				}
+				return m.dispatchTier0(
+					engine.Action{Kind: kind, Input: input},
+					originCmd,
+					m.originTarget,
+					false,
+				)
+			}
+		}
 	}
 	originCmd := pickerOriginCommand(norm)
 	return m.dispatchTier0(
@@ -1994,6 +2051,12 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 		}
 		m.clampAllScrollOffsets()
 		return m, nil
+	case ActionOpenColumns:
+		return m.handleOpenColumnsOverlay()
+	case ActionToggleWide:
+		return m.handleToggleWide()
+	case ActionCycleSort:
+		return m.handleCycleSort()
 	case ActionRefresh:
 		return m.handleRefresh()
 	case ActionToggleLive:
@@ -2456,6 +2519,13 @@ func (m *Model) View() tea.View {
 		middleLines = strings.Split(res.Content, "\n")
 	case OverlayHelp:
 		res := RenderHelpOverlayWithVersion(m.keyMap, m.overlayScroll, m.version, m.theme, m.width, bodyH)
+		middleLines = strings.Split(res.Content, "\n")
+	case OverlayColumns:
+		title := ""
+		if m.currentView != nil {
+			title = m.currentView.Title
+		}
+		res := RenderColumnsOverlay(title, m.viewsDir, m.columnsDraft, m.columnsCursor, m.overlayScroll, m.theme, m.width, bodyH)
 		middleLines = strings.Split(res.Content, "\n")
 	default:
 		middleLines = m.renderWorkspaceBody(ws, bodyH)
@@ -3603,4 +3673,202 @@ func padLineSlice(lines []string, width, target int) []string {
 		}
 	}
 	return out
+}
+
+func (m *Model) handleOpenColumnsOverlay() (tea.Model, tea.Cmd) {
+	if m.currentView == nil || m.currentView.Kind != engine.ViewDynamicTable ||
+		m.currentView.TableMeta == nil || !m.currentView.TableMeta.Customizable ||
+		len(m.currentView.TableMeta.Available) == 0 {
+		return m, nil
+	}
+	m.columnsDraft = slices.Clone(m.currentView.TableMeta.Available)
+	m.columnsCursor = 0
+	m.openOverlay(OverlayColumns)
+	return m, nil
+}
+
+func (m *Model) handleToggleWide() (tea.Model, tea.Cmd) {
+	if m.currentView == nil || m.currentView.Kind != engine.ViewDynamicTable ||
+		m.currentView.TableMeta == nil || !m.currentView.TableMeta.Customizable {
+		return m, nil
+	}
+	return m.dispatchColonCommand(":wide", engine.ActionShortcut)
+}
+
+func (m *Model) handleCycleSort() (tea.Model, tea.Cmd) {
+	if m.currentView == nil || m.currentView.Kind != engine.ViewDynamicTable ||
+		m.currentView.TableMeta == nil || len(m.currentView.Columns) == 0 {
+		return m, nil
+	}
+	cols := m.currentView.Columns
+	firstSortCol := cols[0].Name
+	for _, c := range cols {
+		if !strings.EqualFold(c.Name, "NAMESPACE") && !strings.EqualFold(c.Key, "namespace") {
+			firstSortCol = c.Name
+			break
+		}
+	}
+	nextCol := firstSortCol
+	dir := "asc"
+	cur := m.currentView.TableMeta.Sort
+	if cur != nil && strings.TrimSpace(cur.Column) != "" {
+		idx := -1
+		for i, c := range cols {
+			if strings.EqualFold(c.Name, cur.Column) || strings.EqualFold(c.Key, cur.Column) {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			if cur.Ascending {
+				nextCol = cols[idx].Name
+				dir = "desc"
+			} else {
+				nextCol = cols[(idx+1)%len(cols)].Name
+				dir = "asc"
+			}
+		}
+	}
+	return m.dispatchColonCommand(fmt.Sprintf(":sort %s %s", nextCol, dir), engine.ActionShortcut)
+}
+
+func (m *Model) handleColumnsOverlayAction(action KeyAction) (tea.Model, tea.Cmd) {
+	switch action {
+	case ActionScrollDown:
+		if len(m.columnsDraft) > 0 {
+			m.columnsCursor = clampIndex(m.columnsCursor+1, len(m.columnsDraft))
+			m.syncColumnsOverlayScroll()
+		}
+		return m, nil
+	case ActionScrollUp:
+		if len(m.columnsDraft) > 0 {
+			m.columnsCursor = clampIndex(m.columnsCursor-1, len(m.columnsDraft))
+			m.syncColumnsOverlayScroll()
+		}
+		return m, nil
+	case ActionPageDown:
+		if len(m.columnsDraft) > 0 {
+			m.columnsCursor = clampIndex(m.columnsCursor+max(m.height/3, 4), len(m.columnsDraft))
+			m.syncColumnsOverlayScroll()
+		}
+		return m, nil
+	case ActionPageUp:
+		if len(m.columnsDraft) > 0 {
+			m.columnsCursor = clampIndex(m.columnsCursor-max(m.height/3, 4), len(m.columnsDraft))
+			m.syncColumnsOverlayScroll()
+		}
+		return m, nil
+	case ActionScrollTop:
+		m.columnsCursor = 0
+		m.overlayScroll = 0
+		return m, nil
+	case ActionScrollBottom:
+		if len(m.columnsDraft) > 0 {
+			m.columnsCursor = len(m.columnsDraft) - 1
+			m.overlayScroll = m.overlayMaxScrollOffset()
+		}
+		return m, nil
+	case ActionColumnsToggle:
+		m.columnsDraft = toggleColumnDraft(m.columnsDraft, m.columnsCursor)
+		return m, nil
+	case ActionColumnsMoveUp:
+		m.columnsDraft, m.columnsCursor = moveColumnDraft(m.columnsDraft, m.columnsCursor, -1)
+		m.syncColumnsOverlayScroll()
+		return m, nil
+	case ActionColumnsMoveDown:
+		m.columnsDraft, m.columnsCursor = moveColumnDraft(m.columnsDraft, m.columnsCursor, 1)
+		m.syncColumnsOverlayScroll()
+		return m, nil
+	case ActionColumnsApply:
+		specs := visibleColumnSpecs(m.columnsDraft)
+		if len(specs) == 0 {
+			m.statusMsg = "Select at least one column"
+			return m, nil
+		}
+		m.closeOverlay()
+		return m.dispatchColonCommand(":cols set "+strings.Join(specs, ","), engine.ActionShortcut)
+	case ActionColumnsSave:
+		specs := visibleColumnSpecs(m.columnsDraft)
+		if len(specs) == 0 {
+			m.statusMsg = "Select at least one column"
+			return m, nil
+		}
+		m.closeOverlay()
+		return m.dispatchColonCommand(":cols save --columns "+strings.Join(specs, ","), engine.ActionShortcut)
+	case ActionColumnsReset:
+		m.closeOverlay()
+		return m.dispatchColonCommand(":cols reset", engine.ActionShortcut)
+	default:
+		return m, nil
+	}
+}
+
+func (m *Model) syncColumnsOverlayScroll() {
+	maxScroll := m.overlayMaxScrollOffset()
+	if maxScroll <= 0 || len(m.columnsDraft) == 0 {
+		m.overlayScroll = 0
+		return
+	}
+	visibleRows := max(len(m.columnsDraft)-maxScroll, 1)
+	if m.columnsCursor < m.overlayScroll {
+		m.overlayScroll = m.columnsCursor
+	} else if m.columnsCursor >= m.overlayScroll+visibleRows {
+		m.overlayScroll = m.columnsCursor - visibleRows + 1
+	}
+	m.overlayScroll = min(max(m.overlayScroll, 0), maxScroll)
+}
+
+func tableMetaScopeFlags(meta *engine.TableMetadata) string {
+	if meta == nil {
+		return ""
+	}
+	if vk := strings.TrimSpace(meta.ViewKey); vk != "" {
+		return "--view " + vk
+	}
+	if meta.IsAudit {
+		return "--audit"
+	}
+	res := strings.TrimSpace(meta.GVR.Resource)
+	if res == "" {
+		return ""
+	}
+	var gvrToken string
+	if grp := strings.TrimSpace(meta.GVR.Group); grp != "" {
+		if ver := strings.TrimSpace(meta.GVR.Version); ver != "" {
+			gvrToken = grp + "/" + ver + "/" + res
+		} else {
+			gvrToken = grp + "/" + res
+		}
+	} else if ver := strings.TrimSpace(meta.GVR.Version); ver != "" {
+		gvrToken = ver + "/" + res
+	} else {
+		gvrToken = res
+	}
+	scope := "--gvr " + gvrToken
+	if meta.AllNS {
+		scope += " -A"
+	} else if ns := strings.TrimSpace(meta.Namespace); ns != "" {
+		scope += " -n " + ns
+	}
+	return scope
+}
+
+func hasExplicitViewScopeFlag(input string) bool {
+	fields := strings.Fields(strings.TrimSpace(input))
+	for i := 1; i < len(fields); i++ {
+		f := fields[i]
+		switch {
+		case f == "--view" || strings.HasPrefix(f, "--view="):
+			return true
+		case f == "--gvr" || strings.HasPrefix(f, "--gvr="):
+			return true
+		case f == "--audit":
+			return true
+		case f == "-n" || f == "--ns" || strings.HasPrefix(f, "--ns=") || f == "--namespace" || strings.HasPrefix(f, "--namespace="):
+			return true
+		case f == "-A" || f == "--all-ns" || f == "--all-namespaces":
+			return true
+		}
+	}
+	return false
 }

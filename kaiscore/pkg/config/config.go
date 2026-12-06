@@ -138,6 +138,7 @@ type Config struct {
 	K9sFallback K9sFallbackConfig
 	UI          UIConfig
 	Fallback    FallbackPaths
+	ConfigDir   string
 	SourceFile  string
 }
 

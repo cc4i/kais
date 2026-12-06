@@ -1538,4 +1538,73 @@ func TestTUIRootVersionFlagAndOverlayPropagation(t *testing.T) {
 			t.Errorf("help overlay did not reflect injected v0.2.0:\n%s", helpView)
 		}
 	})
+
+	t.Run("views.yaml preferences and non-fatal warnings wire into orchestrator and StartupNotice", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "cfg")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "views.yaml"), []byte("views:\n  v1/pods:\n    columns:\n      - NAME\n      - AGE\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rd := newFakeTUIReader()
+		mgr := &countingContextManager{
+			ContextManager: k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd}),
+		}
+
+		var poCanvas string
+		cmd := newRootCmd(tuiDeps{
+			stdout:     io.Discard,
+			stderr:     io.Discard,
+			auditPath:  filepath.Join(tmp, "audit.jsonl"),
+			sessionDir: filepath.Join(tmp, "sessions"),
+			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+				return mgr, nil
+			},
+			runProgram: func(model tea.Model) error {
+				m, _ := driveModel(t, model.(*tui.Model), 120, 36)
+				poCanvas = tui.SanitizeMultiline(m.View().Content)
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"--config", cfgDir, "--readonly", "--view", ":po"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute with views.yaml failed: %v", err)
+		}
+		if !strings.Contains(poCanvas, "pay-0") || !strings.Contains(poCanvas, "NAME") || strings.Contains(poCanvas, "RESTARTS") {
+			t.Errorf("expected custom views.yaml [NAME AGE] on :po without RESTARTS:\n%s", poCanvas)
+		}
+
+		// Oversized views.yaml degrades with StartupNotice warning rather than failing startup.
+		if err := os.WriteFile(filepath.Join(cfgDir, "views.yaml"), []byte(strings.Repeat("x", 70000)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rdWarn := newFakeTUIReader()
+		mgrWarn := &countingContextManager{
+			ContextManager: k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rdWarn}),
+		}
+		var errCanvas string
+		cmdWarn := newRootCmd(tuiDeps{
+			stdout:     io.Discard,
+			stderr:     io.Discard,
+			auditPath:  filepath.Join(tmp, "audit.jsonl"),
+			sessionDir: filepath.Join(tmp, "sessions"),
+			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+				return mgrWarn, nil
+			},
+			runProgram: func(model tea.Model) error {
+				m, _ := driveModel(t, model.(*tui.Model), 120, 36)
+				errCanvas = tui.SanitizeMultiline(m.View().Content)
+				return nil
+			},
+		})
+		cmdWarn.SetArgs([]string{"--config", cfgDir, "--readonly", "--view", ":po"})
+		if err := cmdWarn.Execute(); err != nil {
+			t.Fatalf("Execute with oversized views.yaml should not abort: %v", err)
+		}
+		if !strings.Contains(errCanvas, "ignored kais views.yaml") {
+			t.Errorf("expected StartupNotice warning for oversized views.yaml:\n%s", errCanvas)
+		}
+	})
 }

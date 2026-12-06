@@ -52,13 +52,14 @@ type hitlFlags struct {
 }
 
 type globalFlags struct {
-	namespace  string
-	context    string
-	kubeconfig string
-	configDir  string
-	format     string
-	readOnly   bool
-	airgapped  bool
+	namespace     string
+	allNamespaces bool
+	context       string
+	kubeconfig    string
+	configDir     string
+	format        string
+	readOnly      bool
+	airgapped     bool
 }
 
 type buildOptions struct {
@@ -80,7 +81,10 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		Short:         "kais — AI-native, model-agnostic Kubernetes SRE engine (headless CLI)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if flags.allNamespaces && cmd.Flags().Changed("namespace") && strings.TrimSpace(flags.namespace) != "" {
+				return errors.New("--all-namespaces (-A) cannot be combined with --namespace (-n)")
+			}
 			return validateFormat(flags.format)
 		},
 	}
@@ -92,6 +96,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	}
 
 	root.PersistentFlags().StringVarP(&flags.namespace, "namespace", "n", "", "Kubernetes namespace scope (empty for all namespaces)")
+	root.PersistentFlags().BoolVarP(&flags.allNamespaces, "all-namespaces", "A", false, "list resources across all namespaces")
 	root.PersistentFlags().StringVar(&flags.context, "context", "", "kubeconfig context to start in (must exist in local kubeconfig)")
 	root.PersistentFlags().StringVar(&flags.kubeconfig, "kubeconfig", "", "explicit kubeconfig file path")
 	root.PersistentFlags().StringVar(&flags.configDir, "config", "", "kais config directory containing kais.yaml")
@@ -203,6 +208,13 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			s2 = rt
 		}
 
+		kaisViews, k9sViews, viewWarns := config.LoadEffectiveViews(cfg)
+		if deps.stderr != nil {
+			for _, w := range viewWarns {
+				_, _ = fmt.Fprintf(deps.stderr, "warning: %s\n", w)
+			}
+		}
+
 		orch := orchestrator.New(orchestrator.Dependencies{
 			ContextManager: mgr,
 			Reader:         reader,
@@ -211,7 +223,10 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			PolicyGate:     gate,
 			Scrubber:       scrubber,
 			ClusterContext: ctxName,
-			Namespace:      flags.namespace,
+			Namespace:      effectiveCLINamespace(flags),
+			ViewsConfig:    kaisViews,
+			K9sViews:       k9sViews,
+			ViewsDir:       cfg.ConfigDir,
 		})
 		return orch, cleanup, nil
 	}
@@ -222,7 +237,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			return nil, err
 		}
 		defer cleanup()
-		act.Namespace = flags.namespace
+		act.Namespace = effectiveCLINamespace(flags)
 		act.Format = flags.format
 		return orch.Dispatch(cmd.Context(), act, nil)
 	}
@@ -234,7 +249,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		defer cleanup()
 
 		startCtx := orch.Workspace().ClusterContext
-		act.Namespace = flags.namespace
+		act.Namespace = effectiveCLINamespace(flags)
 		act.Format = flags.format
 
 		isJSON := strings.EqualFold(strings.TrimSpace(flags.format), "json")
@@ -392,18 +407,25 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	modelsCmd.Flags().BoolVar(&checkFlag, "check", true, "probe reachability and airgap compliance for configured profiles")
 
 	// 8. audit
+	var auditWide bool
+	var auditSort string
+	var auditCols string
 	auditCmd := &cobra.Command{
 		Use:   "audit",
 		Short: "Inspect recorded patch and rollback entries in local audit.jsonl (works offline)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			view, err := dispatch(cmd, buildOptions{allowInClusterFallback: true, allowNoCluster: true}, engine.Action{Kind: engine.ActionCLI, Input: ":audit"})
+			input := buildTableFlagsInput(":audit", auditWide, auditSort, auditCols)
+			view, err := dispatch(cmd, buildOptions{allowInClusterFallback: true, allowNoCluster: true}, engine.Action{Kind: engine.ActionCLI, Input: input})
 			if err != nil {
 				return err
 			}
 			return renderViewSpec(deps.stdout, view, flags.format)
 		},
 	}
+	auditCmd.Flags().BoolVar(&auditWide, "wide", false, "include extra audit columns (TIME, CONTEXT, MODEL)")
+	auditCmd.Flags().StringVar(&auditSort, "sort", "", "sort by column[:asc|:desc]")
+	auditCmd.Flags().StringVar(&auditCols, "cols", "", "comma-separated columns to display")
 
 	// 9. undo
 	var undoDryRun bool
@@ -478,7 +500,119 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	dashCmd.Flags().BoolVar(&dashBottomUp, "bottom-up", false, "reverse blast-radius traversal direction for dash topo/net")
 
 	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, auditCmd, undoCmd, dashCmd)
+
+	registerResourceCLI := func(kind string, aliases []string, short string) {
+		var wide bool
+		var sortFlag, colsFlag string
+		cmd := &cobra.Command{
+			Use:     kind,
+			Aliases: aliases,
+			Short:   short,
+			Args:    cobra.NoArgs,
+			RunE: func(c *cobra.Command, _ []string) error {
+				normNS := effectiveCLINamespace(flags)
+				input := buildResourceCLIInput(kind, normNS, flags.allNamespaces || normNS == "", wide, sortFlag, colsFlag)
+				view, err := dispatch(c, tier0, engine.Action{Kind: engine.ActionCLI, Input: input, Namespace: normNS})
+				if err != nil {
+					return err
+				}
+				return renderViewSpec(deps.stdout, view, flags.format)
+			},
+		}
+		cmd.Flags().BoolVar(&wide, "wide", false, "show additional wide columns")
+		cmd.Flags().StringVar(&sortFlag, "sort", "", "sort by column[:asc|:desc]")
+		cmd.Flags().StringVar(&colsFlag, "cols", "", "comma-separated column names or HEADER:.path specs")
+		root.AddCommand(cmd)
+	}
+
+	type resourceSubSpec struct {
+		use     string
+		aliases []string
+		short   string
+	}
+	for _, spec := range []resourceSubSpec{
+		{"po", []string{"pod", "pods"}, "List Pods with compact CPU/MEM usage"},
+		{"no", []string{"node", "nodes"}, "List cluster Nodes with status, CPU/MEM, and version"},
+		{"deploy", []string{"deployment", "deployments"}, "List Deployments with replica readiness"},
+		{"sts", []string{"statefulset", "statefulsets"}, "List StatefulSets"},
+		{"ds", []string{"daemonset", "daemonsets"}, "List DaemonSets"},
+		{"rs", []string{"replicaset", "replicasets"}, "List ReplicaSets"},
+		{"job", []string{"jobs"}, "List batch Jobs"},
+		{"cj", []string{"cronjob", "cronjobs"}, "List CronJobs"},
+		{"svc", []string{"service", "services"}, "List Services"},
+		{"ing", []string{"ingress", "ingresses"}, "List Ingresses"},
+		{"eps", []string{"endpointslice", "endpointslices"}, "List EndpointSlices"},
+		{"ep", []string{"endpoint", "endpoints"}, "List legacy Endpoints"},
+		{"netpol", []string{"networkpolicy", "networkpolicies"}, "List NetworkPolicies"},
+		{"ev", []string{"event", "events"}, "List cluster Events"},
+		{"cm", []string{"configmap", "configmaps"}, "List ConfigMaps"},
+		{"sec", []string{"secret", "secrets"}, "List Secrets (metadata and key counts only)"},
+		{"pvc", []string{"persistentvolumeclaim", "persistentvolumeclaims"}, "List PersistentVolumeClaims"},
+		{"pv", []string{"persistentvolume", "persistentvolumes"}, "List PersistentVolumes"},
+		{"hpa", []string{"horizontalpodautoscaler", "horizontalpodautoscalers"}, "List HorizontalPodAutoscalers"},
+		{"pdb", []string{"poddisruptionbudget", "poddisruptionbudgets"}, "List PodDisruptionBudgets"},
+		{"ns", []string{"namespace", "namespaces"}, "List Namespaces"},
+		{"crd", []string{"crds", "customresourcedefinition", "customresourcedefinitions"}, "List CustomResourceDefinitions"},
+	} {
+		registerResourceCLI(spec.use, spec.aliases, spec.short)
+	}
+
+	var getWide bool
+	var getSort, getCols string
+	getCmd := &cobra.Command{
+		Use:   "get <kind>",
+		Short: "List any Kubernetes resource kind (including CRDs) with --wide, --sort, or --cols",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			normNS := effectiveCLINamespace(flags)
+			input := buildResourceCLIInput(args[0], normNS, flags.allNamespaces || normNS == "", getWide, getSort, getCols)
+			view, err := dispatch(c, tier0, engine.Action{Kind: engine.ActionCLI, Input: input, Namespace: normNS})
+			if err != nil {
+				return err
+			}
+			return renderViewSpec(deps.stdout, view, flags.format)
+		},
+	}
+	getCmd.Flags().BoolVar(&getWide, "wide", false, "show additional wide columns")
+	getCmd.Flags().StringVar(&getSort, "sort", "", "sort by column[:asc|:desc]")
+	getCmd.Flags().StringVar(&getCols, "cols", "", "comma-separated column names or HEADER:.path specs")
+	root.AddCommand(getCmd)
+
 	return root
+}
+
+func effectiveCLINamespace(flags globalFlags) string {
+	if flags.allNamespaces {
+		return ""
+	}
+	return normalizeCLINamespace(flags.namespace)
+}
+
+func buildResourceCLIInput(kind, normNS string, allNS, wide bool, sortSpec, colsSpec string) string {
+	base := strings.TrimSpace(kind)
+	if allNS || normNS == "" {
+		base += " -A"
+	} else {
+		base += " -n " + normNS
+	}
+	return buildTableFlagsInput(base, wide, sortSpec, colsSpec)
+}
+
+func buildTableFlagsInput(base string, wide bool, sortSpec, colsSpec string) string {
+	var b strings.Builder
+	b.WriteString(base)
+	if wide {
+		b.WriteString(" --wide")
+	}
+	if s := strings.TrimSpace(sortSpec); s != "" {
+		b.WriteString(" --sort=")
+		b.WriteString(s)
+	}
+	if c := strings.TrimSpace(colsSpec); c != "" {
+		b.WriteString(" --cols=")
+		b.WriteString(c)
+	}
+	return b.String()
 }
 
 func validateHITLFlags(hf hitlFlags, readOnly, needDeep, isDiagnose bool) error {
@@ -624,7 +758,7 @@ func handleCLIPendingConfirmation(
 			return rejectAndRender("context changed mid-turn under --yes",
 				fmt.Errorf("refusing --yes: pending context %q differs from starting context %q", pending.Context, startCtx))
 		}
-		if normNS := normalizeCLINamespace(flags.namespace); normNS != "" && pending.Target.Namespace != normNS {
+		if normNS := effectiveCLINamespace(flags); normNS != "" && pending.Target.Namespace != normNS {
 			return rejectAndRender("target namespace outside -n scope under --yes",
 				fmt.Errorf("refusing --yes: target %s is outside requested namespace %q", pending.Target.FQN(), normNS))
 		}

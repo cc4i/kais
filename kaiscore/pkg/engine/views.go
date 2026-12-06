@@ -48,6 +48,14 @@ func FormatHealthView(rep *HealthReport, title string, tier RoutingTier, routerM
 		Rows:       rows,
 		Health:     rep,
 		Chips:      clampChips(chips),
+		TableMeta: &TableMetadata{
+			ViewKey:      "health",
+			Customizable: false,
+			Sort: &SortSpec{
+				Column:    "SEVERITY",
+				Ascending: true,
+			},
+		},
 	}
 }
 

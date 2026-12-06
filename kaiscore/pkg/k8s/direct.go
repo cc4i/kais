@@ -172,39 +172,47 @@ func (d *DirectReader) Metrics(ctx context.Context, ns string) (*engine.MetricsS
 	podMetricsGVR := engine.GVR{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "pods"}
 	nodeMetricsGVR := engine.GVR{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "nodes"}
 
+	var degraded []string
+	podOK := false
+	nodeOK := false
+
 	podDocs, err := d.List(ctx, podMetricsGVR, engine.ListOptions{Namespace: ns})
 	if err != nil {
-		snap.DegradedReason = fmt.Sprintf("metrics-server unavailable: %v", err)
-		return snap, nil
-	}
-	snap.Available = true
-	for _, doc := range podDocs {
-		pm := engine.PodMetrics{
-			Namespace: doc.Ref.Namespace,
-			Name:      doc.Ref.Name,
-		}
-		if containers, ok := doc.Raw["containers"].([]any); ok {
-			for _, c := range containers {
-				cm, ok := c.(map[string]any)
-				if !ok {
-					continue
-				}
-				usage, _ := cm["usage"].(map[string]any)
-				cpu := parseMilliCPU(fmt.Sprint(usage["cpu"]))
-				mem := parseBytes(fmt.Sprint(usage["memory"]))
-				pm.CPUMilli += cpu
-				pm.MemoryBytes += mem
-				pm.Containers = append(pm.Containers, engine.ContainerMetrics{
-					Name:        fmt.Sprint(cm["name"]),
-					CPUMilli:    cpu,
-					MemoryBytes: mem,
-				})
+		degraded = append(degraded, fmt.Sprintf("pod metrics unavailable: %v", err))
+	} else {
+		podOK = true
+		for _, doc := range podDocs {
+			pm := engine.PodMetrics{
+				Namespace: doc.Ref.Namespace,
+				Name:      doc.Ref.Name,
 			}
+			if containers, ok := doc.Raw["containers"].([]any); ok {
+				for _, c := range containers {
+					cm, ok := c.(map[string]any)
+					if !ok {
+						continue
+					}
+					usage, _ := cm["usage"].(map[string]any)
+					cpu := parseMilliCPU(fmt.Sprint(usage["cpu"]))
+					mem := parseBytes(fmt.Sprint(usage["memory"]))
+					pm.CPUMilli += cpu
+					pm.MemoryBytes += mem
+					pm.Containers = append(pm.Containers, engine.ContainerMetrics{
+						Name:        fmt.Sprint(cm["name"]),
+						CPUMilli:    cpu,
+						MemoryBytes: mem,
+					})
+				}
+			}
+			snap.Pods = append(snap.Pods, pm)
 		}
-		snap.Pods = append(snap.Pods, pm)
 	}
 
-	if nodeDocs, nErr := d.List(ctx, nodeMetricsGVR, engine.ListOptions{}); nErr == nil {
+	nodeDocs, nErr := d.List(ctx, nodeMetricsGVR, engine.ListOptions{})
+	if nErr != nil {
+		degraded = append(degraded, fmt.Sprintf("node metrics unavailable: %v", nErr))
+	} else {
+		nodeOK = true
 		for _, doc := range nodeDocs {
 			usage, _ := doc.Raw["usage"].(map[string]any)
 			snap.Nodes = append(snap.Nodes, engine.NodeMetrics{
@@ -215,7 +223,13 @@ func (d *DirectReader) Metrics(ctx context.Context, ns string) (*engine.MetricsS
 		}
 	}
 
-	d.metricsRing.Push(*snap)
+	snap.Available = podOK || nodeOK
+	if len(degraded) > 0 {
+		snap.DegradedReason = strings.Join(degraded, "; ")
+	}
+	if snap.Available {
+		d.metricsRing.Push(*snap)
+	}
 	return snap, nil
 }
 

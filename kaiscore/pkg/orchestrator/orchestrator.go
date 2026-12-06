@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/graph"
 	"github.com/cc4i/kais/kaiscore/pkg/health"
@@ -62,21 +63,38 @@ type Dependencies struct {
 	ClusterContext    string
 	Namespace         string
 	EscalateThreshold float64
+	ViewsConfig       *config.ViewsConfig
+	K9sViews          *config.ViewsConfig
+	ViewsDir          string
 }
 
 // Orchestrator owns the single shared WorkspaceState and unified Action dispatch bus.
 type Orchestrator struct {
 	deps Dependencies
 
-	mu              sync.RWMutex
-	workspace       engine.WorkspaceState
-	contextEpoch    uint64
-	serverVerCtx    string
-	serverVerEpoch  uint64
-	nextTurnID      uint64
-	inFlightTurnID  uint64
-	inFlightCtx     string
-	confirmInFlight int64
+	mu                     sync.RWMutex
+	workspace              engine.WorkspaceState
+	contextEpoch           uint64
+	serverVerCtx           string
+	serverVerEpoch         uint64
+	capsKnown              bool
+	capsCtx                string
+	capsEpoch              uint64
+	metricsServerKnown     bool
+	metricsServerAvailable bool
+	nextTurnID             uint64
+	inFlightTurnID         uint64
+	inFlightCtx            string
+	confirmInFlight        int64
+
+	viewsCfg       *config.ViewsConfig
+	k9sViews       *config.ViewsConfig
+	viewsDir       string
+	sessionViews   map[sessionViewKey]*sessionViewOverride
+	tableSnapshots map[tableSnapshotKey]*tableSnapshot
+	snapshotOrder  []tableSnapshotKey
+	lastTableKey   tableSnapshotKey
+	hasLastTable   bool
 }
 
 var _ engine.PaletteCacheProvider = (*Orchestrator)(nil)
@@ -90,7 +108,14 @@ func New(deps Dependencies) *Orchestrator {
 		deps.EscalateThreshold = 0.60
 	}
 	deps.Namespace = normalizeNamespace(deps.Namespace)
-	o := &Orchestrator{deps: deps}
+	o := &Orchestrator{
+		deps:           deps,
+		viewsCfg:       deps.ViewsConfig.Clone(),
+		k9sViews:       deps.K9sViews.Clone(),
+		viewsDir:       strings.TrimSpace(deps.ViewsDir),
+		sessionViews:   make(map[sessionViewKey]*sessionViewOverride),
+		tableSnapshots: make(map[tableSnapshotKey]*tableSnapshot),
+	}
 	ctxName := deps.ClusterContext
 	if deps.ContextManager != nil {
 		ctxName = deps.ContextManager.CurrentContext()
@@ -385,6 +410,7 @@ func (o *Orchestrator) syncContext() bool {
 		o.workspace.ServerVersion = ""
 		o.serverVerCtx = ""
 		o.serverVerEpoch = 0
+		o.clearTableStateLocked()
 		o.inFlightTurnID = 0
 		o.inFlightCtx = ""
 	}
@@ -511,7 +537,7 @@ func (o *Orchestrator) handleUndo(ctx context.Context, act engine.Action) (*engi
 		return nil, err
 	}
 	if args.list {
-		return o.handleAuditList()
+		return o.handleAuditListWithOptions(args.audit)
 	}
 	return o.executeUndo(ctx, args.auditID, args.dryRun)
 }
@@ -552,104 +578,27 @@ func (o *Orchestrator) executeUndo(ctx context.Context, auditID string, dryOnly 
 	return view, nil
 }
 
-func (o *Orchestrator) handleAuditList() (*engine.ViewSpec, error) {
-	if o.deps.PolicyGate == nil {
-		return nil, errors.New("policy gate not configured")
-	}
-	activeCtx := o.liveContext()
-	rows, warnings, err := o.deps.PolicyGate.ListUndoable(activeCtx, 50)
-	if err != nil {
-		return nil, err
-	}
-	tableRows := make([]engine.TableRow, 0, len(rows))
-	chips := make([]engine.ActionChip, 0, 4)
-	for _, r := range rows {
-		ts := "-"
-		if !r.Timestamp.IsZero() {
-			ts = r.Timestamp.UTC().Format("2006-01-02 15:04:05Z")
-		}
-		target := r.Target.FQN()
-		if target == "" {
-			target = "-"
-		}
-		model := r.Model
-		if model == "" {
-			model = "-"
-		}
-		undoCell := r.Reason
-		sev := engine.SeverityInfo
-		if r.Rollbackable {
-			undoCell = "ready"
-			if len(chips) < 4 {
-				chips = append(chips, engine.ActionChip{
-					Hotkey:  fmt.Sprintf("%d", len(chips)+1),
-					Label:   "Undo " + shortAuditID(r.ID),
-					Command: ":undo " + r.ID + " --dry-run",
-					Tier:    engine.TierLocalFast,
-				})
-			}
-		} else if r.Decision == "denied" || r.Decision == "tool-denied" || r.Decision == "rejected" || r.Decision == "invalidated" {
-			sev = engine.SeverityWarning
-		}
-		tableRows = append(tableRows, engine.TableRow{
-			ID:       r.ID,
-			Cells:    []string{ts, r.ID, r.Context, r.Action, target, r.Decision, model, undoCell},
-			Ref:      nil,
-			Severity: sev,
-		})
-	}
-	ctxLabel := activeCtx
-	if ctxLabel == "" {
-		ctxLabel = "none"
-	}
-	subtitle := fmt.Sprintf("Context %s | %d audit record(s)", ctxLabel, len(tableRows))
-	if len(warnings) > 0 {
-		subtitle += " | Warnings: " + strings.Join(warnings, "; ")
-	}
-	view := &engine.ViewSpec{
-		Kind:       engine.ViewDynamicTable,
-		Title:      "Audit Log",
-		Subtitle:   subtitle,
-		Tier:       engine.TierLocalFast,
-		RouterMode: tier0Mode,
-		Columns: []engine.TableColumn{
-			{Name: "TIME", Key: "time"},
-			{Name: "ID", Key: "id"},
-			{Name: "CONTEXT", Key: "context"},
-			{Name: "ACTION", Key: "action"},
-			{Name: "TARGET", Key: "target"},
-			{Name: "DECISION", Key: "decision"},
-			{Name: "MODEL", Key: "model"},
-			{Name: "UNDO", Key: "undo"},
-		},
-		Rows:  tableRows,
-		Chips: chips,
-	}
-	o.syncWorkspaceView(view)
-	return view, nil
-}
-
-func shortAuditID(id string) string {
-	if len(id) <= 16 {
-		return id
-	}
-	return id[:16]
-}
-
 func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, ns string, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 	switch firstNormalizedToken(act.Input) {
+	case "cols":
+		return o.handleColsCommand(ctx, act.Input)
+	case "sort":
+		return o.handleSortCommand(act.Input)
+	case "wide":
+		return o.handleWideCommand(ctx, act.Input)
 	case "audit":
-		if err := parseAuditArgs(act.Input); err != nil {
+		auditOpts, err := parseAuditArgs(act.Input)
+		if err != nil {
 			return nil, err
 		}
-		return o.handleAuditList()
+		return o.handleAuditListWithOptions(auditOpts)
 	case "undo":
 		args, err := parseUndoArgs(act.Input, true)
 		if err != nil {
 			return nil, err
 		}
 		if args.list {
-			return o.handleAuditList()
+			return o.handleAuditListWithOptions(args.audit)
 		}
 		return o.executeUndo(ctx, args.auditID, args.dryRun)
 	case "models":
@@ -671,6 +620,7 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 		return o.handleCtx(cmd)
 	}
 
+	o.syncContext()
 	ctxName, reader, err := o.active()
 	if err != nil {
 		return nil, err
@@ -701,6 +651,7 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 			return nil, err
 		}
 		view := engine.FormatHealthView(rep, "Cluster Health Report", engine.TierLocalFast, tier0Mode, nil)
+		o.cacheFixedSortableView(ctxName, "health", view)
 		o.syncWorkspaceView(view)
 		return view, nil
 
@@ -710,6 +661,7 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 			return nil, err
 		}
 		view := engine.FormatHealthView(rep, "Kubernetes Upgrade Readiness", engine.TierLocalFast, tier0Mode, nil)
+		o.cacheFixedSortableView(ctxName, "upgrade-check", view)
 		o.syncWorkspaceView(view)
 		return view, nil
 
@@ -768,14 +720,7 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 		if engine.IsClusterScopedGVR(gvr) {
 			listNS = ""
 		}
-		docs, err := reader.List(ctx, gvr, engine.ListOptions{Namespace: listNS})
-		if err != nil {
-			return nil, err
-		}
-		view := engine.FormatResourceTable(tier0Title(cmd.verb, gvr, listNS, ctxName), gvr, docs, engine.TierLocalFast)
-		view.RouterMode = tier0Mode
-		o.syncWorkspaceView(view)
-		return view, nil
+		return o.renderResourceList(ctx, tier0Title(cmd.verb, gvr, listNS, ctxName), gvr, listNS, ctxName, reader, cmd)
 	}
 }
 
@@ -788,9 +733,9 @@ func (o *Orchestrator) refreshServerVersionIfNeeded(ctx context.Context, ctxName
 		return
 	}
 	o.mu.RLock()
-	cached := o.workspace.ServerVersion != "" &&
-		o.serverVerCtx == ctxName &&
-		o.serverVerEpoch == epoch &&
+	cached := o.capsKnown &&
+		o.capsCtx == ctxName &&
+		o.capsEpoch == epoch &&
 		o.workspace.ClusterContext == ctxName &&
 		o.contextEpoch == epoch
 	o.mu.RUnlock()
@@ -801,18 +746,22 @@ func (o *Orchestrator) refreshServerVersionIfNeeded(ctx context.Context, ctxName
 	if err != nil || caps == nil {
 		return
 	}
-	ver := strings.TrimSpace(caps.ServerVersion)
-	if ver == "" {
-		return
-	}
 	if o.liveContext() != ctxName || o.liveContextEpoch() != epoch {
 		return
 	}
+	ver := strings.TrimSpace(caps.ServerVersion)
 	o.mu.Lock()
 	if o.workspace.ClusterContext == ctxName && o.contextEpoch == epoch {
-		o.workspace.ServerVersion = ver
-		o.serverVerCtx = ctxName
-		o.serverVerEpoch = epoch
+		o.capsKnown = true
+		o.capsCtx = ctxName
+		o.capsEpoch = epoch
+		o.metricsServerKnown = true
+		o.metricsServerAvailable = caps.MetricsServer
+		if ver != "" {
+			o.workspace.ServerVersion = ver
+			o.serverVerCtx = ctxName
+			o.serverVerEpoch = epoch
+		}
 	}
 	o.mu.Unlock()
 }

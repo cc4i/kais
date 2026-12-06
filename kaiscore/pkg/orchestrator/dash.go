@@ -25,6 +25,7 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		}
 		pods, _ := reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: ns})
 		view := engine.FormatDashSREView(rep, len(pods), tier0Mode)
+		o.cacheFixedSortableView(ctxName, "dash-sre", view)
 		o.syncWorkspaceView(view)
 		return view, nil
 

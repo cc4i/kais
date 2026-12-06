@@ -335,3 +335,151 @@ func TestMetricsRingContextResetAndBoundedCapacity(t *testing.T) {
 		t.Fatalf("ring.Latest() = (%+v, %v), want prod-b", latest, ok)
 	}
 }
+
+func TestDirectReaderMetricsPodTimeoutOrRBACPreservesNodeMetricsAndRing(t *testing.T) {
+	t.Parallel()
+
+	scheme := newTestScheme()
+	gvrListKinds := map[schema.GroupVersionResource]string{
+		{Group: "", Version: "v1", Resource: "nodes"}:                    "NodeList",
+		{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "pods"}:  "PodMetricsList",
+		{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "nodes"}: "NodeMetricsList",
+	}
+	nodeObj := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Node",
+			"metadata":   map[string]any{"name": "node-a"},
+			"status": map[string]any{
+				"allocatable": map[string]any{"cpu": "4", "memory": "8Gi"},
+			},
+		},
+	}
+	nodeMetric := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "metrics.k8s.io/v1beta1",
+			"kind":       "NodeMetrics",
+			"metadata":   map[string]any{"name": "node-a"},
+			"usage":      map[string]any{"cpu": "500m", "memory": "256Mi"},
+		},
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrListKinds, nodeObj)
+	dyn.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetResource().Group == "metrics.k8s.io" {
+			return true, nil, fmt.Errorf("pods.metrics.k8s.io is forbidden: RBAC denied")
+		}
+		return false, nil, nil
+	})
+	dyn.PrependReactor("list", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetResource().Group == "metrics.k8s.io" {
+			return true, &unstructured.UnstructuredList{
+				Object: map[string]any{"apiVersion": "metrics.k8s.io/v1beta1", "kind": "NodeMetricsList"},
+				Items:  []unstructured.Unstructured{*nodeMetric},
+			}, nil
+		}
+		return false, nil, nil
+	})
+	typed := k8sfake.NewClientset()
+	reader := k8s.NewDirectReader(&fakeClusterHelper{typed: typed}, dyn, "prod-gke")
+	ring := reader.MetricsRing()
+
+	snap, err := reader.Metrics(context.Background(), "prod")
+	if err != nil {
+		t.Fatalf("Metrics should degrade gracefully when pod metrics fail and node metrics succeed: %v", err)
+	}
+	if !snap.Available || len(snap.Nodes) != 1 || snap.Nodes[0].Name != "node-a" || snap.Nodes[0].CPUMilli != 500 || snap.Nodes[0].MemoryBytes != 256<<20 {
+		t.Fatalf("unexpected degraded MetricsSnapshot: %+v", snap)
+	}
+	if snap.DegradedReason == "" {
+		t.Errorf("expected DegradedReason recording pod metrics failure")
+	}
+	if latest, ok := ring.Latest(); !ok || len(latest.Nodes) != 1 {
+		t.Fatalf("expected MetricsRing to record partial NodeMetrics, got (%+v, %v)", latest, ok)
+	}
+}
+
+func TestDiscoveryRegistryAliasParityAcrossAll21KindsAndEndpoints(t *testing.T) {
+	t.Parallel()
+
+	typed := k8sfake.NewClientset()
+	reg := k8s.NewDiscoveryRegistry(typed.Discovery())
+
+	cases := []struct {
+		alias string
+		want  engine.GVR
+	}{
+		{"po", engine.GVRPods},
+		{"pod", engine.GVRPods},
+		{"pods", engine.GVRPods},
+		{"no", engine.GVRNodes},
+		{"node", engine.GVRNodes},
+		{"nodes", engine.GVRNodes},
+		{"deploy", engine.GVRDeployments},
+		{"deployment", engine.GVRDeployments},
+		{"deployments", engine.GVRDeployments},
+		{"sts", engine.GVRStatefulSets},
+		{"statefulset", engine.GVRStatefulSets},
+		{"statefulsets", engine.GVRStatefulSets},
+		{"ds", engine.GVRDaemonSets},
+		{"daemonset", engine.GVRDaemonSets},
+		{"daemonsets", engine.GVRDaemonSets},
+		{"rs", engine.GVRReplicaSets},
+		{"replicaset", engine.GVRReplicaSets},
+		{"replicasets", engine.GVRReplicaSets},
+		{"job", engine.GVRJobs},
+		{"jobs", engine.GVRJobs},
+		{"cj", engine.GVRCronJobs},
+		{"cronjob", engine.GVRCronJobs},
+		{"cronjobs", engine.GVRCronJobs},
+		{"svc", engine.GVRServices},
+		{"service", engine.GVRServices},
+		{"services", engine.GVRServices},
+		{"ing", engine.GVRIngresses},
+		{"ingress", engine.GVRIngresses},
+		{"ingresses", engine.GVRIngresses},
+		{"eps", engine.GVREndpointSlices},
+		{"endpointslice", engine.GVREndpointSlices},
+		{"endpointslices", engine.GVREndpointSlices},
+		{"ep", engine.GVREndpoints},
+		{"endpoint", engine.GVREndpoints},
+		{"endpoints", engine.GVREndpoints},
+		{"netpol", engine.GVRNetworkPolicies},
+		{"networkpolicy", engine.GVRNetworkPolicies},
+		{"networkpolicies", engine.GVRNetworkPolicies},
+		{"ev", engine.GVREvents},
+		{"event", engine.GVREvents},
+		{"events", engine.GVREvents},
+		{"cm", engine.GVRConfigMaps},
+		{"configmap", engine.GVRConfigMaps},
+		{"configmaps", engine.GVRConfigMaps},
+		{"sec", engine.GVRSecrets},
+		{"secret", engine.GVRSecrets},
+		{"secrets", engine.GVRSecrets},
+		{"pvc", engine.GVRPersistentVolumeClaims},
+		{"persistentvolumeclaim", engine.GVRPersistentVolumeClaims},
+		{"persistentvolumeclaims", engine.GVRPersistentVolumeClaims},
+		{"pv", engine.GVRPersistentVolumes},
+		{"persistentvolume", engine.GVRPersistentVolumes},
+		{"persistentvolumes", engine.GVRPersistentVolumes},
+		{"hpa", engine.GVRHorizontalPodAutoscalers},
+		{"horizontalpodautoscaler", engine.GVRHorizontalPodAutoscalers},
+		{"horizontalpodautoscalers", engine.GVRHorizontalPodAutoscalers},
+		{"pdb", engine.GVRPodDisruptionBudgets},
+		{"poddisruptionbudget", engine.GVRPodDisruptionBudgets},
+		{"poddisruptionbudgets", engine.GVRPodDisruptionBudgets},
+		{"ns", engine.GVRNamespaces},
+		{"namespace", engine.GVRNamespaces},
+		{"namespaces", engine.GVRNamespaces},
+		{"crd", engine.GVRCustomResourceDefs},
+		{"crds", engine.GVRCustomResourceDefs},
+		{"customresourcedefinition", engine.GVRCustomResourceDefs},
+		{"customresourcedefinitions", engine.GVRCustomResourceDefs},
+	}
+
+	for _, tc := range cases {
+		got, err := reg.ResolveGVR(context.Background(), tc.alias)
+		if err != nil || got != tc.want {
+			t.Errorf("ResolveGVR(%q) = (%+v, %v), want %+v", tc.alias, got, err, tc.want)
+		}
+	}
+}

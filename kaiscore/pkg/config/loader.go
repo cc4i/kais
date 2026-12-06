@@ -120,6 +120,7 @@ func Load(opts LoadOptions) (*Config, error) {
 	cfg := defaultConfig()
 
 	cfgDir := resolveKaisConfigDir(opts.ConfigDir)
+	cfg.ConfigDir = cfgDir
 	cfgPath := filepath.Join(cfgDir, "kais.yaml")
 
 	data, err := os.ReadFile(cfgPath) //nolint:gosec // cfgPath resolves locally via resolveKaisConfigDir
@@ -703,6 +704,11 @@ func validateAirgappedProfiles(profiles map[string]engine.ModelProfile) error {
 		}
 	}
 	return nil
+}
+
+// DefaultConfigDir returns the resolved kais configuration directory using KAIS_CONFIG_DIR, XDG_CONFIG_HOME, or ~/.config/kais.
+func DefaultConfigDir() string {
+	return resolveKaisConfigDir("")
 }
 
 func resolveKaisConfigDir(override string) string {

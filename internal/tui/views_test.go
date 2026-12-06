@@ -1619,3 +1619,139 @@ func TestRenderLineWrappingAndHelpBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderDynamicTableSortIndicatorWidthRightAlignAndMutedDash(t *testing.T) {
+	t.Parallel()
+
+	theme := tui.DefaultTheme()
+	view := &engine.ViewSpec{
+		Kind:  engine.ViewDynamicTable,
+		Title: "Pods (prod)",
+		Tier:  engine.TierLocalFast,
+		Columns: []engine.TableColumn{
+			{Name: "NAME", Key: "name"},
+			{Name: "CPU", Key: "cpu", Align: "right"},
+			{Name: "%CPU/L", Key: "%cpu/l", Align: "right"},
+			{Name: "ALLOWED", Key: "allowed", Align: "right"},
+			{Name: "AGE", Key: "age", Align: "right"},
+		},
+		Rows: []engine.TableRow{
+			{ID: "prod/api-0", Cells: []string{"api-0", "45m", "92%", "0", "5m"}, Severity: engine.SeverityWarning},
+			{ID: "prod/api-1", Cells: []string{"api-1", "-", "-", "1", "12m"}, Severity: engine.SeverityWarning},
+		},
+		TableMeta: &engine.TableMetadata{
+			Customizable: true,
+			Sort:         &engine.SortSpec{Column: "CPU", Ascending: false},
+		},
+	}
+
+	res := tui.RenderCanvas(view, tui.CanvasState{}, theme, 60, 14)
+	assertRenderBoundsAndClean(t, "sort-width-right-align", res.Content, 60, 14)
+	plain := tui.SanitizeMultiline(res.Content)
+	if !strings.Contains(plain, "CPU ▼") {
+		t.Errorf("expected full untruncated 'CPU ▼' sort indicator in header:\n%s", plain)
+	}
+	// Right-aligned "45m" under "CPU ▼" (width 5) -> "  45m"
+	if !strings.Contains(plain, "  45m") {
+		t.Errorf("expected right-aligned '  45m' under 'CPU ▼':\n%s", plain)
+	}
+
+	// Narrower width budget must still preserve "CPU ▼" without truncating the 3-char header to "CP..." or "C▼".
+	narrow := tui.RenderCanvas(view, tui.CanvasState{}, theme, 42, 12)
+	narrowPlain := tui.SanitizeMultiline(narrow.Content)
+	if !strings.Contains(narrowPlain, "CPU ▼") {
+		t.Errorf("narrow layout truncated 'CPU ▼':\n%s", narrowPlain)
+	}
+
+	// Verify "-" metric cell renders identically muted whether row.Severity is SeverityWarning or empty,
+	// whereas "92%" (%CPU/L >=90) renders distinct critical style.
+	rowWarn := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		Title:     "Pods (prod)",
+		Tier:      engine.TierLocalFast,
+		Columns:   []engine.TableColumn{{Name: "NAME", Key: "name"}, {Name: "%CPU/L", Key: "%cpu/l", Align: "right"}, {Name: "ALLOWED", Key: "allowed", Align: "right"}},
+		Rows:      []engine.TableRow{{ID: "1", Cells: []string{"a", "-", "0"}, Severity: engine.SeverityWarning}},
+		TableMeta: &engine.TableMetadata{Customizable: true},
+	}
+	rowCalm := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		Title:     "Pods (prod)",
+		Tier:      engine.TierLocalFast,
+		Columns:   rowWarn.Columns,
+		Rows:      []engine.TableRow{{ID: "1", Cells: []string{"a", "-", "0"}}},
+		TableMeta: &engine.TableMetadata{Customizable: true},
+	}
+	ansiWarn := tui.RenderCanvas(rowWarn, tui.CanvasState{Cursor: 99}, theme, 40, 10).Content
+	ansiCalm := tui.RenderCanvas(rowCalm, tui.CanvasState{Cursor: 99}, theme, 40, 10).Content
+	if ansiWarn != ansiCalm {
+		t.Errorf("expected '-' and ALLOWED to use role styles regardless of row.Severity")
+	}
+}
+
+func TestRenderHelpOverlayExact40LineCeiling(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+	theme := tui.DefaultTheme()
+	sections := tui.HelpSections(km)
+	_ = sections
+
+	res96 := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
+	assertRenderBoundsAndClean(t, "help-exact-40-96x44", res96.Content, 96, 44)
+	if res96.TotalLines != 40 {
+		t.Fatalf("HelpOverlay TotalLines = %d, want exact 40/40", res96.TotalLines)
+	}
+	plain := tui.SanitizeMultiline(res96.Content)
+	if !strings.Contains(plain, "c/W/s") {
+		t.Errorf("HelpOverlay missing c/W/s binding:\n%s", plain)
+	}
+
+	res46 := tui.RenderHelpOverlay(km, 0, theme, 96, 46)
+	if res46.MaxScroll != 0 {
+		t.Errorf("HelpOverlay 96x46 MaxScroll = %d, want 0", res46.MaxScroll)
+	}
+}
+
+func TestFormatPaneTitleCoversAll21AliasedResources(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"PO (prod)", "Pods (prod)"},
+		{"NO (prod-gke)", "Nodes"},
+		{"DEPLOY (prod)", "Deployments (prod)"},
+		{"STS (prod)", "StatefulSets (prod)"},
+		{"DS (prod)", "DaemonSets (prod)"},
+		{"RS (prod)", "ReplicaSets (prod)"},
+		{"JOB (prod)", "Jobs (prod)"},
+		{"CJ (prod)", "CronJobs (prod)"},
+		{"SVC (prod)", "Services (prod)"},
+		{"ING (prod)", "Ingresses (prod)"},
+		{"EPS (prod)", "EndpointSlices (prod)"},
+		{"ENDPOINTSLICES (prod)", "EndpointSlices (prod)"},
+		{"EP (prod)", "Endpoints (prod)"},
+		{"ENDPOINTS (prod)", "Endpoints (prod)"},
+		{"NETPOL (prod)", "NetworkPolicies (prod)"},
+		{"EV (prod)", "Events (prod)"},
+		{"CM (prod)", "ConfigMaps (prod)"},
+		{"SEC (prod)", "Secrets (prod)"},
+		{"PVC (prod)", "PVCs (prod)"},
+		{"PERSISTENTVOLUMECLAIMS (prod)", "PVCs (prod)"},
+		{"PV (prod-gke)", "PersistentVolumes"},
+		{"HPA (prod)", "HPAs (prod)"},
+		{"PDB (prod)", "PDBs (prod)"},
+		{"NS", "Namespaces"},
+		{"CRD (prod-gke)", "CRDs"},
+		{"CUSTOMRESOURCEDEFINITIONS (prod-gke)", "CRDs"},
+	}
+
+	ws := engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "default"}
+	for _, tc := range cases {
+		v := &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: tc.raw}
+		if got := tui.FormatPaneTitle(v, ws); got != tc.want {
+			t.Errorf("FormatPaneTitle(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

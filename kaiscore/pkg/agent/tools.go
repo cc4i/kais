@@ -318,7 +318,17 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		if err != nil {
 			return nil, err
 		}
-		view := engine.FormatResourceTable(resourceTitle(gvr, ns, ctxName), gvr, docs, engine.TierSystem2Deep)
+		view := engine.FormatResourceTableWithOptions(resourceTitle(gvr, ns, ctxName), gvr, docs, engine.ResourceTableOptions{
+			Tier:          engine.TierSystem2Deep,
+			AllNamespaces: ns == "" && !engine.IsClusterScopedGVR(gvr),
+			Namespace:     ns,
+			ScrubCell: func(_, val string) string {
+				if d.scrubber == nil {
+					return val
+				}
+				return d.scrubber.ScrubText(val)
+			},
+		})
 		d.capture(view)
 		cols := make([]string, 0, len(view.Columns))
 		for _, c := range view.Columns {
@@ -329,7 +339,15 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 			if i >= maxListRowsForModel {
 				break
 			}
-			rows = append(rows, append([]string(nil), r.Cells...))
+			scrubbed := make([]string, len(r.Cells))
+			for j, cell := range r.Cells {
+				if d.scrubber != nil {
+					scrubbed[j] = d.scrubber.ScrubText(cell)
+				} else {
+					scrubbed[j] = cell
+				}
+			}
+			rows = append(rows, scrubbed)
 		}
 		return map[string]any{
 			"context": ctxName, "resource": gvr.String(), "namespace": ns,

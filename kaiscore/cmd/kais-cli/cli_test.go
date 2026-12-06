@@ -55,6 +55,28 @@ func (f *cliFakeReader) ResolveGVR(_ context.Context, short string) (engine.GVR,
 		return engine.GVRDeployments, nil
 	case "no", "node", "nodes":
 		return engine.GVRNodes, nil
+	case "svc", "service", "services":
+		return engine.GVRServices, nil
+	case "ev", "event", "events":
+		return engine.GVREvents, nil
+	case "pvc", "persistentvolumeclaim", "persistentvolumeclaims":
+		return engine.GVRPersistentVolumeClaims, nil
+	case "pv", "persistentvolume", "persistentvolumes":
+		return engine.GVRPersistentVolumes, nil
+	case "netpol", "networkpolicy", "networkpolicies":
+		return engine.GVRNetworkPolicies, nil
+	case "crd", "crds", "customresourcedefinition", "customresourcedefinitions":
+		return engine.GVRCustomResourceDefs, nil
+	case "eps", "endpointslice", "endpointslices":
+		return engine.GVREndpointSlices, nil
+	case "ep", "endpoint", "endpoints":
+		return engine.GVREndpoints, nil
+	case "sec", "secret", "secrets":
+		return engine.GVRSecrets, nil
+	case "cm", "configmap", "configmaps":
+		return engine.GVRConfigMaps, nil
+	case "ns", "namespace", "namespaces":
+		return engine.GVRNamespaces, nil
 	default:
 		return engine.GVRPods, nil
 	}
@@ -371,7 +393,7 @@ ai:
 		t.Fatalf("ask json failed: %v\n%s", err, outAskJSON)
 	}
 	var askView engine.ViewSpec
-	if err := json.Unmarshal([]byte(outAskJSON), &askView); err != nil || askView.Kind != engine.ViewDynamicTable || len(askView.Columns) != 4 || askView.Columns[0].Name != "NAME" || askView.Tier != engine.TierSystem2Deep {
+	if err := json.Unmarshal([]byte(outAskJSON), &askView); err != nil || askView.Kind != engine.ViewDynamicTable || len(askView.Columns) != 7 || askView.Columns[0].Name != "NAME" || askView.Tier != engine.TierSystem2Deep {
 		t.Fatalf("ask JSON unexpected: err=%v view=%+v", err, askView)
 	}
 	if strings.Contains(askView.Subtitle, "[system2-deep") {
@@ -1463,5 +1485,151 @@ func TestCLIVersionFlagAndDepsStdout(t *testing.T) {
 				t.Fatalf("unexpected stderr: %q", stderr.String())
 			}
 		})
+	}
+}
+
+func TestCLINSAllAndDashMirrorAllNamespacesColumnVisibility(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	fix := newCLIFixture()
+	fix.docs[engine.GVRPods] = append(fix.docs[engine.GVRPods], engine.ResourceDoc{
+		APIVersion: "v1", Kind: "Pod",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "staging", Name: "web-2"},
+		Raw: map[string]any{"status": map[string]any{"phase": "Running"}},
+	})
+	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
+		return k8s.NewStaticContextManager("staging-gke",
+			k8s.StaticContext{Name: "staging-gke", Cluster: "gke-staging", Reader: fix},
+		), nil
+	}
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-ns-scope"), "")
+
+	// Single-NS (-n prod) hides NAMESPACE column.
+	outProdJSON, err := h.run(cfgDir, "po", "-n", "prod", "--format", "json")
+	if err != nil {
+		t.Fatalf("po -n prod failed: %v\n%s", err, outProdJSON)
+	}
+	var prodView engine.ViewSpec
+	if err := json.Unmarshal([]byte(outProdJSON), &prodView); err != nil {
+		t.Fatalf("unmarshal po -n prod: %v", err)
+	}
+	if prodView.Columns[0].Name == "NAMESPACE" {
+		t.Errorf("po -n prod must hide NAMESPACE, got %+v", prodView.Columns)
+	}
+
+	// -A, -n all, -n -, and omitted -n all show NAMESPACE column.
+	for _, args := range [][]string{
+		{"po", "-A", "--format", "json"},
+		{"po", "-n", "all", "--format", "json"},
+		{"po", "-n", "-", "--format", "json"},
+		{"po", "--format", "json"},
+	} {
+		out, err := h.run(cfgDir, args...)
+		if err != nil {
+			t.Fatalf("%v failed: %v\n%s", args, err, out)
+		}
+		var v engine.ViewSpec
+		if err := json.Unmarshal([]byte(out), &v); err != nil {
+			t.Fatalf("unmarshal %v: %v", args, err)
+		}
+		if len(v.Columns) == 0 || v.Columns[0].Name != "NAMESPACE" {
+			t.Errorf("%v must show NAMESPACE column first, got %+v", args, v.Columns)
+		}
+		if len(v.Rows) != 2 {
+			t.Errorf("%v expected 2 pods across namespaces, got %d", args, len(v.Rows))
+		}
+	}
+
+	// -A combined with explicit -n must fail fast.
+	if _, err := h.run(cfgDir, "po", "-A", "-n", "prod"); err == nil {
+		t.Errorf("expected -A combined with -n prod to fail")
+	}
+}
+
+func TestCLITableRightAlignmentSortHeaderAndMarkdownAlignment(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	fix := newCLIFixture()
+	fix.docs[engine.GVRServices] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "Service",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "prod", Name: "checkout"},
+		Raw: map[string]any{"spec": map[string]any{"type": "ClusterIP", "clusterIP": "10.96.0.5"}},
+	}}
+	fix.docs[engine.GVRPersistentVolumeClaims] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "PersistentVolumeClaim",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "persistentvolumeclaims", Namespace: "prod", Name: "data-pvc"},
+		Raw: map[string]any{"status": map[string]any{"phase": "Bound", "capacity": map[string]any{"storage": "20Gi"}}},
+	}}
+	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
+		return k8s.NewStaticContextManager("staging-gke",
+			k8s.StaticContext{Name: "staging-gke", Cluster: "gke-staging", Reader: fix},
+		), nil
+	}
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-align"), "")
+	if err := os.WriteFile(filepath.Join(cfgDir, "views.yaml"), []byte("views:\n  v1/pods:\n    columns:\n      - NAME\n      - RESTARTS\n      - AGE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Subcommands & get <kind> with --wide --sort --cols
+	outTable, err := h.run(cfgDir, "po", "-n", "prod", "--sort", "restarts:desc", "--format", "table")
+	if err != nil {
+		t.Fatalf("po --sort restarts:desc table failed: %v\n%s", err, outTable)
+	}
+	if !strings.Contains(outTable, "RESTARTS ▼") {
+		t.Errorf("table output missing descending sort indicator 'RESTARTS ▼':\n%s", outTable)
+	}
+	// Right-aligned numeric value "2" in "RESTARTS ▼" (width 10) must be left-padded with spaces.
+	lines := strings.Split(strings.TrimSpace(outTable), "\n")
+	var foundPadded bool
+	for _, ln := range lines {
+		if strings.Contains(ln, "checkout-api-1") && strings.Contains(ln, "         2") {
+			foundPadded = true
+		}
+	}
+	if !foundPadded {
+		t.Errorf("expected right-aligned space padding for RESTARTS in table:\n%s", outTable)
+	}
+
+	// 2. Markdown emits ---: for Align=="right" columns and sort header indicator.
+	outMD, err := h.run(cfgDir, "po", "-n", "prod", "--sort", "name:asc", "--format", "md")
+	if err != nil {
+		t.Fatalf("po md failed: %v\n%s", err, outMD)
+	}
+	if !strings.Contains(outMD, "NAME ▲") || !strings.Contains(outMD, "| :--- | ---: | ---: |") {
+		t.Errorf("markdown missing 'NAME ▲' or ---: right alignment separator:\n%s", outMD)
+	}
+
+	// 3. JSON output remains pure ViewSpec JSON without mutating Column.Name with arrows.
+	outJSON, err := h.run(cfgDir, "po", "-n", "prod", "--sort", "name:asc", "--format", "json")
+	if err != nil {
+		t.Fatalf("po json failed: %v", err)
+	}
+	var jView engine.ViewSpec
+	if err := json.Unmarshal([]byte(outJSON), &jView); err != nil {
+		t.Fatalf("unmarshal po json: %v", err)
+	}
+	if jView.Columns[0].Name != "NAME" || jView.TableMeta == nil || jView.TableMeta.Sort == nil || jView.TableMeta.Sort.Column != "NAME" {
+		t.Errorf("json ViewSpec corrupted or missing TableMeta.Sort: %+v", jView)
+	}
+
+	// 4. Other resource subcommands + get + audit flags.
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"svc", "-n", "prod", "--wide"}, "SELECTOR"},
+		{[]string{"pvc", "-n", "prod"}, "data-pvc"},
+		{[]string{"get", "deploy", "-n", "prod", "--cols", "NAME,READY"}, "checkout-api"},
+		{[]string{"audit", "--wide", "--sort", "action:asc"}, "MODEL"},
+	} {
+		out, err := h.run(cfgDir, tc.args...)
+		if err != nil {
+			t.Fatalf("%v failed: %v\n%s", tc.args, err, out)
+		}
+		if !strings.Contains(out, tc.want) {
+			t.Errorf("%v output missing %q:\n%s", tc.args, tc.want, out)
+		}
 	}
 }
