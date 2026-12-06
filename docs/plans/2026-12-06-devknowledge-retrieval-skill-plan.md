@@ -1,7 +1,8 @@
 ---
 slug: devknowledge-retrieval-skill
 kind: plan
-status: in-progress
+status: shipped
+shipped: ca7bb01
 parent: docs/specs/2026-12-06-devknowledge-retrieval-skill-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-06-devknowledge-retrieval-skill-design.md
 **Linked Spec**: [`docs/specs/2026-12-06-devknowledge-retrieval-skill-design.md`](../specs/2026-12-06-devknowledge-retrieval-skill-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-06  
-**Status**: In Progress
+**Status**: Shipped (`ca7bb01`)
 
 ---
 
@@ -60,7 +61,7 @@ parent: docs/specs/2026-12-06-devknowledge-retrieval-skill-design.md
 ### Execution Group 3: Conditional Runtime Wiring, Closer Cleanup, Docs & Full Proof (TDD)
 - [x] **Step 3.1 (Red)**: Add `TestRuntimeDevKnowledgeSkillConditionalLoading` in `kaiscore/pkg/agent/agent_test.go` verifying: (a) when enabled (`GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY` or `DEVELOPERKNOWLEDGE_API_KEY`) and `Airgapped=false`, `Runtime.Analyze` surfaces `retrieving-developer-knowledge` in `UsedSkills`, sends it in the Gemini request skill catalog, and advertises it alongside `devknowledge_*` in `buildAgentInstruction`; (b) under `--airgapped`, `DeveloperKnowledge.Enabled=false`, or missing API key, `UsedSkills` and prompt instructions exclude `retrieving-developer-knowledge` and include only the 5 core SRE skills; (c) update `mcp_test.go` `buildAgentInstruction` assertions for `hasDevKnowledge=true` and `hasDevKnowledge=false`; and (d) verify `NewRuntime` closes opened `mcpBuilt.closers` when post-MCP initialization fails (for example invalid `SessionDir` file path). Confirm Red failure.
 - [x] **Step 3.2 (Green)**: In `kaiscore/pkg/agent/runtime.go`, build `mcpBuilt := buildMCPToolsets(cfg, profile)` before `NewSkillsToolsetWithOptions(ctx, SkillsOptions{UserSkillsDir: cfg.UserSkillsDir, EnableDevKnowledge: mcpBuilt.hasDevKnowledge})`, close `mcpBuilt.closers` via `closeMCPToolsets(mcpBuilt.closers)` on any post-MCP `NewRuntime` error return, and update `buildAgentInstruction` to instruct loading `retrieving-developer-knowledge` when `hasDevKnowledge == true`. Confirm all `pkg/agent` tests pass.
-- [ ] **Step 3.3 (Docs, Governance & Full Proof)**: Update `docs/FEATURE-MAP.md` and `docs/plans/00-ROADMAP.md`, regenerate `docs/INDEX.md`, run `GOPROXY=off make verify && GOPROXY=off make eval && make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...) && GOPROXY=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./... && python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, and ensure uncapped `golangci-lint` reports `0 issues.` across both modules.
+- [x] **Step 3.3 (Docs, Governance & Full Proof)**: Update `docs/FEATURE-MAP.md` and `docs/plans/00-ROADMAP.md`, regenerate `docs/INDEX.md`, run `GOPROXY=off make verify && GOPROXY=off make eval && make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...) && GOPROXY=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./... && python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, and ensure uncapped `golangci-lint` reports `0 issues.` across both modules.
 
 ---
 
@@ -77,10 +78,10 @@ parent: docs/specs/2026-12-06-devknowledge-retrieval-skill-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `GOPROXY=off make verify` exits code `0` (includes `golangci-lint` `0 issues.` across both Go modules, `-race` unit/integration tests, `check_docs_chain.py`, `check_feature_map.py`, zero `TODO`/`FIXME` stubs).
-- [ ] **Command**: `GOPROXY=off make eval` exits code `0` (`47/47` regression checks, SHA-256 dataset lock verified, `3/3` mutant graders caught).
-- [ ] **Command**: `make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./...) && GOPROXY=off GOOS=windows go vet ./...` exits code `0`.
-- [ ] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
+- [x] **Command**: `GOPROXY=off make verify` exits code `0` (includes `golangci-lint` `0 issues.` across both Go modules, `-race` unit/integration tests, `check_docs_chain.py`, `check_feature_map.py`, zero `TODO`/`FIXME` stubs).
+- [x] **Command**: `GOPROXY=off make eval` exits code `0` (`47/47` regression checks, SHA-256 dataset lock verified, `3/3` mutant graders caught).
+- [x] **Command**: `make check-bands && (cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./...) && GOPROXY=off GOOS=windows go vet ./...` exits code `0`.
+- [x] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
 
 ---
 
