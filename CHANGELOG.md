@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.1](https://github.com/cc4i/kais/compare/v0.4.0...v0.4.1) (2026-12-06)
+
+
+### Features
+
+* **tables:** prebaked Gateway API views and env-safe test isolation ([2dd409e](https://github.com/cc4i/kais/commit/2dd409e5206038fad3ba08216c7b1d40ac112780))
+* **tables:** prebaked Gateway API views and env-safe test isolation ([163db8d](https://github.com/cc4i/kais/commit/163db8dba97dbcd8b63beb590c4cfc101a0bcfd5))
+
 ## [0.4.0](https://github.com/cc4i/kais/compare/v0.3.0...v0.4.0) (2026-12-06)
 
 
