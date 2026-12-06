@@ -85,6 +85,11 @@ var commandSpecs = []CommandSpec{
 	{Verb: "pdb", Aliases: []string{"poddisruptionbudget", "poddisruptionbudgets"}, Category: CategoryResources, Usage: ":pdb [-n ns]", Summary: "PodDisruptionBudgets"},
 	{Verb: "hpa", Aliases: []string{"horizontalpodautoscaler", "horizontalpodautoscalers"}, Category: CategoryResources, Usage: ":hpa [-n ns]", Summary: "HorizontalPodAutoscalers"},
 	{Verb: "crd", Aliases: []string{"crds", "customresourcedefinition", "customresourcedefinitions"}, Category: CategoryResources, Usage: ":crd", Summary: "CustomResourceDefinitions"},
+	{Verb: "gtw", Aliases: []string{"gateway", "gateways"}, Category: CategoryResources, Usage: ":gtw [-n ns]", Summary: "Gateways (Gateway API)"},
+	{Verb: "gc", Aliases: []string{"gatewayclass", "gatewayclasses"}, Category: CategoryResources, Usage: ":gc", Summary: "GatewayClasses (Gateway API)"},
+	{Verb: "httproute", Aliases: []string{"httproutes"}, Category: CategoryResources, Usage: ":httproute [-n ns]", Summary: "HTTPRoutes (Gateway API)"},
+	{Verb: "grpcroute", Aliases: []string{"grpcroutes"}, Category: CategoryResources, Usage: ":grpcroute [-n ns]", Summary: "GRPCRoutes (Gateway API)"},
+	{Verb: "refgrant", Aliases: []string{"referencegrant", "referencegrants"}, Category: CategoryResources, Usage: ":refgrant [-n ns]", Summary: "ReferenceGrants (Gateway API)"},
 
 	// Inspection & diagnostics
 	{Verb: "topo", Aliases: []string{"graph"}, Category: CategoryInspection, Usage: ":topo <target>", Summary: "Blast-radius topology", TakesArgs: true, ArgKind: ArgTarget},
@@ -686,9 +691,28 @@ func RenderHelpCommands(theme Theme, width, maxLines int) []string {
 			resVerbs = append(resVerbs, sp.Verb)
 		}
 	}
-	for i := 0; i < len(resVerbs); i += 8 {
-		chunk := resVerbs[i:min(i+8, len(resVerbs))]
-		lines = append(lines, fitANSICell("  "+descStyle.Render(strings.Join(chunk, "  ")), width))
+	maxW := max(width-2, 1)
+	var lineVerbs []string
+	curW := 0
+	for _, v := range resVerbs {
+		addW := len(v)
+		if curW > 0 {
+			addW += 2
+		}
+		if curW > 0 && curW+addW > maxW {
+			lines = append(lines, fitANSICell("  "+descStyle.Render(strings.Join(lineVerbs, "  ")), width))
+			lineVerbs = lineVerbs[:0]
+			curW = 0
+		}
+		lineVerbs = append(lineVerbs, v)
+		if curW == 0 {
+			curW = len(v)
+		} else {
+			curW += 2 + len(v)
+		}
+	}
+	if len(lineVerbs) > 0 {
+		lines = append(lines, fitANSICell("  "+descStyle.Render(strings.Join(lineVerbs, "  ")), width))
 	}
 
 	if len(lines) > maxLines {

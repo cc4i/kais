@@ -553,6 +553,11 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		{"pdb", []string{"poddisruptionbudget", "poddisruptionbudgets"}, "List PodDisruptionBudgets"},
 		{"ns", []string{"namespace", "namespaces"}, "List Namespaces"},
 		{"crd", []string{"crds", "customresourcedefinition", "customresourcedefinitions"}, "List CustomResourceDefinitions"},
+		{"gtw", []string{"gateway", "gateways"}, "List Gateway API Gateways"},
+		{"gc", []string{"gatewayclass", "gatewayclasses"}, "List Gateway API GatewayClasses"},
+		{"httproute", []string{"httproutes"}, "List Gateway API HTTPRoutes"},
+		{"grpcroute", []string{"grpcroutes"}, "List Gateway API GRPCRoutes"},
+		{"refgrant", []string{"referencegrant", "referencegrants"}, "List Gateway API ReferenceGrants"},
 	} {
 		registerResourceCLI(spec.use, spec.aliases, spec.short)
 	}

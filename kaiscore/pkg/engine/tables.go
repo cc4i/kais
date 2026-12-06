@@ -43,6 +43,7 @@ var clusterScopedResources = map[string]bool{
 	"clusterrolebindings":             true,
 	"storageclasses":                  true,
 	"ingressclasses":                  true,
+	"gatewayclasses":                  true,
 	"priorityclasses":                 true,
 	"customresourcedefinitions":       true,
 	"validatingwebhookconfigurations": true,
@@ -60,7 +61,7 @@ func IsClusterScopedGVR(gvr GVR) bool {
 	return clusterScopedResources[strings.ToLower(strings.TrimSpace(gvr.Resource))]
 }
 
-// FormatResourceTable renders a resource-aware DynamicTableView using the prebaked 21-kind registry
+// FormatResourceTable renders a resource-aware DynamicTableView using the prebaked 26-kind registry
 // and auto-hides NAMESPACE when all rows share a single namespace or the GVR is cluster-scoped.
 func FormatResourceTable(title string, gvr GVR, docs []ResourceDoc, tier RoutingTier) *ViewSpec {
 	return FormatResourceTableWithOptions(title, gvr, docs, ResourceTableOptions{
@@ -87,7 +88,7 @@ func hasMultipleNamespaces(docs []ResourceDoc) bool {
 	return false
 }
 
-// FormatResourceTableWithOptions renders a customizable DynamicTableView with 21 prebaked
+// FormatResourceTableWithOptions renders a customizable DynamicTableView with 26 prebaked
 // Kubernetes resource schemas, custom dotted/indexed paths, Secret allowlisting, and typed sorting.
 func FormatResourceTableWithOptions(title string, gvr GVR, docs []ResourceDoc, opts ResourceTableOptions) *ViewSpec {
 	if strings.TrimSpace(title) == "" {

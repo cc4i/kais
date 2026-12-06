@@ -271,3 +271,59 @@ func TestCommandPaletteGhostSGRThreeTokenModelArgsAndHistoryState(t *testing.T) 
 		}
 	})
 }
+
+func TestRenderHelpCommandsGreedyWrapIncludesGatewayAPIVerbsUnder40x34(t *testing.T) {
+	t.Parallel()
+
+	specs := tui.CommandSpecs()
+	resourceVerbs := make(map[string]tui.CommandSpec)
+	for _, sp := range specs {
+		if sp.Category == tui.CategoryResources {
+			resourceVerbs[sp.Verb] = sp
+		}
+	}
+
+	wantVerbs := []struct {
+		verb  string
+		alias string
+	}{
+		{verb: "gtw", alias: "gateways"},
+		{verb: "gc", alias: "gatewayclasses"},
+		{verb: "httproute", alias: "httproutes"},
+		{verb: "grpcroute", alias: "grpcroutes"},
+		{verb: "refgrant", alias: "referencegrants"},
+	}
+	for _, want := range wantVerbs {
+		sp, ok := resourceVerbs[want.verb]
+		if !ok {
+			t.Fatalf("CommandSpecs missing CategoryResources verb %q", want.verb)
+		}
+		if !slices.Contains(sp.Aliases, want.alias) {
+			t.Errorf("CommandSpec(%q).Aliases = %v, missing %q", want.verb, sp.Aliases, want.alias)
+		}
+		if slices.Contains(sp.Aliases, "gw") {
+			t.Errorf("CommandSpec(%q).Aliases = %v must not collide with Istio 'gw'", want.verb, sp.Aliases)
+		}
+		m := tui.MatchPalette(want.verb, 0, tui.PaletteCacheData{})
+		if len(m.Candidates) == 0 || m.Candidates[0].Text != want.verb {
+			t.Errorf("MatchPalette(%q) candidates = %+v, want top %q", want.verb, m.Candidates, want.verb)
+		}
+	}
+
+	theme := tui.DefaultTheme()
+	lines := tui.RenderHelpCommands(theme, 40, 34)
+	if len(lines) == 0 || len(lines) > 34 {
+		t.Fatalf("RenderHelpCommands(40, 34) len = %d, want 1..34", len(lines))
+	}
+	for i, line := range lines {
+		if w := lipgloss.Width(line); w > 40 {
+			t.Errorf("RenderHelpCommands(40, 34) line %d width = %d > 40: %q", i, w, line)
+		}
+	}
+	joined := tui.SanitizeMultiline(strings.Join(lines, "\n"))
+	for _, verb := range []string{"po", "netpol", "crd", "gtw", "gc", "httproute", "grpcroute", "refgrant"} {
+		if !strings.Contains(joined, verb) {
+			t.Errorf("RenderHelpCommands(40, 34) missing resource verb %q in:\n%s", verb, joined)
+		}
+	}
+}

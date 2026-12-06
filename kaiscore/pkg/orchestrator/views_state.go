@@ -192,12 +192,18 @@ func (o *Orchestrator) resolveSnapshot(ctxName string, epoch uint64, scope viewS
 	}
 
 	targetGVR := normalizeScopeGVRKey(scope.gvr)
+	clusterScopedTarget := targetGVR != "" && isClusterScopedScopeGVR(targetGVR)
+	exactNS, exactAllNS := scope.ns, scope.allNS
+	if clusterScopedTarget {
+		exactNS = ""
+		exactAllNS = false
+	}
 	exact := tableSnapshotKey{
 		ctx:   ctxName,
 		epoch: epoch,
 		gvr:   targetGVR,
-		ns:    scope.ns,
-		allNS: scope.allNS,
+		ns:    exactNS,
+		allNS: exactAllNS,
 	}
 	if snap, ok := o.tableSnapshots[exact]; ok {
 		return cloneTableSnapshot(snap), nil
@@ -210,7 +216,7 @@ func (o *Orchestrator) resolveSnapshot(ctxName string, epoch uint64, scope viewS
 			continue
 		}
 		if targetGVR == "" || k.gvr == targetGVR {
-			if scope.hasNS && k.ns != scope.ns {
+			if scope.hasNS && !isClusterScopedScopeGVR(k.gvr) && k.ns != scope.ns {
 				continue
 			}
 			if snap, ok := o.tableSnapshots[k]; ok {
@@ -219,6 +225,22 @@ func (o *Orchestrator) resolveSnapshot(ctxName string, epoch uint64, scope viewS
 		}
 	}
 	return nil, fmt.Errorf("cached table for %q not found; refresh the view first", scope.gvr)
+}
+
+func isClusterScopedScopeGVR(scopeKey string) bool {
+	parts := strings.Split(strings.TrimSpace(scopeKey), "/")
+	var gvr engine.GVR
+	switch len(parts) {
+	case 3:
+		gvr = engine.GVR{Group: parts[0], Version: parts[1], Resource: parts[2]}
+	case 2:
+		gvr = engine.GVR{Version: parts[0], Resource: parts[1]}
+	case 1:
+		gvr = engine.GVR{Resource: parts[0]}
+	default:
+		gvr = engine.GVR{Resource: parts[len(parts)-1]}
+	}
+	return engine.IsClusterScopedGVR(gvr)
 }
 
 func cloneTableSnapshot(s *tableSnapshot) *tableSnapshot {

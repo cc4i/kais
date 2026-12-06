@@ -53,7 +53,11 @@ var (
 	GVREndpoints                = GVR{Version: "v1", Resource: "endpoints"}
 	GVRIngresses                = GVR{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"}
 	GVRNetworkPolicies          = GVR{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
+	GVRGateways                 = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways"}
+	GVRGatewayClasses           = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gatewayclasses"}
 	GVRHTTPRoutes               = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
+	GVRGRPCRoutes               = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "grpcroutes"}
+	GVRReferenceGrants          = GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants"}
 	GVRHorizontalPodAutoscalers = GVR{Group: "autoscaling", Version: "v2", Resource: "horizontalpodautoscalers"}
 	GVRPodDisruptionBudgets     = GVR{Group: "policy", Version: "v1", Resource: "poddisruptionbudgets"}
 	GVRClusterRoleBindings      = GVR{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}

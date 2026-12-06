@@ -607,3 +607,393 @@ func TestViewNeedsMetricsSortingAndSecretRuntimeRedaction(t *testing.T) {
 		t.Errorf("ParseSortSpec AGE = %+v", s)
 	}
 }
+
+func TestFormatResourceTableWithOptionsGatewayAPIV1AndV1Beta1MalformedRawAndSorting(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	t.Run("Gateway compact wide v1beta1 severity and ATTACHED-ROUTES numeric sort", func(t *testing.T) {
+		t.Parallel()
+
+		docs := []engine.ResourceDoc{
+			{
+				APIVersion: "gateway.networking.k8s.io/v1beta1",
+				Kind:       "Gateway",
+				Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "gateways", Namespace: "codahive", Name: "gw-heavy"},
+				CreatedAt:  now.Add(-20 * time.Minute),
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"gatewayClassName": "cilium",
+						"listeners": []any{
+							map[string]any{"name": "http", "protocol": "HTTP", "port": 80, "hostname": "api.example.com"},
+							map[string]any{"name": "tls", "port": 8443, "hostname": "api.example.com"},
+							map[string]any{"name": "udp", "protocol": "UDP"},
+							map[string]any{"name": "metrics"},
+						},
+					},
+					"status": map[string]any{
+						"addresses": []any{
+							map[string]any{"value": "34.10.1.2"},
+							map[string]any{"value": "34.10.1.2"},
+							map[string]any{"value": "10.0.0.5"},
+						},
+						"listeners": []any{
+							map[string]any{"name": "http", "attachedRoutes": 10},
+							map[string]any{"name": "tls", "attachedRoutes": 2},
+						},
+						"conditions": []any{
+							map[string]any{"type": "Accepted", "status": "True"},
+							map[string]any{"type": "Programmed", "status": "True"},
+						},
+					},
+				},
+			},
+			{
+				APIVersion: "gateway.networking.k8s.io/v1",
+				Kind:       "Gateway",
+				Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways", Namespace: "codahive", Name: "gw-warn"},
+				CreatedAt:  now.Add(-5 * time.Minute),
+				Raw: map[string]any{
+					"spec": map[string]any{"gatewayClassName": "envoy"},
+					"status": map[string]any{
+						"listeners": []any{map[string]any{"name": "http", "attachedRoutes": 2}},
+						"conditions": []any{
+							map[string]any{"type": "Programmed", "status": "Unknown"},
+						},
+					},
+				},
+			},
+			{
+				APIVersion: "gateway.networking.k8s.io/v1",
+				Kind:       "Gateway",
+				Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways", Namespace: "codahive", Name: "gw-fail"},
+				CreatedAt:  now.Add(-2 * time.Minute),
+				Raw: map[string]any{
+					"spec": map[string]any{"gatewayClassName": "gke-l7"},
+					"status": map[string]any{
+						"conditions": []any{
+							map[string]any{"type": "Accepted", "status": "False"},
+						},
+					},
+				},
+			},
+		}
+
+		compact := engine.FormatResourceTableWithOptions("GTW (codahive)", engine.GVRGateways, docs, engine.ResourceTableOptions{
+			Tier:      engine.TierLocalFast,
+			Namespace: "codahive",
+			Now:       now,
+		})
+		wantCompactCols := []string{"NAME", "CLASS", "ADDRESS", "LISTENERS", "PROGRAMMED", "AGE"}
+		if len(compact.Columns) != len(wantCompactCols) {
+			t.Fatalf("compact columns = %+v, want %v", compact.Columns, wantCompactCols)
+		}
+		for i, want := range wantCompactCols {
+			if compact.Columns[i].Name != want {
+				t.Errorf("col[%d] = %q, want %q", i, compact.Columns[i].Name, want)
+			}
+		}
+		// Default sort NAME:asc -> gw-fail, gw-heavy, gw-warn
+		if compact.Rows[0].ID != "codahive/gw-fail" || compact.Rows[0].Severity != engine.SeverityCritical {
+			t.Errorf("gw-fail row = %+v, want SeverityCritical", compact.Rows[0])
+		}
+		wantHeavyCells := []string{"gw-heavy", "cilium", "34.10.1.2,10.0.0.5", "HTTP:80,8443,UDP,metrics", "True", "20m"}
+		if strings.Join(compact.Rows[1].Cells, "|") != strings.Join(wantHeavyCells, "|") {
+			t.Errorf("gw-heavy compact cells = %v, want %v", compact.Rows[1].Cells, wantHeavyCells)
+		}
+		if compact.Rows[2].Severity != engine.SeverityWarning {
+			t.Errorf("gw-warn row severity = %q, want warning", compact.Rows[2].Severity)
+		}
+
+		wideAllNS := engine.FormatResourceTableWithOptions("GTW (all namespaces)", engine.GVRGateways, docs, engine.ResourceTableOptions{
+			Tier:          engine.TierLocalFast,
+			AllNamespaces: true,
+			Wide:          true,
+			Sort:          &engine.SortSpec{Column: "ATTACHED-ROUTES", Ascending: true},
+			Now:           now,
+		})
+		wantWideCols := []string{"NAMESPACE", "NAME", "CLASS", "ADDRESS", "LISTENERS", "PROGRAMMED", "AGE", "ACCEPTED", "ATTACHED-ROUTES", "HOSTNAMES"}
+		if len(wideAllNS.Columns) != len(wantWideCols) {
+			t.Fatalf("wide -A columns = %+v, want %v", wideAllNS.Columns, wantWideCols)
+		}
+		// Numeric ascending sort: 2 (gw-warn), 12 (gw-heavy), "-" always last (gw-fail)
+		if wideAllNS.Rows[0].ID != "codahive/gw-warn" || wideAllNS.Rows[1].ID != "codahive/gw-heavy" || wideAllNS.Rows[2].ID != "codahive/gw-fail" {
+			t.Errorf("ATTACHED-ROUTES numeric asc order = [%s, %s, %s], want [gw-warn(2), gw-heavy(12), gw-fail(-)]",
+				wideAllNS.Rows[0].ID, wideAllNS.Rows[1].ID, wideAllNS.Rows[2].ID)
+		}
+		wantHeavyWideTail := []string{"True", "12", "api.example.com"}
+		if gotTail := wideAllNS.Rows[1].Cells[7:]; strings.Join(gotTail, "|") != strings.Join(wantHeavyWideTail, "|") {
+			t.Errorf("gw-heavy wide tail = %v, want %v", gotTail, wantHeavyWideTail)
+		}
+	})
+
+	t.Run("GatewayClass cluster-scoped and PARAMETERS formatting", func(t *testing.T) {
+		t.Parallel()
+
+		docs := []engine.ResourceDoc{
+			{
+				APIVersion: "gateway.networking.k8s.io/v1",
+				Kind:       "GatewayClass",
+				Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gatewayclasses", Name: "gc-1"},
+				CreatedAt:  now.Add(-3 * time.Hour),
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"controllerName": "io.cilium/gateway-controller",
+						"description":    "Cilium L7 Gateway",
+						"parametersRef":  map[string]any{"namespace": "kube-system", "kind": "CiliumGatewayClassConfig", "name": "cfg"},
+					},
+					"status": map[string]any{
+						"conditions": []any{map[string]any{"type": "Accepted", "status": "True"}},
+					},
+				},
+			},
+			{
+				APIVersion: "gateway.networking.k8s.io/v1",
+				Kind:       "GatewayClass",
+				Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gatewayclasses", Name: "gc-2"},
+				CreatedAt:  now.Add(-1 * time.Hour),
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"controllerName": "example.com/ctrl",
+						"parametersRef":  map[string]any{"kind": "ConfigMap", "name": "cm-cfg"},
+					},
+					"status": map[string]any{
+						"conditions": []any{map[string]any{"type": "Accepted", "status": "False"}},
+					},
+				},
+			},
+		}
+
+		// Even with AllNamespaces:true, cluster-scoped GatewayClass omits NAMESPACE.
+		view := engine.FormatResourceTableWithOptions("GC (prod)", engine.GVRGatewayClasses, docs, engine.ResourceTableOptions{
+			Tier:          engine.TierLocalFast,
+			AllNamespaces: true,
+			Wide:          true,
+			Now:           now,
+		})
+		wantCols := []string{"NAME", "CONTROLLER", "ACCEPTED", "AGE", "DESCRIPTION", "PARAMETERS"}
+		if len(view.Columns) != len(wantCols) {
+			t.Fatalf("GatewayClass cols = %+v, want %v", view.Columns, wantCols)
+		}
+		for i, want := range wantCols {
+			if view.Columns[i].Name != want {
+				t.Errorf("col[%d] = %q, want %q", i, view.Columns[i].Name, want)
+			}
+		}
+		if view.Rows[0].Cells[5] != "kube-system/CiliumGatewayClassConfig/cfg" {
+			t.Errorf("gc-1 PARAMETERS = %q, want kube-system/CiliumGatewayClassConfig/cfg", view.Rows[0].Cells[5])
+		}
+		if view.Rows[1].Cells[5] != "ConfigMap/cm-cfg" || view.Rows[1].Severity != engine.SeverityCritical {
+			t.Errorf("gc-2 PARAMETERS/Severity = (%q, %q), want (ConfigMap/cm-cfg, critical)", view.Rows[1].Cells[5], view.Rows[1].Severity)
+		}
+	})
+
+	t.Run("HTTPRoute and GRPCRoute conservative aggregation BACKENDS and RULES sort", func(t *testing.T) {
+		t.Parallel()
+
+		docs := []engine.ResourceDoc{
+			{
+				APIVersion: "gateway.networking.k8s.io/v1",
+				Kind:       "HTTPRoute",
+				Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes", Namespace: "codahive", Name: "r-multi"},
+				CreatedAt:  now.Add(-15 * time.Minute),
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"hostnames": []any{"app.codahive.io", "admin.codahive.io", "app.codahive.io"},
+						"parentRefs": []any{
+							map[string]any{"name": "codahive", "namespace": "codahive"},
+							map[string]any{"name": "edge", "namespace": "infra"},
+						},
+						"rules": []any{
+							map[string]any{
+								"backendRefs": []any{
+									map[string]any{"kind": "Service", "name": "api", "namespace": "codahive", "port": 8080},
+									map[string]any{"kind": "Service", "name": "auth", "namespace": "shared", "port": 9090},
+								},
+							},
+							map[string]any{
+								"backendRefs": []any{
+									map[string]any{"kind": "Bucket", "name": "assets", "namespace": "codahive"},
+									map[string]any{"kind": "Service", "name": "api", "port": 8080},
+								},
+							},
+						},
+					},
+					"status": map[string]any{
+						"parents": []any{
+							map[string]any{"conditions": []any{
+								map[string]any{"type": "Accepted", "status": "True"},
+								map[string]any{"type": "ResolvedRefs", "status": "True"},
+							}},
+							map[string]any{"conditions": []any{
+								map[string]any{"type": "Accepted", "status": "False"},
+								map[string]any{"type": "ResolvedRefs", "status": "Unknown"},
+							}},
+						},
+					},
+				},
+			},
+			{
+				APIVersion: "gateway.networking.k8s.io/v1",
+				Kind:       "HTTPRoute",
+				Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes", Namespace: "codahive", Name: "r-empty"},
+				CreatedAt:  now.Add(-1 * time.Minute),
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"rules": []any{},
+					},
+				},
+			},
+		}
+
+		view := engine.FormatResourceTableWithOptions("HTTPROUTES (codahive)", engine.GVRHTTPRoutes, docs, engine.ResourceTableOptions{
+			Tier:      engine.TierLocalFast,
+			Namespace: "codahive",
+			Wide:      true,
+			Sort:      &engine.SortSpec{Column: "RULES", Ascending: true},
+			Now:       now,
+		})
+		wantCols := []string{"NAME", "HOSTNAMES", "PARENTS", "ACCEPTED", "RULES", "AGE", "BACKENDS", "RESOLVED-REFS"}
+		if len(view.Columns) != len(wantCols) {
+			t.Fatalf("HTTPRoute cols = %+v, want %v", view.Columns, wantCols)
+		}
+		// RULES ascending: r-multi(2) first, r-empty("-") last
+		if view.Rows[0].ID != "codahive/r-multi" || view.Rows[1].ID != "codahive/r-empty" {
+			t.Fatalf("RULES sort order = [%s, %s], want [r-multi, r-empty]", view.Rows[0].ID, view.Rows[1].ID)
+		}
+		wantRow0 := []string{"r-multi", "app.codahive.io,admin.codahive.io", "codahive,infra/edge", "False", "2", "15m", "api:8080,shared/auth:9090,Bucket/assets", "Unknown"}
+		if strings.Join(view.Rows[0].Cells, "|") != strings.Join(wantRow0, "|") {
+			t.Errorf("r-multi cells = %v, want %v", view.Rows[0].Cells, wantRow0)
+		}
+		if view.Rows[0].Severity != engine.SeverityCritical {
+			t.Errorf("r-multi severity = %q, want critical", view.Rows[0].Severity)
+		}
+		if view.Rows[1].Cells[4] != "-" || view.Rows[1].Severity != "" {
+			t.Errorf("r-empty rules/sev = (%q, %q), want (-, \"\")", view.Rows[1].Cells[4], view.Rows[1].Severity)
+		}
+
+		grpcView := engine.FormatResourceTableWithOptions("GRPCROUTES (codahive)", engine.GVRGRPCRoutes, []engine.ResourceDoc{{
+			APIVersion: "gateway.networking.k8s.io/v1",
+			Kind:       "GRPCRoute",
+			Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "grpcroutes", Namespace: "codahive", Name: "grpc-api"},
+			CreatedAt:  now.Add(-5 * time.Minute),
+			Raw:        docs[0].Raw,
+		}}, engine.ResourceTableOptions{Tier: engine.TierLocalFast, Namespace: "codahive", Wide: true, Now: now})
+		if len(grpcView.Columns) != len(wantCols) || grpcView.Rows[0].Cells[6] != "api:8080,shared/auth:9090,Bucket/assets" {
+			t.Errorf("GRPCRoute parity failed: cols=%+v row=%+v", grpcView.Columns, grpcView.Rows)
+		}
+	})
+
+	t.Run("ReferenceGrant v1beta1 and labels", func(t *testing.T) {
+		t.Parallel()
+
+		doc := engine.ResourceDoc{
+			APIVersion: "gateway.networking.k8s.io/v1beta1",
+			Kind:       "ReferenceGrant",
+			Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants", Namespace: "shared", Name: "allow-routes"},
+			Labels:     map[string]string{"env": "prod", "app": "core"},
+			CreatedAt:  now.Add(-2 * time.Hour),
+			Raw: map[string]any{
+				"spec": map[string]any{
+					"from": []any{
+						map[string]any{"namespace": "codahive", "kind": "HTTPRoute"},
+						map[string]any{"namespace": "codahive", "kind": "HTTPRoute"},
+					},
+					"to": []any{
+						map[string]any{"kind": "Service", "name": "auth"},
+						map[string]any{"kind": "Secret"},
+					},
+				},
+			},
+		}
+		view := engine.FormatResourceTableWithOptions("REFGRANTS (shared)", engine.GVRReferenceGrants, []engine.ResourceDoc{doc}, engine.ResourceTableOptions{
+			Tier:      engine.TierLocalFast,
+			Namespace: "shared",
+			Wide:      true,
+			Now:       now,
+		})
+		want := []string{"allow-routes", "codahive/HTTPRoute", "Service/auth,Secret", "2h", "app=core,env=prod"}
+		if len(view.Columns) != 5 || strings.Join(view.Rows[0].Cells, "|") != strings.Join(want, "|") {
+			t.Errorf("ReferenceGrant view = cols:%+v row:%v, want %v", view.Columns, view.Rows[0].Cells, want)
+		}
+	})
+
+	t.Run("Malformed nil Raw and Istio non-hijack", func(t *testing.T) {
+		t.Parallel()
+
+		malformedDocs := []engine.ResourceDoc{
+			{
+				Kind:      "Gateway",
+				Ref:       engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways", Namespace: "codahive", Name: "nil-raw"},
+				CreatedAt: now,
+				Raw:       nil,
+			},
+			{
+				Kind:      "Gateway",
+				Ref:       engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways", Namespace: "codahive", Name: "bad-types"},
+				CreatedAt: now,
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"gatewayClassName": map[string]any{"nested": "bad"},
+						"listeners":        "not-a-slice",
+					},
+					"status": map[string]any{
+						"addresses":  12345,
+						"listeners":  []any{map[string]any{"attachedRoutes": "not-an-int"}},
+						"conditions": []any{map[string]any{"type": "Programmed", "status": 99}},
+					},
+				},
+			},
+		}
+		view := engine.FormatResourceTableWithOptions("GTW (codahive)", engine.GVRGateways, malformedDocs, engine.ResourceTableOptions{
+			Tier:      engine.TierLocalFast,
+			Namespace: "codahive",
+			Wide:      true,
+			Now:       now,
+		})
+		for _, r := range view.Rows {
+			if r.Severity != "" {
+				t.Errorf("row %s severity = %q, want empty on nil/malformed Raw", r.ID, r.Severity)
+			}
+			for ci, cell := range r.Cells {
+				if strings.Contains(cell, "map[") || cell == "99" || cell == "12345" {
+					t.Errorf("row %s col[%d] leaked fmt.Sprint value %q", r.ID, ci, cell)
+				}
+				if ci >= 1 && ci <= 8 && ci != 5 && cell != "-" {
+					t.Errorf("row %s col[%d] (%s) = %q, want '-'", r.ID, ci, view.Columns[ci].Name, cell)
+				}
+			}
+		}
+
+		// Malformed GatewayClass description/controller/parameters must also sanitize to "-" without fmt.Sprint.
+		badGC := engine.FormatResourceTableWithOptions("GC", engine.GVRGatewayClasses, []engine.ResourceDoc{{
+			Kind:      "GatewayClass",
+			Ref:       engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gatewayclasses", Name: "bad-gc"},
+			CreatedAt: now,
+			Raw: map[string]any{
+				"spec": map[string]any{
+					"controllerName": map[string]any{"bad": 1},
+					"description":    []any{"bad"},
+					"parametersRef":  "not-a-map",
+				},
+				"status": "bad",
+			},
+		}}, engine.ResourceTableOptions{Tier: engine.TierLocalFast, Wide: true, Now: now})
+		for _, r := range badGC.Rows {
+			if strings.Contains(strings.Join(r.Cells, "|"), "map[") || r.Cells[1] != "-" || r.Cells[4] != "-" || r.Cells[5] != "-" {
+				t.Errorf("bad GatewayClass cells = %v, want '-' without map[...] leakage", r.Cells)
+			}
+		}
+
+		// Istio networking.istio.io/gateways stays on genericViewDef (NAME, KIND, STATUS, AGE).
+		istioView := engine.FormatResourceTableWithOptions("GW (codahive)", engine.GVR{Group: "networking.istio.io", Version: "v1", Resource: "gateways"}, []engine.ResourceDoc{{
+			Kind:      "Gateway",
+			Ref:       engine.ResourceRef{Group: "networking.istio.io", Version: "v1", Resource: "gateways", Namespace: "codahive", Name: "istio-gw"},
+			CreatedAt: now,
+		}}, engine.ResourceTableOptions{Tier: engine.TierLocalFast, Namespace: "codahive", Now: now})
+		if len(istioView.Columns) != 4 || istioView.Columns[1].Name != "KIND" || istioView.Columns[2].Name != "STATUS" {
+			t.Errorf("Istio gateway should fall back to genericViewDef, got cols=%+v", istioView.Columns)
+		}
+	})
+}

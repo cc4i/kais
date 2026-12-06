@@ -2368,3 +2368,109 @@ func TestListResourcesToolScrubsSecretsAndRedactsSensitiveCells(t *testing.T) {
 		t.Fatalf("CapturedView rows not scrubbed: %+v", res.CapturedView)
 	}
 }
+
+type agentGatewayReader struct {
+	*agentReader
+	reg      *k8s.DiscoveryRegistry
+	listErrs map[engine.GVR]error
+	mu       sync.Mutex
+	seenNS   map[engine.GVR][]string
+}
+
+func (a *agentGatewayReader) ResolveGVR(ctx context.Context, s string) (engine.GVR, error) {
+	if gvr, err := a.reg.ResolveGVR(ctx, s); err == nil {
+		return gvr, nil
+	}
+	return a.agentReader.ResolveGVR(ctx, s)
+}
+
+func (a *agentGatewayReader) List(ctx context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, error) {
+	a.mu.Lock()
+	if a.seenNS == nil {
+		a.seenNS = make(map[engine.GVR][]string)
+	}
+	a.seenNS[gvr] = append(a.seenNS[gvr], opts.Namespace)
+	a.mu.Unlock()
+	if err := a.listErrs[gvr]; err != nil {
+		return nil, err
+	}
+	return a.agentReader.List(ctx, gvr, opts)
+}
+
+func TestListResourcesGatewayAPIPrebakedTableAndRBACError(t *testing.T) {
+	t.Parallel()
+
+	base := newAgentReader("codahive")
+	base.docs[engine.GVRGateways] = []engine.ResourceDoc{{
+		APIVersion: "gateway.networking.k8s.io/v1", Kind: "Gateway",
+		Ref: engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways", Namespace: "codahive", Name: "codahive"},
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"gatewayClassName": "cilium",
+				"listeners":        []any{map[string]any{"name": "http", "protocol": "HTTP", "port": 80}},
+			},
+			"status": map[string]any{
+				"addresses":  []any{map[string]any{"value": "34.5.6.7"}},
+				"conditions": []any{map[string]any{"type": "Programmed", "status": "True"}},
+			},
+		},
+	}}
+	base.docs[engine.GVRGatewayClasses] = []engine.ResourceDoc{{
+		APIVersion: "gateway.networking.k8s.io/v1", Kind: "GatewayClass",
+		Ref: engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gatewayclasses", Name: "cilium"},
+		Raw: map[string]any{"spec": map[string]any{"controllerName": "io.cilium/gateway-controller"}},
+	}}
+	gwReader := &agentGatewayReader{
+		agentReader: base,
+		reg:         k8s.NewDiscoveryRegistry(nil),
+		listErrs: map[engine.GVR]error{
+			engine.GVRHTTPRoutes: errors.New("forbidden (403): httproutes denied"),
+		},
+	}
+	mgr := k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: gwReader})
+
+	var step atomic.Int32
+	oa := newScriptedOpenAI(t, func(_ int, req map[string]any) map[string]any {
+		switch step.Add(1) {
+		case 1:
+			return toolCallMsg("c1", "list_resources", `{"resource":"gtw","namespace":"codahive"}`)
+		case 2:
+			return toolCallMsg("c2", "list_resources", `{"resource":"gc","namespace":"codahive"}`)
+		case 3:
+			return toolCallMsg("c3", "list_resources", `{"resource":"httproute","namespace":"codahive"}`)
+		default:
+			msgs, _ := req["messages"].([]any)
+			var sawErr bool
+			for _, raw := range msgs {
+				m, _ := raw.(map[string]any)
+				if m["role"] == "tool" {
+					c, _ := m["content"].(string)
+					if strings.Contains(c, "forbidden (403)") {
+						sawErr = true
+					}
+				}
+			}
+			if !sawErr {
+				t.Errorf("expected RBAC 403 tool error surfaced in tool messages")
+			}
+			return textMsg("Done.")
+		}
+	})
+	rt := newProviderRuntime(t, openAIProfile(oa.URL()), "", nil, mgr)
+	res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "inspect gateways",
+		Workspace: engine.WorkspaceState{Namespace: "codahive", SessionID: "gw-1"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if res.CapturedView == nil || len(res.CapturedView.Columns) != 4 || res.CapturedView.Columns[1].Name != "CONTROLLER" {
+		t.Fatalf("expected last successful CapturedView to be GatewayClass table, got %+v", res.CapturedView)
+	}
+	gwReader.mu.Lock()
+	gcNS := gwReader.seenNS[engine.GVRGatewayClasses]
+	gwReader.mu.Unlock()
+	if len(gcNS) == 0 || gcNS[0] != "" {
+		t.Errorf("expected GatewayClass list_resources to clear namespace, got %v", gcNS)
+	}
+}
