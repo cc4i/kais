@@ -78,8 +78,13 @@ var commandSpecs = []CommandSpec{
 	{Verb: "cj", Aliases: []string{"cronjobs"}, Category: CategoryResources, Usage: ":cj [-n ns]", Summary: "CronJobs table"},
 	{Verb: "cm", Aliases: []string{"configmaps"}, Category: CategoryResources, Usage: ":cm [-n ns]", Summary: "ConfigMaps table"},
 	{Verb: "sec", Aliases: []string{"secrets"}, Category: CategoryResources, Usage: ":sec [-n ns]", Summary: "Secrets (metadata only)"},
-	{Verb: "pdb", Aliases: []string{"poddisruptionbudgets"}, Category: CategoryResources, Usage: ":pdb [-n ns]", Summary: "PodDisruptionBudgets"},
-	{Verb: "hpa", Aliases: []string{"horizontalpodautoscalers"}, Category: CategoryResources, Usage: ":hpa [-n ns]", Summary: "HorizontalPodAutoscalers"},
+	{Verb: "pvc", Aliases: []string{"persistentvolumeclaim", "persistentvolumeclaims"}, Category: CategoryResources, Usage: ":pvc [-n ns]", Summary: "PersistentVolumeClaims"},
+	{Verb: "pv", Aliases: []string{"persistentvolume", "persistentvolumes"}, Category: CategoryResources, Usage: ":pv", Summary: "PersistentVolumes"},
+	{Verb: "eps", Aliases: []string{"endpointslice", "endpointslices"}, Category: CategoryResources, Usage: ":eps [-n ns]", Summary: "EndpointSlices table"},
+	{Verb: "netpol", Aliases: []string{"networkpolicy", "networkpolicies"}, Category: CategoryResources, Usage: ":netpol [-n ns]", Summary: "NetworkPolicies"},
+	{Verb: "pdb", Aliases: []string{"poddisruptionbudget", "poddisruptionbudgets"}, Category: CategoryResources, Usage: ":pdb [-n ns]", Summary: "PodDisruptionBudgets"},
+	{Verb: "hpa", Aliases: []string{"horizontalpodautoscaler", "horizontalpodautoscalers"}, Category: CategoryResources, Usage: ":hpa [-n ns]", Summary: "HorizontalPodAutoscalers"},
+	{Verb: "crd", Aliases: []string{"crds", "customresourcedefinition", "customresourcedefinitions"}, Category: CategoryResources, Usage: ":crd", Summary: "CustomResourceDefinitions"},
 
 	// Inspection & diagnostics
 	{Verb: "topo", Aliases: []string{"graph"}, Category: CategoryInspection, Usage: ":topo <target>", Summary: "Blast-radius topology", TakesArgs: true, ArgKind: ArgTarget},
@@ -105,6 +110,8 @@ var commandSpecs = []CommandSpec{
 	// Workspace layout controls
 	{Verb: "split", Category: CategoryWorkspace, Usage: ":split <25..80|reset>", Summary: "Resize left/right split", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"reset", "50", "62", "70", "75"}},
 	{Verb: "mouse", Category: CategoryWorkspace, Usage: ":mouse [on|off]", Summary: "Toggle terminal mouse mode", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"on", "off"}},
+	{Verb: "cols", Category: CategoryWorkspace, Usage: ":cols [+col|-col|set|reset|save]", Summary: "Customize or save table columns", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"reset", "save"}},
+	{Verb: "sort", Category: CategoryWorkspace, Usage: ":sort <col> [asc|desc]", Summary: "Sort table by column", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"asc", "desc"}},
 }
 
 // CommandSpecs returns a defensive copy of the declarative ":" command registry.

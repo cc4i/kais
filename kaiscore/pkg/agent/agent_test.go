@@ -505,8 +505,8 @@ func TestOpenAICompatMultiStepToolChainWireFormat(t *testing.T) {
 		t.Fatalf("Narrative = %q", res.Narrative)
 	}
 	v := res.CapturedView
-	if v == nil || len(v.Columns) != 4 || v.Columns[0].Name != "NAME" || v.Columns[3].Name != "VERSION" || len(v.Rows) != 2 {
-		t.Fatalf("expected Nodes ViewSpec with 2 rows, got %+v", v)
+	if v == nil || len(v.Columns) != 7 || v.Columns[0].Name != "NAME" || v.Columns[5].Name != "VERSION" || len(v.Rows) != 2 {
+		t.Fatalf("expected Nodes ViewSpec with 2 rows and 7 cols, got %+v", v)
 	}
 	if v.Rows[0].Cells[0] != "dev-node-1" {
 		t.Fatalf("expected dev cluster nodes, got %v", v.Rows[0].Cells)
@@ -1011,6 +1011,8 @@ func (a *agentReader) ResolveGVR(_ context.Context, s string) (engine.GVR, error
 		return engine.GVRPods, nil
 	case "deploy", "deployment", "deployments":
 		return engine.GVRDeployments, nil
+	case "sec", "secret", "secrets":
+		return engine.GVRSecrets, nil
 	default:
 		return engine.GVR{}, errors.New("unknown resource " + s)
 	}
@@ -2316,5 +2318,53 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("expected NewRuntime with invalid SessionDir file to fail")
+	}
+}
+
+func TestListResourcesToolScrubsSecretsAndRedactsSensitiveCells(t *testing.T) {
+	t.Parallel()
+
+	mgr := devProdManager("dev-gke")
+	r, _ := mgr.CurrentReader()
+	ar := r.(*agentReader)
+	fakeToken := "ghp_" + "supersecret_1234567890"
+	ar.docs[engine.GVRSecrets] = []engine.ResourceDoc{{
+		Kind: "Secret",
+		Ref:  engine.ResourceRef{Version: "v1", Resource: "secrets", Namespace: "prod", Name: "tls-api"},
+		Labels: map[string]string{
+			"app": fakeToken,
+		},
+		Raw: map[string]any{
+			"type": fakeToken,
+			"data": map[string]any{"entryA": "c2VjcmV0"},
+		},
+	}}
+
+	oa := newScriptedOpenAI(t, func(n int, req map[string]any) map[string]any {
+		if n == 1 {
+			return toolCallMsg("call_sec", "list_resources", `{"resource":"secrets","namespace":"prod"}`)
+		}
+		msgs, _ := req["messages"].([]any)
+		for _, raw := range msgs {
+			m, _ := raw.(map[string]any)
+			if m["role"] == "tool" {
+				content, _ := m["content"].(string)
+				if strings.Contains(content, fakeToken) || strings.Contains(content, "c2VjcmV0") || strings.Contains(content, "entryA") {
+					t.Errorf("list_resources tool output leaked secret material: %s", content)
+				}
+			}
+		}
+		return textMsg("Listed secrets safely.")
+	})
+	rt := newProviderRuntime(t, openAIProfile(oa.URL()), "", nil, mgr)
+	res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "list secrets in prod",
+		Workspace: engine.WorkspaceState{Namespace: "prod", SessionID: "sec-1"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if res.CapturedView == nil || len(res.CapturedView.Rows) != 1 || res.CapturedView.Rows[0].Cells[1] == fakeToken {
+		t.Fatalf("CapturedView rows not scrubbed: %+v", res.CapturedView)
 	}
 }

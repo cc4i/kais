@@ -38,6 +38,8 @@ func keyMsg(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt}
 	case "tab":
 		return tea.KeyPressMsg{Code: tea.KeyTab}
+	case "space":
+		return tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
 	case "pgup":
 		return tea.KeyPressMsg{Code: tea.KeyPgUp}
 	case "pgdown":
@@ -62,6 +64,16 @@ func keyMsg(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: 'i', Mod: tea.ModShift}
 	case "shift+g":
 		return tea.KeyPressMsg{Code: 'g', Mod: tea.ModShift}
+	case "shift+w":
+		return tea.KeyPressMsg{Code: 'w', Mod: tea.ModShift}
+	case "shift+j":
+		return tea.KeyPressMsg{Code: 'j', Mod: tea.ModShift}
+	case "shift+k":
+		return tea.KeyPressMsg{Code: 'k', Mod: tea.ModShift}
+	case "shift+s":
+		return tea.KeyPressMsg{Code: 's', Mod: tea.ModShift}
+	case "shift+r":
+		return tea.KeyPressMsg{Code: 'r', Mod: tea.ModShift}
 	default:
 		r := []rune(s)[0]
 		return tea.KeyPressMsg{Code: r, Text: s}
@@ -623,6 +635,79 @@ func TestResolveKeyWrapAndChatArrows(t *testing.T) {
 	for _, tc := range cases {
 		if got := tui.ResolveKey(tui.OverlayNone, tc.focus, keyMsg(tc.key), km); got != tc.want {
 			t.Errorf("ResolveKey(OverlayNone, %v, %q) = %v, want %v", tc.focus, tc.key, got, tc.want)
+		}
+	}
+}
+
+func TestKeyMapColumnsWideSortAndOverlayMatrix(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+	canvasCases := []struct {
+		key  string
+		want tui.KeyAction
+	}{
+		{"c", tui.ActionOpenColumns},
+		{"W", tui.ActionToggleWide},
+		{"shift+w", tui.ActionToggleWide},
+		{"w", tui.ActionToggleWrap},
+		{"s", tui.ActionCycleSort},
+	}
+	for _, tc := range canvasCases {
+		if got := tui.ResolveKey(tui.OverlayNone, tui.FocusCanvas, keyMsg(tc.key), km); got != tc.want {
+			t.Errorf("Canvas %q = %v, want %v", tc.key, got, tc.want)
+		}
+	}
+
+	// Ensure c, W, and s still delegate text normally inside input modes.
+	for _, focus := range []tui.FocusMode{tui.FocusCommand, tui.FocusFilter, tui.FocusChat} {
+		for _, k := range []string{"c", "W", "s", "w"} {
+			if got := tui.ResolveKey(tui.OverlayNone, focus, keyMsg(k), km); got != tui.ActionDelegateInput {
+				t.Errorf("focus %v key %q = %v, want ActionDelegateInput", focus, k, got)
+			}
+		}
+	}
+
+	// Zero duplicate single-key bindings across FocusCanvas.
+	seenCanvas := make(map[string]tui.KeyAction)
+	for _, probe := range []string{"q", "i", ":", "/", "?", "j", "k", "g", "G", "t", "l", "d", "y", "I", "r", "p", "w", "W", "c", "s", "1", "2", "3", "4", "[", "]", "="} {
+		act := tui.ResolveKey(tui.OverlayNone, tui.FocusCanvas, keyMsg(probe), km)
+		if act == tui.ActionIgnore {
+			t.Errorf("expected FocusCanvas key %q to map to an action", probe)
+		}
+		if prev, dup := seenCanvas[probe]; dup && prev != act {
+			t.Errorf("duplicate FocusCanvas key %q mapped to %v and %v", probe, prev, act)
+		}
+		seenCanvas[probe] = act
+	}
+
+	// OverlayColumns modal key matrix.
+	overlayCases := []struct {
+		key  string
+		want tui.KeyAction
+	}{
+		{"ctrl+c", tui.ActionCtrlC},
+		{"esc", tui.ActionOverlayClose},
+		{"c", tui.ActionOverlayClose},
+		{"q", tui.ActionOverlayClose},
+		{"up", tui.ActionScrollUp},
+		{"k", tui.ActionScrollUp},
+		{"down", tui.ActionScrollDown},
+		{"j", tui.ActionScrollDown},
+		{"space", tui.ActionColumnsToggle},
+		{"J", tui.ActionColumnsMoveDown},
+		{"shift+j", tui.ActionColumnsMoveDown},
+		{"K", tui.ActionColumnsMoveUp},
+		{"shift+k", tui.ActionColumnsMoveUp},
+		{"enter", tui.ActionColumnsApply},
+		{"S", tui.ActionColumnsSave},
+		{"shift+s", tui.ActionColumnsSave},
+		{"R", tui.ActionColumnsReset},
+		{"shift+r", tui.ActionColumnsReset},
+	}
+	for _, tc := range overlayCases {
+		if got := tui.ResolveKey(tui.OverlayColumns, tui.FocusCanvas, keyMsg(tc.key), km); got != tc.want {
+			t.Errorf("OverlayColumns %q = %v, want %v", tc.key, got, tc.want)
 		}
 	}
 }

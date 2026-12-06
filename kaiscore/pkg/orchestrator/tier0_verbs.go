@@ -207,27 +207,13 @@ func sortResourceDocs(docs []engine.ResourceDoc) {
 }
 
 func (o *Orchestrator) handleNS(ctx context.Context, cmd parsedCommand, reader engine.ClusterReader) (*engine.ViewSpec, error) {
+	ctxName := o.Workspace().ClusterContext
 	if strings.TrimSpace(cmd.target) == "" {
-		docs, err := reader.List(ctx, engine.GVRNamespaces, engine.ListOptions{})
-		if err != nil {
-			return nil, err
-		}
-		view := engine.FormatResourceTable("NS", engine.GVRNamespaces, docs, engine.TierLocalFast)
-		view.RouterMode = tier0Mode
-		o.syncWorkspaceView(view)
-		return view, nil
+		return o.renderResourceList(ctx, "NS", engine.GVRNamespaces, "", ctxName, reader, cmd)
 	}
 	o.SetNamespace(cmd.target)
 	norm := o.Workspace().Namespace
-	docs, err := reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: norm})
-	if err != nil {
-		return nil, err
-	}
-	ctxName := o.Workspace().ClusterContext
-	view := engine.FormatResourceTable(tier0Title("po", engine.GVRPods, norm, ctxName), engine.GVRPods, docs, engine.TierLocalFast)
-	view.RouterMode = tier0Mode
-	o.syncWorkspaceView(view)
-	return view, nil
+	return o.renderResourceList(ctx, tier0Title("po", engine.GVRPods, norm, ctxName), engine.GVRPods, norm, ctxName, reader, cmd)
 }
 
 func (o *Orchestrator) handleDescribeOrYAML(ctx context.Context, act engine.Action, cmd parsedCommand, ns string, reader engine.ClusterReader) (*engine.ViewSpec, error) {

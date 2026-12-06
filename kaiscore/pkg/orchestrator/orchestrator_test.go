@@ -73,7 +73,7 @@ func (f *orchFakeReader) ResolveGVR(_ context.Context, short string) (engine.GVR
 		return engine.GVRServices, nil
 	case "ns", "namespace", "namespaces":
 		return engine.GVRNamespaces, nil
-	case "secret", "secrets":
+	case "sec", "secret", "secrets":
 		return engine.GVRSecrets, nil
 	case "cm", "configmap", "configmaps":
 		return engine.GVRConfigMaps, nil
@@ -374,7 +374,7 @@ func TestOrchestratorTier0ResourceTablesZeroAICalls(t *testing.T) {
 	if po.Tier != engine.TierLocalFast || po.Kind != engine.ViewDynamicTable || po.Title != "PO (prod)" || po.RouterMode != "tier0-local" {
 		t.Fatalf("unexpected :po header: %+v", po)
 	}
-	if len(po.Columns) != 6 || po.Columns[2].Name != "READY" || len(po.Rows) != 1 || po.Rows[0].Cells[5] != "prod-node-1" {
+	if len(po.Columns) != 7 || po.Columns[1].Name != "READY" || len(po.Rows) != 1 || po.Rows[0].Cells[0] != "checkout-api-1" {
 		t.Fatalf("unexpected :po table: cols=%v rows=%v", po.Columns, po.Rows)
 	}
 
@@ -382,7 +382,7 @@ func TestOrchestratorTier0ResourceTablesZeroAICalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf(":no: %v", err)
 	}
-	if no.Title != "NO (prod-gke)" || no.Columns[0].Name != "NAME" || no.Columns[3].Name != "VERSION" {
+	if no.Title != "NO (prod-gke)" || len(no.Columns) != 7 || no.Columns[0].Name != "NAME" || no.Columns[5].Name != "VERSION" {
 		t.Fatalf("unexpected :no view: %+v", no)
 	}
 	if got := reader.namespacesFor(engine.GVRNodes); len(got) != 1 || got[0] != "" {
@@ -393,7 +393,7 @@ func TestOrchestratorTier0ResourceTablesZeroAICalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("deploy: %v", err)
 	}
-	if all.Title != "DEPLOY (prod)" || all.Columns[3].Name != "UP-TO-DATE" {
+	if all.Title != "DEPLOY (prod)" || all.Columns[2].Name != "UP-TO-DATE" {
 		t.Fatalf("unexpected deploy view: %+v", all)
 	}
 
@@ -1574,7 +1574,7 @@ func TestOrchestratorOfflineBareUndoAndActionUndoListZeroClusterCalls(t *testing
 		if v.Kind != engine.ViewDynamicTable || v.Tier != engine.TierLocalFast || v.Narrative != "" {
 			t.Fatalf("unexpected audit table view for %+v: kind=%v tier=%v narrative=%q", act, v.Kind, v.Tier, v.Narrative)
 		}
-		if len(v.Columns) != 8 || v.Columns[0].Name != "TIME" || v.Columns[7].Name != "UNDO" {
+		if len(v.Columns) != 6 || v.Columns[0].Name != "AGE" || v.Columns[5].Name != "UNDO" {
 			t.Fatalf("unexpected columns: %+v", v.Columns)
 		}
 		if len(v.Rows) != 1 || v.Rows[0].ID != "aud-1" || v.Rows[0].Ref != nil {

@@ -95,13 +95,13 @@ func TestFormatResourceTableNodes(t *testing.T) {
 	if v.Title != "NO (prod-gke)" || v.Tier != engine.TierLocalFast || v.Kind != engine.ViewDynamicTable {
 		t.Fatalf("unexpected view header: %+v", v)
 	}
-	if got, want := columnNames(v), []string{"NAME", "STATUS", "ROLES", "VERSION"}; !reflect.DeepEqual(got, want) {
+	if got, want := columnNames(v), []string{"NAME", "STATUS", "ROLES", "CPU", "MEM", "VERSION", "AGE"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("columns = %v, want %v", got, want)
 	}
 	want := [][]string{
-		{"node-1", "Ready", "control-plane", "v1.34.0"},
-		{"node-2", "NotReady,SchedulingDisabled", "edge,worker", "v1.34.0"},
-		{"node-3", "Unknown", "<none>", "v1.33.2"},
+		{"node-1", "Ready", "control-plane", "-", "-", "v1.34.0", "-"},
+		{"node-2", "NotReady,SchedulingDisabled", "edge,worker", "-", "-", "v1.34.0", "-"},
+		{"node-3", "Unknown", "<none>", "-", "-", "v1.33.2", "-"},
 	}
 	if got := rowCells(t, v); !reflect.DeepEqual(got, want) {
 		t.Fatalf("rows = %v, want %v", got, want)
@@ -136,12 +136,12 @@ func TestFormatResourceTablePodsDeploymentsServicesGeneric(t *testing.T) {
 		},
 	}
 	pv := engine.FormatResourceTable("PO (prod)", engine.GVRPods, pods, engine.TierLocalFast)
-	if got, want := columnNames(pv), []string{"NAMESPACE", "NAME", "READY", "STATUS", "RESTARTS", "NODE"}; !reflect.DeepEqual(got, want) {
+	if got, want := columnNames(pv), []string{"NAME", "READY", "STATUS", "RESTARTS", "CPU", "MEM", "AGE"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("pod columns = %v, want %v", got, want)
 	}
 	wantPods := [][]string{
-		{"prod", "api-1", "1/2", "CrashLoopBackOff", "3", "node-1"},
-		{"prod", "api-term", "0/0", "Terminating", "0", ""},
+		{"api-1", "1/2", "CrashLoopBackOff", "3", "-", "-", "-"},
+		{"api-term", "0/0", "Terminating", "0", "-", "-", "-"},
 	}
 	if got := rowCells(t, pv); !reflect.DeepEqual(got, wantPods) {
 		t.Fatalf("pod rows = %v, want %v", got, wantPods)
@@ -160,12 +160,12 @@ func TestFormatResourceTablePodsDeploymentsServicesGeneric(t *testing.T) {
 		},
 	}
 	dv := engine.FormatResourceTable("DEPLOY (prod)", engine.GVRDeployments, deploys, engine.TierLocalFast)
-	if got, want := columnNames(dv), []string{"NAMESPACE", "NAME", "READY", "UP-TO-DATE", "AVAILABLE"}; !reflect.DeepEqual(got, want) {
+	if got, want := columnNames(dv), []string{"NAME", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("deployment columns = %v, want %v", got, want)
 	}
 	wantDeploys := [][]string{
-		{"prod", "checkout-api", "1/1", "1", "1"},
-		{"prod", "scaled-zero", "0/0", "0", "0"},
+		{"checkout-api", "1/1", "1", "1", "-"},
+		{"scaled-zero", "0/0", "0", "0", "-"},
 	}
 	if got := rowCells(t, dv); !reflect.DeepEqual(got, wantDeploys) {
 		t.Fatalf("deployment rows = %v, want %v", got, wantDeploys)
@@ -190,12 +190,12 @@ func TestFormatResourceTablePodsDeploymentsServicesGeneric(t *testing.T) {
 		},
 	}
 	sv := engine.FormatResourceTable("SVC (prod)", engine.GVRServices, svcs, engine.TierLocalFast)
-	if got, want := columnNames(sv), []string{"NAMESPACE", "NAME", "TYPE", "CLUSTER-IP", "PORTS"}; !reflect.DeepEqual(got, want) {
+	if got, want := columnNames(sv), []string{"NAME", "TYPE", "CLUSTER-IP", "EXTERNAL-IP", "PORTS", "AGE"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("service columns = %v, want %v", got, want)
 	}
 	wantSvcs := [][]string{
-		{"prod", "checkout", "ClusterIP", "10.96.0.10", "80/TCP,443:30443/TCP"},
-		{"prod", "headless", "ClusterIP", "None", "<none>"},
+		{"checkout", "ClusterIP", "10.96.0.10", "<none>", "80/TCP,443:30443/TCP", "-"},
+		{"headless", "ClusterIP", "None", "<none>", "<none>", "-"},
 	}
 	if got := rowCells(t, sv); !reflect.DeepEqual(got, wantSvcs) {
 		t.Fatalf("service rows = %v, want %v", got, wantSvcs)
@@ -210,10 +210,10 @@ func TestFormatResourceTablePodsDeploymentsServicesGeneric(t *testing.T) {
 	if gv.Title != "widgets" {
 		t.Errorf("empty title fallback = %q, want %q", gv.Title, "widgets")
 	}
-	if got, want := columnNames(gv), []string{"NAMESPACE", "NAME", "KIND", "STATUS"}; !reflect.DeepEqual(got, want) {
+	if got, want := columnNames(gv), []string{"NAME", "KIND", "STATUS", "AGE"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("generic columns = %v, want %v", got, want)
 	}
-	if got, want := rowCells(t, gv), [][]string{{"prod", "widget-1", "Widget", "Ready"}}; !reflect.DeepEqual(got, want) {
+	if got, want := rowCells(t, gv), [][]string{{"widget-1", "Widget", "Ready", "-"}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("generic rows = %v, want %v", got, want)
 	}
 
@@ -222,8 +222,8 @@ func TestFormatResourceTablePodsDeploymentsServicesGeneric(t *testing.T) {
 		Ref:  engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "prod"},
 		Raw:  map[string]any{"status": map[string]any{"phase": "Active"}},
 	}}, engine.TierLocalFast)
-	if got, want := columnNames(nsv), []string{"NAME", "KIND", "STATUS"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("cluster-scoped generic columns = %v, want %v", got, want)
+	if got, want := columnNames(nsv), []string{"NAME", "STATUS", "AGE"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("namespace columns = %v, want %v", got, want)
 	}
 	if !strings.Contains(nsv.Subtitle, "1 item") {
 		t.Errorf("subtitle = %q, want item count", nsv.Subtitle)

@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"text/tabwriter"
+	"unicode/utf8"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
@@ -146,16 +147,7 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 	}
 
 	if len(view.Columns) > 0 {
-		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-		headers := make([]string, len(view.Columns))
-		for i, c := range view.Columns {
-			headers[i] = c.Name
-		}
-		ew.printlnTo(tw, strings.Join(headers, "\t"))
-		for _, r := range view.Rows {
-			ew.printlnTo(tw, strings.Join(r.Cells, "\t"))
-		}
-		ew.flush(tw)
+		renderAlignedCLITable(ew, view.Columns, view.Rows, activeSortSpec(view))
 	}
 
 	if view.ConfirmOutcome != "" {
@@ -277,11 +269,14 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 		ew.printf("| PDB Blockers | %s |\n\n", refList(g.PDBBlockers))
 	}
 	if len(view.Columns) > 0 {
-		headers := make([]string, len(view.Columns))
+		headers := displayColumnHeaders(view.Columns, activeSortSpec(view))
 		seps := make([]string, len(view.Columns))
 		for i, c := range view.Columns {
-			headers[i] = c.Name
-			seps[i] = ":---"
+			if strings.EqualFold(c.Align, "right") {
+				seps[i] = "---:"
+			} else {
+				seps[i] = ":---"
+			}
 		}
 		ew.printf("| %s |\n", strings.Join(headers, " | "))
 		ew.printf("| %s |\n", strings.Join(seps, " | "))
@@ -404,4 +399,75 @@ func viewUndoCommand(view *engine.ViewSpec) string {
 		return fmt.Sprintf(":undo %s --dry-run", strings.TrimSpace(view.AuditID))
 	}
 	return ""
+}
+
+func activeSortSpec(view *engine.ViewSpec) *engine.SortSpec {
+	if view == nil || view.TableMeta == nil {
+		return nil
+	}
+	return view.TableMeta.Sort
+}
+
+func displayColumnHeaders(cols []engine.TableColumn, sortSpec *engine.SortSpec) []string {
+	out := make([]string, len(cols))
+	for i, c := range cols {
+		hdr := c.Name
+		if sortSpec != nil && (strings.EqualFold(sortSpec.Column, c.Name) || strings.EqualFold(sortSpec.Column, c.Key)) {
+			if sortSpec.Ascending {
+				hdr += " ▲"
+			} else {
+				hdr += " ▼"
+			}
+		}
+		out[i] = hdr
+	}
+	return out
+}
+
+func renderAlignedCLITable(ew *errWriter, cols []engine.TableColumn, rows []engine.TableRow, sortSpec *engine.SortSpec) {
+	headers := displayColumnHeaders(cols, sortSpec)
+	widths := make([]int, len(cols))
+	for i, h := range headers {
+		widths[i] = utf8.RuneCountInString(h)
+	}
+	for _, r := range rows {
+		for i := range cols {
+			if i >= len(r.Cells) {
+				continue
+			}
+			if w := utf8.RuneCountInString(r.Cells[i]); w > widths[i] {
+				widths[i] = w
+			}
+		}
+	}
+
+	formatRow := func(vals []string) string {
+		var b strings.Builder
+		for i, col := range cols {
+			if i > 0 {
+				b.WriteString("  ")
+			}
+			val := ""
+			if i < len(vals) {
+				val = vals[i]
+			}
+			w := utf8.RuneCountInString(val)
+			pad := max(widths[i]-w, 0)
+			if strings.EqualFold(col.Align, "right") {
+				b.WriteString(strings.Repeat(" ", pad))
+				b.WriteString(val)
+			} else {
+				b.WriteString(val)
+				if i < len(cols)-1 && pad > 0 {
+					b.WriteString(strings.Repeat(" ", pad))
+				}
+			}
+		}
+		return b.String()
+	}
+
+	ew.println(formatRow(headers))
+	for _, r := range rows {
+		ew.println(formatRow(r.Cells))
+	}
 }

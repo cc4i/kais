@@ -3,6 +3,7 @@ package tui_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -3274,4 +3275,253 @@ func TestModelScrollClampingAndKopilotIndicator(t *testing.T) {
 	if afterRefreshK := tui.SanitizeMultiline(m.View().Content); afterRefreshK == beforeRefreshK {
 		t.Errorf("single 'k' after shrinking in-place 'r' refresh did not scroll up immediately")
 	}
+}
+
+func TestModelColonColsSortWidePreserveOriginCmdFilterAndCursor(t *testing.T) {
+	t.Parallel()
+
+	podsView := &engine.ViewSpec{
+		Kind:  engine.ViewDynamicTable,
+		Title: "PO (prod)",
+		Tier:  engine.TierLocalFast,
+		Columns: []engine.TableColumn{
+			{Name: "NAME", Key: "name"},
+			{Name: "CPU", Key: "cpu", Align: "right"},
+			{Name: "AGE", Key: "age", Align: "right"},
+		},
+		Rows: []engine.TableRow{
+			{ID: "prod/api-1", Cells: []string{"api-1", "10m", "5m"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-1"}},
+			{ID: "prod/api-2", Cells: []string{"api-2", "250m", "1m"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-2"}},
+		},
+		TableMeta: &engine.TableMetadata{
+			GVR:          engine.GVRPods,
+			Namespace:    "prod",
+			Customizable: true,
+			Sort:         &engine.SortSpec{Column: "NAME", Ascending: true},
+			Available: []engine.ColumnOption{
+				{Name: "NAME", Key: "name", Visible: true, Fixed: true},
+				{Name: "CPU", Key: "cpu", Align: "right", Visible: true, NeedsMetrics: true},
+				{Name: "AGE", Key: "age", Align: "right", Visible: true},
+				{Name: "NODE", Key: "node", Visible: false},
+			},
+		},
+	}
+	podsSortedDesc := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "PO (prod)",
+		Tier:    engine.TierLocalFast,
+		Columns: append(slices.Clone(podsView.Columns), engine.TableColumn{Name: "NODE", Key: "node"}),
+		Rows: []engine.TableRow{
+			{ID: "prod/api-2", Cells: []string{"api-2", "250m", "1m", "n2"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-2"}},
+			{ID: "prod/api-1", Cells: []string{"api-1", "10m", "5m", "n1"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-1"}},
+		},
+		TableMeta: &engine.TableMetadata{
+			GVR:          engine.GVRPods,
+			Namespace:    "prod",
+			Customizable: true,
+			Wide:         true,
+			Sort:         &engine.SortSpec{Column: "CPU", Ascending: false},
+			Available:    podsView.TableMeta.Available,
+		},
+	}
+	deployView := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		Title:     "DEPLOY (prod)",
+		Tier:      engine.TierLocalFast,
+		Columns:   []engine.TableColumn{{Name: "NAME", Key: "name"}, {Name: "AGE", Key: "age", Align: "right"}},
+		Rows:      []engine.TableRow{{ID: "prod/web", Cells: []string{"web", "2m"}}},
+		TableMeta: &engine.TableMetadata{GVR: engine.GVRDeployments, Namespace: "prod", Customizable: true},
+	}
+	healthView := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		Title:     "Cluster Health Report",
+		Tier:      engine.TierLocalFast,
+		Columns:   []engine.TableColumn{{Name: "SEVERITY", Key: "severity"}, {Name: "RESOURCE", Key: "resource"}},
+		Rows:      []engine.TableRow{{ID: "f1", Cells: []string{"warning", "prod/a"}}},
+		TableMeta: &engine.TableMetadata{ViewKey: "health", Customizable: false, Sort: &engine.SortSpec{Column: "SEVERITY", Ascending: true}},
+	}
+	ctxPicker := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "Kube Contexts",
+		Tier:    engine.TierLocalFast,
+		Columns: []engine.TableColumn{{Name: "ACTIVE", Key: "active"}, {Name: "CONTEXT", Key: "context"}, {Name: "CLUSTER", Key: "cluster"}, {Name: "POLICY", Key: "policy"}},
+		Rows:    []engine.TableRow{{ID: "prod-gke", Cells: []string{"*", "prod-gke", "c", "observe"}}},
+	}
+
+	disp := newFakeDispatcher("prod-gke", "prod")
+	var dispatchedInputs []string
+	var dispatchedActions []engine.Action
+	var mu sync.Mutex
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		mu.Lock()
+		dispatchedInputs = append(dispatchedInputs, act.Input)
+		dispatchedActions = append(dispatchedActions, act)
+		mu.Unlock()
+		low := strings.ToLower(strings.TrimSpace(act.Input))
+		switch {
+		case low == "describe":
+			return &engine.ViewSpec{Kind: engine.ViewPerformanceCanvas, Title: "Describe: pod", Tier: engine.TierLocalFast, Narrative: "pod ok"}, nil
+		case strings.HasPrefix(low, ":deploy"):
+			return deployView, nil
+		case strings.HasPrefix(low, ":health"):
+			return healthView, nil
+		case strings.HasPrefix(low, ":ctx"):
+			return ctxPicker, nil
+		case strings.HasPrefix(low, ":wide"), strings.HasPrefix(low, ":cols"), strings.HasPrefix(low, ":sort"):
+			if strings.Contains(low, "--view health") {
+				return healthView, nil
+			}
+			return podsSortedDesc, nil
+		default:
+			return podsView, nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":po",
+		MouseEnabled: true,
+	})
+	initAndResize(t, m, 100, 30)
+
+	// Navigate to :deploy, press Esc to pop locally to :po (0 Dispatcher calls),
+	// then apply "/" filter "api" and move cursor to prod/api-2 (row 1) before pressing W (shift+w).
+	typeCommand(t, m, "deploy")
+	mu.Lock()
+	callsBeforeEsc := len(dispatchedInputs)
+	mu.Unlock()
+	sendAndDrain(t, m, keyMsg("esc"))
+	mu.Lock()
+	if len(dispatchedInputs) != callsBeforeEsc {
+		t.Fatalf("Esc history pop must not issue Dispatcher RPC: before=%d after=%d", callsBeforeEsc, len(dispatchedInputs))
+	}
+	mu.Unlock()
+
+	sendAndDrain(t, m, keyMsg("/"))
+	for _, r := range "api" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	sendAndDrain(t, m, keyMsg("enter"))
+	sendAndDrain(t, m, keyMsg("j")) // cursor on prod/api-2 (row 1)
+
+	sendAndDrain(t, m, keyMsg("W"))
+	mu.Lock()
+	lastW := dispatchedInputs[len(dispatchedInputs)-1]
+	mu.Unlock()
+	if !strings.Contains(lastW, ":wide") || !strings.Contains(lastW, "--gvr v1/pods") || !strings.Contains(lastW, "-n prod") {
+		t.Fatalf("W after Esc did not scope to popped :po snapshot: %q", lastW)
+	}
+	if m.ActiveFilter() != "api" || !strings.Contains(tui.SanitizeMultiline(m.View().Content), "Filter (/): api") {
+		t.Fatalf("W dropped active '/' filter: ActiveFilter=%q", m.ActiveFilter())
+	}
+
+	// Cursor must remap by TableRow.ID ("prod/api-2" moved from index 1 -> 0 in podsSortedDesc) while preserving "/" filter and originCmd=":po".
+	sendAndDrain(t, m, keyMsg("r"))
+	mu.Lock()
+	lastR := dispatchedInputs[len(dispatchedInputs)-1]
+	mu.Unlock()
+	if lastR != ":po" {
+		t.Fatalf("'r' refresh after W lost original originCmd ':po': got %q", lastR)
+	}
+
+	// Lowercase 'w' toggles line wrap without sending ':wide'.
+	mu.Lock()
+	beforeWCount := len(dispatchedInputs)
+	mu.Unlock()
+	sendAndDrain(t, m, keyMsg("w"))
+	mu.Lock()
+	if len(dispatchedInputs) != beforeWCount {
+		t.Fatalf("lowercase 'w' must not dispatch :wide")
+	}
+	mu.Unlock()
+
+	// Manual colon :cols and :sort also run in-place preserving filter and originCmd ':po'.
+	typeCommand(t, m, "cols +node")
+	typeCommand(t, m, "sort cpu desc")
+	if m.ActiveFilter() != "api" || !strings.Contains(tui.SanitizeMultiline(m.View().Content), "Filter (/): api") {
+		t.Fatalf(":cols/:sort dropped active '/' filter: ActiveFilter=%q", m.ActiveFilter())
+	}
+	sendAndDrain(t, m, keyMsg("r"))
+	mu.Lock()
+	if got := dispatchedInputs[len(dispatchedInputs)-1]; got != ":po" {
+		t.Fatalf("'r' after manual :cols/:sort got %q, want ':po'", got)
+	}
+	mu.Unlock()
+
+	// Verify cursor remapped by TableRow.ID to prod/api-2 (index 0 in podsSortedDesc).
+	sendAndDrain(t, m, keyMsg("d"))
+	mu.Lock()
+	lastDesc := dispatchedActions[len(dispatchedActions)-1]
+	mu.Unlock()
+	if lastDesc.Input != "describe" || lastDesc.Target == nil || lastDesc.Target.Name != "api-2" {
+		t.Fatalf("expected cursor to remap by ID to api-2 before describe, got action=%+v", lastDesc)
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+
+	// OverlayColumns interactive lifecycle: 'c' opens, Space on Fixed NAME is no-op, Down+Space toggles CPU, K moves up, Enter dispatches :cols set, S dispatches :cols save --columns, R resets.
+	sendAndDrain(t, m, keyMsg("c"))
+	overlayOut := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(overlayOut, "Columns Picker") || !strings.Contains(overlayOut, "(fixed)") || !strings.Contains(overlayOut, "views.yaml") {
+		t.Fatalf("OverlayColumns missing expected modal copy:\n%s", overlayOut)
+	}
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}) // no-op on Fixed NAME
+	sendAndDrain(t, m, keyMsg("j"))                                    // CPU
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}) // toggle CPU off
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'K', Text: "K"})          // reorder
+	sendAndDrain(t, m, keyMsg("enter"))                                // apply
+	mu.Lock()
+	lastApply := dispatchedInputs[len(dispatchedInputs)-1]
+	mu.Unlock()
+	if !strings.Contains(lastApply, ":cols ") || !strings.Contains(lastApply, " set ") || !strings.Contains(lastApply, "NAME") {
+		t.Fatalf("OverlayColumns Enter apply command unexpected: %q (Fixed NAME must stay included)", lastApply)
+	}
+
+	sendAndDrain(t, m, keyMsg("c"))
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'S', Text: "S"})
+	mu.Lock()
+	lastSave := dispatchedInputs[len(dispatchedInputs)-1]
+	mu.Unlock()
+	if !strings.Contains(lastSave, ":cols ") || !strings.Contains(lastSave, " save ") || !strings.Contains(lastSave, "--columns") {
+		t.Fatalf("OverlayColumns S save command unexpected: %q", lastSave)
+	}
+
+	sendAndDrain(t, m, keyMsg("c"))
+	sendAndDrain(t, m, tea.KeyPressMsg{Code: 'R', Text: "R"})
+	mu.Lock()
+	lastReset := dispatchedInputs[len(dispatchedInputs)-1]
+	mu.Unlock()
+	if !strings.Contains(lastReset, ":cols ") || !strings.Contains(lastReset, " reset") {
+		t.Fatalf("OverlayColumns R reset command unexpected: %q", lastReset)
+	}
+
+	// Fixed sortable :health supports 's', whereas W and c are no-ops; picker (:ctx, TableMeta == nil) no-ops W/s/c.
+	typeCommand(t, m, "health")
+	sendAndDrain(t, m, keyMsg("s"))
+	mu.Lock()
+	healthSort := dispatchedInputs[len(dispatchedInputs)-1]
+	beforeNoop := len(dispatchedInputs)
+	mu.Unlock()
+	if !strings.Contains(healthSort, ":sort ") || !strings.Contains(healthSort, "--view health") {
+		t.Fatalf("'s' on :health did not inject --view health: %q", healthSort)
+	}
+	sendAndDrain(t, m, keyMsg("W"))
+	sendAndDrain(t, m, keyMsg("c"))
+	mu.Lock()
+	if len(dispatchedInputs) != beforeNoop {
+		t.Fatalf("W/c on fixed :health view should no-op without Dispatch")
+	}
+	mu.Unlock()
+
+	typeCommand(t, m, "ctx")
+	mu.Lock()
+	beforeCtxNoop := len(dispatchedInputs)
+	mu.Unlock()
+	sendAndDrain(t, m, keyMsg("W"))
+	sendAndDrain(t, m, keyMsg("s"))
+	sendAndDrain(t, m, keyMsg("c"))
+	mu.Lock()
+	if len(dispatchedInputs) != beforeCtxNoop {
+		t.Fatalf("W/s/c on fixed :ctx picker (TableMeta==nil) must no-op without Dispatch")
+	}
+	mu.Unlock()
 }

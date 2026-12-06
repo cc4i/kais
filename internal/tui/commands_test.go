@@ -159,6 +159,8 @@ func TestCommandPaletteGhostSGRThreeTokenModelArgsAndHistoryState(t *testing.T) 
 			"ns ":     {"all", "payments", "kube-system"},
 			"topo ":   {"svc/payments", "deploy/api"},
 			"po -n ":  {"all", "payments", "kube-system"},
+			"cols ":   {"reset", "save"},
+			"sort ":   {"asc", "desc"},
 		}
 		for in, wants := range argExpectations {
 			res := tui.MatchPalette(in, 0, cache)
@@ -194,7 +196,7 @@ func TestCommandPaletteGhostSGRThreeTokenModelArgsAndHistoryState(t *testing.T) 
 			t.Fatalf("RenderHelpCommands len = %d, want 1..34", len(helpLines))
 		}
 		joined := tui.SanitizeMultiline(strings.Join(helpLines, "\n"))
-		for _, want := range []string{"Commands (:)", "models", "policy", "dash", "split", "mouse"} {
+		for _, want := range []string{"Commands (:)", "models", "policy", "dash", "split", "mouse", "cols", "sort", "pvc", "netpol", "crd"} {
 			if !strings.Contains(joined, want) {
 				t.Errorf("RenderHelpCommands missing %q in:\n%s", want, joined)
 			}
@@ -255,6 +257,17 @@ func TestCommandPaletteGhostSGRThreeTokenModelArgsAndHistoryState(t *testing.T) 
 		h.ResetBrowse()
 		if h.Idx() != -1 {
 			t.Fatalf("ResetBrowse left idx=%d, want -1", h.Idx())
+		}
+	})
+
+	t.Run("Stage-1 completion covers new resources and cols/sort", func(t *testing.T) {
+		t.Parallel()
+
+		for _, verb := range []string{"pvc", "pv", "eps", "netpol", "crd", "cols", "sort"} {
+			m := tui.MatchPalette(verb, 0, cache)
+			if len(m.Candidates) == 0 || m.Candidates[0].Text != verb {
+				t.Errorf("MatchPalette(%q) top candidate = %+v, want %q", verb, m.Candidates, verb)
+			}
 		}
 	})
 }

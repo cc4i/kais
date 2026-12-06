@@ -159,6 +159,9 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		}
 	}
 
+	kaisViews, k9sViews, viewWarns := config.LoadEffectiveViews(cfg)
+	appendNotice(viewWarns...)
+
 	switch {
 	case mgrErr == nil:
 		appendNotice(modelMgr.StartupWarnings()...)
@@ -189,6 +192,9 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		Scrubber:       scrubber,
 		ClusterContext: ctxName,
 		Namespace:      flags.namespace,
+		ViewsConfig:    kaisViews,
+		K9sViews:       k9sViews,
+		ViewsDir:       cfg.ConfigDir,
 	})
 
 	initialView := strings.TrimSpace(flags.view)
@@ -212,6 +218,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		S2Label:             s2Label,
 		Version:             version,
 		K9sSkinsDir:         cfg.Fallback.SkinsDir,
+		ViewsDir:            cfg.ConfigDir,
 		StartupNotice:       startupNotice,
 		AsyncEnrichment:     cfg.AI.AsyncEnrichment,
 		AutoRefreshInterval: tui.DefaultLiveRefreshInterval,

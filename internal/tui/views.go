@@ -210,14 +210,23 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 	start := tableWindowStart(cursor, len(filtered), bodyH)
 	end := min(start+bodyH, len(filtered))
 
-	colWidths, gapStr, hasAccent := computeTableLayout(cols, filtered, start, end, width)
+	var sortSpec *engine.SortSpec
+	if view.TableMeta != nil {
+		sortSpec = view.TableMeta.Sort
+	}
+	colWidths, gapStr, hasAccent := computeTableLayout(cols, sortSpec, filtered, start, end, width)
 	allLines := make([]string, 0, len(headerLines)+colHeaderCount+dividerCount+max(end-start, 1))
 	allLines = append(allLines, headerLines...)
 
 	if len(cols) > 0 {
 		headCells := make([]string, len(cols))
 		for i, col := range cols {
-			headCells[i] = fitPlainCell(col.Name, colWidths[i])
+			hdr := displayColumnHeader(col, sortSpec)
+			if strings.EqualFold(col.Align, "right") {
+				headCells[i] = fitRightAlignedCell(hdr, colWidths[i])
+			} else {
+				headCells[i] = fitPlainCell(hdr, colWidths[i])
+			}
 		}
 		prefix := ""
 		if hasAccent {
@@ -274,6 +283,9 @@ const (
 	roleRestarts
 	roleSeverity
 	rolePolicy
+	rolePercentUsage
+	roleAllowed
+	roleType
 )
 
 func classifyColRole(name string) tableColRole {
@@ -294,12 +306,32 @@ func classifyColRole(name string) tableColRole {
 		return roleSeverity
 	case "POLICY", "MODE":
 		return rolePolicy
+	case "%CPU", "%MEM", "%CPU/R", "%CPU/L", "%MEM/R", "%MEM/L":
+		return rolePercentUsage
+	case "ALLOWED":
+		return roleAllowed
+	case "TYPE":
+		return roleType
 	default:
 		return roleFlex
 	}
 }
 
-func computeTableLayout(cols []engine.TableColumn, rows []engine.TableRow, start, end, totalWidth int) ([]int, string, bool) {
+func displayColumnHeader(col engine.TableColumn, sort *engine.SortSpec) string {
+	name := SanitizeInline(col.Name)
+	if sort == nil || strings.TrimSpace(sort.Column) == "" {
+		return name
+	}
+	if strings.EqualFold(col.Name, sort.Column) || (col.Key != "" && strings.EqualFold(col.Key, sort.Column)) {
+		if sort.Ascending {
+			return name + " ▲"
+		}
+		return name + " ▼"
+	}
+	return name
+}
+
+func computeTableLayout(cols []engine.TableColumn, sortSpec *engine.SortSpec, rows []engine.TableRow, start, end, totalWidth int) ([]int, string, bool) {
 	n := len(cols)
 	if n == 0 || totalWidth <= 0 {
 		return nil, "", false
@@ -317,7 +349,7 @@ func computeTableLayout(cols []engine.TableColumn, rows []engine.TableRow, start
 	roles := make([]tableColRole, n)
 
 	for i, c := range cols {
-		hw := lipgloss.Width(SanitizeInline(c.Name))
+		hw := lipgloss.Width(displayColumnHeader(c, sortSpec))
 		w := max(hw, 3)
 		natural[i] = w
 		roles[i] = classifyColRole(c.Name)
@@ -352,7 +384,7 @@ func computeTableLayout(cols []engine.TableColumn, rows []engine.TableRow, start
 	}
 
 	for i, col := range cols {
-		hw := max(lipgloss.Width(SanitizeInline(col.Name)), 1)
+		hw := max(lipgloss.Width(displayColumnHeader(col, sortSpec)), 1)
 		upper := strings.ToUpper(strings.TrimSpace(col.Name))
 		switch {
 		case upper == "READY":
@@ -369,7 +401,9 @@ func computeTableLayout(cols []engine.TableColumn, rows []engine.TableRow, start
 			weights[i] = 1
 		case upper == "AGE" || upper == "SEV" || upper == "SEVERITY" || upper == "POLICY" ||
 			upper == "TYPE" || upper == "COUNT" || upper == "QOS" || upper == "PCT" ||
-			upper == "P95" || upper == "NS" || upper == "FIELD" || upper == "%MEM/L":
+			upper == "P95" || upper == "NS" || upper == "FIELD" ||
+			upper == "CPU" || upper == "MEM" ||
+			upper == "%CPU" || upper == "%MEM" || upper == "%CPU/R" || upper == "%CPU/L" || upper == "%MEM/R" || upper == "%MEM/L":
 			floors[i] = min(natural[i], max(hw, 4))
 			weights[i] = 1
 		case roles[i] == roleName:
@@ -546,7 +580,12 @@ func formatStyledTableRow(row engine.TableRow, cols []engine.TableColumn, widths
 		if i < len(row.Cells) {
 			raw = row.Cells[i]
 		}
-		cellText := fitPlainCell(raw, widths[i])
+		var cellText string
+		if strings.EqualFold(col.Align, "right") {
+			cellText = fitRightAlignedCell(raw, widths[i])
+		} else {
+			cellText = fitPlainCell(raw, widths[i])
+		}
 		style := styleForCell(classifyColRole(col.Name), raw, row.Severity, selected, st)
 		b.WriteString(style.Render(cellText))
 	}
@@ -570,6 +609,10 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 			return sel
 		}
 		return normal
+	}
+
+	if trim == "-" {
+		return pick(st.muted, st.selMuted)
 	}
 
 	switch role {
@@ -640,6 +683,33 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 			return st.modify
 		default:
 			return pick(st.ok, st.selOK)
+		}
+	case rolePercentUsage:
+		if strings.HasSuffix(trim, "%") {
+			if pct, err := strconv.ParseFloat(strings.TrimSuffix(trim, "%"), 64); err == nil {
+				switch {
+				case pct >= 90:
+					return pick(st.crit, st.selCrit)
+				case pct >= 75:
+					return pick(st.warn, st.selWarn)
+				default:
+					return pick(st.ok, st.selOK)
+				}
+			}
+		}
+	case roleAllowed:
+		if n, err := strconv.Atoi(trim); err == nil {
+			if n <= 0 {
+				return pick(st.crit, st.selCrit)
+			}
+			return pick(st.ok, st.selOK)
+		}
+	case roleType:
+		switch lower {
+		case "warning", "warn":
+			return pick(st.warn, st.selWarn)
+		case "normal":
+			return pick(st.muted, st.selMuted)
 		}
 	}
 
@@ -2086,8 +2156,12 @@ func normalizeResourceTitleBase(base string) (normalized string, clusterScoped b
 		return "PDBs", false, true
 	case "hpa", "horizontalpodautoscaler", "horizontalpodautoscalers":
 		return "HPAs", false, true
-	case "ep", "endpoints", "endpointslices":
+	case "ep", "endpoints":
 		return "Endpoints", false, true
+	case "eps", "endpointslice", "endpointslices":
+		return "EndpointSlices", false, true
+	case "pvc", "persistentvolumeclaim", "persistentvolumeclaims":
+		return "PVCs", false, true
 	case "netpol", "networkpolicy", "networkpolicies":
 		return "NetworkPolicies", false, true
 	case "no", "node", "nodes":
@@ -2096,6 +2170,8 @@ func normalizeResourceTitleBase(base string) (normalized string, clusterScoped b
 		return "Namespaces", true, true
 	case "pv", "persistentvolume", "persistentvolumes":
 		return "PersistentVolumes", true, true
+	case "crd", "customresourcedefinition", "customresourcedefinitions":
+		return "CRDs", true, true
 	case "clusterrole", "clusterroles":
 		return "ClusterRoles", true, true
 	case "clusterrolebinding", "clusterrolebindings":
@@ -2363,6 +2439,25 @@ func fitPlainCell(s string, width int) string {
 	}
 	if w < width {
 		return clean + strings.Repeat(" ", width-w)
+	}
+	return clean
+}
+
+func fitRightAlignedCell(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	clean := SanitizeInline(s)
+	w := lipgloss.Width(clean)
+	if w > width {
+		if width == 1 {
+			return clipToWidth(clean, 1)
+		}
+		clean = clipToWidth(clean, width-1) + "…"
+		w = lipgloss.Width(clean)
+	}
+	if w < width {
+		return strings.Repeat(" ", width-w) + clean
 	}
 	return clean
 }
