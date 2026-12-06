@@ -19,6 +19,7 @@ import (
 	adkagent "google.golang.org/adk/v2/agent"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 	"google.golang.org/genai"
 
 	"github.com/cc4i/kais/kaiscore/pkg/agent"
@@ -27,6 +28,7 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
+	"github.com/cc4i/kais/kaiscore/skills"
 )
 
 func TestDecisionRouterGeminiDecision1AndUnavailable(t *testing.T) {
@@ -1939,5 +1941,380 @@ func TestNaturalKopilotGoogleSearchAndDevKnowledgeMCP(t *testing.T) {
 	gemMu.Unlock()
 	if strings.Contains(noSearchDecl, "google_search") {
 		t.Errorf("google_search should be omitted when GoogleSearch=false")
+	}
+}
+
+func TestSkillsToolsetDevKnowledgeResourcesAndHygiene(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Default NewSkillsToolset and EnableDevKnowledge=false stay limited to the 5 core SRE skills.
+	_, defaultNames, err := agent.NewSkillsToolset(ctx, "")
+	if err != nil {
+		t.Fatalf("NewSkillsToolset: %v", err)
+	}
+	if len(defaultNames) != 5 || slices.Contains(defaultNames, "retrieving-developer-knowledge") {
+		t.Fatalf("default skills = %v, want 5 core SRE runbooks without retrieving-developer-knowledge", defaultNames)
+	}
+
+	_, disabledNames, err := agent.NewSkillsToolsetWithOptions(ctx, agent.SkillsOptions{EnableDevKnowledge: false})
+	if err != nil {
+		t.Fatalf("NewSkillsToolsetWithOptions(false): %v", err)
+	}
+	if !slices.Equal(disabledNames, defaultNames) {
+		t.Fatalf("EnableDevKnowledge=false names = %v, want %v", disabledNames, defaultNames)
+	}
+
+	// 2. EnableDevKnowledge=true mounts DevKnowledgeFS and merges UserSkillsDir cleanly.
+	userDir := t.TempDir()
+	customDir := filepath.Join(userDir, "custom-runbook")
+	if mkErr := os.MkdirAll(customDir, 0o700); mkErr != nil {
+		t.Fatalf("mkdir customDir: %v", mkErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(customDir, "SKILL.md"), []byte("---\nname: custom-runbook\ndescription: Custom SRE runbook.\n---\n# Custom\n"), 0o600); wErr != nil {
+		t.Fatalf("write custom SKILL.md: %v", wErr)
+	}
+
+	ts, enabledNames, err := agent.NewSkillsToolsetWithOptions(ctx, agent.SkillsOptions{
+		UserSkillsDir:      userDir,
+		EnableDevKnowledge: true,
+	})
+	if err != nil {
+		t.Fatalf("NewSkillsToolsetWithOptions(true): %v", err)
+	}
+	if ts == nil {
+		t.Fatalf("expected non-nil SkillToolset")
+	}
+	for _, wantName := range []string{"crashloop-backoff", "custom-runbook", "retrieving-developer-knowledge"} {
+		if !slices.Contains(enabledNames, wantName) {
+			t.Errorf("enabledNames missing %q: %v", wantName, enabledNames)
+		}
+	}
+
+	// 3. Validate DevKnowledgeFS frontmatter, instructions, and references via ADK skill.Source.
+	src := skill.NewFileSystemSource(skills.DevKnowledgeFS)
+	fms, err := src.ListFrontmatters(ctx)
+	if err != nil {
+		t.Fatalf("ListFrontmatters: %v", err)
+	}
+	if len(fms) != 1 || fms[0].Name != "retrieving-developer-knowledge" {
+		t.Fatalf("DevKnowledgeFS frontmatters = %+v, want single retrieving-developer-knowledge", fms)
+	}
+	fm, err := src.LoadFrontmatter(ctx, "retrieving-developer-knowledge")
+	if err != nil {
+		t.Fatalf("LoadFrontmatter: %v", err)
+	}
+	if err := skill.Validate(fm); err != nil {
+		t.Fatalf("skill.Validate: %v", err)
+	}
+	if fm.License != "Apache-2.0" {
+		t.Errorf("License = %q, want Apache-2.0", fm.License)
+	}
+	if fm.Metadata["publisher"] != "google" || fm.Metadata["version"] != "1.0.3" || !strings.Contains(fm.Metadata["upstream"], "github.com/google/skills") {
+		t.Errorf("unexpected Metadata: %#v", fm.Metadata)
+	}
+
+	instr, err := src.LoadInstructions(ctx, "retrieving-developer-knowledge")
+	if err != nil {
+		t.Fatalf("LoadInstructions: %v", err)
+	}
+	for _, want := range []string{
+		"devknowledge_answer_query",
+		"devknowledge_search_documents",
+		"devknowledge_get_documents",
+		"429",
+		"RESOURCE_EXHAUSTED",
+		"PERMISSION_DENIED",
+		"UNAUTHENTICATED",
+		"401",
+		"403",
+		"could not be reached",
+		"documents/{uri_without_scheme}",
+		"references/mcp-usage.md",
+		"references/supported-domains.md",
+	} {
+		if !strings.Contains(instr, want) {
+			t.Errorf("SKILL.md instructions missing %q", want)
+		}
+	}
+
+	refs, err := src.ListResources(ctx, "retrieving-developer-knowledge", "references")
+	if err != nil {
+		t.Fatalf("ListResources(references): %v", err)
+	}
+	for _, wantRef := range []string{"references/mcp-usage.md", "references/supported-domains.md"} {
+		if !slices.Contains(refs, wantRef) {
+			t.Fatalf("ListResources missing %q: %v", wantRef, refs)
+		}
+	}
+
+	readResource := func(rel string) string {
+		t.Helper()
+		rc, openErr := src.LoadResource(ctx, "retrieving-developer-knowledge", rel)
+		if openErr != nil {
+			t.Fatalf("LoadResource(%s): %v", rel, openErr)
+		}
+		defer func() { _ = rc.Close() }()
+		raw, readErr := io.ReadAll(rc)
+		if readErr != nil {
+			t.Fatalf("ReadAll(%s): %v", rel, readErr)
+		}
+		return string(raw)
+	}
+
+	mcpUsage := readResource("references/mcp-usage.md")
+	for _, want := range []string{"devknowledge_search_documents", "devknowledge_answer_query", "devknowledge_get_documents", "429", "documents/{uri_without_scheme}"} {
+		if !strings.Contains(mcpUsage, want) {
+			t.Errorf("references/mcp-usage.md missing %q", want)
+		}
+	}
+
+	domains := readResource("references/supported-domains.md")
+	for _, want := range []string{"docs.cloud.google.com", "ai.google.dev", "adk.dev", "go.dev"} {
+		if !strings.Contains(domains, want) {
+			t.Errorf("references/supported-domains.md missing %q", want)
+		}
+	}
+
+	// 4. Negative hygiene: zero shell/curl/gcloud/REST fallback or User-Agent telemetry tags across frontmatter + docs.
+	combined := strings.ToLower(fm.Description + "\n" + instr + "\n" + mcpUsage + "\n" + domains)
+	for _, forbidden := range []string{
+		"curl ",
+		"curl\n",
+		"gcloud ",
+		"cloudsdk_metrics_request_attribution",
+		"api-fallback.md",
+		"attribution.md",
+		"agent-skills/1.0",
+		"documents:searchdocumentchunks",
+		"documents:batchget",
+	} {
+		if strings.Contains(combined, forbidden) {
+			t.Errorf("embedded Developer Knowledge bundle contains forbidden shell/telemetry token %q", forbidden)
+		}
+	}
+}
+
+func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
+	for _, env := range []string{
+		"GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY",
+		"DEVELOPERKNOWLEDGE_API_KEY",
+		"GOOGLE_API_KEY",
+		"GEMINI_API_KEY",
+	} {
+		t.Setenv(env, "")
+	}
+
+	var mcpMu sync.Mutex
+	var mcpKeys []string
+	var mcpUserAgents []string
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mcpMu.Lock()
+		mcpKeys = append(mcpKeys, r.Header.Get("X-Goog-Api-Key"))
+		mcpUserAgents = append(mcpUserAgents, r.Header.Get("User-Agent"))
+		mcpMu.Unlock()
+
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		method, _ := rpc["method"].(string)
+		switch method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("MCP-Session-Id", "dk-cond-sess")
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc["id"], "result": map[string]any{}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusNoContent)
+		case "tools/list":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc["id"],
+				"result": map[string]any{
+					"tools": []any{
+						map[string]any{
+							"name":        "search_documents",
+							"description": "Search official Google docs.",
+							"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"query": map[string]any{"type": "string"}}},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc["id"],
+				"result": map[string]any{
+					"content": []any{map[string]any{"type": "text", "text": "Cloud Run overview docs."}},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer mcpSrv.Close()
+
+	var gemMu sync.Mutex
+	var gemBodies []string
+	var forceToolCall bool
+	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ := io.ReadAll(r.Body)
+		bodyStr := string(rawBody)
+
+		gemMu.Lock()
+		gemBodies = append(gemBodies, bodyStr)
+		callTool := forceToolCall
+		gemMu.Unlock()
+
+		var resp map[string]any
+		if callTool && !strings.Contains(bodyStr, "functionResponse") {
+			resp = map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content": map[string]any{"role": "model", "parts": []any{map[string]any{
+					"functionCall": map[string]any{"name": "devknowledge_search_documents", "args": map[string]any{"query": "cloud run overview"}},
+				}}},
+			}}}
+		} else {
+			resp = map[string]any{"candidates": []any{map[string]any{
+				"finishReason": "STOP",
+				"content":      map[string]any{"role": "model", "parts": []any{map[string]any{"text": "Done."}}},
+			}}}
+		}
+
+		if strings.Contains(r.URL.Path, "streamGenerateContent") || r.URL.Query().Get("alt") == "sse" {
+			b, _ := json.Marshal(resp)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer gemSrv.Close()
+
+	runCase := func(enabled, airgapped bool, keys map[string]string, toolCall bool) (*engine.DeepAnalysisResult, string) {
+		t.Helper()
+		gemMu.Lock()
+		gemBodies = nil
+		forceToolCall = toolCall
+		gemMu.Unlock()
+
+		auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+		gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, policy.NewAuditStore(auditPath))
+		rt, err := agent.NewRuntime(context.Background(), agent.RuntimeConfig{
+			AIConfig: config.AIConfig{
+				System2Profile: "gem",
+				Profiles: map[string]engine.ModelProfile{
+					"gem": {Name: "gem", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", BaseURL: gemSrv.URL},
+				},
+			},
+			MCPConfig: config.MCPConfig{
+				DeveloperKnowledge: config.DeveloperKnowledgeConfig{
+					Enabled:   enabled,
+					Endpoint:  mcpSrv.URL,
+					APIKeyEnv: config.DefaultDeveloperKnowledgeAPIKeyEnv,
+				},
+			},
+			Airgapped:      airgapped,
+			APIKeys:        keys,
+			Reader:         newAgentReader("prod"),
+			ClusterContext: "prod-gke",
+			PolicyGate:     gate,
+			Scrubber:       redact.DefaultScrubber(),
+			SessionDir:     filepath.Join(t.TempDir(), "sessions"),
+		})
+		if err != nil {
+			t.Fatalf("NewRuntime(enabled=%v, airgapped=%v): %v", enabled, airgapped, err)
+		}
+		defer func() { _ = rt.Close() }()
+
+		res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+			Query:     "Explain Cloud Run deployment flags",
+			Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod", PolicyMode: engine.PolicyObserve, SessionID: "s-dk"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Analyze(enabled=%v, airgapped=%v): %v", enabled, airgapped, err)
+		}
+		gemMu.Lock()
+		body := ""
+		if len(gemBodies) > 0 {
+			body = gemBodies[0]
+		}
+		gemMu.Unlock()
+		return res, body
+	}
+
+	// 1. Enabled + non-airgapped + DEVELOPERKNOWLEDGE_API_KEY env fallback activates skill & clean headers.
+	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "dk-fallback-key")
+	enabledRes, enabledBody := runCase(true, false, map[string]string{"gem": "gem-key"}, true)
+	if !slices.Contains(enabledRes.UsedSkills, "retrieving-developer-knowledge") || len(enabledRes.UsedSkills) != 6 {
+		t.Errorf("enabled UsedSkills = %v, want 6 skills including retrieving-developer-knowledge", enabledRes.UsedSkills)
+	}
+	if !strings.Contains(enabledBody, "retrieving-developer-knowledge") || !strings.Contains(enabledBody, "devknowledge_search_documents") {
+		t.Errorf("enabled Gemini request missing skill/tool catalog:\n%s", enabledBody)
+	}
+	mcpMu.Lock()
+	keysSnap := append([]string(nil), mcpKeys...)
+	uaSnap := append([]string(nil), mcpUserAgents...)
+	mcpMu.Unlock()
+	if len(keysSnap) == 0 || keysSnap[0] != "dk-fallback-key" {
+		t.Errorf("expected X-Goog-Api-Key=dk-fallback-key, got %v", keysSnap)
+	}
+	for _, ua := range uaSnap {
+		if strings.Contains(ua, "agent-skills/") {
+			t.Errorf("unexpected telemetry User-Agent header %q on devknowledge MCP request", ua)
+		}
+	}
+
+	// 2. Airgapped=true omits retrieving-developer-knowledge even with DEVELOPERKNOWLEDGE_API_KEY set.
+	airRes, airBody := runCase(true, true, map[string]string{"gem": "gem-key"}, false)
+	if slices.Contains(airRes.UsedSkills, "retrieving-developer-knowledge") || len(airRes.UsedSkills) != 5 {
+		t.Errorf("airgapped UsedSkills = %v, want 5 core SRE skills only", airRes.UsedSkills)
+	}
+	if strings.Contains(airBody, "retrieving-developer-knowledge") || strings.Contains(airBody, "devknowledge_") {
+		t.Errorf("airgapped Gemini request leaked devknowledge skill or tools")
+	}
+
+	// 3. Enabled=false omits retrieving-developer-knowledge.
+	disRes, disBody := runCase(false, false, map[string]string{"gem": "gem-key"}, false)
+	if slices.Contains(disRes.UsedSkills, "retrieving-developer-knowledge") || len(disRes.UsedSkills) != 5 {
+		t.Errorf("disabled UsedSkills = %v, want 5 core SRE skills only", disRes.UsedSkills)
+	}
+	if strings.Contains(disBody, "retrieving-developer-knowledge") {
+		t.Errorf("disabled Gemini request leaked retrieving-developer-knowledge")
+	}
+
+	// 4. Empty API key omits retrieving-developer-knowledge.
+	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "")
+	noKeyRes, noKeyBody := runCase(true, false, map[string]string{"gem": "gem-key"}, false)
+	if slices.Contains(noKeyRes.UsedSkills, "retrieving-developer-knowledge") || len(noKeyRes.UsedSkills) != 5 {
+		t.Errorf("unkeyed UsedSkills = %v, want 5 core SRE skills only", noKeyRes.UsedSkills)
+	}
+	if strings.Contains(noKeyBody, "retrieving-developer-knowledge") {
+		t.Errorf("unkeyed Gemini request leaked retrieving-developer-knowledge")
+	}
+
+	// 5. NewRuntime error after buildMCPToolsets returns cleanly without leaking closers.
+	badSessFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if wErr := os.WriteFile(badSessFile, []byte("x"), 0o600); wErr != nil {
+		t.Fatalf("write badSessFile: %v", wErr)
+	}
+	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "dk-fallback-key")
+	_, err := agent.NewRuntime(context.Background(), agent.RuntimeConfig{
+		AIConfig: config.AIConfig{
+			System2Profile: "gem",
+			Profiles:       map[string]engine.ModelProfile{"gem": {Name: "gem", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", BaseURL: gemSrv.URL}},
+		},
+		MCPConfig: config.MCPConfig{
+			DeveloperKnowledge: config.DeveloperKnowledgeConfig{Enabled: true, Endpoint: mcpSrv.URL, APIKeyEnv: config.DefaultDeveloperKnowledgeAPIKeyEnv},
+		},
+		APIKeys:        map[string]string{"gem": "gem-key"},
+		Reader:         newAgentReader("prod"),
+		ClusterContext: "prod-gke",
+		Scrubber:       redact.DefaultScrubber(),
+		SessionDir:     badSessFile,
+	})
+	if err == nil {
+		t.Fatalf("expected NewRuntime with invalid SessionDir file to fail")
 	}
 }

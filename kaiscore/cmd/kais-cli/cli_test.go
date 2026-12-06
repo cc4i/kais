@@ -26,6 +26,20 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 )
 
+func TestMain(m *testing.M) {
+	// Isolate offline CLI tests from ambient host Developer Knowledge / Google credentials
+	// so parallel tests using default config never attempt live MCP discovery.
+	for _, key := range []string{
+		"GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY",
+		"DEVELOPERKNOWLEDGE_API_KEY",
+		"GOOGLE_API_KEY",
+		"GEMINI_API_KEY",
+	} {
+		_ = os.Unsetenv(key)
+	}
+	os.Exit(m.Run())
+}
+
 type cliFakeReader struct {
 	docs    map[engine.GVR][]engine.ResourceDoc
 	metrics *engine.MetricsSnapshot

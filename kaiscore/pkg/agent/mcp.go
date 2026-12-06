@@ -344,6 +344,7 @@ func resolveDeveloperKnowledgeAPIKey(configuredEnv string, activeProfile engine.
 	candidates := []string{
 		strings.TrimSpace(configuredEnv),
 		config.DefaultDeveloperKnowledgeAPIKeyEnv,
+		config.FallbackDeveloperKnowledgeAPIKeyEnv,
 		"GOOGLE_API_KEY",
 	}
 	if activeProfile.Provider == engine.ProviderGemini || activeProfile.Provider == engine.ProviderGeminiDecision {

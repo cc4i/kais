@@ -18,6 +18,8 @@ const (
 	DefaultDeveloperKnowledgeMCPEndpoint = "https://developerknowledge.googleapis.com/mcp"
 	// DefaultDeveloperKnowledgeAPIKeyEnv is the default env var holding the Developer Knowledge API key.
 	DefaultDeveloperKnowledgeAPIKeyEnv = "GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY"
+	// FallbackDeveloperKnowledgeAPIKeyEnv is the upstream fallback env var holding the Developer Knowledge API key.
+	FallbackDeveloperKnowledgeAPIKeyEnv = "DEVELOPERKNOWLEDGE_API_KEY"
 
 	// MCP transport modes.
 	MCPTransportHTTP  = "http"
@@ -197,6 +199,7 @@ var (
 		"GEMINI_API_KEY":                     {},
 		"GOOGLE_API_KEY":                     {},
 		"GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY": {},
+		"DEVELOPERKNOWLEDGE_API_KEY":         {},
 		"ANTHROPIC_API_KEY":                  {},
 		"OPENAI_API_KEY":                     {},
 		"SSH_AUTH_SOCK":                      {},

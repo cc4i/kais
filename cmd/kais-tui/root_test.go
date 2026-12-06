@@ -157,6 +157,7 @@ func isolateTUIEnv(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY", "")
+	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
 	t.Setenv("CUSTOM_TEST_GEMINI_KEY", "")
 	t.Setenv("K9S_CONFIG_DIR", "")

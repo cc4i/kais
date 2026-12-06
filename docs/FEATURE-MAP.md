@@ -1,6 +1,6 @@
 # `kais` Feature & Governance Surface Map
 
-**Verified against `5b37fd4` (2026-12-06).**
+**Verified against `ca7bb01` (2026-12-06).**
 
 Authoritative inventory of `kais` user-facing and developer-facing surfaces. `.sdlc/scripts/check_feature_map.py` enforces that branches modifying triggered paths in `.sdlc/surface.json` update this map or supply a `Feature-map: none - <reason>` git commit trailer.
 
@@ -100,6 +100,9 @@ Authoritative inventory of `kais` user-facing and developer-facing surfaces. `.s
   - `kaiscore/pkg/{agent,config,engine,health,k8s,orchestrator,policy,redact,signals}`: Hardened `cache.ListWatch` context funcs, `clampInt32` bounds safety, `%w` error wrapping, loop/switch control flow, exported constant block docstrings, unexported `severityCarrier`, and scoped test lint hygiene (`golangci-lint v2` clean across all packages and tests).
 - **Shipped (Milestone 009 — `ui.mouse` Default)**:
   - `kaiscore/pkg/config`: Updated `ui.mouse` JSON Schema (`kais.v1alpha1.json`) and `defaultConfig()` (`loader.go`) default to `true`, while retaining explicit `ui.mouse: false` decoding and `--mouse` / `:mouse` precedence.
+- **Shipped (Milestone 010 — Kopilot `retrieving-developer-knowledge` Skill & Fallback Key)**:
+  - `kaiscore/skills`: Isolated `BuiltinFS` explicitly to the 5 core SRE `SKILL.md` runbooks and added `DevKnowledgeFS` embedding a tailored Apache-2.0 `retrieving-developer-knowledge` skill plus `references/{mcp-usage.md,supported-domains.md}` mapped to `devknowledge_*` MCP tools (HTTP 429 keyword-search fallback, `documents/{uri_without_scheme}` URIs, failed-lookup honesty, zero `curl`/`gcloud`/shell or `User-Agent` telemetry instructions).
+  - `kaiscore/pkg/config` & `kaiscore/pkg/agent`: Exported `FallbackDeveloperKnowledgeAPIKeyEnv = "DEVELOPERKNOWLEDGE_API_KEY"` with `forbiddenMCPEnvExact` 3P MCP isolation and updated `resolveDeveloperKnowledgeAPIKey` precedence; added `SkillsOptions` + `NewSkillsToolsetWithOptions` preserving `NewSkillsToolset`; ordered `buildMCPToolsets` before `NewSkillsToolsetWithOptions` in `NewRuntime` gated on `EnableDevKnowledge: mcpBuilt.hasDevKnowledge` with `closeMCPToolsets` cleanup on startup errors and updated `buildAgentInstruction`.
 
 ## 4. Generative Terminal UI Shell (Bubble Tea Path D)
 
