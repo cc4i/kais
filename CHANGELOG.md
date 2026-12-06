@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/cc4i/kais/compare/v0.3.0...v0.4.0) (2026-12-06)
+
+
+### Features
+
+* **tables:** customizable resource table columns, prebaked views and views.yaml ([5d5ba05](https://github.com/cc4i/kais/commit/5d5ba059b7c494780e373caf3bfe94cbb2cbf259))
+
 ## [0.3.0](https://github.com/cc4i/kais/compare/v0.2.1...v0.3.0) (2026-12-06)
 
 
