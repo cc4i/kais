@@ -44,12 +44,16 @@ func TestIsClusterScopedGVR(t *testing.T) {
 		{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"},
 		{Group: "networking.k8s.io", Version: "v1", Resource: "ingressclasses"},
 		{Group: "scheduling.k8s.io", Version: "v1", Resource: "priorityclasses"},
+		engine.GVRGatewayClasses,
 	} {
 		if !engine.IsClusterScopedGVR(gvr) {
 			t.Errorf("IsClusterScopedGVR(%s) = false, want true", gvr)
 		}
 	}
-	for _, gvr := range []engine.GVR{engine.GVRPods, engine.GVRDeployments, engine.GVRServices, engine.GVRSecrets} {
+	for _, gvr := range []engine.GVR{
+		engine.GVRPods, engine.GVRDeployments, engine.GVRServices, engine.GVRSecrets,
+		engine.GVRGateways, engine.GVRHTTPRoutes, engine.GVRGRPCRoutes, engine.GVRReferenceGrants,
+	} {
 		if engine.IsClusterScopedGVR(gvr) {
 			t.Errorf("IsClusterScopedGVR(%s) = true, want false", gvr)
 		}

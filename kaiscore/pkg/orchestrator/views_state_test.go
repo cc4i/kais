@@ -11,6 +11,7 @@ import (
 
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 )
@@ -362,5 +363,148 @@ func TestOrchestratorDemandMetricsLazyFetchEscSnapshotSaveAndFlags(t *testing.T)
 	// 8. Validate Error type expectations for malformed audit args.
 	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":audit --sort"}, nil); err == nil || errors.Is(err, context.Canceled) {
 		t.Errorf("expected validation error for :audit --sort without value, got %v", err)
+	}
+}
+
+type gatewayOrchReader struct {
+	*orchFakeReader
+	reg        *k8s.DiscoveryRegistry
+	listErrors map[engine.GVR]error
+}
+
+func (g *gatewayOrchReader) Capabilities(ctx context.Context) (*engine.ServerCapabilities, error) {
+	caps, err := g.orchFakeReader.Capabilities(ctx)
+	if err != nil {
+		return nil, err
+	}
+	caps.GatewayAPI = true
+	return caps, nil
+}
+
+func (g *gatewayOrchReader) ResolveGVR(ctx context.Context, short string) (engine.GVR, error) {
+	return g.reg.ResolveGVR(ctx, short)
+}
+
+func (g *gatewayOrchReader) List(ctx context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, error) {
+	if err := g.listErrors[gvr]; err != nil {
+		return nil, err
+	}
+	return g.orchFakeReader.List(ctx, gvr, opts)
+}
+
+func TestGatewayAPITier0ClusterScopeViewsYAMLOverrideAndErrorPropagation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	base := newTestFixtureReader("codahive")
+	base.docs[engine.GVRGateways] = []engine.ResourceDoc{
+		{
+			APIVersion: "gateway.networking.k8s.io/v1",
+			Kind:       "Gateway",
+			Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways", Namespace: "codahive", Name: "codahive"},
+			CreatedAt:  now.Add(-10 * time.Minute),
+			Raw: map[string]any{
+				"spec": map[string]any{
+					"gatewayClassName": "cilium",
+					"listeners":        []any{map[string]any{"name": "http", "protocol": "HTTP", "port": 80, "hostname": "codahive.io"}},
+				},
+				"status": map[string]any{
+					"addresses":  []any{map[string]any{"value": "34.10.20.30"}},
+					"listeners":  []any{map[string]any{"name": "http", "attachedRoutes": 4}},
+					"conditions": []any{map[string]any{"type": "Programmed", "status": "True"}, map[string]any{"type": "Accepted", "status": "True"}},
+				},
+			},
+		},
+	}
+	base.docs[engine.GVRGatewayClasses] = []engine.ResourceDoc{
+		{
+			APIVersion: "gateway.networking.k8s.io/v1",
+			Kind:       "GatewayClass",
+			Ref:        engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gatewayclasses", Name: "cilium"},
+			CreatedAt:  now.Add(-1 * time.Hour),
+			Raw: map[string]any{
+				"spec":   map[string]any{"controllerName": "io.cilium/gateway-controller"},
+				"status": map[string]any{"conditions": []any{map[string]any{"type": "Accepted", "status": "True"}}},
+			},
+		},
+	}
+
+	reader := &gatewayOrchReader{
+		orchFakeReader: base,
+		reg:            k8s.NewDiscoveryRegistry(nil),
+		listErrors: map[engine.GVR]error{
+			engine.GVRHTTPRoutes: errors.New("forbidden (403): httproutes.gateway.networking.k8s.io denied"),
+		},
+	}
+	viewsDir := t.TempDir()
+	kaisViews := &config.ViewsConfig{
+		Views: map[string]config.ViewSetting{
+			"gateway.networking.k8s.io/v1/gateways@other": {Columns: []string{"NAME"}},
+		},
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:      reader,
+		Namespace:   "codahive",
+		ViewsConfig: kaisViews,
+		ViewsDir:    viewsDir,
+	})
+	ctx := context.Background()
+
+	// 1. :gtw -n codahive renders prebaked compact columns without triggering "@other" override.
+	gtwView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":gtw -n codahive"}, nil)
+	if err != nil {
+		t.Fatalf(":gtw failed: %v", err)
+	}
+	if len(gtwView.Columns) != 6 || gtwView.Rows[0].Cells[1] != "cilium" || gtwView.Rows[0].Cells[2] != "34.10.20.30" {
+		t.Fatalf(":gtw compact mismatch: cols=%+v row=%+v", gtwView.Columns, gtwView.Rows[0])
+	}
+
+	// 2. :wide adds ACCEPTED, ATTACHED-ROUTES, HOSTNAMES.
+	gtwWide, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":wide --gvr gateway.networking.k8s.io/v1/gateways -n codahive"}, nil)
+	if err != nil || len(gtwWide.Columns) != 9 || gtwWide.Rows[0].Cells[7] != "4" {
+		t.Fatalf(":gtw wide mismatch: err=%v view=%+v", err, gtwWide)
+	}
+
+	// 3. :gc -n codahive clears namespace filter before List and saves views.yaml key WITHOUT "@codahive".
+	gcView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":gc -n codahive"}, nil)
+	if err != nil || len(gcView.Columns) != 4 || gcView.Columns[1].Name != "CONTROLLER" {
+		t.Fatalf(":gc failed: err=%v view=%+v", err, gcView)
+	}
+	nsHistory := base.listNS[engine.GVRGatewayClasses]
+	if len(nsHistory) == 0 || nsHistory[len(nsHistory)-1] != "" {
+		t.Errorf("cluster-scoped GatewayClass List got ns=%v, want empty namespace", nsHistory)
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":cols --gvr gateway.networking.k8s.io/v1/gatewayclasses -n codahive save --columns NAME,CONTROLLER"}, nil); err != nil {
+		t.Fatalf(":cols save on gc: %v", err)
+	}
+	saved, warns, loadErr := config.LoadViews(filepath.Join(viewsDir, "views.yaml"))
+	if loadErr != nil || len(warns) != 0 {
+		t.Fatalf("LoadViews saved gc: err=%v warns=%v", loadErr, warns)
+	}
+	if _, ok := saved.Views["gateway.networking.k8s.io/v1/gatewayclasses"]; !ok {
+		t.Errorf("expected cluster-scoped save key without @ns, got keys=%+v", saved.Views)
+	}
+	if _, hasNS := saved.Views["gateway.networking.k8s.io/v1/gatewayclasses@codahive"]; hasNS {
+		t.Errorf("unexpected @codahive suffix on cluster-scoped GatewayClass key: %+v", saved.Views)
+	}
+
+	// 4. views.yaml override applies on matching namespace @codahive without changing unrelated ns.
+	orchOverride := orchestrator.New(orchestrator.Dependencies{
+		Reader:    reader,
+		Namespace: "codahive",
+		ViewsConfig: &config.ViewsConfig{
+			Views: map[string]config.ViewSetting{
+				"gateway.networking.k8s.io/v1/gateways@codahive": {Columns: []string{"NAME", "ADDRESS", "PROGRAMMED"}},
+			},
+		},
+	})
+	ovView, err := orchOverride.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":gtw -n codahive"}, nil)
+	if err != nil || len(ovView.Columns) != 3 || ovView.Columns[1].Name != "ADDRESS" {
+		t.Fatalf("views.yaml @codahive override failed: err=%v view=%+v", err, ovView)
+	}
+
+	// 5. RBAC 403 / missing CRD errors propagate cleanly.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":httproute -n codahive"}, nil); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Errorf("expected RBAC 403 error propagation, got %v", err)
 	}
 }

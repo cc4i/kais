@@ -286,6 +286,7 @@ const (
 	rolePercentUsage
 	roleAllowed
 	roleType
+	roleCondition
 )
 
 func classifyColRole(name string) tableColRole {
@@ -312,6 +313,8 @@ func classifyColRole(name string) tableColRole {
 		return roleAllowed
 	case "TYPE":
 		return roleType
+	case "PROGRAMMED", "ACCEPTED", "RESOLVED-REFS":
+		return roleCondition
 	default:
 		return roleFlex
 	}
@@ -405,6 +408,10 @@ func computeTableLayout(cols []engine.TableColumn, sortSpec *engine.SortSpec, ro
 			upper == "CPU" || upper == "MEM" ||
 			upper == "%CPU" || upper == "%MEM" || upper == "%CPU/R" || upper == "%CPU/L" || upper == "%MEM/R" || upper == "%MEM/L":
 			floors[i] = min(natural[i], max(hw, 4))
+			weights[i] = 1
+		case upper == "RULES" || upper == "PARENTS" || upper == "PROGRAMMED" ||
+			upper == "ACCEPTED" || upper == "ATTACHED-ROUTES" || upper == "RESOLVED-REFS":
+			floors[i] = min(natural[i], max(hw, 5))
 			weights[i] = 1
 		case roles[i] == roleName:
 			floors[i] = min(natural[i], max(hw, 10))
@@ -710,6 +717,15 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 			return pick(st.warn, st.selWarn)
 		case "normal":
 			return pick(st.muted, st.selMuted)
+		}
+	case roleCondition:
+		switch lower {
+		case "true":
+			return pick(st.ok, st.selOK)
+		case "false":
+			return pick(st.crit, st.selCrit)
+		case "unknown":
+			return pick(st.warn, st.selWarn)
 		}
 	}
 
@@ -1246,8 +1262,16 @@ func shortGraphKind(resource string) string {
 	switch strings.ToLower(strings.TrimSpace(resource)) {
 	case "ingresses":
 		return "ingress"
+	case "gateways":
+		return "gateway"
+	case "gatewayclasses":
+		return "gc"
 	case "httproutes":
 		return "httproute"
+	case "grpcroutes":
+		return "grpcroute"
+	case "referencegrants":
+		return "refgrant"
 	case "services":
 		return "svc"
 	case "networkpolicies":
@@ -2127,7 +2151,18 @@ func formatScopedTargetPaneTitle(prefix, rawTarget string, ref *engine.ResourceR
 }
 
 func normalizeResourceTitleBase(base string) (normalized string, clusterScoped bool, knownResource bool) {
-	switch strings.ToLower(strings.TrimSpace(base)) {
+	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(base)), ".gateway.networking.k8s.io")
+	switch key {
+	case "gtw", "gateway", "gateways":
+		return "Gateways", false, true
+	case "httproute", "httproutes":
+		return "HTTPRoutes", false, true
+	case "grpcroute", "grpcroutes":
+		return "GRPCRoutes", false, true
+	case "refgrant", "referencegrant", "referencegrants":
+		return "ReferenceGrants", false, true
+	case "gc", "gatewayclass", "gatewayclasses":
+		return "GatewayClasses", true, true
 	case "po", "pod", "pods":
 		return "Pods", false, true
 	case "deploy", "deployment", "deployments":

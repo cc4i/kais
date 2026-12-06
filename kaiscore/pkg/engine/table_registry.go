@@ -263,6 +263,11 @@ var viewRegistry = map[string]resourceViewDef{
 	"policy/poddisruptionbudgets":          pdbViewDef(),
 	"namespaces":                           namespacesViewDef(),
 	"apiextensions.k8s.io/customresourcedefinitions": crdViewDef(),
+	"gateway.networking.k8s.io/gateways":             gatewaysViewDef(),
+	"gateway.networking.k8s.io/gatewayclasses":       gatewayClassesViewDef(),
+	"gateway.networking.k8s.io/httproutes":           gatewayRouteViewDef(),
+	"gateway.networking.k8s.io/grpcroutes":           gatewayRouteViewDef(),
+	"gateway.networking.k8s.io/referencegrants":      referenceGrantsViewDef(),
 }
 
 func lookupViewDef(gvr GVR) resourceViewDef {
@@ -638,7 +643,7 @@ func parseTimeString(raw string) time.Time {
 	return time.Time{}
 }
 
-// --- 21 Built-In Resource View Definitions + Generic CRD ---
+// --- 26 Built-In Resource View Definitions (21 Core + 5 Gateway API) + Generic CRD ---
 
 func podsViewDef() resourceViewDef {
 	podReady := func(d ResourceDoc) (int64, int64, string) {
@@ -1863,6 +1868,415 @@ func genericViewDef() resourceViewDef {
 				return "-"
 			}),
 			colAge(),
+		},
+	}
+}
+
+func strictStringAt(m map[string]any, path ...string) string {
+	s, _ := valueAt(m, path...).(string)
+	return s
+}
+
+func strictSliceAt(m map[string]any, path ...string) ([]any, bool) {
+	s, ok := valueAt(m, path...).([]any)
+	return s, ok
+}
+
+func appendUnique(dst []string, seen map[string]bool, val string) []string {
+	if val == "" || seen[val] {
+		return dst
+	}
+	seen[val] = true
+	return append(dst, val)
+}
+
+func joinUniqueOrDash(items []string) string {
+	if len(items) == 0 {
+		return "-"
+	}
+	return strings.Join(items, ",")
+}
+
+func strictConditionStatus(condsRaw any, condType string) string {
+	conds, ok := condsRaw.([]any)
+	if !ok {
+		return "-"
+	}
+	for _, item := range conds {
+		cm, ok := item.(map[string]any)
+		if !ok || strictStringAt(cm, "type") != condType {
+			continue
+		}
+		if st := strictStringAt(cm, "status"); st != "" {
+			return st
+		}
+	}
+	return "-"
+}
+
+func conditionPairSeverity(first, second string) Severity {
+	if first == "False" || second == "False" {
+		return SeverityCritical
+	}
+	if first == "Unknown" || second == "Unknown" {
+		return SeverityWarning
+	}
+	return ""
+}
+
+func aggregateParentCondition(raw map[string]any, condType string) string {
+	parents, ok := strictSliceAt(raw, "status", "parents")
+	if !ok {
+		return "-"
+	}
+	sawUnknown := false
+	sawTrue := false
+	for _, p := range parents {
+		pm, ok := p.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch strictConditionStatus(pm["conditions"], condType) {
+		case "False":
+			return "False"
+		case "Unknown":
+			sawUnknown = true
+		case "True":
+			sawTrue = true
+		}
+	}
+	if sawUnknown {
+		return "Unknown"
+	}
+	if sawTrue {
+		return "True"
+	}
+	return "-"
+}
+
+func gatewaysViewDef() resourceViewDef {
+	gwAddresses := func(d ResourceDoc) string {
+		addrs, ok := strictSliceAt(d.Raw, "status", "addresses")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range addrs {
+			am, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			out = appendUnique(out, seen, strictStringAt(am, "value"))
+		}
+		return joinUniqueOrDash(out)
+	}
+	gwListeners := func(d ResourceDoc) string {
+		listeners, ok := strictSliceAt(d.Raw, "spec", "listeners")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range listeners {
+			lm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			proto := strictStringAt(lm, "protocol")
+			port, portOK := toInt64(lm["port"])
+			name := strictStringAt(lm, "name")
+			var entry string
+			switch {
+			case proto != "" && portOK && port > 0:
+				entry = fmt.Sprintf("%s:%d", proto, port)
+			case portOK && port > 0:
+				entry = strconv.FormatInt(port, 10)
+			case proto != "":
+				entry = proto
+			case name != "":
+				entry = name
+			}
+			out = appendUnique(out, seen, entry)
+		}
+		return joinUniqueOrDash(out)
+	}
+	gwHostnames := func(d ResourceDoc) string {
+		listeners, ok := strictSliceAt(d.Raw, "spec", "listeners")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range listeners {
+			lm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			out = appendUnique(out, seen, strictStringAt(lm, "hostname"))
+		}
+		return joinUniqueOrDash(out)
+	}
+	gwAttachedRoutes := func(d ResourceDoc) (int64, bool) {
+		listeners, ok := strictSliceAt(d.Raw, "status", "listeners")
+		if !ok || len(listeners) == 0 {
+			return 0, false
+		}
+		var total int64
+		hasValid := false
+		for _, item := range listeners {
+			lm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if n, ok := toInt64(lm["attachedRoutes"]); ok {
+				total += n
+				hasValid = true
+			}
+		}
+		return total, hasValid
+	}
+
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			strCol("CLASS", "class", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "gatewayClassName") }),
+			strCol("ADDRESS", "address", true, false, gwAddresses),
+			strCol("LISTENERS", "listeners", true, false, gwListeners),
+			strCol("PROGRAMMED", "programmed", true, false, func(d ResourceDoc) string {
+				return strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Programmed")
+			}),
+			colAge(),
+			strCol("ACCEPTED", "accepted", false, true, func(d ResourceDoc) string {
+				return strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Accepted")
+			}),
+			intCol("ATTACHED-ROUTES", "attached-routes", false, true, gwAttachedRoutes),
+			strCol("HOSTNAMES", "hostnames", false, true, gwHostnames),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			prog := strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Programmed")
+			acc := strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Accepted")
+			return conditionPairSeverity(prog, acc)
+		},
+	}
+}
+
+func gatewayClassesViewDef() resourceViewDef {
+	gcParameters := func(d ResourceDoc) string {
+		pm, ok := valueAt(d.Raw, "spec", "parametersRef").(map[string]any)
+		if !ok {
+			return "-"
+		}
+		name := strictStringAt(pm, "name")
+		if name == "" {
+			return "-"
+		}
+		var parts []string
+		if ns := strictStringAt(pm, "namespace"); ns != "" {
+			parts = append(parts, ns)
+		}
+		if kind := strictStringAt(pm, "kind"); kind != "" {
+			parts = append(parts, kind)
+		}
+		parts = append(parts, name)
+		return strings.Join(parts, "/")
+	}
+
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colName(),
+			strCol("CONTROLLER", "controller", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "controllerName") }),
+			strCol("ACCEPTED", "accepted", true, false, func(d ResourceDoc) string {
+				return strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Accepted")
+			}),
+			colAge(),
+			strCol("DESCRIPTION", "description", false, true, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "description") }),
+			strCol("PARAMETERS", "parameters", false, true, gcParameters),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			return conditionPairSeverity(strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Accepted"), "")
+		},
+	}
+}
+
+func gatewayRouteViewDef() resourceViewDef {
+	routeHostnames := func(d ResourceDoc) string {
+		hosts, ok := strictSliceAt(d.Raw, "spec", "hostnames")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range hosts {
+			if h, ok := item.(string); ok {
+				out = appendUnique(out, seen, h)
+			}
+		}
+		return joinUniqueOrDash(out)
+	}
+	routeParents := func(d ResourceDoc) string {
+		refs, ok := strictSliceAt(d.Raw, "spec", "parentRefs")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range refs {
+			pm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			name := strictStringAt(pm, "name")
+			if name == "" {
+				continue
+			}
+			ns := strictStringAt(pm, "namespace")
+			label := name
+			if ns != "" && ns != d.Ref.Namespace {
+				label = ns + "/" + name
+			}
+			out = appendUnique(out, seen, label)
+		}
+		return joinUniqueOrDash(out)
+	}
+	routeBackends := func(d ResourceDoc) string {
+		rules, ok := strictSliceAt(d.Raw, "spec", "rules")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, r := range rules {
+			rm, ok := r.(map[string]any)
+			if !ok {
+				continue
+			}
+			brefs, ok := strictSliceAt(rm, "backendRefs")
+			if !ok {
+				continue
+			}
+			for _, b := range brefs {
+				bm, ok := b.(map[string]any)
+				if !ok {
+					continue
+				}
+				name := strictStringAt(bm, "name")
+				if name == "" {
+					continue
+				}
+				var sb strings.Builder
+				if ns := strictStringAt(bm, "namespace"); ns != "" && ns != d.Ref.Namespace {
+					sb.WriteString(ns)
+					sb.WriteByte('/')
+				}
+				if kind := strictStringAt(bm, "kind"); kind != "" && kind != "Service" {
+					sb.WriteString(kind)
+					sb.WriteByte('/')
+				}
+				sb.WriteString(name)
+				if port, ok := toInt64(bm["port"]); ok && port > 0 {
+					sb.WriteByte(':')
+					sb.WriteString(strconv.FormatInt(port, 10))
+				}
+				out = appendUnique(out, seen, sb.String())
+			}
+		}
+		return joinUniqueOrDash(out)
+	}
+
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			strCol("HOSTNAMES", "hostnames", true, false, routeHostnames),
+			strCol("PARENTS", "parents", true, false, routeParents),
+			strCol("ACCEPTED", "accepted", true, false, func(d ResourceDoc) string { return aggregateParentCondition(d.Raw, "Accepted") }),
+			intCol("RULES", "rules", true, false, func(d ResourceDoc) (int64, bool) {
+				rules, ok := strictSliceAt(d.Raw, "spec", "rules")
+				if !ok || len(rules) == 0 {
+					return 0, false
+				}
+				return int64(len(rules)), true
+			}),
+			colAge(),
+			strCol("BACKENDS", "backends", false, true, routeBackends),
+			strCol("RESOLVED-REFS", "resolved-refs", false, true, func(d ResourceDoc) string { return aggregateParentCondition(d.Raw, "ResolvedRefs") }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			return conditionPairSeverity(aggregateParentCondition(d.Raw, "Accepted"), aggregateParentCondition(d.Raw, "ResolvedRefs"))
+		},
+	}
+}
+
+func referenceGrantsViewDef() resourceViewDef {
+	refFrom := func(d ResourceDoc) string {
+		from, ok := strictSliceAt(d.Raw, "spec", "from")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range from {
+			fm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			ns := strictStringAt(fm, "namespace")
+			kind := strictStringAt(fm, "kind")
+			var entry string
+			switch {
+			case ns != "" && kind != "":
+				entry = ns + "/" + kind
+			case kind != "":
+				entry = kind
+			default:
+				entry = ns
+			}
+			out = appendUnique(out, seen, entry)
+		}
+		return joinUniqueOrDash(out)
+	}
+	refTo := func(d ResourceDoc) string {
+		to, ok := strictSliceAt(d.Raw, "spec", "to")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range to {
+			tm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			kind := strictStringAt(tm, "kind")
+			name := strictStringAt(tm, "name")
+			var entry string
+			switch {
+			case kind != "" && name != "":
+				entry = kind + "/" + name
+			case kind != "":
+				entry = kind
+			default:
+				entry = name
+			}
+			out = appendUnique(out, seen, entry)
+		}
+		return joinUniqueOrDash(out)
+	}
+
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			strCol("FROM", "from", true, false, refFrom),
+			strCol("TO", "to", true, false, refTo),
+			colAge(),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
 		},
 	}
 }

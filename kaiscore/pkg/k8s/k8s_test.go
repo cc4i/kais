@@ -483,3 +483,195 @@ func TestDiscoveryRegistryAliasParityAcrossAll21KindsAndEndpoints(t *testing.T) 
 		}
 	}
 }
+
+func TestDiscoveryRegistryGatewayAPIv1Beta1IstioNonCollisionAndGroupQualification(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("offline defaults and no gw or trailing-dot core leak", func(t *testing.T) {
+		t.Parallel()
+		reg := k8s.NewDiscoveryRegistry(nil)
+		cases := []struct {
+			alias string
+			want  engine.GVR
+		}{
+			{"gtw", engine.GVRGateways},
+			{"gateway", engine.GVRGateways},
+			{"gateways", engine.GVRGateways},
+			{"gateways.gateway.networking.k8s.io", engine.GVRGateways},
+			{"gc", engine.GVRGatewayClasses},
+			{"gatewayclass", engine.GVRGatewayClasses},
+			{"gatewayclasses", engine.GVRGatewayClasses},
+			{"gatewayclasses.gateway.networking.k8s.io", engine.GVRGatewayClasses},
+			{"httproute", engine.GVRHTTPRoutes},
+			{"httproutes", engine.GVRHTTPRoutes},
+			{"httproutes.gateway.networking.k8s.io", engine.GVRHTTPRoutes},
+			{"grpcroute", engine.GVRGRPCRoutes},
+			{"grpcroutes", engine.GVRGRPCRoutes},
+			{"grpcroutes.gateway.networking.k8s.io", engine.GVRGRPCRoutes},
+			{"refgrant", engine.GVRReferenceGrants},
+			{"referencegrant", engine.GVRReferenceGrants},
+			{"referencegrants", engine.GVRReferenceGrants},
+			{"referencegrants.gateway.networking.k8s.io", engine.GVRReferenceGrants},
+		}
+		for _, tc := range cases {
+			got, err := reg.ResolveGVR(ctx, tc.alias)
+			if err != nil || got != tc.want {
+				t.Errorf("offline ResolveGVR(%q) = (%+v, %v), want %+v", tc.alias, got, err, tc.want)
+			}
+		}
+		if gvr, err := reg.ResolveGVR(ctx, "gw"); err == nil {
+			t.Errorf("offline ResolveGVR(gw) should error to avoid Istio collision, got %+v", gvr)
+		}
+		if gvr, err := reg.ResolveGVR(ctx, "pods."); err == nil {
+			t.Errorf("ResolveGVR(pods.) should not match trailing-dot core key, got %+v", gvr)
+		}
+	})
+
+	istioGVR := engine.GVR{Group: "networking.istio.io", Version: "v1alpha3", Resource: "gateways"}
+	istioList := &metav1.APIResourceList{
+		GroupVersion: "networking.istio.io/v1alpha3",
+		APIResources: []metav1.APIResource{
+			{Name: "gateways", Namespaced: true, Kind: "Gateway", ShortNames: []string{"gw"}},
+		},
+	}
+	gwV1List := &metav1.APIResourceList{
+		GroupVersion: "gateway.networking.k8s.io/v1",
+		APIResources: []metav1.APIResource{
+			{Name: "gateways", Namespaced: true, Kind: "Gateway", ShortNames: []string{"gw", "gtw"}},
+			{Name: "gatewayclasses", Namespaced: false, Kind: "GatewayClass", ShortNames: []string{"gc"}},
+			{Name: "httproutes", Namespaced: true, Kind: "HTTPRoute"},
+			{Name: "grpcroutes", Namespaced: true, Kind: "GRPCRoute"},
+		},
+	}
+
+	for _, order := range []struct {
+		name  string
+		lists []*metav1.APIResourceList
+	}{
+		{"istio then gateway-api", []*metav1.APIResourceList{
+			{GroupVersion: "v1", APIResources: []metav1.APIResource{{Name: "pods", Namespaced: true, Kind: "Pod"}}},
+			istioList,
+			gwV1List,
+		}},
+		{"gateway-api then istio", []*metav1.APIResourceList{
+			{GroupVersion: "v1", APIResources: []metav1.APIResource{{Name: "pods", Namespaced: true, Kind: "Pod"}}},
+			gwV1List,
+			istioList,
+		}},
+	} {
+		t.Run("mixed cluster "+order.name, func(t *testing.T) {
+			t.Parallel()
+			typed := k8sfake.NewClientset()
+			fd := typed.Discovery().(*fakediscovery.FakeDiscovery)
+			fd.Resources = order.lists
+			reg := k8s.NewDiscoveryRegistry(fd)
+
+			for _, istioAlias := range []string{"gw", "gateways.networking.istio.io"} {
+				got, err := reg.ResolveGVR(ctx, istioAlias)
+				if err != nil || got != istioGVR {
+					t.Errorf("%s ResolveGVR(%q) = (%+v, %v), want Istio %+v", order.name, istioAlias, got, err, istioGVR)
+				}
+			}
+			for _, gwAlias := range []string{"gtw", "gateway", "gateways", "gateways.gateway.networking.k8s.io"} {
+				got, err := reg.ResolveGVR(ctx, gwAlias)
+				if err != nil || got != engine.GVRGateways {
+					t.Errorf("%s ResolveGVR(%q) = (%+v, %v), want %+v", order.name, gwAlias, got, err, engine.GVRGateways)
+				}
+			}
+			// ReferenceGrant lives in v1beta1 even when preferredVersion discovery returns v1 only.
+			for _, rgAlias := range []string{"refgrant", "referencegrant", "referencegrants", "referencegrants.gateway.networking.k8s.io"} {
+				got, err := reg.ResolveGVR(ctx, rgAlias)
+				if err != nil || got != engine.GVRReferenceGrants {
+					t.Errorf("%s ResolveGVR(%q) = (%+v, %v), want %+v", order.name, rgAlias, got, err, engine.GVRReferenceGrants)
+				}
+			}
+			if gvr, err := reg.ResolveGVR(ctx, "pods."); err == nil {
+				t.Errorf("%s core v1 registered trailing dot 'pods.': %+v", order.name, gvr)
+			}
+		})
+	}
+
+	t.Run("istio-only cluster retains gw gateway and gateways", func(t *testing.T) {
+		t.Parallel()
+		typed := k8sfake.NewClientset()
+		fd := typed.Discovery().(*fakediscovery.FakeDiscovery)
+		fd.Resources = []*metav1.APIResourceList{istioList}
+		reg := k8s.NewDiscoveryRegistry(fd)
+
+		for _, alias := range []string{"gw", "gateway", "gateways", "gateways.networking.istio.io"} {
+			got, err := reg.ResolveGVR(ctx, alias)
+			if err != nil || got != istioGVR {
+				t.Errorf("istio-only ResolveGVR(%q) = (%+v, %v), want %+v", alias, got, err, istioGVR)
+			}
+		}
+	})
+
+	t.Run("multi-version prefers v1 over v1beta1 regardless of list order", func(t *testing.T) {
+		t.Parallel()
+		gwBeta := &metav1.APIResourceList{
+			GroupVersion: "gateway.networking.k8s.io/v1beta1",
+			APIResources: []metav1.APIResource{
+				{Name: "gateways", Namespaced: true, Kind: "Gateway", ShortNames: []string{"gtw"}},
+				{Name: "httproutes", Namespaced: true, Kind: "HTTPRoute"},
+			},
+		}
+		for _, tc := range []struct {
+			name  string
+			lists []*metav1.APIResourceList
+		}{
+			{"v1 then v1beta1", []*metav1.APIResourceList{gwV1List, gwBeta}},
+			{"v1beta1 then v1", []*metav1.APIResourceList{gwBeta, gwV1List}},
+		} {
+			typed := k8sfake.NewClientset()
+			fd := typed.Discovery().(*fakediscovery.FakeDiscovery)
+			fd.Resources = tc.lists
+			reg := k8s.NewDiscoveryRegistry(fd)
+			for _, a := range []string{"gtw", "gateway", "gateways", "gateways.gateway.networking.k8s.io"} {
+				got, err := reg.ResolveGVR(ctx, a)
+				if err != nil || got != engine.GVRGateways {
+					t.Errorf("%s ResolveGVR(%q) = (%+v, %v), want v1 %+v", tc.name, a, got, err, engine.GVRGateways)
+				}
+			}
+		}
+	})
+
+	t.Run("v1beta1-only cluster omitting Kind and ShortNames syncs all family aliases", func(t *testing.T) {
+		t.Parallel()
+		typed := k8sfake.NewClientset()
+		fd := typed.Discovery().(*fakediscovery.FakeDiscovery)
+		fd.Resources = []*metav1.APIResourceList{
+			{
+				GroupVersion: "gateway.networking.k8s.io/v1beta1",
+				APIResources: []metav1.APIResource{
+					{Name: "gateways", Namespaced: true},
+					{Name: "gatewayclasses", Namespaced: false},
+					{Name: "httproutes", Namespaced: true},
+					{Name: "grpcroutes", Namespaced: true},
+					{Name: "referencegrants", Namespaced: true},
+				},
+			},
+		}
+		reg := k8s.NewDiscoveryRegistry(fd)
+		wants := []struct {
+			alias string
+			want  engine.GVR
+		}{
+			{"gtw", engine.GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "gateways"}},
+			{"gateway", engine.GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "gateways"}},
+			{"gateways", engine.GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "gateways"}},
+			{"gc", engine.GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "gatewayclasses"}},
+			{"gatewayclass", engine.GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "gatewayclasses"}},
+			{"httproute", engine.GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "httproutes"}},
+			{"grpcroute", engine.GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "grpcroutes"}},
+			{"refgrant", engine.GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants"}},
+			{"referencegrant", engine.GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants"}},
+		}
+		for _, tc := range wants {
+			got, err := reg.ResolveGVR(ctx, tc.alias)
+			if err != nil || got != tc.want {
+				t.Errorf("v1beta1 ResolveGVR(%q) = (%+v, %v), want %+v", tc.alias, got, err, tc.want)
+			}
+		}
+	})
+}

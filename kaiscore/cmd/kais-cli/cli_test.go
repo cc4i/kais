@@ -1633,3 +1633,108 @@ func TestCLITableRightAlignmentSortHeaderAndMarkdownAlignment(t *testing.T) {
 		}
 	}
 }
+
+type gatewayCLIFakeReader struct {
+	*cliFakeReader
+	reg *k8s.DiscoveryRegistry
+}
+
+func (g *gatewayCLIFakeReader) ResolveGVR(ctx context.Context, short string) (engine.GVR, error) {
+	if gvr, err := g.reg.ResolveGVR(ctx, short); err == nil {
+		return gvr, nil
+	}
+	return g.cliFakeReader.ResolveGVR(ctx, short)
+}
+
+func TestCLIGatewayAPISubcommandsWideSortColsAndClusterScope(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	fix := newCLIFixture()
+	fix.docs[engine.GVRGateways] = []engine.ResourceDoc{{
+		APIVersion: "gateway.networking.k8s.io/v1", Kind: "Gateway",
+		Ref: engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways", Namespace: "codahive", Name: "codahive"},
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"gatewayClassName": "cilium",
+				"listeners":        []any{map[string]any{"name": "https", "protocol": "HTTPS", "port": 443, "hostname": "codahive.io"}},
+			},
+			"status": map[string]any{
+				"addresses":  []any{map[string]any{"value": "34.1.2.3"}},
+				"listeners":  []any{map[string]any{"name": "https", "attachedRoutes": 7}},
+				"conditions": []any{map[string]any{"type": "Programmed", "status": "True"}},
+			},
+		},
+	}}
+	fix.docs[engine.GVRGatewayClasses] = []engine.ResourceDoc{{
+		APIVersion: "gateway.networking.k8s.io/v1", Kind: "GatewayClass",
+		Ref: engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gatewayclasses", Name: "cilium"},
+		Raw: map[string]any{"spec": map[string]any{"controllerName": "io.cilium/gateway-controller"}},
+	}}
+	fix.docs[engine.GVRHTTPRoutes] = []engine.ResourceDoc{{
+		APIVersion: "gateway.networking.k8s.io/v1", Kind: "HTTPRoute",
+		Ref: engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes", Namespace: "codahive", Name: "api"},
+		Raw: map[string]any{
+			"spec": map[string]any{"rules": []any{map[string]any{"matches": []any{}}}},
+		},
+	}}
+	fix.docs[engine.GVRGRPCRoutes] = []engine.ResourceDoc{{
+		APIVersion: "gateway.networking.k8s.io/v1", Kind: "GRPCRoute",
+		Ref: engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "grpcroutes", Namespace: "codahive", Name: "grpc-svc"},
+	}}
+	fix.docs[engine.GVRReferenceGrants] = []engine.ResourceDoc{{
+		APIVersion: "gateway.networking.k8s.io/v1beta1", Kind: "ReferenceGrant",
+		Ref: engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants", Namespace: "shared", Name: "allow"},
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"from": []any{map[string]any{"namespace": "codahive", "kind": "HTTPRoute"}},
+				"to":   []any{map[string]any{"kind": "Service", "name": "auth"}},
+			},
+		},
+	}}
+	gwReader := &gatewayCLIFakeReader{cliFakeReader: fix, reg: k8s.NewDiscoveryRegistry(nil)}
+	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
+		return k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: gwReader}), nil
+	}
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-gw"), "")
+
+	outGW, err := h.run(cfgDir, "gtw", "-n", "codahive", "--wide", "--sort", "attached-routes:desc")
+	if err != nil {
+		t.Fatalf("gtw --wide failed: %v\n%s", err, outGW)
+	}
+	for _, want := range []string{"CLASS", "34.1.2.3", "HTTPS:443", "ATTACHED-ROUTES ▼", "codahive.io"} {
+		if !strings.Contains(outGW, want) {
+			t.Errorf("gtw output missing %q:\n%s", want, outGW)
+		}
+	}
+
+	outGC, err := h.run(cfgDir, "gc", "-n", "codahive", "--format", "json")
+	if err != nil {
+		t.Fatalf("gc json failed: %v\n%s", err, outGC)
+	}
+	var gcView engine.ViewSpec
+	if err := json.Unmarshal([]byte(outGC), &gcView); err != nil {
+		t.Fatalf("unmarshal gc json: %v", err)
+	}
+	if len(gcView.Columns) != 4 || gcView.Columns[0].Name != "NAME" || gcView.Columns[1].Name != "CONTROLLER" {
+		t.Errorf("gc -n codahive columns = %+v, want cluster-scoped [NAME CONTROLLER ACCEPTED AGE]", gcView.Columns)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"httproute", "-n", "codahive", "--format", "md"}, "RULES"},
+		{[]string{"grpcroute", "-n", "codahive"}, "grpc-svc"},
+		{[]string{"refgrant", "-A"}, "codahive/HTTPRoute"},
+		{[]string{"get", "gateways.gateway.networking.k8s.io", "-n", "codahive"}, "codahive"},
+	} {
+		out, err := h.run(cfgDir, tc.args...)
+		if err != nil {
+			t.Fatalf("%v failed: %v\n%s", tc.args, err, out)
+		}
+		if !strings.Contains(out, tc.want) {
+			t.Errorf("%v output missing %q:\n%s", tc.args, tc.want, out)
+		}
+	}
+}

@@ -1755,3 +1755,139 @@ func TestFormatPaneTitleCoversAll21AliasedResources(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatPaneTitleGatewayAPIConditionStylingAndSplitLayout(t *testing.T) {
+	t.Parallel()
+
+	theme := tui.DefaultTheme()
+	ws := engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "codahive"}
+
+	titleCases := []struct {
+		raw  string
+		want string
+	}{
+		{"GTW (codahive)", "Gateways (codahive)"},
+		{"GATEWAYS (codahive)", "Gateways (codahive)"},
+		{"GATEWAYS.GATEWAY.NETWORKING.K8S.IO (codahive)", "Gateways (codahive)"},
+		{"GC (prod-gke)", "GatewayClasses"},
+		{"GATEWAYCLASS (prod-gke)", "GatewayClasses"},
+		{"GATEWAYCLASSES.GATEWAY.NETWORKING.K8S.IO (prod-gke)", "GatewayClasses"},
+		{"HTTPROUTE (codahive)", "HTTPRoutes (codahive)"},
+		{"HTTPROUTES.GATEWAY.NETWORKING.K8S.IO (codahive)", "HTTPRoutes (codahive)"},
+		{"GRPCROUTE (codahive)", "GRPCRoutes (codahive)"},
+		{"GRPCROUTES.GATEWAY.NETWORKING.K8S.IO (codahive)", "GRPCRoutes (codahive)"},
+		{"REFGRANT (codahive)", "ReferenceGrants (codahive)"},
+		{"REFERENCEGRANTS.GATEWAY.NETWORKING.K8S.IO (codahive)", "ReferenceGrants (codahive)"},
+	}
+	for _, tc := range titleCases {
+		v := &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: tc.raw}
+		if got := tui.FormatPaneTitle(v, ws); got != tc.want {
+			t.Errorf("FormatPaneTitle(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	cols := []engine.TableColumn{
+		{Name: "NAME", Key: "name"},
+		{Name: "PROGRAMMED", Key: "programmed"},
+		{Name: "ACCEPTED", Key: "accepted"},
+		{Name: "RESOLVED-REFS", Key: "resolved_refs"},
+	}
+	condWarn := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		Title:     "Gateways (codahive)",
+		Tier:      engine.TierLocalFast,
+		Columns:   cols,
+		Rows:      []engine.TableRow{{ID: "1", Cells: []string{"codahive", "True", "False", "Unknown"}, Severity: engine.SeverityWarning}},
+		TableMeta: &engine.TableMetadata{Customizable: true},
+	}
+	condCalm := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		Title:     "Gateways (codahive)",
+		Tier:      engine.TierLocalFast,
+		Columns:   cols,
+		Rows:      []engine.TableRow{{ID: "1", Cells: []string{"codahive", "True", "False", "Unknown"}}},
+		TableMeta: &engine.TableMetadata{Customizable: true},
+	}
+	ansiWarn := tui.RenderCanvas(condWarn, tui.CanvasState{Cursor: 99}, theme, 70, 10).Content
+	ansiCalm := tui.RenderCanvas(condCalm, tui.CanvasState{Cursor: 99}, theme, 70, 10).Content
+	if ansiWarn != ansiCalm {
+		t.Errorf("expected PROGRAMMED/ACCEPTED/RESOLVED-REFS cells to use roleCondition styles regardless of row.Severity")
+	}
+
+	condFlip := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		Title:     "Gateways (codahive)",
+		Tier:      engine.TierLocalFast,
+		Columns:   cols,
+		Rows:      []engine.TableRow{{ID: "1", Cells: []string{"codahive", "False", "Unknown", "True"}}},
+		TableMeta: &engine.TableMetadata{Customizable: true},
+	}
+	ansiFlip := tui.RenderCanvas(condFlip, tui.CanvasState{Cursor: 99}, theme, 70, 10).Content
+	if strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(ansiCalm, "True", "X"), "False", "X"), "Unknown", "X") ==
+		strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(ansiFlip, "True", "X"), "False", "X"), "Unknown", "X") {
+		t.Errorf("expected True/False/Unknown in roleCondition cells to emit distinct SGR styling")
+	}
+
+	httpView := &engine.ViewSpec{
+		Kind:  engine.ViewDynamicTable,
+		Title: "HTTPRoutes (codahive)",
+		Tier:  engine.TierLocalFast,
+		Columns: []engine.TableColumn{
+			{Name: "NAME", Key: "name"},
+			{Name: "PARENTS", Key: "parents"},
+			{Name: "RULES", Key: "rules", Align: "right"},
+			{Name: "HOSTNAMES", Key: "hostnames"},
+			{Name: "ACCEPTED", Key: "accepted"},
+			{Name: "RESOLVED-REFS", Key: "resolved_refs"},
+		},
+		Rows: []engine.TableRow{
+			{ID: "r1", Cells: []string{"api-route", "codahive", "3", "api.codahive.example.com,admin.codahive.example.com", "True", "Unknown"}},
+		},
+		TableMeta: &engine.TableMetadata{Customizable: true},
+	}
+	splitRes := tui.RenderCanvas(httpView, tui.CanvasState{}, theme, 64, 10)
+	assertRenderBoundsAndClean(t, "gateway-split-layout", splitRes.Content, 64, 10)
+	splitPlain := tui.SanitizeMultiline(splitRes.Content)
+	for _, want := range []string{"api-route", "RULES", "PARENTS", "ACCEPTED", "RESOLVED-REFS", "3", "True", "Unknown"} {
+		if !strings.Contains(splitPlain, want) {
+			t.Errorf("compact Gateway API layout missing %q in:\n%s", want, splitPlain)
+		}
+	}
+
+	graphView := &engine.ViewSpec{
+		Kind:    engine.ViewTopologyGraph,
+		Title:   "Blast Radius: codahive/codahive",
+		Tier:    engine.TierLocalFast,
+		Cockpit: &engine.CockpitSummary{},
+		Graph: &engine.BlastRadiusView{
+			Root: engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways", Namespace: "codahive", Name: "codahive"},
+			Nodes: []engine.GraphNode{
+				{ID: "gtw", Ref: engine.ResourceRef{Resource: "gateways", Namespace: "codahive", Name: "codahive"}},
+				{ID: "gc", Ref: engine.ResourceRef{Resource: "gatewayclasses", Name: "gke-l7-global"}},
+				{ID: "grpc", Ref: engine.ResourceRef{Resource: "grpcroutes", Namespace: "codahive", Name: "orders-rpc"}},
+				{ID: "rg", Ref: engine.ResourceRef{Resource: "referencegrants", Namespace: "codahive", Name: "allow-shared"}},
+			},
+			Edges: []engine.GraphEdge{
+				{From: "gtw", To: "gc", Relation: "class"},
+				{From: "gtw", To: "grpc", Relation: "parent"},
+				{From: "grpc", To: "rg", Relation: "grants"},
+			},
+		},
+	}
+	if got := tui.FormatPaneTitle(graphView, ws); got != "Topology · gateway/codahive (codahive)" {
+		t.Errorf("FormatPaneTitle(graphView) = %q, want %q", got, "Topology · gateway/codahive (codahive)")
+	}
+	graphRes := tui.RenderCanvas(graphView, tui.CanvasState{}, theme, 120, 24)
+	assertRenderBoundsAndClean(t, "gateway-topology", graphRes.Content, 120, 24)
+	graphPlain := tui.SanitizeMultiline(graphRes.Content)
+	for _, want := range []string{"▸ gateway", "· gc", "· grpcroute", "· refgrant"} {
+		if !strings.Contains(graphPlain, want) {
+			t.Errorf("topology graph missing shortGraphKind %q in:\n%s", want, graphPlain)
+		}
+	}
+	for _, badCard := range []string{"▸ gateways", "· gatewayclasses", "· grpcroutes", "· referencegrants"} {
+		if strings.Contains(graphPlain, badCard) {
+			t.Errorf("topology graph leaked unshortened card kind %q in:\n%s", badCard, graphPlain)
+		}
+	}
+}

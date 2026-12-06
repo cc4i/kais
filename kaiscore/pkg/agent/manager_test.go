@@ -353,6 +353,8 @@ func TestAgentAirgapBlocksCloudMetadataAndSanitizesEndpointErrors(t *testing.T) 
 }
 
 func TestModelManagerDegradedNilDeepAgentReturnsErrMissingAPIKeyAndStartupWarnings(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
 	t.Setenv("TEST_DEGRADED_KOPILOT_KEY", "")
 	t.Setenv("TEST_MISSING_MCP_KEY", "")
 
