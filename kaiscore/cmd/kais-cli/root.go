@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -151,6 +152,12 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			}
 			mgr, reader, ctxName, cleanup = nil, nil, strings.TrimSpace(flags.context), func() {}
 		}
+		if ac, ok := mgr.(engine.AirgapConfigurable); ok {
+			ac.SetAirgapped(cfg.Airgapped)
+		}
+		if ac, ok := reader.(engine.AirgapConfigurable); ok {
+			ac.SetAirgapped(cfg.Airgapped)
+		}
 
 		auditPath := deps.auditPath
 		if auditPath == "" {
@@ -277,7 +284,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	// 1. health
 	healthCmd := &cobra.Command{
 		Use:   "health",
-		Short: "Run all 13 deterministic RBAC/API-isolated Tier-1 health analyzers (0 LLM tokens)",
+		Short: "Run all 17 deterministic RBAC/API-isolated Tier-1 health analyzers (0 LLM tokens)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: "health"})
 			if err != nil {
@@ -499,7 +506,51 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	}
 	dashCmd.Flags().BoolVar(&dashBottomUp, "bottom-up", false, "reverse blast-radius traversal direction for dash topo/net")
 
-	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, auditCmd, undoCmd, dashCmd)
+	// 11. flows
+	var flowsVerdict, flowsSort string
+	var flowsLimit int
+	flowsCmd := &cobra.Command{
+		Use:   "flows [pod|ns/pod]",
+		Short: "Inspect bounded Hubble L3/L4/L7 eBPF network flows (--verdict, --limit)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			normNS := effectiveCLINamespace(flags)
+			var b strings.Builder
+			b.WriteString("flows")
+			if len(args) == 1 && strings.TrimSpace(args[0]) != "" {
+				b.WriteString(" ")
+				b.WriteString(strings.TrimSpace(args[0]))
+			}
+			if flags.allNamespaces || normNS == "" {
+				b.WriteString(" -A")
+			} else {
+				b.WriteString(" -n ")
+				b.WriteString(normNS)
+			}
+			if v := strings.TrimSpace(flowsVerdict); v != "" {
+				b.WriteString(" --verdict=")
+				b.WriteString(v)
+			}
+			if c.Flags().Changed("limit") || flowsLimit > 0 {
+				b.WriteString(" --limit=")
+				b.WriteString(strconv.Itoa(flowsLimit))
+			}
+			if s := strings.TrimSpace(flowsSort); s != "" {
+				b.WriteString(" --sort=")
+				b.WriteString(s)
+			}
+			view, err := dispatch(c, tier0, engine.Action{Kind: engine.ActionCLI, Input: b.String(), Namespace: normNS})
+			if err != nil {
+				return err
+			}
+			return renderViewSpec(deps.stdout, view, flags.format)
+		},
+	}
+	flowsCmd.Flags().StringVar(&flowsVerdict, "verdict", "", "filter by flow verdict (DROPPED, FORWARDED, ERROR, AUDIT)")
+	flowsCmd.Flags().IntVar(&flowsLimit, "limit", 0, "maximum flow records to retrieve (<= 200)")
+	flowsCmd.Flags().StringVar(&flowsSort, "sort", "", "sort flows by column[:asc|:desc]")
+
+	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, auditCmd, undoCmd, dashCmd, flowsCmd)
 
 	registerResourceCLI := func(kind string, aliases []string, short string) {
 		var wide bool
@@ -558,6 +609,9 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		{"httproute", []string{"httproutes"}, "List Gateway API HTTPRoutes"},
 		{"grpcroute", []string{"grpcroutes"}, "List Gateway API GRPCRoutes"},
 		{"refgrant", []string{"referencegrant", "referencegrants"}, "List Gateway API ReferenceGrants"},
+		{"fqdnnp", []string{"fqdnnetworkpolicy", "fqdnnetworkpolicies"}, "List GKE Dataplane V2 FQDNNetworkPolicies"},
+		{"netlog", []string{"networklogging", "networkloggings"}, "List GKE Dataplane V2 NetworkLoggings"},
+		{"sneg", []string{"servicenetworkendpointgroup", "servicenetworkendpointgroups"}, "List GKE ServiceNetworkEndpointGroups"},
 	} {
 		registerResourceCLI(spec.use, spec.aliases, spec.short)
 	}

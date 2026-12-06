@@ -5,12 +5,15 @@ package graph
 import (
 	"context"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
+
+const maxRuntimeFlowEdges = 40
 
 // Graph holds a concurrency-safe dependency DAG for blast-radius queries.
 type Graph struct {
@@ -58,11 +61,16 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 	services, _ := b.reader.List(ctx, engine.GVRServices, opts)
 	epSlices, _ := b.reader.List(ctx, engine.GVREndpointSlices, opts)
 	netPols, _ := b.reader.List(ctx, engine.GVRNetworkPolicies, opts)
+	var fqdnPols []engine.ResourceDoc
+	if fqdnGVR, ok, err := b.reader.PreferredGVR(ctx, engine.GVRFQDNNetworkPolicies, engine.GVRFQDNNetworkPoliciesV1Alpha1); err == nil && ok {
+		fqdnPols, _ = b.reader.List(ctx, fqdnGVR, opts)
+	}
 	deployments, _ := b.reader.List(ctx, engine.GVRDeployments, opts)
 	statefulSets, _ := b.reader.List(ctx, engine.GVRStatefulSets, opts)
 	daemonSets, _ := b.reader.List(ctx, engine.GVRDaemonSets, opts)
 	replicaSets, _ := b.reader.List(ctx, engine.GVRReplicaSets, opts)
 	pods, _ := b.reader.List(ctx, engine.GVRPods, opts)
+	anetdPods := collectAnetdPods(ctx, b.reader, ns, pods)
 	nodes, _ := b.reader.List(ctx, engine.GVRNodes, engine.ListOptions{})
 	pvcs, _ := b.reader.List(ctx, engine.GVRPersistentVolumeClaims, opts)
 	secrets, _ := b.reader.List(ctx, engine.GVRSecrets, opts)
@@ -84,11 +92,13 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 	register(services)
 	register(epSlices)
 	register(netPols)
+	register(fqdnPols)
 	register(deployments)
 	register(statefulSets)
 	register(daemonSets)
 	register(replicaSets)
 	register(pods)
+	register(anetdPods)
 	register(nodes)
 	register(pvcs)
 	register(secrets)
@@ -254,6 +264,58 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 		}
 	}
 
+	// FQDNNetworkPolicy -> Pod reachability edges (flagging empty egress or missing CoreDNS port 53).
+	for _, fnp := range fqdnPols {
+		fnpID := NodeID(fnp.Ref)
+		spec, _ := fnp.Raw["spec"].(map[string]any)
+		egRules, hasEgress := spec["egress"].([]any)
+		emptyEgress := hasEgress && len(egRules) == 0
+		directDNS := fqdnPolicyAllowsCoreDNS(spec)
+
+		matchedCount := 0
+		for _, p := range pods {
+			if p.Ref.Namespace != fnp.Ref.Namespace {
+				continue
+			}
+			if !matchesPodSelectorRaw(p.Labels, spec["podSelector"]) {
+				continue
+			}
+			matchedCount++
+			rel := "allows-fqdn-egress"
+			broken := false
+			if emptyEgress || (len(egRules) > 0 && !directDNS && !companionNetPolAllowsDNS(p, netPols)) {
+				rel = "missing-coredns-egress"
+				broken = true
+			}
+			g.addEdge(fnpID, NodeID(p.Ref), rel, broken)
+		}
+		if matchedCount == 0 {
+			n := g.nodes[fnpID]
+			n.Status = "zero-pods"
+			g.nodes[fnpID] = n
+		}
+	}
+
+	// Dataplane V2 kube-system anetd -> Node edges (datapath-on, Broken on outage).
+	for _, ap := range anetdPods {
+		apID := NodeID(ap.Ref)
+		outage, reason := anetdPodOutage(ap)
+		if outage && reason != "" {
+			n := g.nodes[apID]
+			n.Status = reason
+			g.nodes[apID] = n
+		}
+		spec, _ := ap.Raw["spec"].(map[string]any)
+		if nodeName, ok := spec["nodeName"].(string); ok && nodeName != "" {
+			nRef := engine.ResourceRef{Version: "v1", Resource: "nodes", Name: nodeName}
+			nID := NodeID(nRef)
+			if !existing[nID] {
+				g.upsertNode(engine.GraphNode{ID: nID, Ref: nRef})
+			}
+			g.addEdge(apID, nID, "datapath-on", outage)
+		}
+	}
+
 	// Workload -> ReplicaSet / Pod edges via OwnerRefs & selectors.
 	workloadsByKey := make(map[string]engine.ResourceDoc)
 	for _, w := range append(append(append([]engine.ResourceDoc{}, deployments...), statefulSets...), daemonSets...) {
@@ -384,6 +446,14 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 		}
 	}
 
+	// Optional bounded runtime Hubble flow / FQDN overlay (<= 40 edges).
+	if fp, ok := b.reader.(engine.NetworkFlowProvider); ok {
+		snap, fErr := fp.GetFlows(ctx, engine.FlowQuery{Namespace: ns, Limit: 200})
+		if fErr == nil && snap != nil && snap.Available {
+			g.overlayRuntimeFlows(snap.Flows, ns)
+		}
+	}
+
 	return g, nil
 }
 
@@ -484,13 +554,16 @@ func (g *Graph) filteredOverview(ns string, networkOnly bool) *engine.BlastRadiu
 
 	isNetworkNode := func(id string, n engine.GraphNode) bool {
 		switch strings.ToLower(n.Ref.Resource) {
-		case "ingresses", "httproutes", "services", "endpointslices", "networkpolicies":
+		case "ingresses", "httproutes", "services", "endpointslices", "networkpolicies", "fqdnnetworkpolicies", "fqdns":
 			return true
 		}
 		for _, e := range g.reverse[id] {
-			if strings.HasPrefix(e.From, "ingresses/") || strings.HasPrefix(e.From, "httproutes/") ||
-				strings.HasPrefix(e.From, "services/") || strings.HasPrefix(e.From, "endpointslices/") ||
-				strings.HasPrefix(e.From, "networkpolicies/") {
+			if hasNetworkFromPrefix(e.From) || isRuntimeOrDatapathRelation(e.Relation) {
+				return true
+			}
+		}
+		for _, e := range g.forward[id] {
+			if isRuntimeOrDatapathRelation(e.Relation) {
 				return true
 			}
 		}
@@ -567,7 +640,7 @@ func (g *Graph) filteredOverview(ns string, networkOnly bool) *engine.BlastRadiu
 			switch strings.ToLower(n.Ref.Resource) {
 			case "ingresses", "httproutes":
 				score += 8
-			case "networkpolicies":
+			case "networkpolicies", "fqdnnetworkpolicies":
 				score += 6
 			case "deployments", "services":
 				score += 4
@@ -590,12 +663,21 @@ func (g *Graph) filteredOverview(ns string, networkOnly bool) *engine.BlastRadiu
 	return view
 }
 
+func hasNetworkFromPrefix(id string) bool {
+	return strings.HasPrefix(id, "ingresses/") ||
+		strings.HasPrefix(id, "httproutes/") ||
+		strings.HasPrefix(id, "services/") ||
+		strings.HasPrefix(id, "endpointslices/") ||
+		strings.HasPrefix(id, "networkpolicies/") ||
+		strings.HasPrefix(id, "fqdnnetworkpolicies/")
+}
+
+func isRuntimeOrDatapathRelation(rel string) bool {
+	return rel == "datapath-on" || rel == "observed-flow" || rel == "dropped-flow"
+}
+
 func isNetworkEdge(e engine.GraphEdge) bool {
-	return strings.HasPrefix(e.From, "ingresses/") ||
-		strings.HasPrefix(e.From, "httproutes/") ||
-		strings.HasPrefix(e.From, "services/") ||
-		strings.HasPrefix(e.From, "endpointslices/") ||
-		strings.HasPrefix(e.From, "networkpolicies/")
+	return hasNetworkFromPrefix(e.From) || isRuntimeOrDatapathRelation(e.Relation)
 }
 
 func (g *Graph) upsertNode(n engine.GraphNode) {
@@ -670,4 +752,359 @@ func toInt(v any) int {
 	default:
 		return 0
 	}
+}
+
+func collectAnetdPods(ctx context.Context, reader engine.ClusterReader, ns string, existingPods []engine.ResourceDoc) []engine.ResourceDoc {
+	var rawPods []engine.ResourceDoc
+	if ns == "" || ns == "kube-system" {
+		rawPods = existingPods
+	} else {
+		var err error
+		rawPods, err = reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: "kube-system", LabelSelector: "k8s-app=anetd"})
+		if err == nil && len(rawPods) == 0 {
+			rawPods, _ = reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: "kube-system", LabelSelector: "app.kubernetes.io/name=anetd"})
+		}
+	}
+	seen := make(map[string]bool)
+	var out []engine.ResourceDoc
+	for _, p := range rawPods {
+		if !isAnetdPod(p) {
+			continue
+		}
+		id := NodeID(p.Ref)
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func isAnetdPod(p engine.ResourceDoc) bool {
+	if p.Ref.Namespace != "kube-system" {
+		return false
+	}
+	if p.Labels["k8s-app"] == "anetd" || p.Labels["app.kubernetes.io/name"] == "anetd" {
+		return true
+	}
+	return p.Ref.Name == "anetd" || strings.HasPrefix(p.Ref.Name, "anetd-")
+}
+
+func anetdPodOutage(p engine.ResourceDoc) (bool, string) {
+	status, _ := p.Raw["status"].(map[string]any)
+	phase := fmt.Sprint(status["phase"])
+	if phase == "Failed" || phase == "Unknown" || phase == "Pending" {
+		return true, phase
+	}
+	if conds, ok := status["conditions"].([]any); ok {
+		for _, item := range conds {
+			cm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if fmt.Sprint(cm["type"]) == "Ready" && fmt.Sprint(cm["status"]) == "False" {
+				reason := fmt.Sprint(cm["reason"])
+				if reason == "" || reason == "<nil>" {
+					reason = "NotReady"
+				}
+				return true, reason
+			}
+		}
+	}
+	for _, field := range []string{"containerStatuses", "initContainerStatuses"} {
+		csList, ok := status[field].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range csList {
+			cs, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if state, ok := cs["state"].(map[string]any); ok {
+				if wait, ok := state["waiting"].(map[string]any); ok {
+					reason := fmt.Sprint(wait["reason"])
+					if reason != "" && reason != "<nil>" {
+						return true, reason
+					}
+				}
+			}
+			if ready, ok := cs["ready"].(bool); ok && !ready {
+				return true, "unready"
+			}
+		}
+	}
+	return false, ""
+}
+
+func matchesPodSelectorRaw(labels map[string]string, rawSelector any) bool {
+	selMap, ok := rawSelector.(map[string]any)
+	if !ok || len(selMap) == 0 {
+		return true
+	}
+	ml := mapToStrings(selMap["matchLabels"])
+	exprs, _ := selMap["matchExpressions"].([]any)
+	if len(ml) == 0 && len(exprs) == 0 {
+		return true
+	}
+	if len(ml) > 0 && !matchSelector(labels, ml) {
+		return false
+	}
+	for _, item := range exprs {
+		em, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		key := fmt.Sprint(em["key"])
+		op := fmt.Sprint(em["operator"])
+		val, hasKey := labels[key]
+		var values []string
+		if rawVals, ok := em["values"].([]any); ok {
+			for _, v := range rawVals {
+				values = append(values, fmt.Sprint(v))
+			}
+		}
+		switch op {
+		case "In":
+			if !hasKey || !containsStr(values, val) {
+				return false
+			}
+		case "NotIn":
+			if hasKey && containsStr(values, val) {
+				return false
+			}
+		case "Exists":
+			if !hasKey {
+				return false
+			}
+		case "DoesNotExist":
+			if hasKey {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func containsStr(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func fqdnPolicyAllowsCoreDNS(spec map[string]any) bool {
+	egress, ok := spec["egress"].([]any)
+	if !ok || len(egress) == 0 {
+		return false
+	}
+	for _, item := range egress {
+		em, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		ports, _ := em["ports"].([]any)
+		if ruleAllowsPort53(ports) {
+			return true
+		}
+		// An egress rule with no port restrictions allows port 53 only if it targets cluster DNS or wildcard/all.
+		if len(ports) == 0 && fqdnTargetsIncludeDNS(em["to"]) {
+			return true
+		}
+	}
+	return false
+}
+
+func fqdnTargetsIncludeDNS(rawTo any) bool {
+	toList, ok := rawTo.([]any)
+	if !ok || len(toList) == 0 {
+		return true
+	}
+	for _, item := range toList {
+		tm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		fqdns, _ := tm["fqdns"].([]any)
+		for _, f := range fqdns {
+			s := strings.ToLower(strings.TrimSpace(fmt.Sprint(f)))
+			if s == "*" || strings.Contains(s, "kube-dns") || strings.Contains(s, "coredns") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func companionNetPolAllowsDNS(pod engine.ResourceDoc, netPols []engine.ResourceDoc) bool {
+	for _, np := range netPols {
+		if np.Ref.Namespace != pod.Ref.Namespace {
+			continue
+		}
+		spec, _ := np.Raw["spec"].(map[string]any)
+		if !matchesPodSelectorRaw(pod.Labels, spec["podSelector"]) {
+			continue
+		}
+		if netPolAllowsEgressPort53(spec) {
+			return true
+		}
+	}
+	return false
+}
+
+func netPolAllowsEgressPort53(spec map[string]any) bool {
+	egress, ok := spec["egress"].([]any)
+	if !ok || len(egress) == 0 {
+		return false
+	}
+	for _, item := range egress {
+		em, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		ports, _ := em["ports"].([]any)
+		if len(ports) == 0 || ruleAllowsPort53(ports) {
+			return true
+		}
+	}
+	return false
+}
+
+func ruleAllowsPort53(ports []any) bool {
+	for _, item := range ports {
+		pm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		proto := strings.ToUpper(strings.TrimSpace(fmt.Sprint(pm["protocol"])))
+		if proto != "" && proto != "<NIL>" && proto != "UDP" && proto != "TCP" {
+			continue
+		}
+		switch p := pm["port"].(type) {
+		case int:
+			if p == 53 {
+				return true
+			}
+		case int32:
+			if p == 53 {
+				return true
+			}
+		case int64:
+			if p == 53 {
+				return true
+			}
+		case float64:
+			if int(p) == 53 {
+				return true
+			}
+		case string:
+			low := strings.ToLower(strings.TrimSpace(p))
+			if low == "53" || low == "dns" || low == "domain" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type flowEdgeCandidate struct {
+	fromNode engine.GraphNode
+	toNode   engine.GraphNode
+	relation string
+	broken   bool
+}
+
+func (g *Graph) overlayRuntimeFlows(flows []engine.NetworkFlow, defaultNS string) {
+	if len(flows) == 0 {
+		return
+	}
+	seen := make(map[string]bool)
+	candidates := make([]flowEdgeCandidate, 0, min(len(flows), maxRuntimeFlowEdges*2))
+	for _, fl := range flows {
+		fromNode, okFrom := g.resolveFlowEndpoint(fl.Source, defaultNS)
+		toNode, okTo := g.resolveFlowEndpoint(fl.Destination, defaultNS)
+		if !okFrom || !okTo || fromNode.ID == toNode.ID {
+			continue
+		}
+		rel := "observed-flow"
+		broken := false
+		switch strings.ToUpper(strings.TrimSpace(fl.Verdict)) {
+		case "DROPPED", "ERROR":
+			rel = "dropped-flow"
+			broken = true
+		}
+		key := fromNode.ID + "|" + rel + "|" + toNode.ID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		candidates = append(candidates, flowEdgeCandidate{
+			fromNode: fromNode,
+			toNode:   toNode,
+			relation: rel,
+			broken:   broken,
+		})
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	// Preserve drop edges ahead of forwarded traffic when capping at maxRuntimeFlowEdges.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].broken && !candidates[j].broken
+	})
+	if len(candidates) > maxRuntimeFlowEdges {
+		candidates = candidates[:maxRuntimeFlowEdges]
+	}
+	for _, c := range candidates {
+		if _, exists := g.nodes[c.fromNode.ID]; !exists {
+			g.upsertNode(c.fromNode)
+		}
+		if _, exists := g.nodes[c.toNode.ID]; !exists {
+			g.upsertNode(c.toNode)
+		}
+		g.addEdge(c.fromNode.ID, c.toNode.ID, c.relation, c.broken)
+	}
+}
+
+func (g *Graph) resolveFlowEndpoint(raw, defaultNS string) (engine.GraphNode, bool) {
+	ep := strings.TrimSpace(raw)
+	if ep == "" || ep == "-" || ep == "<nil>" {
+		return engine.GraphNode{}, false
+	}
+	if host, _, err := net.SplitHostPort(ep); err == nil && host != "" {
+		ep = host
+	}
+	if ns, name, hasSlash := strings.Cut(ep, "/"); hasSlash {
+		ns = strings.TrimSpace(ns)
+		name = strings.TrimSpace(name)
+		if ns != "" && name != "" && !strings.Contains(name, "/") {
+			podRef := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: ns, Name: name}
+			if n, ok := g.nodes[NodeID(podRef)]; ok {
+				return n, true
+			}
+			svcRef := engine.ResourceRef{Version: "v1", Resource: "services", Namespace: ns, Name: name}
+			if n, ok := g.nodes[NodeID(svcRef)]; ok {
+				return n, true
+			}
+			return engine.GraphNode{ID: NodeID(podRef), Ref: podRef}, true
+		}
+	}
+	if defaultNS != "" {
+		svcRef := engine.ResourceRef{Version: "v1", Resource: "services", Namespace: defaultNS, Name: ep}
+		if n, ok := g.nodes[NodeID(svcRef)]; ok {
+			return n, true
+		}
+		podRef := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: defaultNS, Name: ep}
+		if n, ok := g.nodes[NodeID(podRef)]; ok {
+			return n, true
+		}
+	}
+	if net.ParseIP(ep) == nil && strings.Contains(ep, ".") && !strings.ContainsAny(ep, " /:") {
+		fqdnRef := engine.ResourceRef{Version: "v1", Resource: "fqdns", Name: ep}
+		return engine.GraphNode{ID: NodeID(fqdnRef), Ref: fqdnRef}, true
+	}
+	epRef := engine.ResourceRef{Version: "v1", Resource: "endpoints", Name: ep}
+	return engine.GraphNode{ID: NodeID(epRef), Ref: epRef}, true
 }

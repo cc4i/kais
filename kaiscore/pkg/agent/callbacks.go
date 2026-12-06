@@ -417,46 +417,45 @@ func scrubViewSpec(v *engine.ViewSpec, s *redact.Scrubber) {
 	if v == nil || s == nil {
 		return
 	}
-	v.Title = s.ScrubText(v.Title)
-	v.Subtitle = s.ScrubText(v.Subtitle)
-	v.Narrative = s.ScrubText(v.Narrative)
+	v.Title = scrubTextFull(v.Title, s)
+	v.Subtitle = scrubTextFull(v.Subtitle, s)
+	v.Narrative = scrubTextFull(v.Narrative, s)
 	for i := range v.Rows {
 		for j := range v.Rows[i].Cells {
-			v.Rows[i].Cells[j] = s.ScrubText(v.Rows[i].Cells[j])
+			v.Rows[i].Cells[j] = scrubTextFull(v.Rows[i].Cells[j], s)
 		}
 	}
 	if h := v.Health; h != nil {
-		for i := range h.Findings {
-			f := &h.Findings[i]
-			f.Title, f.Message = s.ScrubText(f.Title), s.ScrubText(f.Message)
-			f.Evidence, f.Remediation = s.ScrubText(f.Evidence), s.ScrubText(f.Remediation)
-		}
-		for i := range h.Incidents {
-			h.Incidents[i].Summary = s.ScrubText(h.Incidents[i].Summary)
-			for j := range h.Incidents[i].Findings {
-				f := &h.Incidents[i].Findings[j]
-				f.Title, f.Message = s.ScrubText(f.Title), s.ScrubText(f.Message)
-				f.Evidence, f.Remediation = s.ScrubText(f.Evidence), s.ScrubText(f.Remediation)
-			}
-		}
+		scrubHealthReportInPlace(h, s)
 	}
 	if l := v.LogAnomalies; l != nil {
 		for i := range l.Clusters {
-			l.Clusters[i].Signature = s.ScrubText(l.Clusters[i].Signature)
-			l.Clusters[i].SampleLine = s.ScrubText(l.Clusters[i].SampleLine)
+			l.Clusters[i].Signature = scrubTextFull(l.Clusters[i].Signature, s)
+			l.Clusters[i].SampleLine = scrubTextFull(l.Clusters[i].SampleLine, s)
 		}
 	}
 	if p := v.Performance; p != nil {
-		p.Summary = s.ScrubText(p.Summary)
-		for i := range p.LogSamples {
-			p.LogSamples[i] = s.ScrubText(p.LogSamples[i])
+		scrubPerformanceReportInPlace(p, s)
+	}
+	if g := v.Graph; g != nil {
+		scrubBlastRadiusInPlace(g, s)
+	}
+	if c := v.Cockpit; c != nil {
+		c.Banner = scrubTextFull(c.Banner, s)
+		for i := range c.DegradedSources {
+			c.DegradedSources[i] = scrubTextFull(c.DegradedSources[i], s)
+		}
+		for i := range c.KPIs {
+			c.KPIs[i].Label = scrubTextFull(c.KPIs[i].Label, s)
+			c.KPIs[i].Value = scrubTextFull(c.KPIs[i].Value, s)
+			c.KPIs[i].Detail = scrubTextFull(c.KPIs[i].Detail, s)
 		}
 	}
 	if d := v.DiffPreview; d != nil {
-		d.PreApplyYAML = s.ScrubText(d.PreApplyYAML)
-		d.PostApplyYAML = s.ScrubText(d.PostApplyYAML)
-		d.UnifiedDiff = s.ScrubText(d.UnifiedDiff)
-		d.AppliedPatch = s.ScrubText(d.AppliedPatch)
+		d.PreApplyYAML = scrubTextFull(d.PreApplyYAML, s)
+		d.PostApplyYAML = scrubTextFull(d.PostApplyYAML, s)
+		d.UnifiedDiff = scrubTextFull(d.UnifiedDiff, s)
+		d.AppliedPatch = scrubTextFull(d.AppliedPatch, s)
 		for i := range d.PDBWarnings {
 			d.PDBWarnings[i] = scrubTextFull(d.PDBWarnings[i], s)
 		}
@@ -472,5 +471,82 @@ func scrubViewSpec(v *engine.ViewSpec, s *redact.Scrubber) {
 	}
 	for i := range v.Warnings {
 		v.Warnings[i] = scrubTextFull(v.Warnings[i], s)
+	}
+}
+
+func scrubHealthReportInPlace(h *engine.HealthReport, s *redact.Scrubber) {
+	if h == nil || s == nil {
+		return
+	}
+	for i := range h.Analyzers {
+		h.Analyzers[i].Reason = scrubTextFull(h.Analyzers[i].Reason, s)
+	}
+	for i := range h.Findings {
+		f := &h.Findings[i]
+		f.Title, f.Message = scrubTextFull(f.Title, s), scrubTextFull(f.Message, s)
+		f.Evidence, f.Remediation = scrubTextFull(f.Evidence, s), scrubTextFull(f.Remediation, s)
+	}
+	for i := range h.Incidents {
+		h.Incidents[i].Summary = scrubTextFull(h.Incidents[i].Summary, s)
+		for j := range h.Incidents[i].Findings {
+			f := &h.Incidents[i].Findings[j]
+			f.Title, f.Message = scrubTextFull(f.Title, s), scrubTextFull(f.Message, s)
+			f.Evidence, f.Remediation = scrubTextFull(f.Evidence, s), scrubTextFull(f.Remediation, s)
+		}
+	}
+}
+
+func scrubPerformanceReportInPlace(p *engine.AppPerformanceReport, s *redact.Scrubber) {
+	if p == nil || s == nil {
+		return
+	}
+	p.Summary = scrubTextFull(p.Summary, s)
+	for i := range p.LogSamples {
+		p.LogSamples[i] = scrubTextFull(p.LogSamples[i], s)
+	}
+	for i := range p.DegradedSources {
+		p.DegradedSources[i] = scrubTextFull(p.DegradedSources[i], s)
+	}
+	if p.NetworkSignals != nil {
+		scrubNetworkSignalsInPlace(p.NetworkSignals, s)
+	}
+}
+
+func scrubNetworkSignalsInPlace(ns *engine.NetworkSignals, s *redact.Scrubber) {
+	if ns == nil || s == nil {
+		return
+	}
+	ns.Source = scrubTextFull(ns.Source, s)
+	ns.DegradedReason = scrubTextFull(ns.DegradedReason, s)
+	if !ns.DNSAvailable {
+		ns.DNSErrorRatePerS = 0
+	}
+	if !ns.HTTPL7Available {
+		ns.HTTP5xxRatePerS = 0
+		ns.HTTPP95Ms = 0
+	}
+	for i := range ns.TopDropReasons {
+		ns.TopDropReasons[i].Reason = scrubTextFull(ns.TopDropReasons[i].Reason, s)
+		ns.TopDropReasons[i].Direction = scrubTextFull(ns.TopDropReasons[i].Direction, s)
+	}
+}
+
+func scrubBlastRadiusInPlace(g *engine.BlastRadiusView, s *redact.Scrubber) {
+	if g == nil || s == nil {
+		return
+	}
+	g.Root.Name = scrubTextFull(g.Root.Name, s)
+	for i := range g.Nodes {
+		g.Nodes[i].ID = scrubTextFull(g.Nodes[i].ID, s)
+		g.Nodes[i].Status = scrubTextFull(g.Nodes[i].Status, s)
+		g.Nodes[i].Ref.Name = scrubTextFull(g.Nodes[i].Ref.Name, s)
+	}
+	for i := range g.Edges {
+		g.Edges[i].From = scrubTextFull(g.Edges[i].From, s)
+		g.Edges[i].To = scrubTextFull(g.Edges[i].To, s)
+		g.Edges[i].Relation = scrubTextFull(g.Edges[i].Relation, s)
+	}
+	for i := range g.Affected {
+		g.Affected[i].Name = scrubTextFull(g.Affected[i].Name, s)
 	}
 }

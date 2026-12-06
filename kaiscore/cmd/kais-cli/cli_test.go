@@ -339,8 +339,8 @@ ai:
 	if err := json.Unmarshal([]byte(outJSON), &healthView); err != nil {
 		t.Fatalf("invalid health JSON: %v\n%s", err, outJSON)
 	}
-	if healthView.Health == nil || len(healthView.Health.Analyzers) != 13 {
-		t.Errorf("expected 13 analyzers in health JSON, got %+v", healthView.Health)
+	if healthView.Health == nil || len(healthView.Health.Analyzers) != 17 {
+		t.Errorf("expected 17 analyzers in health JSON, got %+v", healthView.Health)
 	}
 	if strings.Contains(healthView.Subtitle, "[tier0-local") {
 		t.Errorf("JSON subtitle must not carry rendered routing metadata: %q", healthView.Subtitle)
@@ -1736,5 +1736,329 @@ func TestCLIGatewayAPISubcommandsWideSortColsAndClusterScope(t *testing.T) {
 		if !strings.Contains(out, tc.want) {
 			t.Errorf("%v output missing %q:\n%s", tc.args, tc.want, out)
 		}
+	}
+}
+
+type dpv2CLIFakeReader struct {
+	*gatewayCLIFakeReader
+	dpv2Caps       bool
+	hubbleDetected bool
+	hubbleErr      error
+	signals        *engine.NetworkSignals
+	signalsErr     error
+	flowsSnap      *engine.FlowSnapshot
+	flowsErr       error
+	lastFlowQuery  engine.FlowQuery
+}
+
+func (d *dpv2CLIFakeReader) Capabilities(ctx context.Context) (*engine.ServerCapabilities, error) {
+	caps, err := d.gatewayCLIFakeReader.Capabilities(ctx)
+	if err != nil {
+		return nil, err
+	}
+	caps.DataplaneV2 = d.dpv2Caps
+	caps.FQDNNetworkPolicy = d.dpv2Caps
+	caps.NetworkLogging = d.dpv2Caps
+	return caps, nil
+}
+
+func (d *dpv2CLIFakeReader) NetworkSignals(context.Context, engine.NetworkSignalsQuery) (*engine.NetworkSignals, error) {
+	if d.signalsErr != nil {
+		return nil, d.signalsErr
+	}
+	if d.signals != nil {
+		return d.signals, nil
+	}
+	return &engine.NetworkSignals{Available: false, Source: "unavailable"}, nil
+}
+
+func (d *dpv2CLIFakeReader) DetectHubbleRelay(context.Context) (bool, error) {
+	return d.hubbleDetected, d.hubbleErr
+}
+
+func (d *dpv2CLIFakeReader) GetFlows(_ context.Context, q engine.FlowQuery) (*engine.FlowSnapshot, error) {
+	d.lastFlowQuery = q
+	if d.flowsErr != nil {
+		return nil, d.flowsErr
+	}
+	if d.flowsSnap != nil {
+		return d.flowsSnap, nil
+	}
+	return &engine.FlowSnapshot{Available: false, Source: "unavailable"}, nil
+}
+
+func TestHealthAnalyzers17CountAndCLIJSON(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	fix := newCLIFixture()
+	fix.docs[engine.GVRPods] = append(fix.docs[engine.GVRPods], engine.ResourceDoc{
+		APIVersion: "v1", Kind: "Pod",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "kube-system", Name: "anetd-node1"},
+		Raw: map[string]any{
+			"metadata": map[string]any{"labels": map[string]any{"k8s-app": "anetd"}},
+			"spec":     map[string]any{"nodeName": "node-1"},
+			"status": map[string]any{
+				"phase":      "Running",
+				"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+			},
+		},
+	})
+	rd := &dpv2CLIFakeReader{
+		gatewayCLIFakeReader: &gatewayCLIFakeReader{cliFakeReader: fix, reg: k8s.NewDiscoveryRegistry(nil)},
+		dpv2Caps:             true,
+		hubbleDetected:       true,
+	}
+	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
+		return k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: rd}), nil
+	}
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-h17"), "")
+
+	outJSON, err := h.run(cfgDir, "health", "-n", "prod", "--format", "json")
+	if err != nil {
+		t.Fatalf("health --format json failed: %v\n%s", err, outJSON)
+	}
+	var hv engine.ViewSpec
+	if err := json.Unmarshal([]byte(outJSON), &hv); err != nil {
+		t.Fatalf("unmarshal health JSON: %v", err)
+	}
+	if hv.Health == nil || len(hv.Health.Analyzers) != 17 {
+		t.Fatalf("expected 17 analyzers in health JSON, got %+v", hv.Health)
+	}
+	seen := make(map[string]bool)
+	for _, a := range hv.Health.Analyzers {
+		seen[a.Name] = true
+	}
+	for _, wantName := range []string{"anetd_datapath_health", "fqdn_network_policy_audit", "dpv2_observability_readiness", "dpv2_drop_anomaly"} {
+		if !seen[wantName] {
+			t.Errorf("health JSON missing DPv2 analyzer %q: %+v", wantName, hv.Health.Analyzers)
+		}
+	}
+
+	outHelp, err := h.run(cfgDir, "--help")
+	if err != nil {
+		t.Fatalf("--help failed: %v", err)
+	}
+	if !strings.Contains(outHelp, "17") {
+		t.Errorf("CLI help should advertise 17 health analyzers:\n%s", outHelp)
+	}
+}
+
+func TestCLIDashNetAndPerfDegradedSources(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	fix := newCLIFixture()
+	rd := &dpv2CLIFakeReader{
+		gatewayCLIFakeReader: &gatewayCLIFakeReader{cliFakeReader: fix, reg: k8s.NewDiscoveryRegistry(nil)},
+		dpv2Caps:             true,
+		signals: &engine.NetworkSignals{
+			Available:      false,
+			Source:         "unavailable",
+			DegradedReason: "kube-system pods/proxy denied (Autopilot RBAC); configure MCPPresetPrometheus for GMP PromQL",
+		},
+	}
+	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
+		return k8s.NewStaticContextManager("autopilot-gke", k8s.StaticContext{Name: "autopilot-gke", Cluster: "gke-auto", Reader: rd}), nil
+	}
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-dash-perf"), "")
+
+	for _, fmtName := range []string{"table", "md", "json"} {
+		outDash, err := h.run(cfgDir, "dash", "net", "-n", "prod", "--format", fmtName)
+		if err != nil {
+			t.Fatalf("dash net --format %s failed: %v\n%s", fmtName, err, outDash)
+		}
+		if !strings.Contains(outDash, "pods/proxy") || !strings.Contains(outDash, "GMP") {
+			t.Errorf("dash net (%s) missing Autopilot DegradedSources warning:\n%s", fmtName, outDash)
+		}
+		outPerf, err := h.run(cfgDir, "perf", "checkout-api", "-n", "prod", "--format", fmtName)
+		if err != nil {
+			t.Fatalf("perf --format %s failed: %v\n%s", fmtName, err, outPerf)
+		}
+		if !strings.Contains(outPerf, "pods/proxy") {
+			t.Errorf("perf (%s) missing Autopilot DegradedSources:\n%s", fmtName, outPerf)
+		}
+	}
+
+	// Live eBPF signals with L7 off -> perf renders n/a (L7 off) in table & md, JSON embeds NetworkSignals.
+	rd.hubbleDetected = true
+	rd.signals = &engine.NetworkSignals{
+		Available:         true,
+		Source:            "anetd-metrics",
+		EgressFlowsPerS:   120.5,
+		IngressFlowsPerS:  95.0,
+		DropRatePerS:      11.2,
+		TCPRSTRatePerS:    6.4,
+		ConntrackUsagePct: 45.0,
+		BPFMapPressurePct: 45.0,
+		HealthyAnetdPods:  3,
+		TotalAnetdPods:    3,
+		ScrapedNodes:      2,
+		DNSAvailable:      false,
+		HTTPL7Available:   false,
+		TopDropReasons:    []engine.DropReasonCount{{Reason: "POLICY_DENIED", Total: 112}},
+	}
+	for _, fmtName := range []string{"table", "md"} {
+		outPerf, err := h.run(cfgDir, "perf", "checkout-api", "-n", "prod", "--format", fmtName)
+		if err != nil {
+			t.Fatalf("live perf --format %s failed: %v\n%s", fmtName, err, outPerf)
+		}
+		if !strings.Contains(outPerf, "n/a (L7 off)") || !strings.Contains(outPerf, "11.2/s") {
+			t.Errorf("live perf (%s) missing n/a (L7 off) or live drop rate:\n%s", fmtName, outPerf)
+		}
+	}
+	outPerfJSON, err := h.run(cfgDir, "perf", "checkout-api", "-n", "prod", "--format", "json")
+	if err != nil || !strings.Contains(outPerfJSON, `"networkSignals"`) || !strings.Contains(outPerfJSON, `"POLICY_DENIED"`) {
+		t.Fatalf("live perf json mismatch: err=%v out=%s", err, outPerfJSON)
+	}
+}
+
+func TestCLIAirgapPropagatesToDirectReader(t *testing.T) {
+	t.Setenv("KAIS_HUBBLE_RELAY_ADDR", "hubble.external.example.com:4245")
+
+	// 1. DirectReader in-cluster fallback path (ErrNoLocalContexts triggers rdFactory).
+	h := newHarness(t)
+	dr := k8s.NewDirectReader(nil, nil, "in-cluster")
+	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
+		return nil, k8s.ErrNoLocalContexts
+	}
+	h.rdFactory = func(_, _ string) (engine.ClusterReader, string, error) {
+		return dr, "in-cluster", nil
+	}
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-airgap"), "")
+
+	out, err := h.run(cfgDir, "flows", "--airgapped", "--format", "json")
+	if err != nil {
+		t.Fatalf("flows --airgapped failed: %v\n%s", err, out)
+	}
+	var fv engine.ViewSpec
+	if err := json.Unmarshal([]byte(out), &fv); err != nil {
+		t.Fatalf("unmarshal flows json: %v", err)
+	}
+	if len(fv.Warnings) == 0 || !strings.Contains(strings.ToLower(fv.Warnings[0]), "airgap") {
+		t.Errorf("expected airgap block propagated to DirectReader, got warnings=%+v sub=%q", fv.Warnings, fv.Subtitle)
+	}
+
+	// 2. KubeContextManager path propagates cfg.Airgapped from kais.yaml airgapped: true as well.
+	kubePath := filepath.Join(h.tmp, "airgap-kubeconfig")
+	kubeBody := `apiVersion: v1
+kind: Config
+current-context: dev
+clusters:
+- name: dev-c
+  cluster:
+    server: https://127.0.0.1:6443
+    insecure-skip-tls-verify: true
+contexts:
+- name: dev
+  context:
+    cluster: dev-c
+    user: u
+users:
+- name: u
+  user:
+    token: tok
+`
+	if err := os.WriteFile(kubePath, []byte(kubeBody), 0o600); err != nil {
+		t.Fatalf("write kubeconfig: %v", err)
+	}
+	h2 := newHarness(t)
+	h2.ctxFactory = func(kc, ctxOverride string) (engine.ContextManager, error) {
+		return k8s.NewKubeContextManager(kc, ctxOverride)
+	}
+	cfgAirgapYAML := writeKaisYAML(t, filepath.Join(h.tmp, "cli-airgap-yaml"), "apiVersion: kais.io/v1alpha1\nairgapped: true\n")
+	out2, err := h2.run(cfgAirgapYAML, "flows", "--kubeconfig", kubePath, "--format", "json")
+	if err != nil {
+		t.Fatalf("flows airgapped yaml via KubeContextManager failed: %v\n%s", err, out2)
+	}
+	var fv2 engine.ViewSpec
+	if err := json.Unmarshal([]byte(out2), &fv2); err != nil {
+		t.Fatalf("unmarshal flows2 json: %v", err)
+	}
+	if len(fv2.Warnings) == 0 || !strings.Contains(strings.ToLower(fv2.Warnings[0]), "airgap") {
+		t.Errorf("expected kais.yaml airgapped:true to propagate through KubeContextManager, got warnings=%+v", fv2.Warnings)
+	}
+}
+
+func TestCLIDPv2ResourceSubcommandsAndFlowsCLI(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	fix := newCLIFixture()
+	fix.docs[engine.GVRFQDNNetworkPolicies] = []engine.ResourceDoc{{
+		APIVersion: "networking.gke.io/v1alpha3", Kind: "FQDNNetworkPolicy",
+		Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "allow-stripe"},
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"podSelector": map[string]any{"matchLabels": map[string]any{"app": "checkout"}},
+				"egress": []any{
+					map[string]any{
+						"to":    []any{map[string]any{"fqdns": []any{"api.stripe.com"}}},
+						"ports": []any{map[string]any{"protocol": "TCP", "port": 443}},
+					},
+				},
+			},
+		},
+	}}
+	fix.docs[engine.GVRNetworkLoggings] = []engine.ResourceDoc{{
+		APIVersion: "networking.gke.io/v1alpha1", Kind: "NetworkLogging",
+		Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "networkloggings", Name: "default"},
+		Raw: map[string]any{
+			"spec":   map[string]any{"cluster": map[string]any{"allow": map[string]any{"log": true}, "deny": map[string]any{"log": true}}},
+			"status": map[string]any{"conditions": []any{map[string]any{"type": "Error", "status": "False"}}},
+		},
+	}}
+	fix.docs[engine.GVRServiceNetworkEndpointGroups] = []engine.ResourceDoc{{
+		APIVersion: "networking.gke.io/v1", Kind: "ServiceNetworkEndpointGroup",
+		Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1", Resource: "servicenetworkendpointgroups", Namespace: "prod", Name: "pay-neg"},
+		Raw: map[string]any{
+			"status": map[string]any{
+				"networkEndpointGroups": []any{map[string]any{"zones": []any{"us-central1-a"}, "networkEndpointType": "GCE_VM_IP_PORT"}},
+				"conditions":            []any{map[string]any{"type": "Synced", "status": "True"}},
+			},
+		},
+	}}
+	now := time.Now().UTC()
+	rd := &dpv2CLIFakeReader{
+		gatewayCLIFakeReader: &gatewayCLIFakeReader{cliFakeReader: fix, reg: k8s.NewDiscoveryRegistry(nil)},
+		dpv2Caps:             true,
+		flowsSnap: &engine.FlowSnapshot{
+			Available: true,
+			Source:    "hubble-grpc",
+			Flows: []engine.NetworkFlow{
+				{Timestamp: now.Add(-2 * time.Second), Verdict: "DROPPED", Direction: "EGRESS", Source: "prod/checkout-api-1", Destination: "api.stripe.com", Protocol: "TCP", Port: 443, DropReason: "POLICY_DENIED"},
+			},
+		},
+	}
+	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
+		return k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: rd}), nil
+	}
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-dpv2"), "")
+
+	outFQDN, err := h.run(cfgDir, "fqdnnp", "-n", "prod", "--wide")
+	if err != nil || !strings.Contains(outFQDN, "api.stripe.com") || !strings.Contains(outFQDN, "EGRESS-RULES") {
+		t.Fatalf("fqdnnp --wide unexpected: err=%v out=%s", err, outFQDN)
+	}
+	outNetlog, err := h.run(cfgDir, "netlog", "-n", "prod", "--format", "json")
+	if err != nil {
+		t.Fatalf("netlog json failed: %v\n%s", err, outNetlog)
+	}
+	var nlView engine.ViewSpec
+	if err := json.Unmarshal([]byte(outNetlog), &nlView); err != nil {
+		t.Fatalf("unmarshal netlog: %v", err)
+	}
+	if len(nlView.Columns) != 6 || nlView.Columns[0].Name != "NAME" || nlView.Rows[0].Cells[4] != "Error=False" {
+		t.Errorf("netlog cluster-scoped columns/row mismatch: cols=%+v row=%+v", nlView.Columns, nlView.Rows)
+	}
+	outSNEG, err := h.run(cfgDir, "sneg", "-n", "prod", "--cols", "NAME,NEGS,ZONES")
+	if err != nil || !strings.Contains(outSNEG, "us-central1-a") {
+		t.Fatalf("sneg --cols unexpected: err=%v out=%s", err, outSNEG)
+	}
+	outFlows, err := h.run(cfgDir, "flows", "checkout-api", "-n", "prod", "--verdict", "DROPPED", "--limit", "10", "--sort", "VERDICT:asc", "--format", "table")
+	if err != nil || !strings.Contains(outFlows, "POLICY_DENIED") || !strings.Contains(outFlows, "VERDICT ▲") {
+		t.Fatalf("flows CLI unexpected: err=%v query=%+v out=%s", err, rd.lastFlowQuery, outFlows)
+	}
+	if rd.lastFlowQuery.Verdict != "DROPPED" || rd.lastFlowQuery.Limit != 10 || rd.lastFlowQuery.Pod != "checkout-api" {
+		t.Errorf("flows FlowQuery = %+v", rd.lastFlowQuery)
 	}
 }

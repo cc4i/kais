@@ -268,6 +268,9 @@ var viewRegistry = map[string]resourceViewDef{
 	"gateway.networking.k8s.io/httproutes":           gatewayRouteViewDef(),
 	"gateway.networking.k8s.io/grpcroutes":           gatewayRouteViewDef(),
 	"gateway.networking.k8s.io/referencegrants":      referenceGrantsViewDef(),
+	"networking.gke.io/fqdnnetworkpolicies":          fqdnNetworkPoliciesViewDef(),
+	"networking.gke.io/networkloggings":              networkLoggingsViewDef(),
+	"networking.gke.io/servicenetworkendpointgroups": serviceNetworkEndpointGroupsViewDef(),
 }
 
 func lookupViewDef(gvr GVR) resourceViewDef {
@@ -643,7 +646,7 @@ func parseTimeString(raw string) time.Time {
 	return time.Time{}
 }
 
-// --- 26 Built-In Resource View Definitions (21 Core + 5 Gateway API) + Generic CRD ---
+// --- 29 Built-In Resource View Definitions (21 Core + 5 Gateway API + 3 GKE DPv2) + Generic CRD ---
 
 func podsViewDef() resourceViewDef {
 	podReady := func(d ResourceDoc) (int64, int64, string) {
@@ -2277,6 +2280,329 @@ func referenceGrantsViewDef() resourceViewDef {
 			strCol("TO", "to", true, false, refTo),
 			colAge(),
 			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+	}
+}
+
+func formatStrictPodSelector(raw map[string]any) string {
+	ps, ok := valueAt(raw, "spec", "podSelector").(map[string]any)
+	if !ok {
+		return "-"
+	}
+	var parts []string
+	if ml, ok := ps["matchLabels"].(map[string]any); ok && len(ml) > 0 {
+		keys := make([]string, 0, len(ml))
+		for k, val := range ml {
+			if _, isStr := val.(string); isStr {
+				keys = append(keys, k)
+			}
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if v, isStr := ml[k].(string); isStr {
+				parts = append(parts, k+"="+v)
+			}
+		}
+	}
+	if exprs, ok := strictSliceAt(ps, "matchExpressions"); ok {
+		for _, item := range exprs {
+			em, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			k := strictStringAt(em, "key")
+			op := strictStringAt(em, "operator")
+			if k == "" || op == "" {
+				continue
+			}
+			var vals []string
+			if rawVals, ok := strictSliceAt(em, "values"); ok {
+				for _, rv := range rawVals {
+					if s, ok := rv.(string); ok && s != "" {
+						vals = append(vals, s)
+					}
+				}
+			}
+			if len(vals) > 0 {
+				parts = append(parts, fmt.Sprintf("%s %s [%s]", k, op, strings.Join(vals, ",")))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s %s", k, op))
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, ",")
+}
+
+func fqdnNetworkPoliciesViewDef() resourceViewDef {
+	extractFQDNs := func(d ResourceDoc) string {
+		egress, ok := strictSliceAt(d.Raw, "spec", "egress")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range egress {
+			em, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			toList, ok := strictSliceAt(em, "to")
+			if !ok {
+				continue
+			}
+			for _, t := range toList {
+				tm, ok := t.(map[string]any)
+				if !ok {
+					continue
+				}
+				fqdns, ok := strictSliceAt(tm, "fqdns")
+				if !ok {
+					continue
+				}
+				for _, f := range fqdns {
+					if s, ok := f.(string); ok {
+						out = appendUnique(out, seen, s)
+					}
+				}
+			}
+		}
+		return joinUniqueOrDash(out)
+	}
+	extractPorts := func(d ResourceDoc) string {
+		egress, ok := strictSliceAt(d.Raw, "spec", "egress")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range egress {
+			em, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			ports, ok := strictSliceAt(em, "ports")
+			if !ok {
+				continue
+			}
+			for _, p := range ports {
+				pm, ok := p.(map[string]any)
+				if !ok {
+					continue
+				}
+				proto := strictStringAt(pm, "protocol")
+				portNum, portOK := toInt64(pm["port"])
+				portStr := strictStringAt(pm, "port")
+				var entry string
+				switch {
+				case proto != "" && portOK && portNum > 0:
+					entry = fmt.Sprintf("%s:%d", proto, portNum)
+				case proto != "" && portStr != "":
+					entry = proto + ":" + portStr
+				case portOK && portNum > 0:
+					entry = strconv.FormatInt(portNum, 10)
+				case proto != "":
+					entry = proto
+				}
+				out = appendUnique(out, seen, entry)
+			}
+		}
+		return joinUniqueOrDash(out)
+	}
+
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			strCol("POD-SELECTOR", "pod-selector", true, false, func(d ResourceDoc) string { return formatStrictPodSelector(d.Raw) }),
+			strCol("FQDNS", "fqdns", true, false, extractFQDNs),
+			strCol("PORTS", "ports", true, false, extractPorts),
+			colAge(),
+			intCol("EGRESS-RULES", "egress-rules", false, true, func(d ResourceDoc) (int64, bool) {
+				egress, ok := strictSliceAt(d.Raw, "spec", "egress")
+				if !ok || len(egress) == 0 {
+					return 0, false
+				}
+				return int64(len(egress)), true
+			}),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			if egress, ok := strictSliceAt(d.Raw, "spec", "egress"); ok && len(egress) == 0 {
+				return SeverityWarning
+			}
+			return ""
+		},
+	}
+}
+
+func networkLoggingsViewDef() resourceViewDef {
+	clusterBool := func(d ResourceDoc, section, field string) (bool, bool) {
+		b, ok := valueAt(d.Raw, "spec", "cluster", section, field).(bool)
+		return b, ok
+	}
+	boolCell := func(d ResourceDoc, section string) string {
+		if b, ok := clusterBool(d, section, "log"); ok {
+			return strconv.FormatBool(b)
+		}
+		return "-"
+	}
+	delegateCell := func(d ResourceDoc) string {
+		allowDel, allowOK := clusterBool(d, "allow", "delegate")
+		denyDel, denyOK := clusterBool(d, "deny", "delegate")
+		switch {
+		case allowDel && denyDel:
+			return "allow+deny"
+		case allowDel:
+			return "allow"
+		case denyDel:
+			return "deny"
+		case allowOK || denyOK:
+			return "none"
+		default:
+			return "-"
+		}
+	}
+	conditionCell := func(d ResourceDoc) (disp string, sev Severity) {
+		conds := valueAt(d.Raw, "status", "conditions")
+		if ready := strictConditionStatus(conds, "Ready"); ready != "-" {
+			switch ready {
+			case "False":
+				return ready, SeverityCritical
+			case "Unknown":
+				return ready, SeverityWarning
+			default:
+				return ready, ""
+			}
+		}
+		if errSt := strictConditionStatus(conds, "Error"); errSt != "-" {
+			switch errSt {
+			case "True":
+				return "Error=True", SeverityCritical
+			case "Unknown":
+				return "Error=Unknown", SeverityWarning
+			default:
+				return "Error=" + errSt, ""
+			}
+		}
+		return "-", ""
+	}
+
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colName(),
+			strCol("ALLOW-LOG", "allow-log", true, false, func(d ResourceDoc) string { return boolCell(d, "allow") }),
+			strCol("DENY-LOG", "deny-log", true, false, func(d ResourceDoc) string { return boolCell(d, "deny") }),
+			strCol("DELEGATE", "delegate", true, false, delegateCell),
+			strCol("CONDITION", "condition", true, false, func(d ResourceDoc) string {
+				disp, _ := conditionCell(d)
+				return disp
+			}),
+			colAge(),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			_, sev := conditionCell(d)
+			if sev == SeverityCritical {
+				return SeverityCritical
+			}
+			if sev == SeverityWarning {
+				return SeverityWarning
+			}
+			if denyLog, ok := clusterBool(d, "deny", "log"); ok && !denyLog {
+				return SeverityWarning
+			}
+			return ""
+		},
+	}
+}
+
+func serviceNetworkEndpointGroupsViewDef() resourceViewDef {
+	extractZoneFromSelfLink := func(link string) string {
+		const marker = "/zones/"
+		idx := strings.Index(link, marker)
+		if idx < 0 {
+			return ""
+		}
+		rest := link[idx+len(marker):]
+		zone, _, _ := strings.Cut(rest, "/")
+		return strings.TrimSpace(zone)
+	}
+	extractZones := func(d ResourceDoc) string {
+		negs, ok := strictSliceAt(d.Raw, "status", "networkEndpointGroups")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range negs {
+			nm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if zones, ok := strictSliceAt(nm, "zones"); ok {
+				for _, z := range zones {
+					if s, ok := z.(string); ok {
+						out = appendUnique(out, seen, s)
+					}
+				}
+			}
+			if link := strictStringAt(nm, "selfLink"); link != "" {
+				out = appendUnique(out, seen, extractZoneFromSelfLink(link))
+			}
+		}
+		return joinUniqueOrDash(out)
+	}
+	extractTypes := func(d ResourceDoc) string {
+		negs, ok := strictSliceAt(d.Raw, "status", "networkEndpointGroups")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range negs {
+			nm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			out = appendUnique(out, seen, strictStringAt(nm, "networkEndpointType"))
+		}
+		return joinUniqueOrDash(out)
+	}
+	syncedStatus := func(d ResourceDoc) string {
+		conds := valueAt(d.Raw, "status", "conditions")
+		for _, condType := range []string{"Synced", "Initialized", "Ready"} {
+			if st := strictConditionStatus(conds, condType); st != "-" {
+				return st
+			}
+		}
+		return "-"
+	}
+
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			intCol("NEGS", "negs", true, false, func(d ResourceDoc) (int64, bool) {
+				negs, ok := strictSliceAt(d.Raw, "status", "networkEndpointGroups")
+				if !ok || len(negs) == 0 {
+					return 0, false
+				}
+				return int64(len(negs)), true
+			}),
+			strCol("ZONES", "zones", true, false, extractZones),
+			strCol("SYNCED", "synced", true, false, syncedStatus),
+			colAge(),
+			strCol("TYPE", "type", false, true, extractTypes),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			return conditionPairSeverity(syncedStatus(d), "")
 		},
 	}
 }

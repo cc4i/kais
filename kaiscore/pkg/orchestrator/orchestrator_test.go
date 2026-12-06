@@ -2636,3 +2636,164 @@ func TestOrchestratorKopilotSwapClearsLastPayloadAndSessionIDOnlyOnChange(t *tes
 		t.Fatalf("unexpected CachedPaletteData: %+v", cache)
 	}
 }
+
+type dpv2DashReader struct {
+	*orchFakeReader
+	dpv2Caps        bool
+	hubbleDetected  bool
+	hubbleProbeErr  error
+	probeCalls      atomic.Int32
+	signals         *engine.NetworkSignals
+	signalsErr      error
+	signalQuerySeen engine.NetworkSignalsQuery
+}
+
+func (d *dpv2DashReader) Capabilities(ctx context.Context) (*engine.ServerCapabilities, error) {
+	caps, err := d.orchFakeReader.Capabilities(ctx)
+	if err != nil {
+		return nil, err
+	}
+	caps.DataplaneV2 = d.dpv2Caps
+	caps.FQDNNetworkPolicy = d.dpv2Caps
+	caps.NetworkLogging = d.dpv2Caps
+	return caps, nil
+}
+
+func (d *dpv2DashReader) NetworkSignals(_ context.Context, q engine.NetworkSignalsQuery) (*engine.NetworkSignals, error) {
+	d.signalQuerySeen = q
+	return d.signals, d.signalsErr
+}
+
+func (d *dpv2DashReader) DetectHubbleRelay(context.Context) (bool, error) {
+	d.probeCalls.Add(1)
+	return d.hubbleDetected, d.hubbleProbeErr
+}
+
+type capturingToolRouter struct {
+	mu    sync.Mutex
+	tools []string
+}
+
+func (c *capturingToolRouter) Route(_ context.Context, req engine.DecisionRequest) (*engine.DecisionResult, error) {
+	c.mu.Lock()
+	c.tools = append([]string(nil), req.AvailableTools...)
+	c.mu.Unlock()
+	return &engine.DecisionResult{
+		EscalateSystem2: true,
+		RouterMode:      "gemini-decision",
+	}, nil
+}
+
+func (c *capturingToolRouter) Mode() string { return "gemini-decision" }
+
+func TestOrchestratorDashNetDPv2SignalsHubbleProbeAndSystem2ToolNames(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	base := newTestFixtureReader("prod")
+	base.docs[engine.GVRServices] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "Service",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "prod", Name: "pay-svc"},
+		Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "checkout-api"}}},
+	}}
+	base.docs[engine.GVRPods] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "Pod",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "kube-system", Name: "anetd-node1"},
+		Raw: map[string]any{
+			"metadata": map[string]any{"labels": map[string]any{"k8s-app": "anetd"}},
+			"spec":     map[string]any{"nodeName": "node-1"},
+			"status": map[string]any{
+				"phase": "Running",
+				"conditions": []any{
+					map[string]any{"type": "Ready", "status": "False"},
+				},
+			},
+		},
+	}}
+
+	reader := &dpv2DashReader{
+		orchFakeReader: base,
+		dpv2Caps:       true,
+		hubbleDetected: true,
+		signals: &engine.NetworkSignals{
+			Available:        true,
+			Source:           "anetd-metrics",
+			DropRatePerS:     14.5,
+			TCPRSTRatePerS:   6.2,
+			EgressFlowsPerS:  220.0,
+			HealthyAnetdPods: 0,
+			TotalAnetdPods:   1,
+			ScrapedNodes:     1,
+			TopDropReasons:   []engine.DropReasonCount{{Reason: "POLICY_DENIED token=secretdrop99", Total: 145}},
+		},
+	}
+
+	router := &capturingToolRouter{}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         reader,
+		DecisionRouter: router,
+		DeepAgent:      &stubDeepAgent{},
+		ClusterContext: "prod-gke",
+		Namespace:      "prod",
+	})
+
+	// 1. Live DPv2 signals + lazy Hubble Relay detection -> live KPIs, Trace Drops chip, DPv2 analyzer findings, scrubbed secrets.
+	view, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash net -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":dash net live DPv2 failed: %v", err)
+	}
+	if reader.probeCalls.Load() == 0 {
+		t.Errorf("expected :dash net to invoke HubbleProbeProvider.DetectHubbleRelay lazily")
+	}
+	if view.Cockpit == nil || len(view.Cockpit.KPIs) != 4 || view.Cockpit.KPIs[0].Label != "POLICY DROPS/S" {
+		t.Fatalf("expected live DPv2 KPIs on :dash net, got %+v", view.Cockpit)
+	}
+	if strings.Contains(view.Cockpit.KPIs[0].Detail, "secretdrop99") {
+		t.Errorf("KPI detail leaked inline secret: %q", view.Cockpit.KPIs[0].Detail)
+	}
+	if len(view.Chips) != 4 || view.Chips[3].Command != ":flows --verdict DROPPED" {
+		t.Errorf("expected chip 4 Trace Drops (:flows --verdict DROPPED), got %+v", view.Chips)
+	}
+	foundAnetd := false
+	for _, r := range view.Rows {
+		if strings.Contains(strings.Join(r.Cells, "|"), "anetd") {
+			foundAnetd = true
+			break
+		}
+	}
+	if !foundAnetd {
+		t.Errorf("expected :dash net to execute anetd_datapath_health analyzer, rows=%+v", view.Rows)
+	}
+
+	// 2. Autopilot pods/proxy 403 degraded signals + Hubble unavailable -> DegradedSources populated & scrubbed, chip 4 falls back to :svc.
+	reader.hubbleDetected = false
+	reader.signals = &engine.NetworkSignals{
+		Available:      false,
+		Source:         "unavailable",
+		DegradedReason: "kube-system pods/proxy denied (Autopilot RBAC); token=abcsecret99",
+	}
+	degView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash net -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":dash net degraded DPv2 failed: %v", err)
+	}
+	if degView.Cockpit == nil || len(degView.Cockpit.DegradedSources) != 1 {
+		t.Fatalf("expected DegradedSources on Autopilot 403, got %+v", degView.Cockpit)
+	}
+	if strings.Contains(degView.Cockpit.DegradedSources[0], "abcsecret99") || strings.Contains(degView.Subtitle, "abcsecret99") {
+		t.Errorf("DegradedSources or Subtitle leaked inline secret: cockpit=%+v sub=%q", degView.Cockpit.DegradedSources, degView.Subtitle)
+	}
+	if len(degView.Chips) != 4 || degView.Chips[3].Command != ":svc" {
+		t.Errorf("expected degraded chip 4 fallback :svc, got %+v", degView.Chips)
+	}
+
+	// 3. System 2 tool advertisement includes get_dataplane_signals and get_network_flows.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "why is checkout dropping traffic"}, nil); err != nil {
+		t.Fatalf("NL dispatch failed: %v", err)
+	}
+	router.mu.Lock()
+	toolsJoined := strings.Join(router.tools, ",")
+	router.mu.Unlock()
+	if !strings.Contains(toolsJoined, "get_dataplane_signals") || !strings.Contains(toolsJoined, "get_network_flows") {
+		t.Errorf("system2ToolNames missing DPv2 tools: %v", router.tools)
+	}
+}

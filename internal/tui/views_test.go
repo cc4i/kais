@@ -1891,3 +1891,282 @@ func TestFormatPaneTitleGatewayAPIConditionStylingAndSplitLayout(t *testing.T) {
 		}
 	}
 }
+
+func TestDashNetAndPerfDegradedSourcesRendering(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	rep := &engine.HealthReport{
+		ClusterContext: "autopilot-gke",
+		Namespace:      "prod",
+		Score:          85,
+		Findings: []engine.Finding{
+			{
+				ID:       "f1",
+				Analyzer: "fqdn_network_policy_audit",
+				Severity: engine.SeverityWarning,
+				Resource: engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "api-egress"},
+				Title:    "FQDNNetworkPolicy Missing CoreDNS Egress",
+				Message:  "missing port 53",
+			},
+		},
+	}
+	netGraph := &engine.BlastRadiusView{
+		Root:      engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "api-egress"},
+		Direction: "top-down",
+		Nodes: []engine.GraphNode{
+			{ID: "fqdnnetworkpolicies/prod/api-egress", Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "api-egress"}},
+			{ID: "pods/kube-system/anetd-node1", Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "kube-system", Name: "anetd-node1"}, Status: "CrashLoopBackOff"},
+			{ID: "pods/prod/payments-0", Ref: *samplePodRef("prod", "payments-0")},
+			{ID: "nodes/gke-node-1", Ref: engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "gke-node-1"}},
+			{ID: "fqdns/api.stripe.com", Ref: engine.ResourceRef{Version: "v1", Resource: "fqdns", Name: "api.stripe.com"}},
+		},
+		Edges: []engine.GraphEdge{
+			{From: "fqdnnetworkpolicies/prod/api-egress", To: "pods/prod/payments-0", Relation: "missing-coredns-egress", Broken: true},
+			{From: "pods/kube-system/anetd-node1", To: "nodes/gke-node-1", Relation: "datapath-on", Broken: true},
+			{From: "pods/prod/payments-0", To: "fqdns/api.stripe.com", Relation: "dropped-flow", Broken: true},
+		},
+	}
+
+	degradedSig := &engine.NetworkSignals{
+		Available:      false,
+		Source:         "unavailable",
+		DegradedReason: "kube-system pods/proxy denied (Autopilot RBAC); configure MCPPresetPrometheus for GMP PromQL",
+	}
+	dashView := engine.FormatDashNetViewWithSignals(rep, netGraph, degradedSig, true, "tier0-local")
+	for _, w := range []int{110, 70, 44} {
+		res := tui.RenderCanvas(dashView, tui.CanvasState{Cursor: 0}, theme, w, 36)
+		assertRenderBoundsAndClean(t, fmt.Sprintf("dash-net-degraded-%d", w), res.Content, w, 36)
+		plain := tui.SanitizeMultiline(res.Content)
+		if !strings.Contains(plain, "DEGRADED") || !strings.Contains(plain, "MCPPresetPrometheus") {
+			t.Errorf("width=%d :dash net missing Cockpit.DegradedSources / MCPPresetPrometheus guidance:\n%s", w, plain)
+		}
+		if w >= 52 {
+			for _, wantKind := range []string{"fqdnnp", "anetd", "fqdn"} {
+				if !strings.Contains(plain, wantKind) {
+					t.Errorf("width=%d :dash net topology missing short kind %q:\n%s", w, wantKind, plain)
+				}
+			}
+			for _, badKind := range []string{"▸ fqdnnetworkpolicies", "· fqdnnetworkpolicies", "▸ fqdns", "· fqdns"} {
+				if strings.Contains(plain, badKind) {
+					t.Errorf("width=%d :dash net topology leaked unshortened card kind %q:\n%s", w, badKind, plain)
+				}
+			}
+		}
+	}
+
+	// Active DPv2 signals in :dash net and perf (including conditional L7 off).
+	activeSig := &engine.NetworkSignals{
+		Available:         true,
+		Source:            "anetd-metrics",
+		EgressFlowsPerS:   42.0,
+		IngressFlowsPerS:  38.0,
+		DropRatePerS:      2.5,
+		TCPRSTRatePerS:    6.0,
+		ConntrackUsagePct: 68.5,
+		HealthyAnetdPods:  2,
+		TotalAnetdPods:    3,
+		ScrapedNodes:      3,
+		DNSAvailable:      false,
+		HTTPL7Available:   false,
+		TopDropReasons:    []engine.DropReasonCount{{Reason: "POLICY_DENIED", Total: 25, RatePerS: 2.5}},
+	}
+	activeDash := engine.FormatDashNetViewWithSignals(rep, netGraph, activeSig, true, "tier0-local")
+	activeDashRes := tui.RenderCanvas(activeDash, tui.CanvasState{}, theme, 110, 32)
+	assertRenderBoundsAndClean(t, "dash-net-active-110", activeDashRes.Content, 110, 32)
+	activeDashPlain := tui.SanitizeMultiline(activeDashRes.Content)
+	for _, want := range []string{"POLICY DROPS/S", "TCP RST/S", "ANETD HEALTH", "2/3 ready"} {
+		if !strings.Contains(activeDashPlain, want) {
+			t.Errorf(":dash net active missing %q:\n%s", want, activeDashPlain)
+		}
+	}
+
+	perfActive := &engine.ViewSpec{
+		Kind:  engine.ViewPerformanceCanvas,
+		Title: "Performance · payments",
+		Tier:  engine.TierLocalFast,
+		Performance: &engine.AppPerformanceReport{
+			Target:         *samplePodRef("prod", "payments-0"),
+			NetworkSignals: activeSig,
+		},
+	}
+	perfRes := tui.RenderCanvas(perfActive, tui.CanvasState{}, theme, 104, 34)
+	assertRenderBoundsAndClean(t, "perf-dpv2-active-104", perfRes.Content, 104, 34)
+	perfPlain := tui.SanitizeMultiline(perfRes.Content)
+	for _, want := range []string{"DPv2 / eBPF SIGNALS", "POLICY_DENIED", "68.5%", "2/3", "n/a (L7 off)"} {
+		if !strings.Contains(perfPlain, want) {
+			t.Errorf("perf active DPv2 card missing %q:\n%s", want, perfPlain)
+		}
+	}
+
+	perfDegraded := &engine.ViewSpec{
+		Kind:  engine.ViewPerformanceCanvas,
+		Title: "Performance · payments",
+		Tier:  engine.TierLocalFast,
+		Performance: &engine.AppPerformanceReport{
+			Target:          *samplePodRef("prod", "payments-0"),
+			NetworkSignals:  degradedSig,
+			DegradedSources: []string{"network: kube-system pods/proxy denied (Autopilot RBAC); configure MCPPresetPrometheus"},
+		},
+	}
+	perfDegRes := tui.RenderCanvas(perfDegraded, tui.CanvasState{}, theme, 104, 34)
+	assertRenderBoundsAndClean(t, "perf-dpv2-degraded-104", perfDegRes.Content, 104, 34)
+	perfDegPlain := tui.SanitizeMultiline(perfDegRes.Content)
+	for _, want := range []string{"DEGRADED SOURCES", "DPv2 / eBPF SIGNALS", "unavailable", "MCPPresetPrometheus"} {
+		if !strings.Contains(perfDegPlain, want) {
+			t.Errorf("perf degraded DPv2 card missing %q:\n%s", want, perfDegPlain)
+		}
+	}
+}
+
+func TestFlowsCommandParsingSortAndPaneTitles(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+	ws := engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod"}
+
+	titleCases := []struct {
+		raw  string
+		want string
+	}{
+		{"FQDNNP (prod)", "FQDNNetworkPolicies (prod)"},
+		{"FQDNNETWORKPOLICY (prod)", "FQDNNetworkPolicies (prod)"},
+		{"FQDNNETWORKPOLICIES.NETWORKING.GKE.IO (prod)", "FQDNNetworkPolicies (prod)"},
+		{"NETLOG (prod-gke)", "NetworkLoggings"},
+		{"NETWORKLOGGING (prod)", "NetworkLoggings"},
+		{"NETWORKLOGGINGS.NETWORKING.GKE.IO (prod)", "NetworkLoggings"},
+		{"SNEG (prod)", "ServiceNetworkEndpointGroups (prod)"},
+		{"SERVICENETWORKENDPOINTGROUP (prod)", "ServiceNetworkEndpointGroups (prod)"},
+		{"SERVICENETWORKENDPOINTGROUPS.NETWORKING.GKE.IO (prod)", "ServiceNetworkEndpointGroups (prod)"},
+		{"Hubble Network Flows (all namespaces)", "Hubble Network Flows (all)"},
+		{"FLOWS (prod)", "Flows (prod)"},
+	}
+	for _, tc := range titleCases {
+		v := &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: tc.raw}
+		if got := tui.FormatPaneTitle(v, ws); got != tc.want {
+			t.Errorf("FormatPaneTitle(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	// NetworkLogging CONDITION / ALLOW-LOG / DENY-LOG polarity (Error=False must be non-red healthy!).
+	nlCols := []engine.TableColumn{
+		{Name: "NAME", Key: "name"},
+		{Name: "ALLOW-LOG", Key: "allow-log"},
+		{Name: "DENY-LOG", Key: "deny-log"},
+		{Name: "CONDITION", Key: "condition"},
+	}
+	nlHealthy := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "NetworkLoggings",
+		Tier:    engine.TierLocalFast,
+		Columns: nlCols,
+		Rows: []engine.TableRow{
+			{ID: "nl-ok", Cells: []string{"default", "false", "true", "Error=False"}, Severity: engine.SeverityWarning}, // Row severity intentionally mismatched to verify column roles take precedence.
+		},
+	}
+	nlTrueRef := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "NetworkLoggings",
+		Tier:    engine.TierLocalFast,
+		Columns: nlCols,
+		Rows: []engine.TableRow{
+			{ID: "nl-ok", Cells: []string{"default", "false", "true", "True"}},
+		},
+	}
+	nlWarnCrit := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "NetworkLoggings",
+		Tier:    engine.TierLocalFast,
+		Columns: nlCols,
+		Rows: []engine.TableRow{
+			{ID: "nl-bad", Cells: []string{"default", "true", "false", "Error=True"}},
+		},
+	}
+	ansiNLHealthy := tui.RenderCanvas(nlHealthy, tui.CanvasState{Cursor: 99}, theme, 80, 10).Content
+	ansiNLTrue := tui.RenderCanvas(nlTrueRef, tui.CanvasState{Cursor: 99}, theme, 80, 10).Content
+	ansiNLBad := tui.RenderCanvas(nlWarnCrit, tui.CanvasState{Cursor: 99}, theme, 80, 10).Content
+
+	norm := func(s string) string {
+		s = strings.ReplaceAll(s, "Error=False", "CONDVAL____")
+		s = strings.ReplaceAll(s, "Error=True", "CONDVAL___")
+		s = strings.ReplaceAll(s, "True", "CONDVAL____")
+		return s
+	}
+	// Extract data row (last line).
+	lastLine := func(s string) string {
+		lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+		return lines[len(lines)-1]
+	}
+	sgrPrefixFor := func(line, token string) string {
+		idx := strings.Index(line, token)
+		if idx < 0 {
+			return ""
+		}
+		start := strings.LastIndex(line[:idx], "\x1b[")
+		if start < 0 {
+			return ""
+		}
+		return line[start:idx]
+	}
+	healthyPrefix := sgrPrefixFor(lastLine(ansiNLHealthy), "Error=False")
+	truePrefix := sgrPrefixFor(lastLine(ansiNLTrue), "True")
+	if healthyPrefix == "" || healthyPrefix != truePrefix {
+		t.Errorf("expected CONDITION=Error=False SGR (%q) to equal healthy True SGR (%q) regardless of row.Severity", healthyPrefix, truePrefix)
+	}
+	critPrefix := sgrPrefixFor(lastLine(ansiNLBad), "Error=True")
+	if critPrefix == "" || critPrefix == healthyPrefix {
+		t.Errorf("expected Error=True SGR (%q) to differ from healthy Error=False SGR (%q)", critPrefix, healthyPrefix)
+	}
+	if norm(lastLine(ansiNLHealthy)) == norm(lastLine(ansiNLBad)) {
+		t.Errorf("expected Error=False/DENY-LOG=true to differ in SGR style from Error=True/DENY-LOG=false")
+	}
+
+	// SNEG SYNCED roleCondition check.
+	snegCols := []engine.TableColumn{{Name: "NAME", Key: "name"}, {Name: "SYNCED", Key: "synced"}}
+	snegTrue := tui.RenderCanvas(&engine.ViewSpec{
+		Kind: engine.ViewDynamicTable, Title: "ServiceNetworkEndpointGroups (prod)", Tier: engine.TierLocalFast,
+		Columns: snegCols, Rows: []engine.TableRow{{ID: "s1", Cells: []string{"neg-1", "True"}, Severity: engine.SeverityWarning}},
+	}, tui.CanvasState{Cursor: 99}, theme, 50, 10).Content
+	snegFalse := tui.RenderCanvas(&engine.ViewSpec{
+		Kind: engine.ViewDynamicTable, Title: "ServiceNetworkEndpointGroups (prod)", Tier: engine.TierLocalFast,
+		Columns: snegCols, Rows: []engine.TableRow{{ID: "s1", Cells: []string{"neg-1", "False"}}},
+	}, tui.CanvasState{Cursor: 99}, theme, 50, 10).Content
+	if strings.ReplaceAll(lastLine(snegTrue), "True", "STAT_") == strings.ReplaceAll(lastLine(snegFalse), "False", "STAT_") {
+		t.Errorf("expected SYNCED True vs False to emit distinct SGR styling regardless of row.Severity")
+	}
+
+	// FormatFlowsView + VERDICT role styling check.
+	snap := &engine.FlowSnapshot{
+		Available:       true,
+		Source:          "hubble-grpc",
+		DNSAvailable:    true,
+		HTTPL7Available: false,
+		Flows: []engine.NetworkFlow{
+			{Timestamp: time.Now().Add(-15 * time.Second), Verdict: "DROPPED", Direction: "EGRESS", Source: "prod/pay-0", Destination: "api.stripe.com", Protocol: "TCP", Port: 443, DropReason: "POLICY_DENIED"},
+			{Timestamp: time.Now().Add(-5 * time.Second), Verdict: "FORWARDED", Direction: "EGRESS", Source: "prod/pay-0", Destination: "kube-system/coredns", Protocol: "DNS", Port: 53, L7Summary: "api.stripe.com A NOERROR"},
+			{Timestamp: time.Now().Add(-2 * time.Second), Verdict: "AUDIT", Direction: "INGRESS", Source: "prod/gw-0", Destination: "prod/pay-0", Protocol: "HTTP", Port: 8080},
+		},
+	}
+	flowsView := engine.FormatFlowsView(snap, "prod", "pay-0", engine.TierLocalFast, "tier0-local", nil)
+	flowsRes := tui.RenderCanvas(flowsView, tui.CanvasState{Cursor: 0}, theme, 110, 20)
+	assertRenderBoundsAndClean(t, "flows-table-110", flowsRes.Content, 110, 20)
+	flowsPlain := tui.SanitizeMultiline(flowsRes.Content)
+	for _, want := range []string{"TIME ▼", "VERDICT", "DIRECTION", "DROPPED", "FORWARDED", "AUDIT", "POLICY_DENIED"} {
+		if !strings.Contains(flowsPlain, want) {
+			t.Errorf("flows table missing %q:\n%s", want, flowsPlain)
+		}
+	}
+
+	// VERDICT column styling ignores mismatched row.Severity.
+	vCols := []engine.TableColumn{{Name: "NAME", Key: "name"}, {Name: "VERDICT", Key: "verdict"}}
+	vFwd := lastLine(tui.RenderCanvas(&engine.ViewSpec{
+		Kind: engine.ViewDynamicTable, Title: "Flows", Tier: engine.TierLocalFast,
+		Columns: vCols, Rows: []engine.TableRow{{ID: "1", Cells: []string{"f1", "FORWARDED"}, Severity: engine.SeverityWarning}},
+	}, tui.CanvasState{Cursor: 99}, theme, 50, 10).Content)
+	vDrop := lastLine(tui.RenderCanvas(&engine.ViewSpec{
+		Kind: engine.ViewDynamicTable, Title: "Flows", Tier: engine.TierLocalFast,
+		Columns: vCols, Rows: []engine.TableRow{{ID: "1", Cells: []string{"f1", "DROPPED"}}},
+	}, tui.CanvasState{Cursor: 99}, theme, 50, 10).Content)
+	if strings.ReplaceAll(vFwd, "FORWARDED", "VERDICT__") == strings.ReplaceAll(vDrop, "DROPPED", "VERDICT__") {
+		t.Errorf("expected VERDICT FORWARDED vs DROPPED to emit distinct SGR styling regardless of row.Severity")
+	}
+}

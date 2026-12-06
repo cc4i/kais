@@ -89,7 +89,7 @@
             "additionalProperties": false,
             "properties": {
               "name": { "type": "string", "minLength": 1 },
-              "preset": { "type": "string", "enum": ["custom", "prometheus", "loki", "argocd", "pagerduty"], "default": "custom" },
+              "preset": { "type": "string", "enum": ["custom", "prometheus", "loki", "argocd", "pagerduty", "hubble"], "default": "custom" },
               "transport": { "type": "string", "enum": ["http", "stdio"], "default": "http" },
               "url": { "type": "string", "format": "uri" },
               "command": { "type": "string", "minLength": 1 },

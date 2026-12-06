@@ -1608,3 +1608,128 @@ func TestTUIRootVersionFlagAndOverlayPropagation(t *testing.T) {
 		}
 	})
 }
+
+type airgapCapturingReader struct {
+	engine.ClusterReader
+	airgappedCalled bool
+	airgappedValue  bool
+}
+
+func (r *airgapCapturingReader) SetAirgapped(v bool) {
+	r.airgappedCalled = true
+	r.airgappedValue = v
+}
+
+func TestTUIAirgapPropagatesToKubeContextManager(t *testing.T) {
+	isolateTUIEnv(t)
+	t.Setenv("KAIS_HUBBLE_RELAY_ADDR", "198.51.100.10:4245")
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestFile(t, filepath.Join(cfgDir, "kais.yaml"), `apiVersion: kais.io/v1alpha1
+ai:
+  system2Profile: local
+  profiles:
+    local:
+      provider: openai-compat
+      model: qwen2.5-coder
+      baseURL: http://127.0.0.1:11434/v1
+`)
+	kubePath := writeTestFile(t, filepath.Join(tmp, "kubeconfig"), `apiVersion: v1
+kind: Config
+clusters:
+- name: dev
+  cluster:
+    server: https://127.0.0.1:6443
+contexts:
+- name: dev-gke
+  context:
+    cluster: dev
+    user: dev-user
+- name: other-gke
+  context:
+    cluster: dev
+    user: dev-user
+current-context: dev-gke
+users:
+- name: dev-user
+  user:
+    token: dummy-token
+`)
+
+	t.Run("propagates --airgapped to KubeContextManager and switched DirectReaders", func(t *testing.T) {
+		var km *k8s.KubeContextManager
+		var initialSnap, switchedSnap *engine.FlowSnapshot
+		var initialErr, switchedErr error
+
+		cmd := newRootCmd(tuiDeps{
+			stdout:     io.Discard,
+			stderr:     io.Discard,
+			auditPath:  filepath.Join(tmp, "audit1.jsonl"),
+			sessionDir: filepath.Join(tmp, "sess1"),
+			contextManagerFactory: func(kp, ctxOverride string) (engine.ContextManager, error) {
+				var err error
+				km, err = k8s.NewKubeContextManager(kp, ctxOverride)
+				return km, err
+			},
+			runProgram: func(_ tea.Model) error {
+				rd, err := km.CurrentReader()
+				if err != nil {
+					return err
+				}
+				fp, ok := rd.(engine.NetworkFlowProvider)
+				if !ok {
+					return errors.New("CurrentReader does not implement NetworkFlowProvider")
+				}
+				initialSnap, initialErr = fp.GetFlows(context.Background(), engine.FlowQuery{Namespace: "prod"})
+
+				sw, err := km.SwitchContext("other-gke")
+				if err != nil {
+					return err
+				}
+				swFP, ok := sw.(engine.NetworkFlowProvider)
+				if !ok {
+					return errors.New("switched reader does not implement NetworkFlowProvider")
+				}
+				switchedSnap, switchedErr = swFP.GetFlows(context.Background(), engine.FlowQuery{Namespace: "prod"})
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"--config", cfgDir, "--kubeconfig", kubePath, "--airgapped", "--readonly"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if initialErr != nil || initialSnap == nil || initialSnap.Available || !strings.Contains(strings.ToLower(initialSnap.DegradedReason), "airgap") {
+			t.Fatalf("initial airgapped GetFlows = (%+v, %v), want Available=false with airgap DegradedReason", initialSnap, initialErr)
+		}
+		if switchedErr != nil || switchedSnap == nil || switchedSnap.Available || !strings.Contains(strings.ToLower(switchedSnap.DegradedReason), "airgap") {
+			t.Fatalf("switched airgapped GetFlows = (%+v, %v), want Available=false with airgap DegradedReason", switchedSnap, switchedErr)
+		}
+	})
+
+	t.Run("propagates --airgapped to fallback ClusterReader when ErrNoLocalContexts", func(t *testing.T) {
+		capturing := &airgapCapturingReader{ClusterReader: newFakeTUIReader()}
+		cmd := newRootCmd(tuiDeps{
+			stdout:     io.Discard,
+			stderr:     io.Discard,
+			auditPath:  filepath.Join(tmp, "audit2.jsonl"),
+			sessionDir: filepath.Join(tmp, "sess2"),
+			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+				return nil, k8s.ErrNoLocalContexts
+			},
+			readerFactory: func(string, string) (engine.ClusterReader, string, error) {
+				return capturing, "in-cluster", nil
+			},
+			runProgram: func(_ tea.Model) error {
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"--config", cfgDir, "--airgapped", "--readonly"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute fallback failed: %v", err)
+		}
+		if !capturing.airgappedCalled || !capturing.airgappedValue {
+			t.Fatalf("expected fallback reader SetAirgapped(true), got called=%v val=%v", capturing.airgappedCalled, capturing.airgappedValue)
+		}
+	})
+}

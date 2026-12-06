@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2472,5 +2473,277 @@ func TestListResourcesGatewayAPIPrebakedTableAndRBACError(t *testing.T) {
 	gwReader.mu.Unlock()
 	if len(gcNS) == 0 || gcNS[0] != "" {
 		t.Errorf("expected GatewayClass list_resources to clear namespace, got %v", gcNS)
+	}
+}
+
+type dpv2AgentReader struct {
+	*agentReader
+	netSig      *engine.NetworkSignals
+	netErr      error
+	gotNetQuery []engine.NetworkSignalsQuery
+	flowSnap    *engine.FlowSnapshot
+	flowErr     error
+	gotFlowQ    []engine.FlowQuery
+}
+
+func (d *dpv2AgentReader) NetworkSignals(_ context.Context, q engine.NetworkSignalsQuery) (*engine.NetworkSignals, error) {
+	d.gotNetQuery = append(d.gotNetQuery, q)
+	return d.netSig, d.netErr
+}
+
+func (d *dpv2AgentReader) GetFlows(_ context.Context, q engine.FlowQuery) (*engine.FlowSnapshot, error) {
+	d.gotFlowQ = append(d.gotFlowQ, q)
+	return d.flowSnap, d.flowErr
+}
+
+func TestScrubViewSpecAndPromptRedactsDPv2SignalsAndFlows(t *testing.T) {
+	t.Parallel()
+
+	s := redact.DefaultScrubber()
+	const (
+		bearerSec = "Authorization: Bearer super_secret_dpv2_tok_9911"
+		inlineKV  = "--tls-key=super_inline_tls_secret_7722"
+		kvSec     = "password=dpv2_leak_pw_3344"
+	)
+
+	view := &engine.ViewSpec{
+		Kind:     engine.ViewTopologyGraph,
+		Title:    "Dash Net " + bearerSec,
+		Subtitle: "degraded: " + inlineKV,
+		Tier:     engine.TierSystem2Deep,
+		Rows: []engine.TableRow{
+			{ID: "flow-0", Cells: []string{"1m", "DROPPED", "EGRESS", "prod/api-1", "api.example.com/pay?token=query_secret_5566", "HTTP/443 GET /pay " + bearerSec, "POLICY_DENIED " + kvSec}},
+		},
+		Performance: &engine.AppPerformanceReport{
+			Summary:         "eBPF drops " + inlineKV,
+			DegradedSources: []string{"pods/proxy denied " + bearerSec},
+			NetworkSignals: &engine.NetworkSignals{
+				Available:      false,
+				Source:         "unavailable " + kvSec,
+				DegradedReason: "kube-system pods/proxy denied " + inlineKV,
+				TopDropReasons: []engine.DropReasonCount{{Reason: "POLICY_DENIED " + bearerSec, Direction: "egress " + kvSec, Total: 5}},
+			},
+		},
+		Graph: &engine.BlastRadiusView{
+			Root:      engine.ResourceRef{Version: "v1", Resource: "deployments", Namespace: "prod", Name: "api " + kvSec},
+			Direction: "top-down",
+			Nodes: []engine.GraphNode{
+				{ID: "fqdn/api.example.com", Ref: engine.ResourceRef{Resource: "fqdns", Name: "api.example.com " + bearerSec}, Status: "denied " + inlineKV},
+			},
+			Edges: []engine.GraphEdge{
+				{From: "pod/prod/api-1", To: "fqdn/api.example.com", Relation: "dropped-flow " + kvSec, Broken: true},
+			},
+		},
+		Cockpit: &engine.CockpitSummary{
+			Kind:            "net",
+			Banner:          "banner " + bearerSec,
+			DegradedSources: []string{"autopilot " + inlineKV},
+			KPIs: []engine.CockpitKPI{
+				{Label: "POLICY DROPS/S " + kvSec, Value: "12.5/s " + inlineKV, Detail: "POLICY_DENIED " + bearerSec},
+			},
+		},
+		Warnings: []string{"hubble unreachable " + kvSec},
+	}
+
+	agent.ScrubViewSpecForTest(view, s)
+	rawView, _ := json.Marshal(view)
+	for _, leak := range []string{"super_secret_dpv2_tok_9911", "super_inline_tls_secret_7722", "dpv2_leak_pw_3344", "query_secret_5566"} {
+		if strings.Contains(string(rawView), leak) {
+			t.Fatalf("scrubViewSpec leaked %q in ViewSpec: %s", leak, rawView)
+		}
+	}
+
+	// End-to-end Analyze grounded prompt redaction across Turn0Perf.NetworkSignals and Turn0Graph.
+	oa := newScriptedOpenAI(t, func(int, map[string]any) map[string]any {
+		return textMsg("No packet drops leaked.")
+	})
+	rt := newProviderRuntime(t, openAIProfile(oa.URL()), "", nil, devProdManager("dev-gke"))
+	res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "diagnose drops " + inlineKV,
+		Workspace: engine.WorkspaceState{Namespace: "prod", SessionID: "dpv2-prompt-1"},
+		Turn0Perf: &engine.AppPerformanceReport{
+			DegradedSources: []string{"Autopilot " + bearerSec},
+			NetworkSignals: &engine.NetworkSignals{
+				DegradedReason: "anetd error " + kvSec,
+				TopDropReasons: []engine.DropReasonCount{{Reason: "CT_MAP_FULL " + inlineKV}},
+			},
+		},
+		Turn0Graph: &engine.BlastRadiusView{
+			Direction: "top-down",
+			Nodes:     []engine.GraphNode{{ID: "fqdn/ext", Ref: engine.ResourceRef{Resource: "fqdns", Name: "ext.example.com"}, Status: "err " + bearerSec}},
+			Edges:     []engine.GraphEdge{{From: "pod/prod/api-1", To: "fqdn/ext", Relation: "dropped-flow " + kvSec, Broken: true}},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	for _, leak := range []string{"super_secret_dpv2_tok_9911", "super_inline_tls_secret_7722", "dpv2_leak_pw_3344"} {
+		if strings.Contains(res.OutboundPayload, leak) {
+			t.Fatalf("LastOutboundPayload leaked %q: %s", leak, truncate(res.OutboundPayload))
+		}
+		if strings.Contains(mustJSON(oa.Requests()), leak) {
+			t.Fatalf("OpenAI request leaked %q", leak)
+		}
+	}
+	if strings.Contains(res.OutboundPayload, `\u003cREDACTED`) {
+		t.Fatalf("LastOutboundPayload must not HTML-escape <REDACTED>: %s", truncate(res.OutboundPayload))
+	}
+}
+
+func TestSystem2DataplaneSignalsAndNetworkFlowsTools(t *testing.T) {
+	t.Parallel()
+
+	base := newAgentReader("prod")
+	base.docs[engine.GVRPods] = []engine.ResourceDoc{{
+		Kind:   "Pod",
+		Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-1"},
+		Labels: map[string]string{"app": "checkout"},
+		Raw: map[string]any{
+			"spec": map[string]any{"nodeName": "gke-node-1"},
+		},
+	}}
+	dpv2 := &dpv2AgentReader{
+		agentReader: base,
+		netSig: &engine.NetworkSignals{
+			Available:        true,
+			Source:           "anetd-metrics",
+			DropRatePerS:     14.5,
+			TCPRSTRatePerS:   6.0,
+			HealthyAnetdPods: 2,
+			TotalAnetdPods:   2,
+			ScrapedNodes:     1,
+			DNSAvailable:     false,
+			DNSErrorRatePerS: 9.0, // must be suppressed when DNSAvailable=false
+			HTTPL7Available:  false,
+			HTTP5xxRatePerS:  4.0, // must be suppressed when HTTPL7Available=false
+			HTTPP95Ms:        500, // must be suppressed when HTTPL7Available=false
+			TopDropReasons:   []engine.DropReasonCount{{Reason: "POLICY_DENIED token=net_tool_secret_111", Direction: "egress", RatePerS: 14.5, Total: 45}},
+			DegradedReason:   "partial node fail Authorization: Bearer net_tool_bearer_222",
+		},
+		flowSnap: &engine.FlowSnapshot{
+			Available:       true,
+			Source:          "hubble-grpc",
+			DNSAvailable:    true,
+			HTTPL7Available: false,
+			Flows: []engine.NetworkFlow{
+				{
+					Verdict:     "DROPPED",
+					Direction:   "EGRESS",
+					Source:      "prod/checkout-1",
+					Destination: "api.github.com:443",
+					Protocol:    "HTTP",
+					Port:        443,
+					L7Summary:   "GET /v1/pay?token=flow_query_secret_333",
+					DropReason:  "POLICY_DENIED password=flow_pw_444",
+				},
+			},
+		},
+	}
+
+	mgr := k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: dpv2})
+	oa := newScriptedOpenAI(t, func(n int, req map[string]any) map[string]any {
+		if n == 1 {
+			// Verify get_cluster_health advertises 17 analyzers and new DPv2 tools exist.
+			tools, _ := req["tools"].([]any)
+			descs := make(map[string]string)
+			for _, raw := range tools {
+				tm, _ := raw.(map[string]any)
+				fn, _ := tm["function"].(map[string]any)
+				name, _ := fn["name"].(string)
+				desc, _ := fn["description"].(string)
+				descs[name] = desc
+			}
+			if !strings.Contains(descs["get_cluster_health"], "17") || strings.Contains(descs["get_cluster_health"], "13") {
+				t.Errorf("get_cluster_health description = %q, want 17 analyzers", descs["get_cluster_health"])
+			}
+			if _, ok := descs["get_dataplane_signals"]; !ok {
+				t.Errorf("missing get_dataplane_signals tool")
+			}
+			if _, ok := descs["get_network_flows"]; !ok {
+				t.Errorf("missing get_network_flows tool")
+			}
+			return toolCallMsg("dp1", "get_dataplane_signals", `{"namespace":"prod","workload":"checkout"}`)
+		}
+		if n == 2 {
+			return toolCallMsg("dp2", "get_network_flows", `{"namespace":"prod","workload":"checkout","verdict":"DROPPED","limit":999}`)
+		}
+		return textMsg("Diagnosed POLICY_DENIED drops on checkout.")
+	})
+	rt := newProviderRuntime(t, openAIProfile(oa.URL()), "", nil, mgr)
+	res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "why is checkout dropping traffic",
+		Workspace: engine.WorkspaceState{Namespace: "prod", SessionID: "dpv2-tools-1"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if len(dpv2.gotNetQuery) != 1 || dpv2.gotNetQuery[0].Namespace != "prod" {
+		t.Fatalf("unexpected get_dataplane_signals queries: %+v", dpv2.gotNetQuery)
+	}
+	if len(dpv2.gotNetQuery[0].NodeNames) != 1 || dpv2.gotNetQuery[0].NodeNames[0] != "gke-node-1" {
+		t.Fatalf("expected workload node gke-node-1 resolved, got %v", dpv2.gotNetQuery[0].NodeNames)
+	}
+	if len(dpv2.gotFlowQ) != 1 || dpv2.gotFlowQ[0].Verdict != "DROPPED" || dpv2.gotFlowQ[0].Limit != 200 {
+		t.Fatalf("unexpected get_network_flows query (limit should clamp <=200): %+v", dpv2.gotFlowQ)
+	}
+	if res.CapturedView == nil || res.CapturedView.TableMeta == nil || res.CapturedView.TableMeta.ViewKey != "flows" || res.CapturedView.TableMeta.Customizable {
+		t.Fatalf("expected captured :flows ViewSpec, got %+v", res.CapturedView)
+	}
+
+	allReqs := mustJSON(oa.Requests())
+	for _, leak := range []string{"net_tool_secret_111", "net_tool_bearer_222", "flow_query_secret_333", "flow_pw_444"} {
+		if strings.Contains(allReqs, leak) {
+			t.Fatalf("outbound tool payload leaked secret %q: %s", leak, truncate(allReqs))
+		}
+	}
+	// Disabled DNS/HTTPL7 metrics must not appear as active 0/stale error rates in tool output.
+	if strings.Contains(allReqs, `"dnsErrorRatePerSec"`) || strings.Contains(allReqs, `"http5xxRatePerSec"`) || strings.Contains(allReqs, `"httpP95Ms"`) {
+		t.Fatalf("disabled DNS/HTTP L7 counters leaked into tool response: %s", truncate(allReqs))
+	}
+
+	// Verify graceful fallback when reader does not implement NetworkTelemetryProvider / NetworkFlowProvider.
+	plainMgr := devProdManager("dev-gke")
+	plainOA := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+		switch n {
+		case 1:
+			return toolCallMsg("p1", "get_dataplane_signals", `{"namespace":"prod"}`)
+		case 2:
+			return toolCallMsg("p2", "get_network_flows", `{"namespace":"prod"}`)
+		default:
+			return textMsg("DPv2 providers not supported by reader.")
+		}
+	})
+	plainRT := newProviderRuntime(t, openAIProfile(plainOA.URL()), "", nil, plainMgr)
+	plainRes, err := plainRT.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "check dataplane",
+		Workspace: engine.WorkspaceState{Namespace: "prod", SessionID: "dpv2-plain-1"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("plain Analyze: %v", err)
+	}
+	if !strings.Contains(plainRes.Narrative, "DPv2") {
+		t.Fatalf("unexpected plain Narrative: %q", plainRes.Narrative)
+	}
+	if !strings.Contains(mustJSON(plainOA.Requests()), "NetworkTelemetryProvider") || !strings.Contains(mustJSON(plainOA.Requests()), "NetworkFlowProvider") {
+		t.Fatalf("expected clean fallback guidance when optional providers absent")
+	}
+
+	// Verify embedded network-policy-blackhole SKILL.md includes DPv2 workflow tools and passes validation.
+	_, skillNames, err := agent.NewSkillsToolset(context.Background(), "")
+	if err != nil {
+		t.Fatalf("NewSkillsToolset: %v", err)
+	}
+	if !slices.Contains(skillNames, "network-policy-blackhole") {
+		t.Fatalf("network-policy-blackhole missing from skills: %v", skillNames)
+	}
+	skillRaw, err := fs.ReadFile(skills.BuiltinFS, "network-policy-blackhole/SKILL.md")
+	if err != nil {
+		t.Fatalf("ReadFile(network-policy-blackhole/SKILL.md): %v", err)
+	}
+	skillText := string(skillRaw)
+	for _, want := range []string{"get_dataplane_signals", "get_network_flows", "FQDNNetworkPolicy", "MCPPresetPrometheus", "propose_resource_patch"} {
+		if !strings.Contains(skillText, want) {
+			t.Errorf("network-policy-blackhole SKILL.md missing %q", want)
+		}
 	}
 }

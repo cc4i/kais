@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -30,6 +31,8 @@ type parsedCommand struct {
 	sortSpec      string
 	hasCols       bool
 	colsSpec      string
+	verdict       string
+	limit         int
 	parseErr      error
 }
 
@@ -115,6 +118,46 @@ func parseCommand(input, defaultNS string) parsedCommand {
 			}
 			cmd.hasCols = true
 			cmd.colsSpec = val
+		case f == "--verdict":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --verdict requires a value (DROPPED, FORWARDED, ERROR, AUDIT)")
+				return cmd
+			}
+			v, err := validateVerdictFlag(fields[i+1])
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.verdict = v
+			i++
+		case strings.HasPrefix(f, "--verdict="):
+			val := strings.TrimPrefix(f, "--verdict=")
+			v, err := validateVerdictFlag(val)
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.verdict = v
+		case f == "--limit":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --limit requires a positive integer value")
+				return cmd
+			}
+			lim, err := validateLimitFlag(fields[i+1])
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.limit = lim
+			i++
+		case strings.HasPrefix(f, "--limit="):
+			val := strings.TrimPrefix(f, "--limit=")
+			lim, err := validateLimitFlag(val)
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.limit = lim
 		case f == "-" || !strings.HasPrefix(f, "-"):
 			if cmd.target == "" {
 				cmd.target = f
@@ -124,6 +167,33 @@ func parseCommand(input, defaultNS string) parsedCommand {
 		}
 	}
 	return cmd
+}
+
+func validateVerdictFlag(raw string) (string, error) {
+	v := strings.ToUpper(strings.TrimSpace(raw))
+	switch v {
+	case "DROPPED", "FORWARDED", "ERROR", "AUDIT":
+		return v, nil
+	case "":
+		return "", fmt.Errorf("flag --verdict requires a value (DROPPED, FORWARDED, ERROR, AUDIT)")
+	default:
+		return "", fmt.Errorf("invalid --verdict %q (supported: DROPPED, FORWARDED, ERROR, AUDIT)", raw)
+	}
+}
+
+func validateLimitFlag(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, fmt.Errorf("flag --limit requires a positive integer value")
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid --limit %q (must be a positive integer <= 200)", raw)
+	}
+	if n > 200 {
+		n = 200
+	}
+	return n, nil
 }
 
 type undoArgs struct {

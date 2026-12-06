@@ -2,7 +2,9 @@ package engine
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const maxViewChips = 4
@@ -426,6 +428,12 @@ func FormatDashTopoView(bv *BlastRadiusView, routerMode string) *ViewSpec {
 
 // FormatDashNetView formats the :dash net NetworkPolicy & L4/L7 live topology cockpit ViewSpec.
 func FormatDashNetView(rep *HealthReport, bv *BlastRadiusView, routerMode string) *ViewSpec {
+	return FormatDashNetViewWithSignals(rep, bv, nil, false, routerMode)
+}
+
+// FormatDashNetViewWithSignals extends :dash net with live Dataplane V2 kernel counters
+// and conditional Trace Drops action chip while preserving <=4 KPIs and <=4 Chips.
+func FormatDashNetViewWithSignals(rep *HealthReport, bv *BlastRadiusView, sig *NetworkSignals, hubbleAvailable bool, routerMode string) *ViewSpec {
 	if rep == nil {
 		rep = &HealthReport{}
 	}
@@ -472,10 +480,53 @@ func FormatDashNetView(rep *HealthReport, bv *BlastRadiusView, routerMode string
 		}
 	}
 	crit, _ := countFindingSeverities(rep.Findings)
+
+	var degraded []string
+	if sig != nil && strings.TrimSpace(sig.DegradedReason) != "" {
+		degraded = append(degraded, strings.TrimSpace(sig.DegradedReason))
+	}
+
+	kpis := []CockpitKPI{
+		{Label: "L7 INGRESS / GW", Value: fmt.Sprintf("%d route(s)", l7Routes), Detail: fmt.Sprintf("%d finding(s)", crit), Severity: boolSeverity(crit > 0, SeverityWarning)},
+		{Label: "L4 SVCS / 0-EP", Value: fmt.Sprintf("%d svc · %d 0-EP", l4Svcs, zeroEPSvcs), Detail: "EndpointSlices", Severity: boolSeverity(zeroEPSvcs > 0, SeverityCritical)},
+		{Label: "NETPOL TRAPS", Value: fmt.Sprintf("%d deny rule(s)", netpolTraps), Detail: "static selector check", Severity: boolSeverity(netpolTraps > 0, SeverityWarning)},
+		{Label: "TLS CERTS", Value: fmt.Sprintf("%d expiring", tlsExpiring), Detail: "tls.crt only", Severity: boolSeverity(tlsExpiring > 0, SeverityCritical)},
+	}
+	if sig != nil && sig.Available {
+		topDropDetail := "kernel eBPF"
+		if len(sig.TopDropReasons) > 0 && strings.TrimSpace(sig.TopDropReasons[0].Reason) != "" {
+			topDropDetail = sig.TopDropReasons[0].Reason
+		}
+		anetdVal := "n/a"
+		anetdSev := SeverityInfo
+		if sig.TotalAnetdPods > 0 {
+			anetdVal = fmt.Sprintf("%d/%d ready", sig.HealthyAnetdPods, sig.TotalAnetdPods)
+			if sig.HealthyAnetdPods < sig.TotalAnetdPods {
+				anetdSev = SeverityCritical
+			}
+		}
+		kpis = []CockpitKPI{
+			{Label: "POLICY DROPS/S", Value: fmt.Sprintf("%.1f/s", sig.DropRatePerS), Detail: topDropDetail, Severity: boolSeverity(sig.DropRatePerS > 0, SeverityCritical)},
+			{Label: "TCP RST/S", Value: fmt.Sprintf("%.1f/s", sig.TCPRSTRatePerS), Detail: fmt.Sprintf("%.1f egress/s", sig.EgressFlowsPerS), Severity: boolSeverity(sig.TCPRSTRatePerS >= 5, SeverityWarning)},
+			{Label: "ANETD HEALTH", Value: anetdVal, Detail: fmt.Sprintf("%d node(s)", sig.ScrapedNodes), Severity: anetdSev},
+			{Label: "ZERO-EP SVCS", Value: fmt.Sprintf("%d / %d svc", zeroEPSvcs, l4Svcs), Detail: fmt.Sprintf("%d trap(s) · %d TLS", netpolTraps, tlsExpiring), Severity: boolSeverity(zeroEPSvcs > 0, SeverityCritical)},
+		}
+	}
+
+	subtitle := fmt.Sprintf("%d route(s) | %d svc(s) (%d 0-EP) | %d netpol trap(s) | %d TLS warning(s)", l7Routes, l4Svcs, zeroEPSvcs, netpolTraps, tlsExpiring)
+	if len(degraded) > 0 {
+		subtitle += " | degraded: " + strings.Join(degraded, "; ")
+	}
+
+	fourthChip := ActionChip{Hotkey: "4", Label: "Services", Command: ":svc", Tier: TierLocalFast}
+	if hubbleAvailable {
+		fourthChip = ActionChip{Hotkey: "4", Label: "Trace Drops", Command: ":flows --verdict DROPPED", Tier: TierLocalFast}
+	}
+
 	return &ViewSpec{
 		Kind:       ViewTopologyGraph,
 		Title:      fmt.Sprintf("Dash Net — NetworkPolicy & L4/L7 Topology (%s)", scopeLabel(rep.Namespace)),
-		Subtitle:   fmt.Sprintf("%d route(s) | %d svc(s) (%d 0-EP) | %d netpol trap(s) | %d TLS warning(s)", l7Routes, l4Svcs, zeroEPSvcs, netpolTraps, tlsExpiring),
+		Subtitle:   subtitle,
 		Tier:       TierLocalFast,
 		RouterMode: routerMode,
 		Columns:    tableColumns("SEV", "KIND", "RESOURCE", "DIAGNOSIS", "DETAIL"),
@@ -483,19 +534,107 @@ func FormatDashNetView(rep *HealthReport, bv *BlastRadiusView, routerMode string
 		Health:     rep,
 		Graph:      bv,
 		Cockpit: &CockpitSummary{
-			Kind: "net",
-			KPIs: []CockpitKPI{
-				{Label: "L7 INGRESS / GW", Value: fmt.Sprintf("%d route(s)", l7Routes), Detail: fmt.Sprintf("%d finding(s)", crit), Severity: boolSeverity(crit > 0, SeverityWarning)},
-				{Label: "L4 SVCS / 0-EP", Value: fmt.Sprintf("%d svc · %d 0-EP", l4Svcs, zeroEPSvcs), Detail: "EndpointSlices", Severity: boolSeverity(zeroEPSvcs > 0, SeverityCritical)},
-				{Label: "NETPOL TRAPS", Value: fmt.Sprintf("%d deny rule(s)", netpolTraps), Detail: "static selector check", Severity: boolSeverity(netpolTraps > 0, SeverityWarning)},
-				{Label: "TLS CERTS", Value: fmt.Sprintf("%d expiring", tlsExpiring), Detail: "tls.crt only", Severity: boolSeverity(tlsExpiring > 0, SeverityCritical)},
-			},
+			Kind:            "net",
+			KPIs:            kpis,
+			DegradedSources: degraded,
 		},
 		Chips: []ActionChip{
 			{Hotkey: "1", Label: "SRE", Command: ":dash sre", Tier: TierLocalFast},
 			{Hotkey: "2", Label: "Compute", Command: ":dash compute", Tier: TierLocalFast},
 			{Hotkey: "3", Label: "Full Topo", Command: ":dash topo", Tier: TierLocalFast},
-			{Hotkey: "4", Label: "Services", Command: ":svc", Tier: TierLocalFast},
+			fourthChip,
+		},
+	}
+}
+
+// FormatFlowsView formats bounded Hubble runtime flow records as a sortable DynamicTableView.
+func FormatFlowsView(snap *FlowSnapshot, ns, target string, tier RoutingTier, routerMode string, chips []ActionChip) *ViewSpec {
+	if snap == nil {
+		snap = &FlowSnapshot{}
+	}
+	now := time.Now().UTC()
+	rows := make([]TableRow, 0, len(snap.Flows))
+	for i, f := range snap.Flows {
+		age := "-"
+		if !f.Timestamp.IsZero() {
+			disp, _, ok := formatAgeSince(f.Timestamp, now)
+			if ok {
+				age = disp
+			}
+		}
+		l4l7 := nonEmptyDash(f.Protocol)
+		if f.Protocol != "" && f.Port > 0 {
+			l4l7 = f.Protocol + "/" + strconv.Itoa(f.Port)
+		}
+		if f.L7Summary != "" {
+			if l4l7 == "-" {
+				l4l7 = f.L7Summary
+			} else {
+				l4l7 += " " + f.L7Summary
+			}
+		} else if !snap.DNSAvailable && !snap.HTTPL7Available && strings.EqualFold(f.Protocol, "HTTP") {
+			l4l7 += " (L7 off)"
+		}
+		reason := nonEmptyDash(f.DropReason)
+		var sev Severity
+		switch strings.ToUpper(strings.TrimSpace(f.Verdict)) {
+		case "DROPPED", "ERROR":
+			sev = SeverityCritical
+		case "AUDIT":
+			sev = SeverityWarning
+		}
+		rows = append(rows, TableRow{
+			ID: fmt.Sprintf("flow-%d", i),
+			Cells: []string{
+				age,
+				nonEmptyDash(strings.ToUpper(strings.TrimSpace(f.Verdict))),
+				nonEmptyDash(strings.ToUpper(strings.TrimSpace(f.Direction))),
+				nonEmptyDash(f.Source),
+				nonEmptyDash(f.Destination),
+				l4l7,
+				reason,
+			},
+			Severity: sev,
+		})
+	}
+	scope := scopeLabel(ns)
+	if strings.TrimSpace(target) != "" {
+		scope += " / " + strings.TrimSpace(target)
+	}
+	sub := fmt.Sprintf("%d flow(s) | source=%s", len(rows), nonEmptyStr(snap.Source, "unavailable"))
+	if snap.DegradedReason != "" {
+		sub += " | degraded: " + snap.DegradedReason
+	}
+	if len(chips) == 0 {
+		chips = []ActionChip{
+			{Hotkey: "1", Label: "Net Dash", Command: ":dash net", Tier: TierLocalFast},
+			{Hotkey: "2", Label: "All Flows", Command: ":flows", Tier: TierLocalFast},
+			{Hotkey: "3", Label: "Drops Only", Command: ":flows --verdict DROPPED", Tier: TierLocalFast},
+			{Hotkey: "4", Label: "Health", Command: "health", Tier: TierLocalFast},
+		}
+	}
+	var warnings []string
+	if !snap.Available && strings.TrimSpace(snap.DegradedReason) != "" {
+		warnings = append(warnings, strings.TrimSpace(snap.DegradedReason))
+	}
+	return &ViewSpec{
+		Kind:       ViewDynamicTable,
+		Title:      fmt.Sprintf("Hubble Network Flows (%s)", scope),
+		Subtitle:   sub,
+		Tier:       tier,
+		RouterMode: routerMode,
+		Columns:    tableColumns("TIME", "VERDICT", "DIRECTION", "SOURCE", "DESTINATION", "L4/L7", "REASON"),
+		Rows:       rows,
+		Warnings:   warnings,
+		Chips:      clampChips(chips),
+		TableMeta: &TableMetadata{
+			ViewKey:      "flows",
+			Namespace:    ns,
+			Customizable: false,
+			Sort: &SortSpec{
+				Column:    "TIME",
+				Ascending: false,
+			},
 		},
 	}
 }

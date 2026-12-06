@@ -31,42 +31,47 @@ func (g GVR) String() string {
 
 // Canonical core and standard Kubernetes GVRs used across pure-Go analyzers and signals.
 var (
-	GVRPods                     = GVR{Version: "v1", Resource: "pods"}
-	GVRNodes                    = GVR{Version: "v1", Resource: "nodes"}
-	GVRServices                 = GVR{Version: "v1", Resource: "services"}
-	GVREvents                   = GVR{Version: "v1", Resource: "events"}
-	GVRConfigMaps               = GVR{Version: "v1", Resource: "configmaps"}
-	GVRSecrets                  = GVR{Version: "v1", Resource: "secrets"}
-	GVRNamespaces               = GVR{Version: "v1", Resource: "namespaces"}
-	GVRPersistentVolumeClaims   = GVR{Version: "v1", Resource: "persistentvolumeclaims"}
-	GVRPersistentVolumes        = GVR{Version: "v1", Resource: "persistentvolumes"}
-	GVRResourceQuotas           = GVR{Version: "v1", Resource: "resourcequotas"}
-	GVRLimitRanges              = GVR{Version: "v1", Resource: "limitranges"}
-	GVRServiceAccounts          = GVR{Version: "v1", Resource: "serviceaccounts"}
-	GVRDeployments              = GVR{Group: "apps", Version: "v1", Resource: "deployments"}
-	GVRStatefulSets             = GVR{Group: "apps", Version: "v1", Resource: "statefulsets"}
-	GVRDaemonSets               = GVR{Group: "apps", Version: "v1", Resource: "daemonsets"}
-	GVRReplicaSets              = GVR{Group: "apps", Version: "v1", Resource: "replicasets"}
-	GVRJobs                     = GVR{Group: "batch", Version: "v1", Resource: "jobs"}
-	GVRCronJobs                 = GVR{Group: "batch", Version: "v1", Resource: "cronjobs"}
-	GVREndpointSlices           = GVR{Group: "discovery.k8s.io", Version: "v1", Resource: "endpointslices"}
-	GVREndpoints                = GVR{Version: "v1", Resource: "endpoints"}
-	GVRIngresses                = GVR{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"}
-	GVRNetworkPolicies          = GVR{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
-	GVRGateways                 = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways"}
-	GVRGatewayClasses           = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gatewayclasses"}
-	GVRHTTPRoutes               = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
-	GVRGRPCRoutes               = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "grpcroutes"}
-	GVRReferenceGrants          = GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants"}
-	GVRHorizontalPodAutoscalers = GVR{Group: "autoscaling", Version: "v2", Resource: "horizontalpodautoscalers"}
-	GVRPodDisruptionBudgets     = GVR{Group: "policy", Version: "v1", Resource: "poddisruptionbudgets"}
-	GVRClusterRoleBindings      = GVR{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}
-	GVRValidatingWebhooks       = GVR{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingwebhookconfigurations"}
-	GVRMutatingWebhooks         = GVR{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "mutatingwebhookconfigurations"}
-	GVRCustomResourceDefs       = GVR{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
-	GVRCertManagerCerts         = GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
-	GVRArgoApplications         = GVR{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"}
-	GVRFluxKustomizations       = GVR{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
+	GVRPods                                = GVR{Version: "v1", Resource: "pods"}
+	GVRNodes                               = GVR{Version: "v1", Resource: "nodes"}
+	GVRServices                            = GVR{Version: "v1", Resource: "services"}
+	GVREvents                              = GVR{Version: "v1", Resource: "events"}
+	GVRConfigMaps                          = GVR{Version: "v1", Resource: "configmaps"}
+	GVRSecrets                             = GVR{Version: "v1", Resource: "secrets"}
+	GVRNamespaces                          = GVR{Version: "v1", Resource: "namespaces"}
+	GVRPersistentVolumeClaims              = GVR{Version: "v1", Resource: "persistentvolumeclaims"}
+	GVRPersistentVolumes                   = GVR{Version: "v1", Resource: "persistentvolumes"}
+	GVRResourceQuotas                      = GVR{Version: "v1", Resource: "resourcequotas"}
+	GVRLimitRanges                         = GVR{Version: "v1", Resource: "limitranges"}
+	GVRServiceAccounts                     = GVR{Version: "v1", Resource: "serviceaccounts"}
+	GVRDeployments                         = GVR{Group: "apps", Version: "v1", Resource: "deployments"}
+	GVRStatefulSets                        = GVR{Group: "apps", Version: "v1", Resource: "statefulsets"}
+	GVRDaemonSets                          = GVR{Group: "apps", Version: "v1", Resource: "daemonsets"}
+	GVRReplicaSets                         = GVR{Group: "apps", Version: "v1", Resource: "replicasets"}
+	GVRJobs                                = GVR{Group: "batch", Version: "v1", Resource: "jobs"}
+	GVRCronJobs                            = GVR{Group: "batch", Version: "v1", Resource: "cronjobs"}
+	GVREndpointSlices                      = GVR{Group: "discovery.k8s.io", Version: "v1", Resource: "endpointslices"}
+	GVREndpoints                           = GVR{Version: "v1", Resource: "endpoints"}
+	GVRIngresses                           = GVR{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"}
+	GVRNetworkPolicies                     = GVR{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
+	GVRFQDNNetworkPolicies                 = GVR{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies"}
+	GVRFQDNNetworkPoliciesV1Alpha1         = GVR{Group: "networking.gke.io", Version: "v1alpha1", Resource: "fqdnnetworkpolicies"}
+	GVRNetworkLoggings                     = GVR{Group: "networking.gke.io", Version: "v1alpha1", Resource: "networkloggings"}
+	GVRServiceNetworkEndpointGroups        = GVR{Group: "networking.gke.io", Version: "v1", Resource: "servicenetworkendpointgroups"}
+	GVRServiceNetworkEndpointGroupsV1Beta1 = GVR{Group: "networking.gke.io", Version: "v1beta1", Resource: "servicenetworkendpointgroups"}
+	GVRGateways                            = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways"}
+	GVRGatewayClasses                      = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gatewayclasses"}
+	GVRHTTPRoutes                          = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
+	GVRGRPCRoutes                          = GVR{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "grpcroutes"}
+	GVRReferenceGrants                     = GVR{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants"}
+	GVRHorizontalPodAutoscalers            = GVR{Group: "autoscaling", Version: "v2", Resource: "horizontalpodautoscalers"}
+	GVRPodDisruptionBudgets                = GVR{Group: "policy", Version: "v1", Resource: "poddisruptionbudgets"}
+	GVRClusterRoleBindings                 = GVR{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"}
+	GVRValidatingWebhooks                  = GVR{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingwebhookconfigurations"}
+	GVRMutatingWebhooks                    = GVR{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "mutatingwebhookconfigurations"}
+	GVRCustomResourceDefs                  = GVR{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
+	GVRCertManagerCerts                    = GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
+	GVRArgoApplications                    = GVR{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"}
+	GVRFluxKustomizations                  = GVR{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
 )
 
 // OwnerRef mirrors Kubernetes metadata.ownerReferences without k8s.io imports.
@@ -147,6 +152,10 @@ type ServerCapabilities struct {
 	ArgoCD              bool   `json:"argoCD"`
 	Flux                bool   `json:"flux"`
 	CertManager         bool   `json:"certManager"`
+	DataplaneV2         bool   `json:"dataplaneV2"`
+	FQDNNetworkPolicy   bool   `json:"fqdnNetworkPolicy"`
+	NetworkLogging      bool   `json:"networkLogging"`
+	HubbleRelay         bool   `json:"hubbleRelay"`
 }
 
 // ContainerMetrics holds per-container runtime CPU, memory, and cAdvisor/CFS counters.
@@ -346,30 +355,31 @@ type LogAnomalyReport struct {
 
 // AppPerformanceReport captures K8s-native deep application performance beyond CPU/Mem.
 type AppPerformanceReport struct {
-	Target                 ResourceRef   `json:"target"`
-	GeneratedAt            time.Time     `json:"generatedAt"`
-	CFSThrottlePct         float64       `json:"cfsThrottlePct"`
-	MemoryHeadroomPct      float64       `json:"memoryHeadroomPct"`
-	OOMCount24h            int           `json:"oomCount24h"`
-	RestartVelocityPerHr   float64       `json:"restartVelocityPerHr"`
-	ExitCodes              map[int32]int `json:"exitCodes,omitempty"`
-	HPACurrentReplicas     int32         `json:"hpaCurrentReplicas"`
-	HPAMaxReplicas         int32         `json:"hpaMaxReplicas"`
-	HPASaturationPct       float64       `json:"hpaSaturationPct"`
-	PDBDisruptionsAllowed  int32         `json:"pdbDisruptionsAllowed"`
-	HasPDB                 bool          `json:"hasPDB"`
-	ReadinessFailures      int           `json:"readinessFailures"`
-	LivenessFailures       int           `json:"livenessFailures"`
-	ReadyEndpoints         int           `json:"readyEndpoints"`
-	TotalEndpoints         int           `json:"totalEndpoints"`
-	IngressBackendsHealthy bool          `json:"ingressBackendsHealthy"`
-	LogErrorRatePerMin     float64       `json:"logErrorRatePerMin"`
-	LatencyP50Ms           float64       `json:"latencyP50Ms"`
-	LatencyP95Ms           float64       `json:"latencyP95Ms"`
-	LatencyP99Ms           float64       `json:"latencyP99Ms"`
-	LogSamples             []string      `json:"logSamples,omitempty"`
-	DegradedSources        []string      `json:"degradedSources,omitempty"`
-	Summary                string        `json:"summary"`
+	Target                 ResourceRef     `json:"target"`
+	GeneratedAt            time.Time       `json:"generatedAt"`
+	CFSThrottlePct         float64         `json:"cfsThrottlePct"`
+	MemoryHeadroomPct      float64         `json:"memoryHeadroomPct"`
+	OOMCount24h            int             `json:"oomCount24h"`
+	RestartVelocityPerHr   float64         `json:"restartVelocityPerHr"`
+	ExitCodes              map[int32]int   `json:"exitCodes,omitempty"`
+	HPACurrentReplicas     int32           `json:"hpaCurrentReplicas"`
+	HPAMaxReplicas         int32           `json:"hpaMaxReplicas"`
+	HPASaturationPct       float64         `json:"hpaSaturationPct"`
+	PDBDisruptionsAllowed  int32           `json:"pdbDisruptionsAllowed"`
+	HasPDB                 bool            `json:"hasPDB"`
+	ReadinessFailures      int             `json:"readinessFailures"`
+	LivenessFailures       int             `json:"livenessFailures"`
+	ReadyEndpoints         int             `json:"readyEndpoints"`
+	TotalEndpoints         int             `json:"totalEndpoints"`
+	IngressBackendsHealthy bool            `json:"ingressBackendsHealthy"`
+	LogErrorRatePerMin     float64         `json:"logErrorRatePerMin"`
+	LatencyP50Ms           float64         `json:"latencyP50Ms"`
+	LatencyP95Ms           float64         `json:"latencyP95Ms"`
+	LatencyP99Ms           float64         `json:"latencyP99Ms"`
+	LogSamples             []string        `json:"logSamples,omitempty"`
+	NetworkSignals         *NetworkSignals `json:"networkSignals,omitempty"`
+	DegradedSources        []string        `json:"degradedSources,omitempty"`
+	Summary                string          `json:"summary"`
 }
 
 // ActionKind categorizes unified inputs dispatched into the centralized Orchestrator.
@@ -827,4 +837,94 @@ type PaletteCache struct {
 // PaletteCacheProvider optionally supplies cached context and profile names without network calls.
 type PaletteCacheProvider interface {
 	CachedPaletteData() PaletteCache
+}
+
+// NetworkSignalsQuery scopes kernel eBPF / Dataplane V2 metric collection to target nodes or pods.
+type NetworkSignalsQuery struct {
+	Namespace string   `json:"namespace,omitempty"`
+	NodeNames []string `json:"nodeNames,omitempty"`
+	PodNames  []string `json:"podNames,omitempty"`
+}
+
+// DropReasonCount summarizes dropped packet/flow totals and rates for one kernel drop reason.
+type DropReasonCount struct {
+	Reason    string  `json:"reason"`
+	Direction string  `json:"direction,omitempty"`
+	RatePerS  float64 `json:"ratePerSec,omitempty"`
+	Total     uint64  `json:"total"`
+}
+
+// NetworkSignals carries Dataplane V2 / Cilium eBPF kernel telemetry with explicit L7 availability flags.
+type NetworkSignals struct {
+	Available         bool              `json:"available"`
+	Source            string            `json:"source,omitempty"`
+	EgressFlowsPerS   float64           `json:"egressFlowsPerSec,omitempty"`
+	IngressFlowsPerS  float64           `json:"ingressFlowsPerSec,omitempty"`
+	DropRatePerS      float64           `json:"dropRatePerSec,omitempty"`
+	TCPRSTRatePerS    float64           `json:"tcpRstRatePerSec,omitempty"`
+	ICMPRatePerS      float64           `json:"icmpRatePerSec,omitempty"`
+	ConntrackUsagePct float64           `json:"conntrackUsagePct,omitempty"`
+	BPFMapPressurePct float64           `json:"bpfMapPressurePct,omitempty"`
+	TopDropReasons    []DropReasonCount `json:"topDropReasons,omitempty"`
+	DNSAvailable      bool              `json:"dnsAvailable"`
+	DNSErrorRatePerS  float64           `json:"dnsErrorRatePerSec,omitempty"`
+	HTTPL7Available   bool              `json:"httpL7Available"`
+	HTTP5xxRatePerS   float64           `json:"http5xxRatePerSec,omitempty"`
+	HTTPP95Ms         float64           `json:"httpP95Ms,omitempty"`
+	HealthyAnetdPods  int               `json:"healthyAnetdPods,omitempty"`
+	TotalAnetdPods    int               `json:"totalAnetdPods,omitempty"`
+	ScrapedNodes      int               `json:"scrapedNodes,omitempty"`
+	DegradedReason    string            `json:"degradedReason,omitempty"`
+}
+
+// NetworkTelemetryProvider is optionally implemented by ClusterReaders supporting node-scoped DPv2 metrics.
+type NetworkTelemetryProvider interface {
+	NetworkSignals(ctx context.Context, q NetworkSignalsQuery) (*NetworkSignals, error)
+}
+
+// FlowQuery filters bounded live Hubble flow retrieval.
+type FlowQuery struct {
+	Namespace string `json:"namespace,omitempty"`
+	Workload  string `json:"workload,omitempty"`
+	Pod       string `json:"pod,omitempty"`
+	Verdict   string `json:"verdict,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+}
+
+// NetworkFlow summarizes one sanitized eBPF / Hubble network flow verdict without packet payloads or query strings.
+type NetworkFlow struct {
+	Timestamp   time.Time `json:"timestamp"`
+	Verdict     string    `json:"verdict"`
+	Direction   string    `json:"direction"`
+	Source      string    `json:"source"`
+	Destination string    `json:"destination"`
+	Protocol    string    `json:"protocol"`
+	Port        int       `json:"port,omitempty"`
+	L7Summary   string    `json:"l7Summary,omitempty"`
+	DropReason  string    `json:"dropReason,omitempty"`
+}
+
+// FlowSnapshot captures bounded, scrubbed runtime flows alongside L7 DNS/HTTP capability flags.
+type FlowSnapshot struct {
+	Available       bool          `json:"available"`
+	Source          string        `json:"source,omitempty"`
+	DNSAvailable    bool          `json:"dnsAvailable"`
+	HTTPL7Available bool          `json:"httpL7Available"`
+	Flows           []NetworkFlow `json:"flows,omitempty"`
+	DegradedReason  string        `json:"degradedReason,omitempty"`
+}
+
+// NetworkFlowProvider is optionally implemented by ClusterReaders or adapters providing live Hubble flows.
+type NetworkFlowProvider interface {
+	GetFlows(ctx context.Context, q FlowQuery) (*FlowSnapshot, error)
+}
+
+// HubbleProbeProvider optionally performs non-blocking Hubble Relay reachability checks outside Capabilities().
+type HubbleProbeProvider interface {
+	DetectHubbleRelay(ctx context.Context) (bool, error)
+}
+
+// AirgapConfigurable optionally propagates --airgapped runtime policy to ClusterReader and ContextManager.
+type AirgapConfigurable interface {
+	SetAirgapped(airgapped bool)
 }

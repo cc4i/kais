@@ -2,8 +2,10 @@ package signals_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -477,5 +479,298 @@ func TestAnalyzeNamespaceComputeWorstFirstAndDegraded(t *testing.T) {
 	}
 	if len(degRep.DegradedSources) == 0 || degRep.TotalOOM24h != 6 {
 		t.Fatalf("expected degraded metrics notice and preserved lifecycle OOMs, got %+v", degRep)
+	}
+}
+
+type networkTelemetryFakeReader struct {
+	*fakeClusterReader
+	queries []engine.NetworkSignalsQuery
+	netSig  *engine.NetworkSignals
+	netErr  error
+}
+
+func (n *networkTelemetryFakeReader) NetworkSignals(_ context.Context, q engine.NetworkSignalsQuery) (*engine.NetworkSignals, error) {
+	n.queries = append(n.queries, q)
+	return n.netSig, n.netErr
+}
+
+func newDPv2WorkloadReader(sig *engine.NetworkSignals, netErr error) *networkTelemetryFakeReader {
+	base := &fakeClusterReader{
+		docs: map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRDeployments: {
+				{
+					APIVersion: "apps/v1",
+					Kind:       "Deployment",
+					Ref:        engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"selector": map[string]any{
+								"matchLabels": map[string]any{"app": "checkout"},
+							},
+						},
+					},
+				},
+			},
+			engine.GVRPods: {
+				{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Ref:        engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-b"},
+					Labels:     map[string]string{"app": "checkout"},
+					Raw: map[string]any{
+						"spec": map[string]any{"nodeName": "gke-node-2"},
+					},
+				},
+				{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Ref:        engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-a"},
+					Labels:     map[string]string{"app": "checkout"},
+					Raw: map[string]any{
+						"spec": map[string]any{"nodeName": "gke-node-1"},
+					},
+				},
+				{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Ref:        engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-c"},
+					Labels:     map[string]string{"app": "checkout"},
+					Raw: map[string]any{
+						"spec": map[string]any{"nodeName": "gke-node-1"},
+					},
+				},
+				{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Ref:        engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-pending"},
+					Labels:     map[string]string{"app": "checkout"},
+					Raw: map[string]any{
+						"spec": map[string]any{"nodeName": ""},
+					},
+				},
+				{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Ref:        engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "payments-1"},
+					Labels:     map[string]string{"app": "payments"},
+					Raw: map[string]any{
+						"spec": map[string]any{"nodeName": "other-node"},
+					},
+				},
+			},
+		},
+		metrics: &engine.MetricsSnapshot{Available: true},
+		logs:    map[string]string{},
+	}
+	return &networkTelemetryFakeReader{
+		fakeClusterReader: base,
+		netSig:            sig,
+		netErr:            netErr,
+	}
+}
+
+func TestAnalyzeWorkloadNetworkSignalsNodeResolutionAndSummary(t *testing.T) {
+	t.Parallel()
+
+	anomalous := &engine.NetworkSignals{
+		Available:         true,
+		Source:            "anetd-metrics",
+		EgressFlowsPerS:   120.5,
+		IngressFlowsPerS:  98.2,
+		DropRatePerS:      14.5,
+		TCPRSTRatePerS:    7.2,
+		ConntrackUsagePct: 86.0,
+		BPFMapPressurePct: 82.0,
+		TopDropReasons: []engine.DropReasonCount{
+			{Reason: "POLICY_DENIED", Direction: "egress", RatePerS: 14.5, Total: 290},
+		},
+		DNSAvailable:     true,
+		DNSErrorRatePerS: 3.1,
+		HTTPL7Available:  true,
+		HTTP5xxRatePerS:  2.5,
+		HTTPP95Ms:        340.0,
+		HealthyAnetdPods: 1,
+		TotalAnetdPods:   2,
+		ScrapedNodes:     2,
+	}
+	reader := newDPv2WorkloadReader(anomalous, nil)
+
+	rep, err := signals.NewCollector(reader, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "checkout")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload: %v", err)
+	}
+	if len(reader.queries) != 1 {
+		t.Fatalf("NetworkSignals called %d times, want 1", len(reader.queries))
+	}
+	gotQuery := reader.queries[0]
+	if gotQuery.Namespace != "prod" {
+		t.Errorf("NetworkSignalsQuery.Namespace = %q, want %q", gotQuery.Namespace, "prod")
+	}
+	wantNodes := []string{"gke-node-1", "gke-node-2"}
+	if !reflect.DeepEqual(gotQuery.NodeNames, wantNodes) {
+		t.Errorf("NetworkSignalsQuery.NodeNames = %v, want %v", gotQuery.NodeNames, wantNodes)
+	}
+	wantPods := []string{"checkout-a", "checkout-b", "checkout-c", "checkout-pending"}
+	if !reflect.DeepEqual(gotQuery.PodNames, wantPods) {
+		t.Errorf("NetworkSignalsQuery.PodNames = %v, want %v", gotQuery.PodNames, wantPods)
+	}
+	if rep.NetworkSignals == nil || !rep.NetworkSignals.Available {
+		t.Fatalf("rep.NetworkSignals = %+v, want non-nil Available=true", rep.NetworkSignals)
+	}
+	if rep.NetworkSignals.DropRatePerS != 14.5 || len(rep.NetworkSignals.TopDropReasons) != 1 || rep.NetworkSignals.TopDropReasons[0].Reason != "POLICY_DENIED" {
+		t.Errorf("unexpected rep.NetworkSignals: %+v", rep.NetworkSignals)
+	}
+	for _, wantSub := range []string{"POLICY_DENIED", "14.5/s", "TCP RST", "conntrack", "BPF", "anetd 1/2", "DNS", "HTTP L7"} {
+		if !strings.Contains(rep.Summary, wantSub) {
+			t.Errorf("Summary %q missing %q", rep.Summary, wantSub)
+		}
+	}
+
+	// Healthy NetworkSignals produces healthy summary with no false bottleneck alerts.
+	healthyReader := newDPv2WorkloadReader(&engine.NetworkSignals{
+		Available:        true,
+		Source:           "anetd-metrics",
+		EgressFlowsPerS:  42.0,
+		IngressFlowsPerS: 38.0,
+		HealthyAnetdPods: 2,
+		TotalAnetdPods:   2,
+		ScrapedNodes:     2,
+		DNSAvailable:     true,
+		HTTPL7Available:  true,
+	}, nil)
+	healthyRep, err := signals.NewCollector(healthyReader, nil).AnalyzeWorkload(context.Background(), "prod", "checkout")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload healthy: %v", err)
+	}
+	if !strings.Contains(healthyRep.Summary, "healthy") {
+		t.Errorf("expected healthy summary for clean DPv2 signals, got %q", healthyRep.Summary)
+	}
+}
+
+func TestAnalyzeWorkloadNetworkSignalsConditionalDNSAndHTTPL7Flags(t *testing.T) {
+	t.Parallel()
+
+	// Both DNS and HTTP L7 visibility disabled: stale/non-zero rates must be suppressed and not surfaced as anomalies.
+	offReader := newDPv2WorkloadReader(&engine.NetworkSignals{
+		Available:        true,
+		Source:           "anetd-metrics",
+		DNSAvailable:     false,
+		DNSErrorRatePerS: 9.5,
+		HTTPL7Available:  false,
+		HTTP5xxRatePerS:  4.2,
+		HTTPP95Ms:        850.0,
+		HealthyAnetdPods: 2,
+		TotalAnetdPods:   2,
+	}, nil)
+	offRep, err := signals.NewCollector(offReader, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "checkout")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload L7 off: %v", err)
+	}
+	if offRep.NetworkSignals == nil {
+		t.Fatalf("expected non-nil NetworkSignals")
+	}
+	if offRep.NetworkSignals.DNSAvailable || offRep.NetworkSignals.DNSErrorRatePerS != 0 {
+		t.Errorf("expected DNSAvailable=false and DNSErrorRatePerS=0, got %+v", offRep.NetworkSignals)
+	}
+	if offRep.NetworkSignals.HTTPL7Available || offRep.NetworkSignals.HTTP5xxRatePerS != 0 || offRep.NetworkSignals.HTTPP95Ms != 0 {
+		t.Errorf("expected HTTPL7Available=false and HTTP L7 counters zeroed, got %+v", offRep.NetworkSignals)
+	}
+	if !strings.Contains(offRep.Summary, "healthy") {
+		t.Errorf("expected healthy summary when DNS/HTTPL7 disabled, got %q", offRep.Summary)
+	}
+
+	// DNS available only: DNS error anomaly surfaces while HTTP L7 stays disabled/zeroed.
+	dnsOnlyReader := newDPv2WorkloadReader(&engine.NetworkSignals{
+		Available:        true,
+		Source:           "anetd-metrics",
+		DNSAvailable:     true,
+		DNSErrorRatePerS: 2.5,
+		HTTPL7Available:  false,
+		HTTP5xxRatePerS:  7.0,
+		HTTPP95Ms:        900.0,
+	}, nil)
+	dnsRep, err := signals.NewCollector(dnsOnlyReader, nil).AnalyzeWorkload(context.Background(), "prod", "checkout")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload DNS only: %v", err)
+	}
+	if !dnsRep.NetworkSignals.DNSAvailable || dnsRep.NetworkSignals.DNSErrorRatePerS != 2.5 {
+		t.Errorf("expected active DNS rate preserved, got %+v", dnsRep.NetworkSignals)
+	}
+	if dnsRep.NetworkSignals.HTTPL7Available || dnsRep.NetworkSignals.HTTP5xxRatePerS != 0 || dnsRep.NetworkSignals.HTTPP95Ms != 0 {
+		t.Errorf("expected disabled HTTP L7 counters zeroed, got %+v", dnsRep.NetworkSignals)
+	}
+	if !strings.Contains(dnsRep.Summary, "DNS") || strings.Contains(dnsRep.Summary, "HTTP L7") {
+		t.Errorf("expected DNS-only summary, got %q", dnsRep.Summary)
+	}
+}
+
+func TestAnalyzeWorkloadNetworkSignalsDegradedSourcesAndScrubbing(t *testing.T) {
+	t.Parallel()
+
+	rawInput := &engine.NetworkSignals{
+		Available:      false,
+		Source:         "unavailable",
+		DegradedReason: "kube-system pods/proxy denied (Autopilot RBAC); token=super_secret_token_99887766 Authorization: Bearer abcdefghijklmnop configure MCPPresetPrometheus",
+		TopDropReasons: []engine.DropReasonCount{
+			{Reason: "POLICY_DENIED password=leakpass", Total: 1},
+		},
+	}
+	reader := newDPv2WorkloadReader(rawInput, nil)
+	reader.metrics = nil
+
+	rep, err := signals.NewCollector(reader, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "checkout")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload degraded: %v", err)
+	}
+	if rep.NetworkSignals == nil || rep.NetworkSignals.Available {
+		t.Fatalf("expected unavailable NetworkSignals, got %+v", rep.NetworkSignals)
+	}
+	for _, secret := range []string{"super_secret_token_99887766", "abcdefghijklmnop", "leakpass"} {
+		if strings.Contains(rep.NetworkSignals.DegradedReason, secret) {
+			t.Fatalf("DegradedReason leaked secret %q: %s", secret, rep.NetworkSignals.DegradedReason)
+		}
+		if len(rep.NetworkSignals.TopDropReasons) > 0 && strings.Contains(rep.NetworkSignals.TopDropReasons[0].Reason, secret) {
+			t.Fatalf("TopDropReasons leaked secret %q: %s", secret, rep.NetworkSignals.TopDropReasons[0].Reason)
+		}
+		for _, ds := range rep.DegradedSources {
+			if strings.Contains(ds, secret) {
+				t.Fatalf("DegradedSources leaked secret %q: %v", secret, rep.DegradedSources)
+			}
+		}
+	}
+	if !strings.Contains(rep.NetworkSignals.DegradedReason, "pods/proxy denied") || !strings.Contains(rep.NetworkSignals.DegradedReason, "MCPPresetPrometheus") {
+		t.Errorf("expected Autopilot guidance preserved, got %q", rep.NetworkSignals.DegradedReason)
+	}
+	if len(rep.DegradedSources) != 2 {
+		t.Errorf("expected metrics + network degraded sources, got %v", rep.DegradedSources)
+	}
+	if !strings.Contains(rawInput.DegradedReason, "super_secret_token_99887766") {
+		t.Errorf("Collector mutated provider input NetworkSignals in place")
+	}
+
+	// Provider returning nil + error degrades cleanly into NetworkSignals and scrubbed DegradedSources.
+	errReader := newDPv2WorkloadReader(nil, errors.New("dial tcp 10.0.0.5:4245: Authorization: Bearer secret_token_1234567890"))
+	errRep, err := signals.NewCollector(errReader, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "checkout")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload network error must degrade cleanly, got %v", err)
+	}
+	if errRep.NetworkSignals == nil || errRep.NetworkSignals.Available || errRep.NetworkSignals.Source != "unavailable" {
+		t.Fatalf("expected degraded NetworkSignals on error, got %+v", errRep.NetworkSignals)
+	}
+	if strings.Contains(errRep.NetworkSignals.DegradedReason, "secret_token_1234567890") {
+		t.Fatalf("error DegradedReason leaked bearer token: %s", errRep.NetworkSignals.DegradedReason)
+	}
+	if len(errRep.DegradedSources) != 1 || !strings.Contains(errRep.DegradedSources[0], "network signals unavailable") {
+		t.Fatalf("expected scrubbed network error in DegradedSources, got %v", errRep.DegradedSources)
+	}
+
+	// Non-DPv2 cluster returning Available=false with empty DegradedReason must not pollute DegradedSources.
+	nonDPv2Reader := newDPv2WorkloadReader(&engine.NetworkSignals{Available: false, Source: "unavailable"}, nil)
+	nonDPv2Rep, err := signals.NewCollector(nonDPv2Reader, nil).AnalyzeWorkload(context.Background(), "prod", "checkout")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload non-DPv2: %v", err)
+	}
+	if len(nonDPv2Rep.DegradedSources) != 0 {
+		t.Fatalf("expected empty DegradedSources when DegradedReason is empty, got %v", nonDPv2Rep.DegradedSources)
 	}
 }

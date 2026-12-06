@@ -11,6 +11,7 @@ import (
 
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
 const (
@@ -108,6 +109,17 @@ func (o *Orchestrator) scrubCellFn() func(col, val string) string {
 	return func(_, val string) string {
 		return scrubber.ScrubText(val)
 	}
+}
+
+func (o *Orchestrator) scrubInline(val string) string {
+	if val == "" {
+		return ""
+	}
+	scrubber := o.deps.Scrubber
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
+	return scrubber.ScrubInlineKV(scrubber.ScrubText(val))
 }
 
 func (o *Orchestrator) isMetricsServerUnavailable() bool {
@@ -293,6 +305,78 @@ func (o *Orchestrator) cacheFixedSortableView(ctxName, viewKey string, view *eng
 		fixedView: view,
 	}
 	o.cacheTableSnapshot(snap)
+}
+
+func (o *Orchestrator) handleFlows(ctx context.Context, cmd parsedCommand, ns, ctxName string, reader engine.ClusterReader) (*engine.ViewSpec, error) {
+	if cmd.wide || cmd.hasCols {
+		return nil, errors.New("flows view uses fixed columns and does not support --wide or --cols")
+	}
+
+	flowNS := ns
+	pod := strings.TrimSpace(cmd.target)
+	if nsPart, namePart, hasSlash := strings.Cut(pod, "/"); hasSlash {
+		if trimmedNS := strings.TrimSpace(nsPart); trimmedNS != "" && !cmd.hasNamespace {
+			flowNS = trimmedNS
+		}
+		pod = strings.TrimSpace(namePart)
+	}
+
+	var snap *engine.FlowSnapshot
+	if fp, ok := reader.(engine.NetworkFlowProvider); ok {
+		got, err := fp.GetFlows(ctx, engine.FlowQuery{
+			Namespace: flowNS,
+			Pod:       pod,
+			Verdict:   cmd.verdict,
+			Limit:     cmd.limit,
+		})
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return nil, err
+			}
+			snap = &engine.FlowSnapshot{
+				Available:      false,
+				Source:         "unavailable",
+				DegradedReason: err.Error(),
+			}
+		} else {
+			snap = got
+		}
+	} else {
+		snap = &engine.FlowSnapshot{
+			Available:      false,
+			Source:         "unavailable",
+			DegradedReason: "active reader does not implement NetworkFlowProvider",
+		}
+	}
+
+	scrubbed := o.scrubFlowSnapshot(snap)
+	view := engine.FormatFlowsView(scrubbed, flowNS, pod, engine.TierLocalFast, tier0Mode, nil)
+	if cmd.hasSort {
+		view = engine.SortDynamicTableView(view, engine.ParseSortSpec(cmd.sortSpec))
+	}
+	o.cacheFixedSortableView(ctxName, "flows", view)
+	o.syncWorkspaceView(view)
+	return view, nil
+}
+
+func (o *Orchestrator) scrubFlowSnapshot(snap *engine.FlowSnapshot) *engine.FlowSnapshot {
+	if snap == nil {
+		return &engine.FlowSnapshot{}
+	}
+	cp := *snap
+	cp.Source = o.scrubInline(cp.Source)
+	cp.DegradedReason = o.scrubInline(cp.DegradedReason)
+	if len(snap.Flows) > 0 {
+		cp.Flows = make([]engine.NetworkFlow, len(snap.Flows))
+		for i, f := range snap.Flows {
+			f.Source = o.scrubInline(f.Source)
+			f.Destination = o.scrubInline(f.Destination)
+			f.L7Summary = o.scrubInline(f.L7Summary)
+			f.DropReason = o.scrubInline(f.DropReason)
+			cp.Flows[i] = f
+		}
+	}
+	return &cp
 }
 
 func (o *Orchestrator) getSessionOverride(key sessionViewKey) (sessionViewOverride, bool) {

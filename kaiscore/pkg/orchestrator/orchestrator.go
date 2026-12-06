@@ -34,6 +34,7 @@ type outboundReader interface {
 var system2ToolNames = []string{
 	"list_kube_contexts", "switch_kube_context", "list_resources", "get_resource", "get_pod_logs",
 	"get_workload_perf", "get_cluster_health", "get_blast_radius", "run_upgrade_check",
+	"get_dataplane_signals", "get_network_flows",
 	"propose_resource_patch", "apply_resource_patch",
 }
 
@@ -709,6 +710,9 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 
 	case "dash", "dashboard":
 		return o.handleDash(ctx, act, cmd, ns, ctxName, reader)
+
+	case "flows":
+		return o.handleFlows(ctx, cmd, ns, ctxName, reader)
 
 	default:
 		// Tier-0 k9s resource alias fast-path (":po -n prod", ":no", ":deploy", ":svc") with 0 AI calls.

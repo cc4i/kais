@@ -45,6 +45,7 @@ func TestIsClusterScopedGVR(t *testing.T) {
 		{Group: "networking.k8s.io", Version: "v1", Resource: "ingressclasses"},
 		{Group: "scheduling.k8s.io", Version: "v1", Resource: "priorityclasses"},
 		engine.GVRGatewayClasses,
+		engine.GVRNetworkLoggings,
 	} {
 		if !engine.IsClusterScopedGVR(gvr) {
 			t.Errorf("IsClusterScopedGVR(%s) = false, want true", gvr)
@@ -53,6 +54,8 @@ func TestIsClusterScopedGVR(t *testing.T) {
 	for _, gvr := range []engine.GVR{
 		engine.GVRPods, engine.GVRDeployments, engine.GVRServices, engine.GVRSecrets,
 		engine.GVRGateways, engine.GVRHTTPRoutes, engine.GVRGRPCRoutes, engine.GVRReferenceGrants,
+		engine.GVRFQDNNetworkPolicies, engine.GVRFQDNNetworkPoliciesV1Alpha1,
+		engine.GVRServiceNetworkEndpointGroups, engine.GVRServiceNetworkEndpointGroupsV1Beta1,
 	} {
 		if engine.IsClusterScopedGVR(gvr) {
 			t.Errorf("IsClusterScopedGVR(%s) = true, want false", gvr)
@@ -489,5 +492,118 @@ func TestFormatModelsAndPolicyViews(t *testing.T) {
 	roCells := rowCells(t, roPV)
 	if roCells[0][0] != "*" || !strings.Contains(strings.ToLower(roCells[1][2]), "readonly") {
 		t.Fatalf("readOnly FormatPolicyView rows = %v, want observe active & readonly lock note", roCells)
+	}
+}
+
+func TestFormatDashNetViewWithSignalsAndFlowsView(t *testing.T) {
+	t.Parallel()
+
+	// Compile-time interface shape checks for Milestone 013 optional contracts.
+	var (
+		_    engine.NetworkTelemetryProvider
+		_    engine.NetworkFlowProvider
+		_    engine.HubbleProbeProvider
+		_    engine.AirgapConfigurable
+		caps engine.ServerCapabilities
+		perf engine.AppPerformanceReport
+	)
+	_, _, _, _ = caps.DataplaneV2, caps.FQDNNetworkPolicy, caps.NetworkLogging, caps.HubbleRelay
+	_ = perf.NetworkSignals
+
+	healthRep := &engine.HealthReport{Namespace: "prod"}
+	bv := &engine.BlastRadiusView{
+		Root:      engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "prod", Name: "checkout"},
+		Direction: "top-down",
+		Nodes: []engine.GraphNode{
+			{ID: "svc/prod/checkout", Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "prod", Name: "checkout"}, ZeroEndpoints: true},
+		},
+	}
+
+	// 1. Live DPv2 signals + Hubble available -> 4 KPIs, Trace Drops chip, valid ViewSpec.
+	sig := &engine.NetworkSignals{
+		Available:        true,
+		Source:           "anetd-metrics",
+		DropRatePerS:     12.5,
+		TCPRSTRatePerS:   4.0,
+		HealthyAnetdPods: 3,
+		TotalAnetdPods:   3,
+		TopDropReasons:   []engine.DropReasonCount{{Reason: "POLICY_DENIED", Total: 25}},
+	}
+	netLive := engine.FormatDashNetViewWithSignals(healthRep, bv, sig, true, "tier0-local")
+	if err := netLive.Validate(); err != nil {
+		t.Fatalf("FormatDashNetViewWithSignals Validate: %v", err)
+	}
+	if netLive.Cockpit == nil || len(netLive.Cockpit.KPIs) != 4 {
+		t.Fatalf("netLive KPIs = %+v, want 4", netLive.Cockpit)
+	}
+	wantLabels := []string{"POLICY DROPS/S", "TCP RST/S", "ANETD HEALTH", "ZERO-EP SVCS"}
+	for i, want := range wantLabels {
+		if netLive.Cockpit.KPIs[i].Label != want {
+			t.Errorf("KPI[%d].Label = %q, want %q", i, netLive.Cockpit.KPIs[i].Label, want)
+		}
+	}
+	if netLive.Cockpit.KPIs[0].Severity != engine.SeverityCritical {
+		t.Errorf("POLICY DROPS/S severity = %q, want critical", netLive.Cockpit.KPIs[0].Severity)
+	}
+	if len(netLive.Chips) != 4 || netLive.Chips[3].Label != "Trace Drops" || netLive.Chips[3].Command != ":flows --verdict DROPPED" {
+		t.Errorf("netLive chips = %+v, want chip[3]=Trace Drops", netLive.Chips)
+	}
+
+	// 2. Degraded DPv2 signals + Hubble unavailable -> DegradedSources surfaced, Services chip fallback.
+	degSig := &engine.NetworkSignals{
+		Available:      false,
+		Source:         "unavailable",
+		DegradedReason: "kube-system pods/proxy denied (Autopilot RBAC); configure MCPPresetPrometheus for GMP PromQL",
+	}
+	netDeg := engine.FormatDashNetViewWithSignals(healthRep, bv, degSig, false, "tier0-local")
+	if err := netDeg.Validate(); err != nil {
+		t.Fatalf("degraded FormatDashNetViewWithSignals Validate: %v", err)
+	}
+	if len(netDeg.Cockpit.DegradedSources) != 1 || !strings.Contains(netDeg.Subtitle, "pods/proxy denied") {
+		t.Errorf("expected degraded reason in Cockpit.DegradedSources & Subtitle: cockpit=%+v subtitle=%q", netDeg.Cockpit, netDeg.Subtitle)
+	}
+	if len(netDeg.Chips) != 4 || netDeg.Chips[3].Command != ":svc" {
+		t.Errorf("degraded net chips = %+v, want chip[3]=:svc", netDeg.Chips)
+	}
+
+	// 3. FormatFlowsView contract: TIME, VERDICT, DIRECTION, SOURCE, DESTINATION, L4/L7, REASON + TableMeta.
+	snap := &engine.FlowSnapshot{
+		Available:       true,
+		Source:          "hubble-grpc",
+		DNSAvailable:    true,
+		HTTPL7Available: false,
+		Flows: []engine.NetworkFlow{
+			{
+				Verdict:     "DROPPED",
+				Direction:   "EGRESS",
+				Source:      "prod/checkout-1",
+				Destination: "api.github.com:443",
+				Protocol:    "TCP",
+				Port:        443,
+				DropReason:  "POLICY_DENIED",
+			},
+			{
+				Verdict:     "FORWARDED",
+				Direction:   "INGRESS",
+				Source:      "prod/web-1",
+				Destination: "prod/checkout-1",
+				Protocol:    "DNS",
+				Port:        53,
+				L7Summary:   "payments.internal NXDOMAIN",
+			},
+		},
+	}
+	flowsView := engine.FormatFlowsView(snap, "prod", "checkout", engine.TierLocalFast, "tier0-local", nil)
+	if err := flowsView.Validate(); err != nil {
+		t.Fatalf("FormatFlowsView Validate: %v", err)
+	}
+	if got, want := columnNames(flowsView), []string{"TIME", "VERDICT", "DIRECTION", "SOURCE", "DESTINATION", "L4/L7", "REASON"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("FormatFlowsView columns = %v, want %v", got, want)
+	}
+	if flowsView.TableMeta == nil || flowsView.TableMeta.ViewKey != "flows" || flowsView.TableMeta.Customizable {
+		t.Fatalf("FormatFlowsView TableMeta = %+v, want ViewKey=flows Customizable=false", flowsView.TableMeta)
+	}
+	if len(flowsView.Rows) != 2 || flowsView.Rows[0].Severity != engine.SeverityCritical || flowsView.Rows[0].Cells[1] != "DROPPED" {
+		t.Fatalf("FormatFlowsView rows = %+v", flowsView.Rows)
 	}
 }

@@ -508,3 +508,233 @@ func TestGatewayAPITier0ClusterScopeViewsYAMLOverrideAndErrorPropagation(t *test
 		t.Errorf("expected RBAC 403 error propagation, got %v", err)
 	}
 }
+
+type flowsFakeReader struct {
+	*orchFakeReader
+	lastQuery engine.FlowQuery
+	flowCalls atomic.Int32
+	snap      *engine.FlowSnapshot
+	flowErr   error
+}
+
+func (f *flowsFakeReader) GetFlows(_ context.Context, q engine.FlowQuery) (*engine.FlowSnapshot, error) {
+	f.flowCalls.Add(1)
+	f.lastQuery = q
+	if f.flowErr != nil {
+		return nil, f.flowErr
+	}
+	if f.snap != nil {
+		return f.snap, nil
+	}
+	return &engine.FlowSnapshot{}, nil
+}
+
+func TestFlowsCommandParsingAndTableMeta(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	now := time.Now().UTC()
+	base := newTestFixtureReader("prod")
+	reader := &flowsFakeReader{
+		orchFakeReader: base,
+		snap: &engine.FlowSnapshot{
+			Available:       true,
+			Source:          "hubble-grpc",
+			DNSAvailable:    false,
+			HTTPL7Available: true,
+			Flows: []engine.NetworkFlow{
+				{
+					Timestamp:   now.Add(-5 * time.Second),
+					Verdict:     "DROPPED",
+					Direction:   "EGRESS",
+					Source:      "prod/checkout-api-1",
+					Destination: "api.stripe.com",
+					Protocol:    "TCP",
+					Port:        443,
+					DropReason:  "POLICY_DENIED token=supersecretval",
+				},
+				{
+					Timestamp:   now.Add(-1 * time.Second),
+					Verdict:     "FORWARDED",
+					Direction:   "INGRESS",
+					Source:      "prod/frontend-1",
+					Destination: "prod/checkout-api-1",
+					Protocol:    "HTTP",
+					Port:        8080,
+					L7Summary:   "HTTP POST /v1/pay password=topsecretpass (200)",
+				},
+			},
+		},
+	}
+
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         reader,
+		ClusterContext: "dpv2-gke",
+		Namespace:      "prod",
+	})
+
+	// 1. :flows checkout-api -n prod --verdict DROPPED --limit 10 parses flags cleanly (DROPPED is not target).
+	v, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":flows checkout-api -n prod --verdict DROPPED --limit 10"}, nil)
+	if err != nil {
+		t.Fatalf(":flows dispatch failed: %v", err)
+	}
+	if reader.lastQuery.Namespace != "prod" || reader.lastQuery.Pod != "checkout-api" || reader.lastQuery.Verdict != "DROPPED" || reader.lastQuery.Limit != 10 {
+		t.Fatalf("unexpected FlowQuery: %+v", reader.lastQuery)
+	}
+	if v.Kind != engine.ViewDynamicTable || v.TableMeta == nil || v.TableMeta.ViewKey != "flows" || v.TableMeta.Customizable {
+		t.Fatalf("expected fixed ViewDynamicTable with TableMeta.ViewKey=flows Customizable=false, got kind=%v meta=%+v", v.Kind, v.TableMeta)
+	}
+	if len(v.Columns) != 7 || v.Columns[1].Name != "VERDICT" || v.Columns[6].Name != "REASON" {
+		t.Fatalf("unexpected flows columns: %+v", v.Columns)
+	}
+	// Secrets scrubbed from cells via ScrubInlineKV + ScrubText.
+	joinedCells := strings.Join(v.Rows[0].Cells, "|") + "|" + strings.Join(v.Rows[1].Cells, "|")
+	if strings.Contains(joinedCells, "supersecretval") || strings.Contains(joinedCells, "topsecretpass") {
+		t.Errorf("sensitive inline KV secrets leaked into :flows cells: %q", joinedCells)
+	}
+
+	// 2. Subsequent :sort works cleanly on fixed view, while :cols and :wide fail cleanly.
+	sorted, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":sort VERDICT asc"}, nil)
+	if err != nil {
+		t.Fatalf(":sort on cached :flows failed: %v", err)
+	}
+	if sorted.Rows[0].Cells[1] != "DROPPED" {
+		t.Errorf("expected sorted asc row[0] DROPPED, got %+v", sorted.Rows[0].Cells)
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":cols --columns TIME,VERDICT"}, nil); err == nil {
+		t.Errorf("expected :cols on fixed flows view to return an error")
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":wide"}, nil); err == nil {
+		t.Errorf("expected :wide on fixed flows view to return an error")
+	}
+
+	// 3. Equals-syntax flags and ns/pod target split.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":flows staging/web-1 --verdict=forwarded --limit=25"}, nil); err != nil {
+		t.Fatalf(":flows = flag dispatch failed: %v", err)
+	}
+	if reader.lastQuery.Namespace != "staging" || reader.lastQuery.Pod != "web-1" || reader.lastQuery.Verdict != "FORWARDED" || reader.lastQuery.Limit != 25 {
+		t.Errorf("unexpected ns/pod + = flag FlowQuery: %+v", reader.lastQuery)
+	}
+
+	// 4. Invalid --verdict / --limit validation errors.
+	for _, bad := range []string{
+		":flows --verdict",
+		":flows --verdict BOGUS",
+		":flows --limit",
+		":flows --limit 0",
+		":flows --limit abc",
+	} {
+		if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: bad}, nil); err == nil {
+			t.Errorf("expected validation error for %q", bad)
+		}
+	}
+
+	// 5. Degraded Hubble failure returns graceful ViewSpec with scrubbed Warnings (no panic/hard error).
+	reader.snap = &engine.FlowSnapshot{
+		Available:      false,
+		Source:         "unavailable",
+		DegradedReason: "hubble unreachable token=leakme123",
+	}
+	degV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":flows -n prod"}, nil)
+	if err != nil {
+		t.Fatalf("degraded :flows should not error: %v", err)
+	}
+	if len(degV.Warnings) == 0 || strings.Contains(degV.Warnings[0], "leakme123") {
+		t.Errorf("expected scrubbed degraded warning on :flows, got %+v", degV.Warnings)
+	}
+}
+
+func TestDPv2Tier0ClusterScopeViewsYAMLOverrideAndErrorPropagation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	base := newTestFixtureReader("prod")
+	base.docs[engine.GVRFQDNNetworkPolicies] = []engine.ResourceDoc{{
+		APIVersion: "networking.gke.io/v1alpha3",
+		Kind:       "FQDNNetworkPolicy",
+		Ref:        engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "allow-stripe"},
+		CreatedAt:  now.Add(-5 * time.Minute),
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"podSelector": map[string]any{"matchLabels": map[string]any{"app": "checkout"}},
+				"egress": []any{
+					map[string]any{
+						"to":    []any{map[string]any{"fqdns": []any{"api.stripe.com"}}},
+						"ports": []any{map[string]any{"protocol": "TCP", "port": 443}},
+					},
+				},
+			},
+		},
+	}}
+	base.docs[engine.GVRNetworkLoggings] = []engine.ResourceDoc{{
+		APIVersion: "networking.gke.io/v1alpha1",
+		Kind:       "NetworkLogging",
+		Ref:        engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "networkloggings", Name: "default"},
+		CreatedAt:  now.Add(-1 * time.Hour),
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"cluster": map[string]any{
+					"allow": map[string]any{"log": true, "delegate": false},
+					"deny":  map[string]any{"log": true, "delegate": true},
+				},
+			},
+			"status": map[string]any{
+				"conditions": []any{map[string]any{"type": "Error", "status": "False"}},
+			},
+		},
+	}}
+
+	reader := &gatewayOrchReader{
+		orchFakeReader: base,
+		reg:            k8s.NewDiscoveryRegistry(nil),
+		listErrors: map[engine.GVR]error{
+			engine.GVRServiceNetworkEndpointGroups: errors.New("forbidden (403): servicenetworkendpointgroups denied"),
+		},
+	}
+	viewsDir := t.TempDir()
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:    reader,
+		Namespace: "prod",
+		ViewsDir:  viewsDir,
+		ViewsConfig: &config.ViewsConfig{
+			Views: map[string]config.ViewSetting{
+				"networking.gke.io/v1alpha3/fqdnnetworkpolicies@prod": {Columns: []string{"NAME", "FQDNS", "PORTS"}},
+			},
+		},
+	})
+	ctx := context.Background()
+
+	// 1. :fqdnnp -n prod applies namespaced views.yaml override.
+	fqdnView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":fqdnnp -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":fqdnnp failed: %v", err)
+	}
+	if len(fqdnView.Columns) != 3 || fqdnView.Columns[1].Name != "FQDNS" || fqdnView.Rows[0].Cells[1] != "api.stripe.com" {
+		t.Fatalf(":fqdnnp override mismatch: cols=%+v row=%+v", fqdnView.Columns, fqdnView.Rows[0])
+	}
+
+	// 2. :netlog -n prod clears namespace (cluster-scoped) and saves views.yaml key without @prod.
+	nlView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":netlog -n prod"}, nil)
+	if err != nil || len(nlView.Columns) != 6 || nlView.Rows[0].Cells[4] != "Error=False" {
+		t.Fatalf(":netlog mismatch: err=%v view=%+v", err, nlView)
+	}
+	nsHist := base.namespacesFor(engine.GVRNetworkLoggings)
+	if len(nsHist) == 0 || nsHist[len(nsHist)-1] != "" {
+		t.Errorf("cluster-scoped NetworkLogging List got ns=%v, want empty ns", nsHist)
+	}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":cols --gvr networking.gke.io/v1alpha1/networkloggings -n prod save --columns NAME,ALLOW-LOG,DENY-LOG"}, nil); err != nil {
+		t.Fatalf(":cols save on netlog: %v", err)
+	}
+	saved, warns, loadErr := config.LoadViews(filepath.Join(viewsDir, "views.yaml"))
+	if loadErr != nil || len(warns) != 0 {
+		t.Fatalf("LoadViews saved netlog: err=%v warns=%v", loadErr, warns)
+	}
+	if _, ok := saved.Views["networking.gke.io/v1alpha1/networkloggings"]; !ok {
+		t.Errorf("expected cluster-scoped save key without @prod, got %+v", saved.Views)
+	}
+
+	// 3. :sneg RBAC 403 propagates cleanly.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":sneg -n prod"}, nil); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Errorf("expected :sneg 403 error propagation, got %v", err)
+	}
+}
