@@ -101,7 +101,7 @@ func buildAgentInstruction(hasDevKnowledge bool, userHints []mcpServerHint, hasG
 	var b strings.Builder
 	b.WriteString(baseAgentInstruction)
 	if hasDevKnowledge {
-		b.WriteString("\n- For Google Cloud / GKE official docs, APIs, quotas, release notes, and best-practice questions, prefer Developer Knowledge MCP tools (`devknowledge_*`) when available.")
+		b.WriteString("\n- For Google Cloud / GKE official docs, APIs, quotas, release notes, and best-practice questions, load the `retrieving-developer-knowledge` skill (and its `references/` when needed) and prefer Developer Knowledge MCP tools (`devknowledge_*`) when available.")
 	}
 	for _, h := range userHints {
 		fmt.Fprintf(&b, "\n- Read-only MCP connector %q (`mcp_%s__*`): %s.", h.server, h.server, presetCapabilityHint(h.preset))
@@ -141,6 +141,14 @@ func airgapCheck(profile engine.ModelProfile) error {
 // NewRuntime wires ADK-Go v2 (model.LLM + fallback, functiontool, skilltoolset,
 // BeforeModel/BeforeTool/AfterTool callbacks, and redacted JSONLSessionService).
 func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
+	return newRuntime(ctx, cfg, buildMCPToolsets)
+}
+
+func newRuntime(
+	ctx context.Context,
+	cfg RuntimeConfig,
+	mcpBuilder func(RuntimeConfig, engine.ModelProfile) mcpBuildResult,
+) (*Runtime, error) {
 	if cfg.Scrubber == nil {
 		cfg.Scrubber = redact.DefaultScrubber()
 	}
@@ -209,7 +217,21 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		return nil, fmt.Errorf("initialize policy patch toolset: %w", err)
 	}
 
-	skillTS, skillNames, err := NewSkillsToolset(ctx, cfg.UserSkillsDir)
+	if mcpBuilder == nil {
+		mcpBuilder = buildMCPToolsets
+	}
+	mcpBuilt := mcpBuilder(cfg, profile)
+	closeOnErr := true
+	defer func() {
+		if closeOnErr {
+			_ = closeMCPToolsets(mcpBuilt.closers)
+		}
+	}()
+
+	skillTS, skillNames, err := NewSkillsToolsetWithOptions(ctx, SkillsOptions{
+		UserSkillsDir:      cfg.UserSkillsDir,
+		EnableDevKnowledge: mcpBuilt.hasDevKnowledge,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize skilltoolset: %w", err)
 	}
@@ -219,7 +241,6 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 		tools = append(tools, searchTool)
 		hasSearch = true
 	}
-	mcpBuilt := buildMCPToolsets(cfg, profile)
 	toolsets := []tool.Toolset{patchTS, skillTS}
 	toolsets = append(toolsets, mcpBuilt.toolsets...)
 
@@ -275,6 +296,7 @@ func NewRuntime(ctx context.Context, cfg RuntimeConfig) (*Runtime, error) {
 	rt.skillNames = skillNames
 	rt.mcpClosers = mcpBuilt.closers
 	rt.startupWarnings = mcpBuilt.startupWarnings
+	closeOnErr = false
 	return rt, nil
 }
 
@@ -475,6 +497,10 @@ func (r *Runtime) Close() error {
 	closers := append([]mcpToolsetCloser(nil), r.mcpClosers...)
 	r.closeMu.Unlock()
 
+	return closeMCPToolsets(closers)
+}
+
+func closeMCPToolsets(closers []mcpToolsetCloser) error {
 	var errs []error
 	for _, c := range closers {
 		if c == nil {

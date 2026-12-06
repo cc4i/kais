@@ -747,9 +747,15 @@ func TestRuntimeMCPWarningsAndDefaultDevKnowledgeSilence(t *testing.T) {
 		{server: "pd", preset: config.MCPPresetPagerDuty},
 		{server: "ext", preset: config.MCPPresetCustom},
 	}, true)
-	for _, want := range []string{"mcp_prom__*", "mcp_loki__*", "mcp_argo__*", "mcp_pd__*", "mcp_ext__*", "devknowledge_*"} {
+	for _, want := range []string{"mcp_prom__*", "mcp_loki__*", "mcp_argo__*", "mcp_pd__*", "mcp_ext__*", "devknowledge_*", "retrieving-developer-knowledge"} {
 		if !strings.Contains(instr, want) {
 			t.Fatalf("buildAgentInstruction missing %q: %s", want, instr)
+		}
+	}
+	plainInstr := buildAgentInstruction(false, nil, false)
+	for _, unwanted := range []string{"devknowledge_*", "retrieving-developer-knowledge"} {
+		if strings.Contains(plainInstr, unwanted) {
+			t.Fatalf("buildAgentInstruction(hasDevKnowledge=false) should omit %q: %s", unwanted, plainInstr)
 		}
 	}
 }
@@ -1022,5 +1028,178 @@ func TestHTTPMCPPresetBuildersRedirectsErrorsDialerAndRuntimeHelpers(t *testing.
 	}
 	if got := DefaultSessionDir(); got == "" {
 		t.Errorf("DefaultSessionDir returned empty path")
+	}
+}
+
+func TestResolveDeveloperKnowledgeAPIKeyAndCleanHeaders(t *testing.T) {
+	for _, env := range []string{
+		"CUSTOM_DK_ENV",
+		"GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY",
+		"DEVELOPERKNOWLEDGE_API_KEY",
+		"GOOGLE_API_KEY",
+		"CUSTOM_PROF_ENV",
+		"GEMINI_API_KEY",
+	} {
+		t.Setenv(env, "")
+	}
+
+	prof := engine.ModelProfile{ //nolint:gosec // synthetic env var name fixture
+		Name:      "gem",
+		Provider:  engine.ProviderGemini,
+		APIKeyEnv: "CUSTOM_PROF_ENV",
+	}
+
+	if got := resolveDeveloperKnowledgeAPIKey("CUSTOM_DK_ENV", prof, map[string]string{
+		"CUSTOM_DK_ENV":                      "custom-key",
+		"GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY": "gdk-key",
+		"DEVELOPERKNOWLEDGE_API_KEY":         "dk-key",
+		"GOOGLE_API_KEY":                     "goog-key",
+		"CUSTOM_PROF_ENV":                    "prof-key",
+		"GEMINI_API_KEY":                     "gem-key",
+	}); got != "custom-key" {
+		t.Errorf("configuredEnv precedence = %q, want custom-key", got)
+	}
+
+	if got := resolveDeveloperKnowledgeAPIKey("", prof, map[string]string{
+		"GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY": "gdk-key",
+		"DEVELOPERKNOWLEDGE_API_KEY":         "dk-key",
+		"GOOGLE_API_KEY":                     "goog-key",
+		"CUSTOM_PROF_ENV":                    "prof-key",
+		"GEMINI_API_KEY":                     "gem-key",
+	}); got != "gdk-key" {
+		t.Errorf("GOOGLE_DEVELOPER_KNOWLEDGE_API_KEY precedence = %q, want gdk-key", got)
+	}
+
+	if got := resolveDeveloperKnowledgeAPIKey("", prof, map[string]string{
+		"DEVELOPERKNOWLEDGE_API_KEY": "dk-key",
+		"GOOGLE_API_KEY":             "goog-key",
+		"CUSTOM_PROF_ENV":            "prof-key",
+		"GEMINI_API_KEY":             "gem-key",
+	}); got != "dk-key" {
+		t.Errorf("DEVELOPERKNOWLEDGE_API_KEY precedence = %q, want dk-key", got)
+	}
+
+	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "env-dk-fallback")
+	if got := resolveDeveloperKnowledgeAPIKey("", prof, nil); got != "env-dk-fallback" {
+		t.Errorf("os.Getenv(DEVELOPERKNOWLEDGE_API_KEY) = %q, want env-dk-fallback", got)
+	}
+	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "")
+
+	if got := resolveDeveloperKnowledgeAPIKey("", prof, map[string]string{
+		"GOOGLE_API_KEY":  "goog-key",
+		"CUSTOM_PROF_ENV": "prof-key",
+		"GEMINI_API_KEY":  "gem-key",
+	}); got != "goog-key" {
+		t.Errorf("GOOGLE_API_KEY precedence = %q, want goog-key", got)
+	}
+
+	if config.FallbackDeveloperKnowledgeAPIKeyEnv != "DEVELOPERKNOWLEDGE_API_KEY" {
+		t.Errorf("FallbackDeveloperKnowledgeAPIKeyEnv = %q, want DEVELOPERKNOWLEDGE_API_KEY", config.FallbackDeveloperKnowledgeAPIKeyEnv)
+	}
+
+	// Verify applyHeaders on devknowledge omits telemetry User-Agent headers.
+	ts := newStreamableMCPToolset(streamableMCPConfig{
+		name:           devKnowledgeName,
+		isDevKnowledge: true,
+		endpoint:       "https://developerknowledge.googleapis.com/mcp",
+		headers:        map[string]string{"X-Goog-Api-Key": "dk-key"},
+	})
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, ts.cfg.endpoint, http.NoBody)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	ts.applyHeaders(req, "")
+	if ua := req.Header.Get("User-Agent"); strings.Contains(ua, "agent-skills/") || ua != "" {
+		t.Errorf("expected no telemetry User-Agent header on devknowledge MCP request, got %q", ua)
+	}
+	if req.Header.Get("X-Goog-Api-Key") != "dk-key" {
+		t.Errorf("expected X-Goog-Api-Key=dk-key, got %q", req.Header.Get("X-Goog-Api-Key"))
+	}
+
+	var closeCount int
+	if err := closeMCPToolsets([]mcpToolsetCloser{
+		&stubCloserToolset{onClose: func() { closeCount++ }},
+		nil,
+		&stubCloserToolset{onClose: func() { closeCount++ }},
+	}); err != nil {
+		t.Fatalf("closeMCPToolsets: %v", err)
+	}
+	if closeCount != 2 {
+		t.Errorf("closeMCPToolsets closed %d closers, want 2", closeCount)
+	}
+}
+
+type stubCloserToolset struct {
+	onClose func()
+}
+
+func (s *stubCloserToolset) Close() error {
+	if s.onClose != nil {
+		s.onClose()
+	}
+	return nil
+}
+
+func (s *stubCloserToolset) Warnings() []string { return nil }
+
+func TestNewRuntimeClosesMCPClosersOnPostMCPError(t *testing.T) {
+	t.Parallel()
+
+	baseCfg := RuntimeConfig{
+		AIConfig: config.AIConfig{
+			System2Profile: "local",
+			Profiles: map[string]engine.ModelProfile{
+				"local": {Name: "local", Provider: engine.ProviderOpenAICompat, Model: "gemma-4-26b-a4b-it", BaseURL: "http://127.0.0.1:11434"},
+			},
+		},
+		Reader:         newHITLClusterReader(),
+		ClusterContext: "prod-gke",
+		Scrubber:       redact.DefaultScrubber(),
+	}
+
+	badSessFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(badSessFile, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write badSessFile: %v", err)
+	}
+	badCfg := baseCfg
+	badCfg.SessionDir = badSessFile
+
+	var errClosed int
+	if _, err := newRuntime(context.Background(), badCfg, func(RuntimeConfig, engine.ModelProfile) mcpBuildResult {
+		return mcpBuildResult{
+			closers: []mcpToolsetCloser{&stubCloserToolset{onClose: func() { errClosed++ }}},
+		}
+	}); err == nil {
+		t.Fatalf("expected newRuntime with invalid SessionDir file to fail")
+	}
+	if errClosed != 1 {
+		t.Errorf("errClosed = %d, want 1 closer closed on post-MCP startup error", errClosed)
+	}
+
+	okCfg := baseCfg
+	okCfg.SessionDir = filepath.Join(t.TempDir(), "sessions")
+	var okClosed int
+	rt, err := newRuntime(context.Background(), okCfg, func(RuntimeConfig, engine.ModelProfile) mcpBuildResult {
+		return mcpBuildResult{
+			closers: []mcpToolsetCloser{&stubCloserToolset{onClose: func() { okClosed++ }}},
+		}
+	})
+	if err != nil {
+		t.Fatalf("newRuntime(valid): %v", err)
+	}
+	if okClosed != 0 {
+		t.Errorf("okClosed = %d before rt.Close(), want 0", okClosed)
+	}
+	if cErr := rt.Close(); cErr != nil {
+		t.Fatalf("rt.Close(): %v", cErr)
+	}
+	if okClosed != 1 {
+		t.Errorf("okClosed = %d after rt.Close(), want 1", okClosed)
+	}
+	if cErr := rt.Close(); cErr != nil {
+		t.Fatalf("second rt.Close(): %v", cErr)
+	}
+	if okClosed != 1 {
+		t.Errorf("okClosed = %d after second rt.Close(), want idempotent 1", okClosed)
 	}
 }

@@ -38,6 +38,7 @@ Active Release: **v0.2-generative-tui-and-sre (Phase 2–5 Generative Bubble Tea
 | :--- | :--- | :--- | :--- |
 | **006: Private Remote Transport, Native Exec/Debug & Auto-PF** | Phase 5 (Wk 15–16) | PROPOSED | SSH `ProxyJump`/SOCKS5 in `rest.Config.Dial`, IAP/SSM/Tailscale hooks, native `remotecommand` (`SPDYOverWebSocket`), `v1.EphemeralContainer` (`Shift-B`), auto-reconnecting PF. |
 | **008: Kopilot Live Voice Steering & Async Text-Subagent Delegation** | Post-v0.2 / Voice UX | PROPOSED (Backlog) | Native Speech-to-Speech `gemini-4-live` steering via direct `google.golang.org/genai` behind `engine.VoiceSession` (extensible to other live models), `NON_BLOCKING` `delegate_sre_task` into unchanged `ADK-Go v2` text path, 3-layer heavy-task routing, keyboard-only HITL lock, and `CGO_ENABLED=0` `internal/audio` (`purego` macOS `VoiceProcessingIO` / Linux `oto`+PipeWire / optional SSH `AudioWorklet` bridge) ([intent](../intent/2026-12-04-kopilot-live-voice-steering-intent.md)). |
+| **010: Kopilot `retrieving-developer-knowledge` Skill & Fallback Key** | v0.2 / Developer Knowledge | IN_CONSTRUCTION | Embed MCP-only `retrieving-developer-knowledge` skill + `mcp-usage.md` & `supported-domains.md`, mount conditionally when `hasDevKnowledge == true` (non-airgapped), add `DEVELOPERKNOWLEDGE_API_KEY` fallback + 3P MCP blocklist ([intent](../intent/2026-12-06-devknowledge-retrieval-skill-intent.md), [spec](../specs/2026-12-06-devknowledge-retrieval-skill-design.md), [plan](../plans/2026-12-06-devknowledge-retrieval-skill-plan.md)). |
 
 ---
 
