@@ -103,6 +103,12 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		return err
 	}
 	defer func() { cleanup() }()
+	if ac, ok := mgr.(engine.AirgapConfigurable); ok {
+		ac.SetAirgapped(cfg.Airgapped)
+	}
+	if ac, ok := reader.(engine.AirgapConfigurable); ok {
+		ac.SetAirgapped(cfg.Airgapped)
+	}
 
 	auditPath := deps.auditPath
 	if auditPath == "" {

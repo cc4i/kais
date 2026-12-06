@@ -31,6 +31,7 @@ const (
 	MCPPresetLoki       = "loki"
 	MCPPresetArgoCD     = "argocd"
 	MCPPresetPagerDuty  = "pagerduty"
+	MCPPresetHubble     = "hubble"
 
 	// DefaultMCPTimeoutSeconds is the default per-call MCP request timeout.
 	DefaultMCPTimeoutSeconds = 15

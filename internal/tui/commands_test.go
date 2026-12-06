@@ -327,3 +327,66 @@ func TestRenderHelpCommandsGreedyWrapIncludesGatewayAPIVerbsUnder40x34(t *testin
 		}
 	}
 }
+
+func TestRenderHelpCommandsGreedyWrapIncludesDPv2VerbsAndFlowsUnder40x34(t *testing.T) {
+	t.Parallel()
+
+	specs := tui.CommandSpecs()
+	byVerb := make(map[string]tui.CommandSpec, len(specs))
+	for _, sp := range specs {
+		byVerb[sp.Verb] = sp
+	}
+
+	wantVerbs := []struct {
+		verb  string
+		cat   tui.CommandCategory
+		alias string
+	}{
+		{verb: "fqdnnp", cat: tui.CategoryResources, alias: "fqdnnetworkpolicies"},
+		{verb: "netlog", cat: tui.CategoryResources, alias: "networkloggings"},
+		{verb: "sneg", cat: tui.CategoryResources, alias: "servicenetworkendpointgroups"},
+		{verb: "flows", cat: tui.CategoryInspection, alias: "hubble"},
+	}
+	for _, want := range wantVerbs {
+		sp, ok := byVerb[want.verb]
+		if !ok {
+			t.Fatalf("CommandSpecs missing verb %q", want.verb)
+		}
+		if sp.Category != want.cat {
+			t.Errorf("CommandSpec(%q).Category = %q, want %q", want.verb, sp.Category, want.cat)
+		}
+		if !slices.Contains(sp.Aliases, want.alias) {
+			t.Errorf("CommandSpec(%q).Aliases = %v, missing %q", want.verb, sp.Aliases, want.alias)
+		}
+		m := tui.MatchPalette(want.verb, 0, tui.PaletteCacheData{})
+		if len(m.Candidates) == 0 || m.Candidates[0].Text != want.verb {
+			t.Errorf("MatchPalette(%q) top candidate = %+v, want %q", want.verb, m.Candidates, want.verb)
+		}
+	}
+
+	theme := tui.DefaultTheme()
+	lines := tui.RenderHelpCommands(theme, 40, 34)
+	if len(lines) == 0 || len(lines) > 34 {
+		t.Fatalf("RenderHelpCommands(40, 34) len = %d, want 1..34", len(lines))
+	}
+	for i, line := range lines {
+		if w := lipgloss.Width(line); w > 40 {
+			t.Errorf("RenderHelpCommands(40, 34) line %d width = %d > 40: %q", i, w, line)
+		}
+	}
+	joined := tui.SanitizeMultiline(strings.Join(lines, "\n"))
+	for _, want := range []string{"fqdnnp", "netlog", "sneg", "flows"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("RenderHelpCommands(40, 34) clipped or missing %q in:\n%s", want, joined)
+		}
+	}
+
+	verdictMatch := tui.MatchPalette("flows --verdict ", 0, tui.PaletteCacheData{})
+	var verdicts []string
+	for _, c := range verdictMatch.Candidates {
+		verdicts = append(verdicts, c.Text)
+	}
+	if !slices.Contains(verdicts, "DROPPED") || !slices.Contains(verdicts, "FORWARDED") {
+		t.Errorf("MatchPalette(\"flows --verdict \") = %v, want DROPPED and FORWARDED", verdicts)
+	}
+}

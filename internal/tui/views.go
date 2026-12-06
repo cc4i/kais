@@ -177,6 +177,9 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 			fitPlainCell("Filter (/): "+filterText+"  [Esc clears filter]", width),
 		))
 	}
+	if view.Cockpit != nil && len(view.Cockpit.DegradedSources) > 0 && height >= len(headerLines)+6 {
+		headerLines = append(headerLines, renderDegradedBanner(view.Cockpit.DegradedSources, theme, width, true)...)
+	}
 	if cockpitLines := renderCockpitStrip(view.Cockpit, theme, width, height-len(headerLines)-4); len(cockpitLines) > 0 {
 		headerLines = append(headerLines, cockpitLines...)
 	}
@@ -287,6 +290,9 @@ const (
 	roleAllowed
 	roleType
 	roleCondition
+	roleAllowLog
+	roleDenyLog
+	roleVerdict
 )
 
 func classifyColRole(name string) tableColRole {
@@ -313,8 +319,14 @@ func classifyColRole(name string) tableColRole {
 		return roleAllowed
 	case "TYPE":
 		return roleType
-	case "PROGRAMMED", "ACCEPTED", "RESOLVED-REFS":
+	case "PROGRAMMED", "ACCEPTED", "RESOLVED-REFS", "CONDITION", "SYNCED":
 		return roleCondition
+	case "ALLOW-LOG":
+		return roleAllowLog
+	case "DENY-LOG":
+		return roleDenyLog
+	case "VERDICT":
+		return roleVerdict
 	default:
 		return roleFlex
 	}
@@ -720,11 +732,34 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		}
 	case roleCondition:
 		switch lower {
+		case "true", "error=false":
+			return pick(st.ok, st.selOK)
+		case "false", "error=true":
+			return pick(st.crit, st.selCrit)
+		case "unknown", "error=unknown":
+			return pick(st.warn, st.selWarn)
+		}
+	case roleAllowLog:
+		switch lower {
 		case "true":
 			return pick(st.ok, st.selOK)
 		case "false":
+			return pick(st.muted, st.selMuted)
+		}
+	case roleDenyLog:
+		switch lower {
+		case "true":
+			return pick(st.ok, st.selOK)
+		case "false":
+			return pick(st.warn, st.selWarn)
+		}
+	case roleVerdict:
+		switch lower {
+		case "forwarded":
+			return pick(st.ok, st.selOK)
+		case "dropped", "error":
 			return pick(st.crit, st.selCrit)
-		case "unknown":
+		case "audit":
 			return pick(st.warn, st.selWarn)
 		}
 	}
@@ -793,13 +828,7 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 	pal := theme.Palette()
 	body := make([]string, 0, 28+len(p.LogSamples))
 	if len(p.DegradedSources) > 0 {
-		degraded := make([]string, len(p.DegradedSources))
-		for i, src := range p.DegradedSources {
-			degraded[i] = SanitizeInline(src)
-		}
-		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(
-			"! DEGRADED SOURCES: "+strings.Join(degraded, ", "),
-		))
+		body = append(body, renderDegradedBanner(p.DegradedSources, theme, width, state.NoWrap)...)
 	}
 
 	cfsColor := thresholdHighColor(p.CFSThrottlePct, 25, 50, theme)
@@ -892,6 +921,10 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 		body = append(body, renderBoxCard("LOG 5XX & P95", logBody, errRateColor, theme, cardW)...)
 	}
 
+	if p.NetworkSignals != nil {
+		body = append(body, renderPerformanceDPv2Card(p.NetworkSignals, theme, width)...)
+	}
+
 	if summary := strings.TrimSpace(SanitizeMultiline(p.Summary)); summary != "" {
 		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Summary:"))
 		for _, line := range strings.Split(summary, "\n") {
@@ -924,6 +957,9 @@ func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, 
 	g := view.Graph
 	if g == nil {
 		body := make([]string, 0, 8)
+		if view.Cockpit != nil && len(view.Cockpit.DegradedSources) > 0 {
+			body = append(body, renderDegradedBanner(view.Cockpit.DegradedSources, theme, width, state.NoWrap)...)
+		}
 		body = append(body, renderCockpitStrip(view.Cockpit, theme, width, max(height-len(headerLines)-3, 1))...)
 		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Topology graph unavailable (nil data)."))
 		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
@@ -1016,6 +1052,9 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 	availCockpitH := max(height-len(headerLines)-8, 1)
 	if strip := renderCockpitStrip(view.Cockpit, theme, width, availCockpitH); len(strip) > 0 {
 		body = append(body, strip...)
+	}
+	if view.Cockpit != nil && len(view.Cockpit.DegradedSources) > 0 {
+		body = append(body, renderDegradedBanner(view.Cockpit.DegradedSources, theme, width, state.NoWrap)...)
 	}
 
 	rootFQN := nonEmpty(SanitizeInline(g.Root.FQN()), "unknown")
@@ -1120,7 +1159,7 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 			borderColor = theme.StatusError
 		case selected:
 			borderColor = theme.BorderFocus
-		case containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/"):
+		case containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/", "unready", "notready", "zero-pods"):
 			borderColor = theme.StatusHighlight
 		}
 		marker := "·"
@@ -1128,6 +1167,9 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 			marker = "▸"
 		}
 		kind := shortGraphKind(n.Ref.Resource)
+		if isAnetdGraphNode(n) {
+			kind = "anetd"
+		}
 		tag := ""
 		switch {
 		case n.Missing:
@@ -1240,6 +1282,17 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 	return lines
 }
 
+func isAnetdGraphNode(n engine.GraphNode) bool {
+	res := strings.ToLower(strings.TrimSpace(n.Ref.Resource))
+	id := strings.ToLower(strings.TrimSpace(n.ID))
+	name := strings.ToLower(strings.TrimSpace(n.Ref.Name))
+	if res == "pods" && strings.EqualFold(strings.TrimSpace(n.Ref.Namespace), "kube-system") &&
+		(name == "anetd" || strings.HasPrefix(name, "anetd-")) {
+		return true
+	}
+	return strings.HasPrefix(id, "pods/kube-system/anetd")
+}
+
 func classifyGraphNodeTier(n engine.GraphNode) int {
 	res := strings.ToLower(strings.TrimSpace(n.Ref.Resource))
 	id := strings.ToLower(strings.TrimSpace(n.ID))
@@ -1250,9 +1303,13 @@ func classifyGraphNodeTier(n engine.GraphNode) int {
 	case res == "services" || res == "endpoints" || res == "endpointslices" ||
 		strings.HasPrefix(id, "svc/") || strings.HasPrefix(id, "ep/"):
 		return 1
-	case res == "networkpolicies" || res == "poddisruptionbudgets" ||
-		strings.HasPrefix(id, "netpol/") || strings.HasPrefix(id, "pdb/"):
+	case res == "networkpolicies" || res == "fqdnnetworkpolicies" || res == "poddisruptionbudgets" ||
+		isAnetdGraphNode(n) ||
+		strings.HasPrefix(id, "netpol/") || strings.HasPrefix(id, "fqdnnetworkpolicies/") ||
+		strings.HasPrefix(id, "fqdnnp/") || strings.HasPrefix(id, "pdb/"):
 		return 2
+	case res == "fqdns" || strings.HasPrefix(id, "fqdns/"):
+		return 3
 	default:
 		return 3
 	}
@@ -1276,6 +1333,14 @@ func shortGraphKind(resource string) string {
 		return "svc"
 	case "networkpolicies":
 		return "netpol"
+	case "fqdnnetworkpolicies":
+		return "fqdnnp"
+	case "networkloggings":
+		return "netlog"
+	case "servicenetworkendpointgroups":
+		return "sneg"
+	case "fqdns":
+		return "fqdn"
 	case "poddisruptionbudgets":
 		return "pdb"
 	case "deployments":
@@ -1286,11 +1351,74 @@ func shortGraphKind(resource string) string {
 		return "ds"
 	case "pods":
 		return "pod"
-	case "":
+	case "nodes", "":
 		return "node"
 	default:
 		return SanitizeInline(resource)
 	}
+}
+
+func renderDegradedBanner(sources []string, theme Theme, width int, noWrap bool) []string {
+	cleaned := make([]string, 0, len(sources))
+	for _, src := range sources {
+		if s := strings.TrimSpace(SanitizeInline(src)); s != "" {
+			cleaned = append(cleaned, s)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	msg := "! DEGRADED SOURCES: " + strings.Join(cleaned, ", ")
+	if noWrap {
+		return []string{lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(fitPlainCell(msg, width))}
+	}
+	return wrapAndStyleLines(msg, width, false, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true))
+}
+
+func renderPerformanceDPv2Card(sig *engine.NetworkSignals, theme Theme, width int) []string {
+	if sig == nil {
+		return nil
+	}
+	if !sig.Available {
+		reason := SanitizeInline(nonEmpty(sig.DegradedReason, "DPv2 metrics disabled or RBAC denied"))
+		body := append([]string{
+			lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render("Status: unavailable"),
+		}, wrapTextPreserveIndent(reason, max(width-4, 8))...)
+		return renderBoxCard("DPv2 / eBPF SIGNALS", body, theme.StatusHighlight, theme, max(width, 10))
+	}
+
+	topDrop := "none"
+	if len(sig.TopDropReasons) > 0 && strings.TrimSpace(sig.TopDropReasons[0].Reason) != "" {
+		topDrop = SanitizeInline(sig.TopDropReasons[0].Reason)
+	}
+	dnsText := "DNS: n/a (L7 off)"
+	if sig.DNSAvailable {
+		dnsText = fmt.Sprintf("DNS err: %.2f/s", sig.DNSErrorRatePerS)
+	}
+	httpText := "HTTP: n/a (L7 off)"
+	if sig.HTTPL7Available {
+		httpText = fmt.Sprintf("HTTP 5xx: %.2f/s p95=%.0fms", sig.HTTP5xxRatePerS, sig.HTTPP95Ms)
+	}
+
+	border := theme.StatusAdd
+	switch {
+	case sig.DropRatePerS > 0 || sig.ConntrackUsagePct >= 90 || (sig.TotalAnetdPods > 0 && sig.HealthyAnetdPods < sig.TotalAnetdPods):
+		border = theme.StatusError
+	case sig.TCPRSTRatePerS >= 5 || sig.ConntrackUsagePct >= 75 || (sig.DNSAvailable && sig.DNSErrorRatePerS > 0) || (sig.HTTPL7Available && sig.HTTP5xxRatePerS > 0):
+		border = theme.StatusHighlight
+	}
+
+	rawLines := []string{
+		fmt.Sprintf("Drops: %.2f/s (%s) | TCP RST: %.2f/s", sig.DropRatePerS, topDrop, sig.TCPRSTRatePerS),
+		fmt.Sprintf("Flows E/I: %.1f/%.1f/s | CT: %.1f%% | anetd: %d/%d", sig.EgressFlowsPerS, sig.IngressFlowsPerS, sig.ConntrackUsagePct, sig.HealthyAnetdPods, sig.TotalAnetdPods),
+		dnsText + " | " + httpText,
+	}
+	body := make([]string, 0, len(rawLines))
+	wrapW := max(width-4, 8)
+	for _, l := range rawLines {
+		body = append(body, wrapTextPreserveIndent(l, wrapW)...)
+	}
+	return renderBoxCard("DPv2 / eBPF SIGNALS", body, border, theme, max(width, 10))
 }
 
 func containsAnyFold(s string, subs ...string) bool {
@@ -2152,7 +2280,16 @@ func formatScopedTargetPaneTitle(prefix, rawTarget string, ref *engine.ResourceR
 
 func normalizeResourceTitleBase(base string) (normalized string, clusterScoped bool, knownResource bool) {
 	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(base)), ".gateway.networking.k8s.io")
+	key = strings.TrimSuffix(key, ".networking.gke.io")
 	switch key {
+	case "fqdnnp", "fqdnnetworkpolicy", "fqdnnetworkpolicies":
+		return "FQDNNetworkPolicies", false, true
+	case "netlog", "networklogging", "networkloggings":
+		return "NetworkLoggings", true, true
+	case "sneg", "servicenetworkendpointgroup", "servicenetworkendpointgroups":
+		return "ServiceNetworkEndpointGroups", false, true
+	case "flows":
+		return "Flows", false, true
 	case "gtw", "gateway", "gateways":
 		return "Gateways", false, true
 	case "httproute", "httproutes":

@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -996,4 +997,332 @@ func TestFormatResourceTableWithOptionsGatewayAPIV1AndV1Beta1MalformedRawAndSort
 			t.Errorf("Istio gateway should fall back to genericViewDef, got cols=%+v", istioView.Columns)
 		}
 	})
+}
+
+func TestDPv2ViewRegistryPrebakedViewsAndSorting(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	t.Run("FQDNNetworkPolicy v1alpha3 and v1alpha1 wide and sort", func(t *testing.T) {
+		t.Parallel()
+
+		docs := []engine.ResourceDoc{
+			{
+				APIVersion: "networking.gke.io/v1alpha3",
+				Kind:       "FQDNNetworkPolicy",
+				Ref:        engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "egress-empty"},
+				CreatedAt:  now.Add(-5 * time.Minute),
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"podSelector": map[string]any{},
+						"egress":      []any{},
+					},
+				},
+			},
+			{
+				APIVersion: "networking.gke.io/v1alpha1",
+				Kind:       "FQDNNetworkPolicy",
+				Ref:        engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "egress-api"},
+				Labels:     map[string]string{"team": "core", "env": "prod"},
+				CreatedAt:  now.Add(-15 * time.Minute),
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"podSelector": map[string]any{
+							"matchLabels": map[string]any{"app": "payments", "tier": "backend"},
+						},
+						"egress": []any{
+							map[string]any{
+								"to": []any{
+									map[string]any{"fqdns": []any{"api.github.com", "*.googleapis.com", "api.github.com"}},
+								},
+								"ports": []any{
+									map[string]any{"protocol": "TCP", "port": 443},
+								},
+							},
+							map[string]any{
+								"to": []any{
+									map[string]any{"fqdns": []any{"kube-dns.kube-system.svc.cluster.local"}},
+								},
+								"ports": []any{
+									map[string]any{"protocol": "UDP", "port": 53},
+									map[string]any{"protocol": "TCP", "port": 443},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		compact := engine.FormatResourceTableWithOptions("FQDNNP (prod)", engine.GVRFQDNNetworkPolicies, docs, engine.ResourceTableOptions{
+			Tier:      engine.TierLocalFast,
+			Namespace: "prod",
+			Now:       now,
+		})
+		wantCompact := []string{"NAME", "POD-SELECTOR", "FQDNS", "PORTS", "AGE"}
+		if got := columnNames(compact); !reflect.DeepEqual(got, wantCompact) {
+			t.Fatalf("FQDNNetworkPolicy compact cols = %v, want %v", got, wantCompact)
+		}
+		// Default sort NAME:asc -> egress-api first, egress-empty second.
+		wantRow0 := []string{"egress-api", "app=payments,tier=backend", "api.github.com,*.googleapis.com,kube-dns.kube-system.svc.cluster.local", "TCP:443,UDP:53", "15m"}
+		if got := compact.Rows[0].Cells; !reflect.DeepEqual(got, wantRow0) {
+			t.Errorf("egress-api cells = %v, want %v", got, wantRow0)
+		}
+		if compact.Rows[0].Severity != "" || compact.Rows[1].Severity != engine.SeverityWarning {
+			t.Errorf("FQDNNetworkPolicy severities = (%q, %q), want (\"\", warning)", compact.Rows[0].Severity, compact.Rows[1].Severity)
+		}
+
+		wideAll := engine.FormatResourceTableWithOptions("FQDNNP (all)", engine.GVRFQDNNetworkPoliciesV1Alpha1, docs, engine.ResourceTableOptions{
+			Tier:          engine.TierLocalFast,
+			AllNamespaces: true,
+			Wide:          true,
+			Sort:          &engine.SortSpec{Column: "EGRESS-RULES", Ascending: false},
+			Now:           now,
+		})
+		wantWide := []string{"NAMESPACE", "NAME", "POD-SELECTOR", "FQDNS", "PORTS", "AGE", "EGRESS-RULES", "LABELS"}
+		if got := columnNames(wideAll); !reflect.DeepEqual(got, wantWide) {
+			t.Fatalf("FQDNNetworkPolicy wide -A cols = %v, want %v", got, wantWide)
+		}
+		if wideAll.Rows[0].Cells[6] != "2" || wideAll.Rows[0].Cells[7] != "env=prod,team=core" {
+			t.Errorf("egress-api wide cells = %v", wideAll.Rows[0].Cells)
+		}
+	})
+
+	t.Run("ServiceNetworkEndpointGroup v1 and v1beta1", func(t *testing.T) {
+		t.Parallel()
+
+		docs := []engine.ResourceDoc{
+			{
+				APIVersion: "networking.gke.io/v1",
+				Kind:       "ServiceNetworkEndpointGroup",
+				Ref:        engine.ResourceRef{Group: "networking.gke.io", Version: "v1", Resource: "servicenetworkendpointgroups", Namespace: "prod", Name: "checkout-neg"},
+				Labels:     map[string]string{"networking.gke.io/service-name": "checkout"},
+				CreatedAt:  now.Add(-30 * time.Minute),
+				Raw: map[string]any{
+					"status": map[string]any{
+						"networkEndpointGroups": []any{
+							map[string]any{
+								"id":                  "111",
+								"networkEndpointType": "GCE_VM_IP_PORT",
+								"zones":               []any{"us-central1-a", "us-central1-b"},
+							},
+							map[string]any{
+								"id":                  "222",
+								"networkEndpointType": "GCE_VM_IP_PORT",
+								"zones":               []any{"us-central1-b", "us-central1-c"},
+							},
+						},
+						"conditions": []any{
+							map[string]any{"type": "Synced", "status": "True"},
+						},
+					},
+				},
+			},
+			{
+				APIVersion: "networking.gke.io/v1beta1",
+				Kind:       "ServiceNetworkEndpointGroup",
+				Ref:        engine.ResourceRef{Group: "networking.gke.io", Version: "v1beta1", Resource: "servicenetworkendpointgroups", Namespace: "prod", Name: "broken-neg"},
+				CreatedAt:  now.Add(-2 * time.Minute),
+				Raw: map[string]any{
+					"status": map[string]any{
+						"conditions": []any{
+							map[string]any{"type": "Initialized", "status": "False"},
+						},
+					},
+				},
+			},
+		}
+
+		view := engine.FormatResourceTableWithOptions("SNEG (prod)", engine.GVRServiceNetworkEndpointGroups, docs, engine.ResourceTableOptions{
+			Tier:      engine.TierLocalFast,
+			Namespace: "prod",
+			Wide:      true,
+			Now:       now,
+		})
+		wantCols := []string{"NAME", "NEGS", "ZONES", "SYNCED", "AGE", "TYPE", "LABELS"}
+		if got := columnNames(view); !reflect.DeepEqual(got, wantCols) {
+			t.Fatalf("SNEG cols = %v, want %v", got, wantCols)
+		}
+		if view.Rows[0].ID != "prod/broken-neg" || view.Rows[0].Severity != engine.SeverityCritical || view.Rows[0].Cells[3] != "False" {
+			t.Errorf("broken-neg row = %+v", view.Rows[0])
+		}
+		wantRow1 := []string{"checkout-neg", "2", "us-central1-a,us-central1-b,us-central1-c", "True", "30m", "GCE_VM_IP_PORT", "networking.gke.io/service-name=checkout"}
+		if got := view.Rows[1].Cells; !reflect.DeepEqual(got, wantRow1) {
+			t.Errorf("checkout-neg row = %v, want %v", got, wantRow1)
+		}
+	})
+}
+
+func TestNetworkLoggingConditionPolarity(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	docs := []engine.ResourceDoc{
+		{
+			APIVersion: "networking.gke.io/v1alpha1",
+			Kind:       "NetworkLogging",
+			Ref:        engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "networkloggings", Name: "nl-error-false-healthy"},
+			CreatedAt:  now.Add(-1 * time.Hour),
+			Raw: map[string]any{
+				"spec": map[string]any{
+					"cluster": map[string]any{
+						"allow": map[string]any{"log": true, "delegate": true},
+						"deny":  map[string]any{"log": true, "delegate": false},
+					},
+				},
+				"status": map[string]any{
+					"conditions": []any{map[string]any{"type": "Error", "status": "False"}},
+				},
+			},
+		},
+		{
+			APIVersion: "networking.gke.io/v1alpha1",
+			Kind:       "NetworkLogging",
+			Ref:        engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "networkloggings", Name: "nl-error-true-crit"},
+			CreatedAt:  now.Add(-30 * time.Minute),
+			Raw: map[string]any{
+				"spec": map[string]any{
+					"cluster": map[string]any{
+						"allow": map[string]any{"log": true},
+						"deny":  map[string]any{"log": true},
+					},
+				},
+				"status": map[string]any{
+					"conditions": []any{map[string]any{"type": "Error", "status": "True"}},
+				},
+			},
+		},
+		{
+			APIVersion: "networking.gke.io/v1alpha1",
+			Kind:       "NetworkLogging",
+			Ref:        engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "networkloggings", Name: "nl-deny-off-warn"},
+			CreatedAt:  now.Add(-10 * time.Minute),
+			Raw: map[string]any{
+				"spec": map[string]any{
+					"cluster": map[string]any{
+						"allow": map[string]any{"log": true},
+						"deny":  map[string]any{"log": false},
+					},
+				},
+				"status": map[string]any{
+					"conditions": []any{map[string]any{"type": "Ready", "status": "True"}},
+				},
+			},
+		},
+		{
+			APIVersion: "networking.gke.io/v1alpha1",
+			Kind:       "NetworkLogging",
+			Ref:        engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "networkloggings", Name: "nl-ready-false-crit"},
+			CreatedAt:  now.Add(-5 * time.Minute),
+			Raw: map[string]any{
+				"status": map[string]any{
+					"conditions": []any{map[string]any{"type": "Ready", "status": "False"}},
+				},
+			},
+		},
+	}
+
+	view := engine.FormatResourceTableWithOptions("NETLOG", engine.GVRNetworkLoggings, docs, engine.ResourceTableOptions{
+		Tier:          engine.TierLocalFast,
+		AllNamespaces: true, // cluster-scoped must ignore -A
+		Wide:          true,
+		Now:           now,
+	})
+	wantCols := []string{"NAME", "ALLOW-LOG", "DENY-LOG", "DELEGATE", "CONDITION", "AGE", "LABELS"}
+	if got := columnNames(view); !reflect.DeepEqual(got, wantCols) {
+		t.Fatalf("NetworkLogging cols = %v, want %v", got, wantCols)
+	}
+	byName := make(map[string]engine.TableRow, len(view.Rows))
+	for _, r := range view.Rows {
+		byName[r.Cells[0]] = r
+	}
+	if r := byName["nl-error-false-healthy"]; r.Cells[4] != "Error=False" || r.Cells[3] != "allow" || r.Severity != "" {
+		t.Errorf("nl-error-false-healthy got cells=%v sev=%q, want Error=False, delegate=allow, sev=\"\"", r.Cells, r.Severity)
+	}
+	if r := byName["nl-error-true-crit"]; r.Cells[4] != "Error=True" || r.Severity != engine.SeverityCritical {
+		t.Errorf("nl-error-true-crit got cells=%v sev=%q, want Error=True, critical", r.Cells, r.Severity)
+	}
+	if r := byName["nl-deny-off-warn"]; r.Cells[2] != "false" || r.Cells[4] != "True" || r.Severity != engine.SeverityWarning {
+		t.Errorf("nl-deny-off-warn got cells=%v sev=%q, want deny-log=false, True, warning", r.Cells, r.Severity)
+	}
+	if r := byName["nl-ready-false-crit"]; r.Cells[4] != "False" || r.Severity != engine.SeverityCritical {
+		t.Errorf("nl-ready-false-crit got cells=%v sev=%q, want False, critical", r.Cells, r.Severity)
+	}
+}
+
+func TestDPv2ViewRegistryNilAndMalformedRawSeverity(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	fqdnBad := []engine.ResourceDoc{
+		{
+			Kind:      "FQDNNetworkPolicy",
+			Ref:       engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "nil-raw"},
+			CreatedAt: now,
+			Raw:       nil,
+		},
+		{
+			Kind:      "FQDNNetworkPolicy",
+			Ref:       engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "bad-types"},
+			CreatedAt: now,
+			Raw: map[string]any{
+				"spec": map[string]any{
+					"podSelector": map[string]any{"matchLabels": 42, "matchExpressions": "bad"},
+					"egress":      "not-a-slice",
+				},
+			},
+		},
+	}
+	v1 := engine.FormatResourceTableWithOptions("FQDNNP (prod)", engine.GVRFQDNNetworkPolicies, fqdnBad, engine.ResourceTableOptions{
+		Tier:      engine.TierLocalFast,
+		Namespace: "prod",
+		Wide:      true,
+		Now:       now,
+	})
+	for _, r := range v1.Rows {
+		if r.Severity != "" {
+			t.Errorf("FQDNNetworkPolicy malformed/nil row %s severity = %q, want empty", r.ID, r.Severity)
+		}
+		for ci, c := range r.Cells {
+			if strings.Contains(c, "map[") || c == "42" {
+				t.Errorf("FQDNNetworkPolicy leaked raw value %q in col[%d]", c, ci)
+			}
+			if ci >= 1 && ci <= 6 && ci != 4 && c != "-" {
+				t.Errorf("FQDNNetworkPolicy col[%d] (%s) = %q, want '-'", ci, v1.Columns[ci].Name, c)
+			}
+		}
+	}
+
+	netlogBad := engine.FormatResourceTableWithOptions("NETLOG", engine.GVRNetworkLoggings, []engine.ResourceDoc{
+		{Kind: "NetworkLogging", Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "networkloggings", Name: "nil-raw"}, CreatedAt: now},
+		{Kind: "NetworkLogging", Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "networkloggings", Name: "bad-raw"}, CreatedAt: now, Raw: map[string]any{"spec": "bad", "status": 99}},
+	}, engine.ResourceTableOptions{Tier: engine.TierLocalFast, Wide: true, Now: now})
+	for _, r := range netlogBad.Rows {
+		if r.Severity != "" {
+			t.Errorf("NetworkLogging malformed/nil row %s severity = %q, want empty", r.ID, r.Severity)
+		}
+		for ci := 1; ci <= 4; ci++ {
+			if r.Cells[ci] != "-" {
+				t.Errorf("NetworkLogging malformed col[%d] = %q, want '-'", ci, r.Cells[ci])
+			}
+		}
+	}
+
+	snegBad := engine.FormatResourceTableWithOptions("SNEG (prod)", engine.GVRServiceNetworkEndpointGroups, []engine.ResourceDoc{
+		{Kind: "ServiceNetworkEndpointGroup", Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1", Resource: "servicenetworkendpointgroups", Namespace: "prod", Name: "nil-raw"}, CreatedAt: now},
+		{Kind: "ServiceNetworkEndpointGroup", Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1", Resource: "servicenetworkendpointgroups", Namespace: "prod", Name: "bad-raw"}, CreatedAt: now, Raw: map[string]any{"status": map[string]any{"networkEndpointGroups": "bad", "conditions": 123}}},
+	}, engine.ResourceTableOptions{Tier: engine.TierLocalFast, Namespace: "prod", Wide: true, Now: now})
+	for _, r := range snegBad.Rows {
+		if r.Severity != "" {
+			t.Errorf("SNEG malformed/nil row %s severity = %q, want empty", r.ID, r.Severity)
+		}
+		for ci := 1; ci <= 5; ci++ {
+			if ci == 4 {
+				continue
+			}
+			if r.Cells[ci] != "-" {
+				t.Errorf("SNEG malformed col[%d] = %q, want '-'", ci, r.Cells[ci])
+			}
+		}
+	}
 }

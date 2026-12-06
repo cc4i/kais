@@ -2,8 +2,14 @@ package k8s_test
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +23,7 @@ import (
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -674,4 +681,273 @@ func TestDiscoveryRegistryGatewayAPIv1Beta1IstioNonCollisionAndGroupQualificatio
 			}
 		}
 	})
+}
+
+type mixedVersionDiscoveryFake struct {
+	version   *version.Info
+	preferred []*metav1.APIResourceList
+	groups    []*metav1.APIGroup
+	allLists  []*metav1.APIResourceList
+}
+
+func (f *mixedVersionDiscoveryFake) ServerVersion() (*version.Info, error) {
+	return f.version, nil
+}
+
+func (f *mixedVersionDiscoveryFake) ServerPreferredResources() ([]*metav1.APIResourceList, error) {
+	return f.preferred, nil
+}
+
+func (f *mixedVersionDiscoveryFake) ServerGroupsAndResources() ([]*metav1.APIGroup, []*metav1.APIResourceList, error) {
+	return f.groups, f.allLists, nil
+}
+
+func TestDiscoveryRegistryMixedVersionNetworkingGKEIO(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("restHelper ServerGroupsAndResources iterates all APIGroup Versions", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/version":
+				_ = json.NewEncoder(w).Encode(version.Info{Major: "1", Minor: "31", GitVersion: "v1.31.2-gke.100"})
+			case "/api/v1":
+				_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+					GroupVersion: "v1",
+					APIResources: []metav1.APIResource{{Name: "pods", Namespaced: true, Kind: "Pod"}},
+				})
+			case "/apis":
+				_ = json.NewEncoder(w).Encode(metav1.APIGroupList{
+					Groups: []metav1.APIGroup{
+						{
+							Name: "networking.gke.io",
+							PreferredVersion: metav1.GroupVersionForDiscovery{
+								GroupVersion: "networking.gke.io/v1",
+								Version:      "v1",
+							},
+							Versions: []metav1.GroupVersionForDiscovery{
+								{GroupVersion: "networking.gke.io/v1", Version: "v1"},
+								{GroupVersion: "networking.gke.io/v1beta1", Version: "v1beta1"},
+								{GroupVersion: "networking.gke.io/v1alpha3", Version: "v1alpha3"},
+								{GroupVersion: "networking.gke.io/v1alpha1", Version: "v1alpha1"},
+							},
+						},
+					},
+				})
+			case "/apis/networking.gke.io/v1":
+				_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+					GroupVersion: "networking.gke.io/v1",
+					APIResources: []metav1.APIResource{{Name: "servicenetworkendpointgroups", Namespaced: true, Kind: "ServiceNetworkEndpointGroup", ShortNames: []string{"sneg"}}},
+				})
+			case "/apis/networking.gke.io/v1beta1":
+				_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+					GroupVersion: "networking.gke.io/v1beta1",
+					APIResources: []metav1.APIResource{{Name: "servicenetworkendpointgroups", Namespaced: true, Kind: "ServiceNetworkEndpointGroup"}},
+				})
+			case "/apis/networking.gke.io/v1alpha3":
+				_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+					GroupVersion: "networking.gke.io/v1alpha3",
+					APIResources: []metav1.APIResource{{Name: "fqdnnetworkpolicies", Namespaced: true, Kind: "FQDNNetworkPolicy", ShortNames: []string{"fqdnnp"}}},
+				})
+			case "/apis/networking.gke.io/v1alpha1":
+				_ = json.NewEncoder(w).Encode(metav1.APIResourceList{
+					GroupVersion: "networking.gke.io/v1alpha1",
+					APIResources: []metav1.APIResource{
+						{Name: "fqdnnetworkpolicies", Namespaced: true, Kind: "FQDNNetworkPolicy"},
+						{Name: "networkloggings", Namespaced: false, Kind: "NetworkLogging", ShortNames: []string{"netlog"}},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		reader, err := k8s.NewDirectReaderFromRESTConfigForTest(&rest.Config{Host: srv.URL}, "dpv2-mixed")
+		if err != nil {
+			t.Fatalf("NewDirectReaderFromRESTConfigForTest: %v", err)
+		}
+		defer reader.Close()
+
+		caps, err := reader.Capabilities(ctx)
+		if err != nil {
+			t.Fatalf("Capabilities: %v", err)
+		}
+		if !caps.DataplaneV2 || !caps.FQDNNetworkPolicy || !caps.NetworkLogging {
+			t.Fatalf("Capabilities = %+v, want DataplaneV2=true FQDNNetworkPolicy=true NetworkLogging=true", caps)
+		}
+		gotFQDN, ok, err := reader.PreferredGVR(ctx, engine.GVRFQDNNetworkPolicies, engine.GVRFQDNNetworkPoliciesV1Alpha1)
+		if err != nil || !ok || gotFQDN != engine.GVRFQDNNetworkPolicies {
+			t.Errorf("PreferredGVR(fqdnnp) = (%+v, %v, %v), want %+v", gotFQDN, ok, err, engine.GVRFQDNNetworkPolicies)
+		}
+		gotSNEG, ok, err := reader.PreferredGVR(ctx, engine.GVRServiceNetworkEndpointGroups, engine.GVRServiceNetworkEndpointGroupsV1Beta1)
+		if err != nil || !ok || gotSNEG != engine.GVRServiceNetworkEndpointGroups {
+			t.Errorf("PreferredGVR(sneg) = (%+v, %v, %v), want %+v", gotSNEG, ok, err, engine.GVRServiceNetworkEndpointGroups)
+		}
+		for _, tc := range []struct {
+			alias string
+			want  engine.GVR
+		}{
+			{"fqdnnp", engine.GVRFQDNNetworkPolicies},
+			{"fqdnnetworkpolicies.networking.gke.io", engine.GVRFQDNNetworkPolicies},
+			{"netlog", engine.GVRNetworkLoggings},
+			{"networkloggings.networking.gke.io", engine.GVRNetworkLoggings},
+			{"sneg", engine.GVRServiceNetworkEndpointGroups},
+			{"servicenetworkendpointgroups.networking.gke.io", engine.GVRServiceNetworkEndpointGroups},
+		} {
+			got, err := reader.ResolveGVR(ctx, tc.alias)
+			if err != nil || got != tc.want {
+				t.Errorf("ResolveGVR(%q) = (%+v, %v), want %+v", tc.alias, got, err, tc.want)
+			}
+		}
+	})
+
+	t.Run("DiscoveryRegistry queries ServerGroupsAndResources first and ranks versions", func(t *testing.T) {
+		t.Parallel()
+		src := &mixedVersionDiscoveryFake{
+			version: &version.Info{Major: "1", Minor: "30", GitVersion: "v1.30.0"},
+			preferred: []*metav1.APIResourceList{
+				{
+					GroupVersion: "networking.gke.io/v1",
+					APIResources: []metav1.APIResource{{Name: "servicenetworkendpointgroups", Namespaced: true}},
+				},
+			},
+			allLists: []*metav1.APIResourceList{
+				{
+					GroupVersion: "networking.gke.io/v1alpha1",
+					APIResources: []metav1.APIResource{
+						{Name: "fqdnnetworkpolicies", Namespaced: true},
+						{Name: "networkloggings", Namespaced: false},
+					},
+				},
+				{
+					GroupVersion: "networking.gke.io/v1alpha3",
+					APIResources: []metav1.APIResource{{Name: "fqdnnetworkpolicies", Namespaced: true}},
+				},
+				{
+					GroupVersion: "networking.gke.io/v1beta1",
+					APIResources: []metav1.APIResource{{Name: "servicenetworkendpointgroups", Namespaced: true}},
+				},
+				{
+					GroupVersion: "networking.gke.io/v1",
+					APIResources: []metav1.APIResource{{Name: "servicenetworkendpointgroups", Namespaced: true}},
+				},
+			},
+		}
+		reg := k8s.NewDiscoveryRegistry(src)
+		caps, err := reg.Capabilities(ctx)
+		if err != nil {
+			t.Fatalf("Capabilities: %v", err)
+		}
+		if !caps.DataplaneV2 || !caps.FQDNNetworkPolicy || !caps.NetworkLogging {
+			t.Fatalf("Capabilities = %+v, want DataplaneV2+FQDNNetworkPolicy+NetworkLogging true", caps)
+		}
+		if got, err := reg.ResolveGVR(ctx, "fqdnnp"); err != nil || got != engine.GVRFQDNNetworkPolicies {
+			t.Errorf("ResolveGVR(fqdnnp) = (%+v, %v), want v1alpha3", got, err)
+		}
+		if got, err := reg.ResolveGVR(ctx, "sneg"); err != nil || got != engine.GVRServiceNetworkEndpointGroups {
+			t.Errorf("ResolveGVR(sneg) = (%+v, %v), want v1", got, err)
+		}
+
+		// Cluster with v1alpha1-only fqdnnetworkpolicies registers family aliases on v1alpha1.
+		v1a1Only := &mixedVersionDiscoveryFake{
+			allLists: []*metav1.APIResourceList{
+				{
+					GroupVersion: "networking.gke.io/v1alpha1",
+					APIResources: []metav1.APIResource{{Name: "fqdnnetworkpolicies", Namespaced: true}},
+				},
+			},
+		}
+		regAlpha1 := k8s.NewDiscoveryRegistry(v1a1Only)
+		if got, err := regAlpha1.ResolveGVR(ctx, "fqdnnp"); err != nil || got != engine.GVRFQDNNetworkPoliciesV1Alpha1 {
+			t.Errorf("v1alpha1-only ResolveGVR(fqdnnp) = (%+v, %v), want %+v", got, err, engine.GVRFQDNNetworkPoliciesV1Alpha1)
+		}
+		if got, ok, err := regAlpha1.PreferredGVR(ctx, engine.GVRFQDNNetworkPolicies, engine.GVRFQDNNetworkPoliciesV1Alpha1); err != nil || !ok || got != engine.GVRFQDNNetworkPoliciesV1Alpha1 {
+			t.Errorf("v1alpha1-only PreferredGVR = (%+v, %v, %v), want v1alpha1", got, ok, err)
+		}
+	})
+}
+
+func TestRestHelperCheckAccessSubresourceSplit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	type capturedAttrs struct {
+		Namespace   string `json:"namespace"`
+		Verb        string `json:"verb"`
+		Group       string `json:"group"`
+		Version     string `json:"version"`
+		Resource    string `json:"resource"`
+		Subresource string `json:"subresource"`
+		Name        string `json:"name"`
+	}
+	var seen []capturedAttrs
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/selfsubjectaccessreviews") {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			Spec struct {
+				ResourceAttributes capturedAttrs `json:"resourceAttributes"`
+			} `json:"spec"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		seen = append(seen, body.Spec.ResourceAttributes)
+		mu.Unlock()
+
+		attrs := body.Spec.ResourceAttributes
+		if attrs.Group == "apps" && attrs.Resource == "deployments" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		allowed := attrs.Resource == "pods" && attrs.Subresource == "proxy" && attrs.Verb == "get"
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"status":{"allowed":%t}}`, allowed)
+	}))
+	defer srv.Close()
+
+	reader, err := k8s.NewDirectReaderFromRESTConfigForTest(&rest.Config{Host: srv.URL}, "subres-gke")
+	if err != nil {
+		t.Fatalf("NewDirectReaderFromRESTConfigForTest: %v", err)
+	}
+	defer reader.Close()
+
+	ok, err := reader.CanI(ctx, "kube-system", engine.GVR{Version: "v1", Resource: "pods/proxy"}, "", "get")
+	if err != nil || !ok {
+		t.Fatalf("CanI(pods/proxy) = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	okList, err := reader.CanI(ctx, "kube-system", engine.GVRPods, "", "list")
+	if err != nil || okList {
+		t.Fatalf("CanI(pods) = (%v, %v), want (false, nil)", okList, err)
+	}
+
+	_, err403 := reader.CanI(ctx, "prod", engine.GVRDeployments, "api", "patch")
+	if !errors.Is(err403, engine.ErrForbidden) {
+		t.Fatalf("CanI(apps/deployments 403) = %v, want ErrForbidden", err403)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 3 {
+		t.Fatalf("captured SSAR calls = %d, want 3", len(seen))
+	}
+	if seen[0].Resource != "pods" || seen[0].Subresource != "proxy" || seen[0].Namespace != "kube-system" {
+		t.Errorf("seen[0] = %+v, want resource=pods subresource=proxy ns=kube-system", seen[0])
+	}
+	if seen[1].Resource != "pods" || seen[1].Subresource != "" {
+		t.Errorf("seen[1] = %+v, want resource=pods empty subresource", seen[1])
+	}
+	if seen[2].Resource != "deployments" || seen[2].Subresource != "" || seen[2].Name != "api" {
+		t.Errorf("seen[2] = %+v, want resource=deployments empty subresource", seen[2])
+	}
 }

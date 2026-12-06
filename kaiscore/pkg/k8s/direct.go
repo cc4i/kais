@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -34,6 +35,12 @@ type ClusterHelper interface {
 	CheckAccess(ctx context.Context, ns string, gvr engine.GVR, name, verb string) (bool, error)
 }
 
+// PodProxyGetter is optionally implemented by ClusterHelper backends to execute bounded
+// read-only HTTP GET requests via the Kubernetes API server pod proxy subresource.
+type PodProxyGetter interface {
+	ProxyGet(ctx context.Context, ns, pod, port, subPath string, maxBytes int64) ([]byte, int, error)
+}
+
 type canICacheEntry struct {
 	allowed bool
 	expires time.Time
@@ -48,9 +55,13 @@ type DirectReader struct {
 	contextName string
 	metricsRing *MetricsRing
 	httpClient  *http.Client
+	airgapped   atomic.Bool
 
 	canIMu    sync.RWMutex
 	canICache map[string]canICacheEntry
+
+	anetdMu      sync.Mutex
+	anetdSamples map[string]anetdNodeSample
 }
 
 // NewDirectReader creates a DirectReader over a dynamic client and narrow ClusterHelper.
@@ -62,13 +73,26 @@ func NewDirectReader(helper ClusterHelper, dyn dynamic.Interface, contextName st
 		disc = NewDiscoveryRegistry(nil)
 	}
 	return &DirectReader{
-		helper:      helper,
-		dyn:         dyn,
-		discovery:   disc,
-		contextName: contextName,
-		metricsRing: NewMetricsRing(60),
-		canICache:   make(map[string]canICacheEntry),
+		helper:       helper,
+		dyn:          dyn,
+		discovery:    disc,
+		contextName:  contextName,
+		metricsRing:  NewMetricsRing(60),
+		canICache:    make(map[string]canICacheEntry),
+		anetdSamples: make(map[string]anetdNodeSample),
 	}
+}
+
+// SetAirgapped configures airgapped host validation for out-of-band endpoints such as Hubble Relay.
+func (d *DirectReader) SetAirgapped(airgapped bool) {
+	if d == nil {
+		return
+	}
+	d.airgapped.Store(airgapped)
+}
+
+func (d *DirectReader) isAirgapped() bool {
+	return d != nil && d.airgapped.Load()
 }
 
 // Capabilities returns cached server version and API feature availability.

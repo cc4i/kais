@@ -1300,3 +1300,76 @@ func TestLoadUIMouseAndInvalidAirgapURLSanitization(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigMCPPresetHubbleHTTPAndStdio(t *testing.T) {
+	t.Parallel()
+
+	if config.MCPPresetHubble != "hubble" {
+		t.Fatalf("MCPPresetHubble = %q, want hubble", config.MCPPresetHubble)
+	}
+
+	// 1. Valid HTTP and stdio Hubble presets under airgapped=true.
+	dir := t.TempDir()
+	writeKaisYAML(t, dir, `apiVersion: kais.io/v1alpha1
+airgapped: true
+mcp:
+  servers:
+    - name: hubble-http
+      preset: hubble
+      url: http://127.0.0.1:4245/mcp
+      apiKeyEnv: HUBBLE_MCP_TOKEN
+    - name: hubble-cli
+      preset: hubble
+      transport: stdio
+      command: hubble
+      args: ["observe", "-o", "json"]
+      envFrom: ["HUBBLE_SERVER"]
+`)
+	cfg, err := config.Load(config.LoadOptions{ConfigDir: dir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load valid Hubble presets failed: %v", err)
+	}
+	if len(cfg.MCP.Servers) != 2 {
+		t.Fatalf("servers len = %d, want 2", len(cfg.MCP.Servers))
+	}
+	h0 := cfg.MCP.Servers[0]
+	if h0.Preset != config.MCPPresetHubble || h0.APIKeyHeader != "Authorization" || h0.AuthPrefix != "Bearer " || !h0.ReadOnly {
+		t.Errorf("http hubble preset defaults = %+v", h0)
+	}
+	h1 := cfg.MCP.Servers[1]
+	if h1.Preset != config.MCPPresetHubble || h1.Transport != config.MCPTransportStdio || h1.Command != "hubble" || !h1.ReadOnly {
+		t.Errorf("stdio hubble preset = %+v", h1)
+	}
+
+	// 2. Public HTTP Hubble endpoint fails closed under airgapped=true; KUBECONFIG blocked in envFrom.
+	badAirDir := t.TempDir()
+	writeKaisYAML(t, badAirDir, `apiVersion: kais.io/v1alpha1
+airgapped: true
+mcp:
+  servers:
+    - name: hubble-pub
+      preset: hubble
+      url: https://hubble.public.example/mcp
+`)
+	_, err = config.Load(config.LoadOptions{ConfigDir: badAirDir, K9sConfigDir: t.TempDir()})
+	var aerr *config.AirgappedViolationError
+	if !errors.As(err, &aerr) {
+		t.Fatalf("airgap public hubble err = %T (%v), want *config.AirgappedViolationError", err, err)
+	}
+
+	badEnvDir := t.TempDir()
+	writeKaisYAML(t, badEnvDir, `apiVersion: kais.io/v1alpha1
+mcp:
+  servers:
+    - name: hubble-kube
+      preset: hubble
+      transport: stdio
+      command: hubble
+      envFrom: ["KUBECONFIG"]
+`)
+	_, err = config.Load(config.LoadOptions{ConfigDir: badEnvDir, K9sConfigDir: t.TempDir()})
+	var verr *config.ValidationError
+	if !errors.As(err, &verr) {
+		t.Fatalf("forbidden envFrom err = %T (%v), want *config.ValidationError", err, err)
+	}
+}

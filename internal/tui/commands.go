@@ -82,6 +82,9 @@ var commandSpecs = []CommandSpec{
 	{Verb: "pv", Aliases: []string{"persistentvolume", "persistentvolumes"}, Category: CategoryResources, Usage: ":pv", Summary: "PersistentVolumes"},
 	{Verb: "eps", Aliases: []string{"endpointslice", "endpointslices"}, Category: CategoryResources, Usage: ":eps [-n ns]", Summary: "EndpointSlices table"},
 	{Verb: "netpol", Aliases: []string{"networkpolicy", "networkpolicies"}, Category: CategoryResources, Usage: ":netpol [-n ns]", Summary: "NetworkPolicies"},
+	{Verb: "fqdnnp", Aliases: []string{"fqdnnetworkpolicy", "fqdnnetworkpolicies"}, Category: CategoryResources, Usage: ":fqdnnp [-n ns]", Summary: "FQDNNetworkPolicies (DPv2)"},
+	{Verb: "netlog", Aliases: []string{"networklogging", "networkloggings"}, Category: CategoryResources, Usage: ":netlog", Summary: "NetworkLoggings (DPv2)"},
+	{Verb: "sneg", Aliases: []string{"servicenetworkendpointgroup", "servicenetworkendpointgroups"}, Category: CategoryResources, Usage: ":sneg [-n ns]", Summary: "ServiceNetworkEndpointGroups"},
 	{Verb: "pdb", Aliases: []string{"poddisruptionbudget", "poddisruptionbudgets"}, Category: CategoryResources, Usage: ":pdb [-n ns]", Summary: "PodDisruptionBudgets"},
 	{Verb: "hpa", Aliases: []string{"horizontalpodautoscaler", "horizontalpodautoscalers"}, Category: CategoryResources, Usage: ":hpa [-n ns]", Summary: "HorizontalPodAutoscalers"},
 	{Verb: "crd", Aliases: []string{"crds", "customresourcedefinition", "customresourcedefinitions"}, Category: CategoryResources, Usage: ":crd", Summary: "CustomResourceDefinitions"},
@@ -98,6 +101,7 @@ var commandSpecs = []CommandSpec{
 	{Verb: "describe", Category: CategoryInspection, Usage: ":describe <target>", Summary: "Redacted summary & YAML", TakesArgs: true, ArgKind: ArgTarget},
 	{Verb: "yaml", Category: CategoryInspection, Usage: ":yaml <target>", Summary: "Redacted YAML manifest", TakesArgs: true, ArgKind: ArgTarget},
 	{Verb: "logs", Category: CategoryInspection, Usage: ":logs <target>", Summary: "Redacted pod/container logs", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "flows", Aliases: []string{"hubble"}, Category: CategoryInspection, Usage: ":flows [target] [--verdict DROPPED]", Summary: "Live Hubble eBPF flows", TakesArgs: true, ArgKind: ArgTarget},
 	{Verb: "health", Category: CategoryInspection, Usage: ":health", Summary: "Cluster health report"},
 	{Verb: "upgrade-check", Category: CategoryInspection, Usage: ":upgrade-check", Summary: "K8s upgrade readiness"},
 
@@ -299,6 +303,9 @@ func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []ca
 		last := prevArgs[len(prevArgs)-1]
 		if last == "-n" || last == "--namespace" {
 			return stringPoolSeeds(cache.Namespaces, CategoryResources, "Namespace scope")
+		}
+		if (verb == "flows" || verb == "hubble") && last == "--verdict" {
+			return stringPoolSeeds([]string{"DROPPED", "FORWARDED", "AUDIT", "ERROR"}, CategoryInspection, "Hubble flow verdict")
 		}
 	}
 
