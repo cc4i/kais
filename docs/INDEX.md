@@ -37,7 +37,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 |---|---|---|---|
 | [2026-12-06-gke-dataplane-v2-ebpf-observability-intent.md](intent/2026-12-06-gke-dataplane-v2-ebpf-observability-intent.md) | intent | accepted | - |
 | [2026-12-06-gke-dataplane-v2-ebpf-observability-design.md](specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md) | spec | approved | - |
-| [2026-12-06-gke-dataplane-v2-ebpf-observability-plan.md](plans/2026-12-06-gke-dataplane-v2-ebpf-observability-plan.md) | plan | in-progress | - |
+| [2026-12-06-gke-dataplane-v2-ebpf-observability-plan.md](plans/2026-12-06-gke-dataplane-v2-ebpf-observability-plan.md) | plan | shipped | ffeaa89 |
 
 ## kopilot-live-voice-steering
 
