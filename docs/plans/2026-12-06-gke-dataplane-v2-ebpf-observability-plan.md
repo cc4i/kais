@@ -1,7 +1,8 @@
 ---
 slug: gke-dataplane-v2-ebpf-observability
 kind: plan
-status: in-progress
+status: shipped
+shipped: c8bcce3
 parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
 **Linked Spec**: [`docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md`](../specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md)  
 **Author**: @architect  
 **Date**: 2026-12-06  
-**Status**: In Progress  
+**Status**: Shipped  
 
 ---
 
@@ -180,7 +181,7 @@ parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
   - In `kaiscore/cmd/kais-cli/cli_test.go`, update `cli_test.go:342` (`13 -> 17`) and add `TestHealthAnalyzers17CountAndCLIJSON` (Carry-Over `health-analyzers-17-count-cli-json`), `TestCLIDashNetAndPerfDegradedSources` (Carry-Over `dash-net-perf-degraded-sources` CLI slice), `TestCLIAirgapPropagatesToDirectReader` (Carry-Over `airgapped-hubble-relay-non-local-block` CLI slice), and `fqdnnp`/`netlog`/`sneg`/`flows` CLI rendering tests. Confirm Red failure.
 - [x] **Step 4.2 (Green)**:
   - Update `kaiscore/cmd/kais-cli/root.go` and `kaiscore/cmd/kais-cli/format.go` per Spec Section 3.3.E.3 & `AirgapConfigurable` wiring.
-- [ ] **Step 4.3 (Refactor, Docs & Full Verification Proof)**:
+- [x] **Step 4.3 (Refactor, Docs & Full Verification Proof)**:
   - Update `docs/FEATURE-MAP.md` (Sections 3 & 4), stamp `docs/plans/2026-12-06-gke-dataplane-v2-ebpf-observability-plan.md` `status: in-progress -> shipped` with `shipped: <sha>`, update `docs/plans/00-ROADMAP.md` (`IN_CONSTRUCTION -> COMPLETED`), tick all Carry-Over and Plan checkboxes, regenerate `docs/INDEX.md` (`make docs-index`), and verify every Section 5 command exits `0` including `CGO_ENABLED=0 make build-cli` (`< 35 MiB`).
 
 ---
@@ -200,11 +201,11 @@ parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `GOPROXY=off make verify` exits code `0` (`0 issues.` across both Go modules, `-race` tests green, `check_docs_chain.py`, `check_feature_map.py`, zero `TODO:`/`FIXME:` stubs).
-- [ ] **Command**: `GOPROXY=off make eval && make check-bands` exits code `0` (`47/47` checks, SHA-256 dataset lock verified, mutant graders caught).
-- [ ] **Command**: `GOPROXY=off CGO_ENABLED=0 make build-cli && GOPROXY=off make build` exits code `0` with `bin/kais-cli` strictly `< 35 MiB`.
-- [ ] **Command**: `(cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...) && GOPROXY=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...` exits code `0`.
-- [ ] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
+- [x] **Command**: `GOPROXY=off make verify` exits code `0` (`0 issues.` across both Go modules, `-race` tests green, `check_docs_chain.py`, `check_feature_map.py`, zero `TODO:`/`FIXME:` stubs).
+- [x] **Command**: `GOPROXY=off make eval && make check-bands` exits code `0` (`47/47` checks, SHA-256 dataset lock verified, mutant graders caught).
+- [x] **Command**: `GOPROXY=off CGO_ENABLED=0 make build-cli && GOPROXY=off make build` exits code `0` with `bin/kais-cli` strictly `< 35 MiB`.
+- [x] **Command**: `(cd kaiscore && GOPROXY=off GOWORK=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...) && GOPROXY=off GOOS=windows go vet ./... && golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...` exits code `0`.
+- [x] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
 
 ---
 
