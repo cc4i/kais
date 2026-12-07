@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -202,6 +204,20 @@ type patchToolArgs struct {
 	Resource  string `json:"resource" jsonschema:"resource kind, plural, or short name"`
 	Name      string `json:"name" jsonschema:"object name"`
 	PatchJSON string `json:"patchJson" jsonschema:"JSON merge patch document"`
+}
+
+type dataplaneSignalsArgs struct {
+	Namespace string   `json:"namespace,omitempty" jsonschema:"namespace; defaults to the workspace namespace"`
+	Workload  string   `json:"workload,omitempty" jsonschema:"optional workload name to scope target pods and nodes"`
+	NodeNames []string `json:"nodeNames,omitempty" jsonschema:"optional target node names"`
+}
+
+type networkFlowsArgs struct {
+	Namespace string `json:"namespace,omitempty" jsonschema:"namespace; defaults to the workspace namespace"`
+	Workload  string `json:"workload,omitempty" jsonschema:"optional workload name filter"`
+	Pod       string `json:"pod,omitempty" jsonschema:"optional pod name filter"`
+	Verdict   string `json:"verdict,omitempty" jsonschema:"optional verdict filter: DROPPED, FORWARDED, ERROR, or AUDIT"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"maximum flows to return (default 50, max 200)"`
 }
 
 func truncateUTF8(s string, limit int) (string, bool) {
@@ -469,7 +485,7 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 
 	if err := add(functiontool.New(functiontool.Config{
 		Name:        "get_cluster_health",
-		Description: "Run the 13 deterministic RBAC/API-isolated Kubernetes health analyzers and return correlated findings.",
+		Description: "Run the 17 deterministic RBAC/API-isolated Kubernetes health analyzers and return correlated findings.",
 	}, func(ctx agent.Context, args namespaceArgs) (map[string]any, error) {
 		d.sc.toolMu.Lock()
 		defer d.sc.toolMu.Unlock()
@@ -539,5 +555,349 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		return nil, fmt.Errorf("build run_upgrade_check tool: %w", err)
 	}
 
+	if err := add(functiontool.New(functiontool.Config{
+		Name:        "get_dataplane_signals",
+		Description: "Inspect read-only GKE Dataplane V2 / Cilium eBPF kernel telemetry (policy drops, TCP RST rate, conntrack usage, anetd health) with graceful GMP fallback guidance on Autopilot.",
+	}, func(ctx agent.Context, args dataplaneSignalsArgs) (map[string]any, error) {
+		return d.runDataplaneSignalsTool(ctx, args)
+	})); err != nil {
+		return nil, fmt.Errorf("build get_dataplane_signals tool: %w", err)
+	}
+
+	if err := add(functiontool.New(functiontool.Config{
+		Name:        "get_network_flows",
+		Description: "Inspect bounded, sanitized live Hubble eBPF network flow verdicts (FORWARDED/DROPPED/ERROR) without packet payloads or query strings.",
+	}, func(ctx agent.Context, args networkFlowsArgs) (map[string]any, error) {
+		return d.runNetworkFlowsTool(ctx, args)
+	})); err != nil {
+		return nil, fmt.Errorf("build get_network_flows tool: %w", err)
+	}
+
 	return tools, nil
+}
+
+func (d toolDeps) runDataplaneSignalsTool(ctx agent.Context, args dataplaneSignalsArgs) (map[string]any, error) {
+	d.sc.toolMu.Lock()
+	defer d.sc.toolMu.Unlock()
+	_, reader, err := d.sc.Current()
+	if err != nil {
+		return nil, err
+	}
+	ns, _ := d.scopedNamespace(engine.GVRPods, args.Namespace, false)
+	ntp, ok := reader.(engine.NetworkTelemetryProvider)
+	if !ok {
+		return map[string]any{
+			"available":      false,
+			"source":         "unavailable",
+			"namespace":      ns,
+			"degradedReason": "cluster reader does not implement NetworkTelemetryProvider (configure MCPPresetPrometheus for GMP PromQL)",
+		}, nil
+	}
+	nodeNames := normalizeUniqueStrings(args.NodeNames)
+	var podNames []string
+	if len(nodeNames) == 0 && strings.TrimSpace(args.Workload) != "" {
+		nodeNames, podNames = resolveWorkloadNodeAndPodScope(ctx, reader, ns, strings.TrimSpace(args.Workload))
+	}
+	sig, err := ntp.NetworkSignals(ctx, engine.NetworkSignalsQuery{
+		Namespace: ns,
+		NodeNames: nodeNames,
+		PodNames:  podNames,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if sig == nil {
+		return map[string]any{
+			"available":      false,
+			"source":         "unavailable",
+			"namespace":      ns,
+			"degradedReason": "dataplane signals unavailable",
+		}, nil
+	}
+	clean := cloneScrubbedNetworkSignals(sig, d.effectiveScrubber())
+	reasons := make([]map[string]any, 0, min(len(clean.TopDropReasons), maxSummaryItems))
+	for i, r := range clean.TopDropReasons {
+		if i >= maxSummaryItems {
+			break
+		}
+		reasons = append(reasons, map[string]any{
+			"reason":     r.Reason,
+			"direction":  r.Direction,
+			"ratePerSec": r.RatePerS,
+			"total":      r.Total,
+		})
+	}
+	out := map[string]any{
+		"available":          clean.Available,
+		"source":             clean.Source,
+		"namespace":          ns,
+		"egressFlowsPerSec":  clean.EgressFlowsPerS,
+		"ingressFlowsPerSec": clean.IngressFlowsPerS,
+		"dropRatePerSec":     clean.DropRatePerS,
+		"tcpRstRatePerSec":   clean.TCPRSTRatePerS,
+		"icmpRatePerSec":     clean.ICMPRatePerS,
+		"conntrackUsagePct":  clean.ConntrackUsagePct,
+		"bpfMapPressurePct":  clean.BPFMapPressurePct,
+		"healthyAnetdPods":   clean.HealthyAnetdPods,
+		"totalAnetdPods":     clean.TotalAnetdPods,
+		"scrapedNodes":       clean.ScrapedNodes,
+		"dnsAvailable":       clean.DNSAvailable,
+		"httpL7Available":    clean.HTTPL7Available,
+		"topDropReasons":     reasons,
+	}
+	if clean.DNSAvailable {
+		out["dnsErrorRatePerSec"] = clean.DNSErrorRatePerS
+	} else {
+		out["dnsStatus"] = "n/a (DNS off)"
+	}
+	if clean.HTTPL7Available {
+		out["http5xxRatePerSec"] = clean.HTTP5xxRatePerS
+		out["httpP95Ms"] = clean.HTTPP95Ms
+	} else {
+		out["httpL7Status"] = "n/a (L7 off)"
+	}
+	if clean.DegradedReason != "" {
+		out["degradedReason"] = clean.DegradedReason
+	}
+	return out, nil
+}
+
+func (d toolDeps) runNetworkFlowsTool(ctx agent.Context, args networkFlowsArgs) (map[string]any, error) {
+	d.sc.toolMu.Lock()
+	defer d.sc.toolMu.Unlock()
+	_, reader, err := d.sc.Current()
+	if err != nil {
+		return nil, err
+	}
+	ns, _ := d.scopedNamespace(engine.GVRPods, args.Namespace, false)
+	verdict := strings.ToUpper(strings.TrimSpace(args.Verdict))
+	switch verdict {
+	case "", "DROPPED", "FORWARDED", "ERROR", "AUDIT":
+	default:
+		return nil, fmt.Errorf("invalid verdict %q (supported: DROPPED, FORWARDED, ERROR, AUDIT)", args.Verdict)
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	workload := strings.TrimSpace(args.Workload)
+	pod := strings.TrimSpace(args.Pod)
+	targetLabel := pod
+	if targetLabel == "" {
+		targetLabel = workload
+	}
+
+	fp, ok := reader.(engine.NetworkFlowProvider)
+	if !ok {
+		snap := &engine.FlowSnapshot{
+			Available:      false,
+			Source:         "unavailable",
+			DegradedReason: "cluster reader does not implement NetworkFlowProvider (configure Hubble Relay or MCPPresetHubble)",
+		}
+		d.capture(engine.FormatFlowsView(snap, ns, targetLabel, engine.TierSystem2Deep, "", nil))
+		return map[string]any{
+			"available":       false,
+			"source":          "unavailable",
+			"namespace":       ns,
+			"dnsAvailable":    false,
+			"httpL7Available": false,
+			"flows":           []any{},
+			"totalCount":      0,
+			"truncated":       false,
+			"degradedReason":  snap.DegradedReason,
+		}, nil
+	}
+
+	snap, err := fp.GetFlows(ctx, engine.FlowQuery{
+		Namespace: ns,
+		Workload:  workload,
+		Pod:       pod,
+		Verdict:   verdict,
+		Limit:     limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if snap == nil {
+		snap = &engine.FlowSnapshot{Available: false, Source: "unavailable"}
+	}
+	clean := cloneScrubbedFlowSnapshot(snap, d.effectiveScrubber())
+	d.capture(engine.FormatFlowsView(clean, ns, targetLabel, engine.TierSystem2Deep, "", nil))
+
+	flowRows := make([]map[string]any, 0, min(len(clean.Flows), maxListRowsForModel))
+	for i, f := range clean.Flows {
+		if i >= maxListRowsForModel {
+			break
+		}
+		row := map[string]any{
+			"verdict":     f.Verdict,
+			"direction":   f.Direction,
+			"source":      f.Source,
+			"destination": f.Destination,
+			"protocol":    f.Protocol,
+			"port":        f.Port,
+		}
+		if !f.Timestamp.IsZero() {
+			row["timestamp"] = f.Timestamp.UTC().Format("2006-01-02T15:04:05Z")
+		}
+		switch {
+		case f.L7Summary != "":
+			row["l7Summary"] = f.L7Summary
+		case !clean.HTTPL7Available && strings.EqualFold(f.Protocol, "HTTP"):
+			row["l7Summary"] = "n/a (L7 off)"
+		case !clean.DNSAvailable && strings.EqualFold(f.Protocol, "DNS"):
+			row["l7Summary"] = "n/a (DNS off)"
+		}
+		if f.DropReason != "" {
+			row["dropReason"] = f.DropReason
+		}
+		flowRows = append(flowRows, row)
+	}
+	out := map[string]any{
+		"available":       clean.Available,
+		"source":          clean.Source,
+		"namespace":       ns,
+		"dnsAvailable":    clean.DNSAvailable,
+		"httpL7Available": clean.HTTPL7Available,
+		"flows":           flowRows,
+		"totalCount":      len(clean.Flows),
+		"truncated":       len(clean.Flows) > maxListRowsForModel,
+	}
+	if clean.DegradedReason != "" {
+		out["degradedReason"] = clean.DegradedReason
+	}
+	return out, nil
+}
+
+func (d toolDeps) effectiveScrubber() *redact.Scrubber {
+	if d.scrubber != nil {
+		return d.scrubber
+	}
+	return redact.DefaultScrubber()
+}
+
+func cloneScrubbedNetworkSignals(sig *engine.NetworkSignals, s *redact.Scrubber) *engine.NetworkSignals {
+	cp := *sig
+	if len(sig.TopDropReasons) > 0 {
+		cp.TopDropReasons = append([]engine.DropReasonCount(nil), sig.TopDropReasons...)
+	}
+	scrubNetworkSignalsInPlace(&cp, s)
+	return &cp
+}
+
+func cloneScrubbedFlowSnapshot(snap *engine.FlowSnapshot, s *redact.Scrubber) *engine.FlowSnapshot {
+	cp := *snap
+	cp.Source = scrubTextFull(cp.Source, s)
+	cp.DegradedReason = scrubTextFull(cp.DegradedReason, s)
+	if len(snap.Flows) > 0 {
+		cp.Flows = make([]engine.NetworkFlow, len(snap.Flows))
+		for i, f := range snap.Flows {
+			f.Verdict = scrubTextFull(f.Verdict, s)
+			f.Direction = scrubTextFull(f.Direction, s)
+			f.Source = scrubTextFull(f.Source, s)
+			f.Destination = scrubTextFull(stripURLQueryAndFragment(f.Destination), s)
+			f.Protocol = scrubTextFull(f.Protocol, s)
+			f.L7Summary = scrubTextFull(stripURLQueryAndFragment(f.L7Summary), s)
+			f.DropReason = scrubTextFull(f.DropReason, s)
+			cp.Flows[i] = f
+		}
+	}
+	return &cp
+}
+
+func stripURLQueryAndFragment(raw string) string {
+	if raw == "" || !strings.ContainsAny(raw, "?#") {
+		return raw
+	}
+	fields := strings.Fields(raw)
+	for i, tok := range fields {
+		if idx := strings.IndexAny(tok, "?#"); idx >= 0 {
+			fields[i] = tok[:idx]
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
+func normalizeUniqueStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	var out []string
+	for _, item := range items {
+		t := strings.TrimSpace(item)
+		if t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func resolveWorkloadNodeAndPodScope(ctx context.Context, reader engine.ClusterReader, ns, workload string) (nodeNames, podNames []string) {
+	var selector map[string]string
+	for _, gvr := range []engine.GVR{engine.GVRDeployments, engine.GVRStatefulSets, engine.GVRDaemonSets} {
+		doc, err := reader.Get(ctx, gvr, ns, workload)
+		if err != nil || doc == nil {
+			continue
+		}
+		if spec, ok := doc.Raw["spec"].(map[string]any); ok {
+			if sel, ok := spec["selector"].(map[string]any); ok {
+				if ml, ok := sel["matchLabels"].(map[string]any); ok && len(ml) > 0 {
+					selector = make(map[string]string, len(ml))
+					for k, v := range ml {
+						selector[k] = fmt.Sprint(v)
+					}
+					break
+				}
+			}
+		}
+	}
+	pods, err := reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: ns})
+	if err != nil {
+		return nil, nil
+	}
+	seenNodes := make(map[string]bool)
+	seenPods := make(map[string]bool)
+	for _, p := range pods {
+		if !podMatchesWorkloadScope(p, selector, workload) {
+			continue
+		}
+		if name := strings.TrimSpace(p.Ref.Name); name != "" && !seenPods[name] {
+			seenPods[name] = true
+			podNames = append(podNames, name)
+		}
+		if spec, ok := p.Raw["spec"].(map[string]any); ok {
+			if nn, ok := spec["nodeName"].(string); ok {
+				nn = strings.TrimSpace(nn)
+				if nn != "" && !seenNodes[nn] {
+					seenNodes[nn] = true
+					nodeNames = append(nodeNames, nn)
+				}
+			}
+		}
+	}
+	sort.Strings(nodeNames)
+	sort.Strings(podNames)
+	return nodeNames, podNames
+}
+
+func podMatchesWorkloadScope(pod engine.ResourceDoc, selector map[string]string, workload string) bool {
+	if len(selector) > 0 {
+		allMatch := true
+		for k, v := range selector {
+			if pod.Labels[k] != v {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return true
+		}
+	}
+	return pod.Ref.Name == workload || strings.HasPrefix(pod.Ref.Name, workload+"-") || pod.Labels["app"] == workload
 }

@@ -72,7 +72,7 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 		if snap != nil && snap.DegradedReason != "" {
 			reason = snap.DegradedReason
 		}
-		rep.DegradedSources = append(rep.DegradedSources, reason)
+		rep.DegradedSources = appendUniqueString(rep.DegradedSources, c.scrubTelemetry(reason))
 	} else {
 		var totalPeriods, totalThrottled uint64
 		minHeadroom := 100.0
@@ -215,7 +215,7 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 		if lErr != nil || rc == nil {
 			continue
 		}
-		lRep, samples, parseErr := ExtractLogMetrics(rc, c.scrubber, p.Ref, 5.0)
+		lRep, samples, parseErr := ExtractLogMetrics(rc, c.effectiveScrubber(), p.Ref, 5.0)
 		_ = rc.Close()
 		if parseErr != nil {
 			continue
@@ -237,6 +237,9 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 		}
 	}
 	rep.LogErrorRatePerMin = math.Round((float64(totalErrLines)/5.0)*100) / 100
+
+	// 10. Optional Dataplane V2 / Cilium eBPF network signals (node-scoped).
+	c.collectNetworkSignals(ctx, ns, matchedPods, rep)
 
 	sort.Strings(rep.DegradedSources)
 	rep.Summary = buildPerformanceSummary(rep)
@@ -366,8 +369,171 @@ func buildPerformanceSummary(r *engine.AppPerformanceReport) string {
 	if r.LogErrorRatePerMin > 0 || r.LatencyP95Ms >= 250 {
 		parts = append(parts, fmt.Sprintf("logs %.1f err/m, p95=%.0fms", r.LogErrorRatePerMin, r.LatencyP95Ms))
 	}
+	if ns := r.NetworkSignals; ns != nil && ns.Available {
+		if ns.DropRatePerS > 0 {
+			dropPart := fmt.Sprintf("eBPF drops %.1f/s", ns.DropRatePerS)
+			if len(ns.TopDropReasons) > 0 && strings.TrimSpace(ns.TopDropReasons[0].Reason) != "" {
+				dropPart = fmt.Sprintf("eBPF drops %.1f/s (%s)", ns.DropRatePerS, strings.TrimSpace(ns.TopDropReasons[0].Reason))
+			}
+			parts = append(parts, dropPart)
+		}
+		if ns.TCPRSTRatePerS >= 5 {
+			parts = append(parts, fmt.Sprintf("TCP RST %.1f/s", ns.TCPRSTRatePerS))
+		}
+		if ns.ConntrackUsagePct >= 80 {
+			parts = append(parts, fmt.Sprintf("conntrack %.0f%%", ns.ConntrackUsagePct))
+		}
+		if ns.BPFMapPressurePct >= 80 {
+			parts = append(parts, fmt.Sprintf("BPF map pressure %.0f%%", ns.BPFMapPressurePct))
+		}
+		if ns.TotalAnetdPods > 0 && ns.HealthyAnetdPods < ns.TotalAnetdPods {
+			parts = append(parts, fmt.Sprintf("anetd %d/%d ready", ns.HealthyAnetdPods, ns.TotalAnetdPods))
+		}
+		if ns.DNSAvailable && ns.DNSErrorRatePerS > 0 {
+			parts = append(parts, fmt.Sprintf("DNS %.1f err/s", ns.DNSErrorRatePerS))
+		}
+		if ns.HTTPL7Available && (ns.HTTP5xxRatePerS > 0 || ns.HTTPP95Ms >= 250) {
+			parts = append(parts, fmt.Sprintf("HTTP L7 %.1f 5xx/s, p95=%.0fms", ns.HTTP5xxRatePerS, ns.HTTPP95Ms))
+		}
+	}
 	if len(parts) == 0 {
 		return fmt.Sprintf("Workload %s/%s healthy across K8s-native signals.", r.Target.Namespace, r.Target.Name)
 	}
 	return fmt.Sprintf("Workload %s/%s bottlenecks: %s.", r.Target.Namespace, r.Target.Name, strings.Join(parts, "; "))
+}
+
+func (c *Collector) effectiveScrubber() *redact.Scrubber {
+	if c != nil && c.scrubber != nil {
+		return c.scrubber
+	}
+	return redact.DefaultScrubber()
+}
+
+func (c *Collector) scrubTelemetry(s string) string {
+	if s == "" {
+		return ""
+	}
+	sc := c.effectiveScrubber()
+	return sc.ScrubInlineKV(sc.ScrubText(s))
+}
+
+func (c *Collector) collectNetworkSignals(ctx context.Context, ns string, matchedPods []engine.ResourceDoc, rep *engine.AppPerformanceReport) {
+	ntp, ok := c.reader.(engine.NetworkTelemetryProvider)
+	if !ok {
+		return
+	}
+	nodeNames, podNames := extractWorkloadNodeAndPodNames(matchedPods)
+	sig, err := ntp.NetworkSignals(ctx, engine.NetworkSignalsQuery{
+		Namespace: ns,
+		NodeNames: nodeNames,
+		PodNames:  podNames,
+	})
+	if err != nil && sig == nil {
+		reason := c.scrubTelemetry(fmt.Sprintf("network signals unavailable: %v", err))
+		rep.NetworkSignals = &engine.NetworkSignals{
+			Available:      false,
+			Source:         "unavailable",
+			DegradedReason: reason,
+		}
+		rep.DegradedSources = appendUniqueString(rep.DegradedSources, reason)
+		return
+	}
+	if sig == nil {
+		return
+	}
+	cp := c.sanitizeNetworkSignals(sig)
+	if err != nil && strings.TrimSpace(cp.DegradedReason) == "" {
+		cp.DegradedReason = c.scrubTelemetry(fmt.Sprintf("network signals unavailable: %v", err))
+	}
+	rep.NetworkSignals = cp
+	if reason := strings.TrimSpace(cp.DegradedReason); reason != "" {
+		rep.DegradedSources = appendUniqueString(rep.DegradedSources, reason)
+	}
+}
+
+func (c *Collector) sanitizeNetworkSignals(sig *engine.NetworkSignals) *engine.NetworkSignals {
+	cp := *sig
+	cp.Source = c.scrubTelemetry(cp.Source)
+	cp.DegradedReason = c.scrubTelemetry(cp.DegradedReason)
+	cp.EgressFlowsPerS = sanitizeNonNegativeFloat(cp.EgressFlowsPerS)
+	cp.IngressFlowsPerS = sanitizeNonNegativeFloat(cp.IngressFlowsPerS)
+	cp.DropRatePerS = sanitizeNonNegativeFloat(cp.DropRatePerS)
+	cp.TCPRSTRatePerS = sanitizeNonNegativeFloat(cp.TCPRSTRatePerS)
+	cp.ICMPRatePerS = sanitizeNonNegativeFloat(cp.ICMPRatePerS)
+	cp.ConntrackUsagePct = clampPct(cp.ConntrackUsagePct)
+	cp.BPFMapPressurePct = clampPct(cp.BPFMapPressurePct)
+	if cp.DNSAvailable {
+		cp.DNSErrorRatePerS = sanitizeNonNegativeFloat(cp.DNSErrorRatePerS)
+	} else {
+		cp.DNSErrorRatePerS = 0
+	}
+	if cp.HTTPL7Available {
+		cp.HTTP5xxRatePerS = sanitizeNonNegativeFloat(cp.HTTP5xxRatePerS)
+		cp.HTTPP95Ms = sanitizeNonNegativeFloat(cp.HTTPP95Ms)
+	} else {
+		cp.HTTP5xxRatePerS = 0
+		cp.HTTPP95Ms = 0
+	}
+	if len(sig.TopDropReasons) > 0 {
+		cp.TopDropReasons = make([]engine.DropReasonCount, len(sig.TopDropReasons))
+		for i, r := range sig.TopDropReasons {
+			cp.TopDropReasons[i] = engine.DropReasonCount{
+				Reason:    c.scrubTelemetry(r.Reason),
+				Direction: c.scrubTelemetry(r.Direction),
+				RatePerS:  sanitizeNonNegativeFloat(r.RatePerS),
+				Total:     r.Total,
+			}
+		}
+	}
+	return &cp
+}
+
+func extractWorkloadNodeAndPodNames(pods []engine.ResourceDoc) (nodeNames, podNames []string) {
+	seenNodes := make(map[string]bool)
+	seenPods := make(map[string]bool, len(pods))
+	for _, p := range pods {
+		if name := strings.TrimSpace(p.Ref.Name); name != "" && !seenPods[name] {
+			seenPods[name] = true
+			podNames = append(podNames, name)
+		}
+		spec, _ := p.Raw["spec"].(map[string]any)
+		if nodeName, ok := spec["nodeName"].(string); ok {
+			nodeName = strings.TrimSpace(nodeName)
+			if nodeName != "" && !seenNodes[nodeName] {
+				seenNodes[nodeName] = true
+				nodeNames = append(nodeNames, nodeName)
+			}
+		}
+	}
+	sort.Strings(nodeNames)
+	sort.Strings(podNames)
+	return nodeNames, podNames
+}
+
+func sanitizeNonNegativeFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func clampPct(v float64) float64 {
+	v = sanitizeNonNegativeFloat(v)
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func appendUniqueString(items []string, val string) []string {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return items
+	}
+	for _, existing := range items {
+		if existing == val {
+			return items
+		}
+	}
+	return append(items, val)
 }

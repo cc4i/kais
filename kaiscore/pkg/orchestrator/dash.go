@@ -131,7 +131,16 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		return view, nil
 
 	case "net":
-		rep, err := health.NewRunner(reader, ctxName).RunAnalyzers(ctx, ns, "networking_policy", "tls_cert_expiry")
+		rep, err := health.NewRunner(reader, ctxName).RunAnalyzers(
+			ctx,
+			ns,
+			"networking_policy",
+			"tls_cert_expiry",
+			"anetd_datapath_health",
+			"fqdn_network_policy_audit",
+			"dpv2_observability_readiness",
+			"dpv2_drop_anomaly",
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -143,12 +152,81 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		if cmd.bottomUp {
 			bv = g.BottomUp(bv.Root)
 		}
-		view := engine.FormatDashNetView(rep, bv, tier0Mode)
+
+		sig := o.collectDashNetSignals(ctx, reader, ns, bv)
+		hubbleAvailable := o.detectDashNetHubble(ctx, reader)
+		view := engine.FormatDashNetViewWithSignals(rep, bv, sig, hubbleAvailable, tier0Mode)
+		o.scrubDashNetView(view)
 		o.syncWorkspaceView(view)
 		return view, nil
 
 	default:
 		return nil, fmt.Errorf("unknown dashboard %q (supported: sre, compute, topo, net)", sub)
+	}
+}
+
+func (o *Orchestrator) collectDashNetSignals(ctx context.Context, reader engine.ClusterReader, ns string, bv *engine.BlastRadiusView) *engine.NetworkSignals {
+	sigProv, ok := reader.(engine.NetworkTelemetryProvider)
+	if !ok {
+		return nil
+	}
+	var nodeNames []string
+	if bv != nil {
+		seen := make(map[string]bool)
+		for _, n := range bv.Nodes {
+			if strings.EqualFold(n.Ref.Resource, "nodes") && strings.TrimSpace(n.Ref.Name) != "" && !seen[n.Ref.Name] {
+				seen[n.Ref.Name] = true
+				nodeNames = append(nodeNames, n.Ref.Name)
+			}
+		}
+	}
+	sig, err := sigProv.NetworkSignals(ctx, engine.NetworkSignalsQuery{
+		Namespace: ns,
+		NodeNames: nodeNames,
+	})
+	if err != nil {
+		sig = &engine.NetworkSignals{
+			Available:      false,
+			Source:         "unavailable",
+			DegradedReason: err.Error(),
+		}
+	}
+	if sig == nil {
+		return nil
+	}
+	cp := *sig
+	cp.DegradedReason = o.scrubInline(cp.DegradedReason)
+	if len(sig.TopDropReasons) > 0 {
+		cp.TopDropReasons = make([]engine.DropReasonCount, len(sig.TopDropReasons))
+		for i, dr := range sig.TopDropReasons {
+			dr.Reason = o.scrubInline(dr.Reason)
+			cp.TopDropReasons[i] = dr
+		}
+	}
+	return &cp
+}
+
+func (o *Orchestrator) detectDashNetHubble(ctx context.Context, reader engine.ClusterReader) bool {
+	if caps, err := reader.Capabilities(ctx); err == nil && caps != nil && caps.HubbleRelay {
+		return true
+	}
+	if hp, ok := reader.(engine.HubbleProbeProvider); ok {
+		if okProbe, err := hp.DetectHubbleRelay(ctx); err == nil && okProbe {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) scrubDashNetView(view *engine.ViewSpec) {
+	if view == nil {
+		return
+	}
+	view.Subtitle = o.scrubInline(view.Subtitle)
+	if view.Cockpit != nil {
+		for i := range view.Cockpit.DegradedSources {
+			view.Cockpit.DegradedSources[i] = o.scrubInline(view.Cockpit.DegradedSources[i])
+		}
 	}
 }
 

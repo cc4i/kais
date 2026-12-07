@@ -1203,3 +1203,168 @@ func TestNewRuntimeClosesMCPClosersOnPostMCPError(t *testing.T) {
 		t.Errorf("okClosed = %d after second rt.Close(), want idempotent 1", okClosed)
 	}
 }
+
+func TestHTTPMCPPresetHubbleAuthDefaults(t *testing.T) {
+	t.Parallel()
+
+	hdr, prefix := defaultPresetAuth(config.MCPPresetHubble)
+	if hdr != "Authorization" || prefix != "Bearer " {
+		t.Fatalf("defaultPresetAuth(MCPPresetHubble) = (%q, %q), want (\"Authorization\", \"Bearer \")", hdr, prefix)
+	}
+
+	hint := presetCapabilityHint(config.MCPPresetHubble)
+	if !strings.Contains(strings.ToLower(hint), "hubble") || !strings.Contains(strings.ToLower(hint), "read-only") {
+		t.Fatalf("presetCapabilityHint(MCPPresetHubble) = %q, want read-only Hubble hint", hint)
+	}
+
+	instr := buildAgentInstruction(false, []mcpServerHint{{server: "hubble", preset: config.MCPPresetHubble}}, false)
+	if !strings.Contains(instr, "mcp_hubble__*") || !strings.Contains(strings.ToLower(instr), "hubble") {
+		t.Fatalf("buildAgentInstruction missing Hubble hint: %s", instr)
+	}
+
+	var gotAuth atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		method, _ := rpc["method"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"], "result": map[string]any{"protocolVersion": mcpProtocolVersion},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusNoContent)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{
+					"tools": []any{
+						map[string]any{"name": "get_network_flows", "description": "Read Hubble flows"},
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	cfg := RuntimeConfig{
+		MCPConfig: config.MCPConfig{
+			Servers: []config.MCPServerConfig{
+				{Name: "hubble-relay", Preset: config.MCPPresetHubble, Transport: config.MCPTransportHTTP, URL: srv.URL, APIKeyEnv: "HUBBLE_TOK", ReadOnly: true},
+			},
+		},
+		APIKeys:  map[string]string{"HUBBLE_TOK": "hubble_tok_secret_12345"}, //nolint:gosec // synthetic secret verifying Authorization Bearer default
+		Scrubber: redact.DefaultScrubber(),
+	}
+	built := buildMCPToolsets(cfg, engine.ModelProfile{})
+	defer func() {
+		for _, c := range built.closers {
+			_ = c.Close()
+		}
+	}()
+	if len(built.toolsets) != 1 {
+		t.Fatalf("expected 1 Hubble MCP toolset, got %d (warnings=%v)", len(built.toolsets), built.startupWarnings)
+	}
+	if _, err := built.toolsets[0].Tools(readonlyCtx{Context: context.Background()}); err != nil {
+		t.Fatalf("Hubble MCP Tools(): %v", err)
+	}
+	if auth, _ := gotAuth.Load().(string); auth != "Bearer hubble_tok_secret_12345" {
+		t.Fatalf("Hubble MCP Authorization header = %q, want %q", auth, "Bearer hubble_tok_secret_12345")
+	}
+
+	// Verify buildGroundedPrompt scrubs Turn0Perf.NetworkSignals and Turn0Graph flow secrets even with nil scrubber.
+	prompt := buildGroundedPrompt(engine.DeepAnalysisRequest{
+		Query:     "why are packets dropped --tls-key=query_secret_999",
+		Workspace: engine.WorkspaceState{Namespace: "prod", PolicyMode: engine.PolicyObserve},
+		Turn0Perf: &engine.AppPerformanceReport{
+			DegradedSources: []string{`token="perf_degraded_secret_888"`},
+			NetworkSignals: &engine.NetworkSignals{
+				DegradedReason: "auth=net_sig_secret_777",
+				TopDropReasons: []engine.DropReasonCount{{Reason: `POLICY_DENIED password="drop_secret_666"`}},
+			},
+		},
+		Turn0Graph: &engine.BlastRadiusView{
+			Direction: "top-down",
+			Nodes:     []engine.GraphNode{{ID: "fqdn/api.example.com", Status: "bearer=graph_status_secret_555"}},
+			Edges:     []engine.GraphEdge{{From: "pod/prod/api", To: "fqdn/api.example.com", Relation: "dropped-flow token=edge_secret_444"}},
+		},
+	}, "prod", nil)
+	for _, leak := range []string{"query_secret_999", "perf_degraded_secret_888", "net_sig_secret_777", "drop_secret_666", "graph_status_secret_555", "edge_secret_444"} {
+		if strings.Contains(prompt, leak) {
+			t.Fatalf("buildGroundedPrompt leaked secret %q: %s", leak, prompt)
+		}
+	}
+	if strings.Contains(prompt, `\u003cREDACTED`) {
+		t.Fatalf("buildGroundedPrompt should not HTML-escape <REDACTED>: %s", prompt)
+	}
+}
+
+func TestMCPPresetHubbleSafetyAndToolFiltering(t *testing.T) {
+	t.Parallel()
+
+	auditPath := filepath.Join(t.TempDir(), "hubble-audit.jsonl")
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyAutoSafe}, false, policy.NewAuditStore(auditPath))
+	guard := newCallbackGuard(redact.DefaultScrubber(), gate, &sessionContext{clusterCtx: "prod-gke"})
+	before := guard.BeforeToolCallback()
+
+	// Read-only Hubble tools whose names contain "dropped" (not standalone "drop") must be allowed.
+	for _, allowed := range []stubMCPMetaTool{
+		{stubTool: stubTool{name: "mcp_hubble__get_network_flows"}, remote: "get_network_flows", ann: &mcpToolAnnotations{ReadOnlyHint: boolPtr(true)}},
+		{stubTool: stubTool{name: "mcp_hubble__list_dropped_flows"}, remote: "list_dropped_flows", ann: &mcpToolAnnotations{ReadOnlyHint: boolPtr(true)}},
+		{stubTool: stubTool{name: "mcp_hubble__get_flow_summary"}, remote: "get_flow_summary"},
+	} {
+		if _, err := before(nil, allowed, nil); err != nil {
+			t.Fatalf("expected safe Hubble tool %s (%s) to pass, got %v", allowed.name, allowed.remote, err)
+		}
+	}
+
+	// Standalone "drop" token or mutating annotations must still be blocked unconditionally.
+	for _, deniedTool := range []stubMCPMetaTool{
+		{stubTool: stubTool{name: "mcp_hubble__drop_flows"}, remote: "drop_flows"},
+		{stubTool: stubTool{name: "mcp_hubble__dropflows"}, remote: "dropFlows"},
+		{stubTool: stubTool{name: "mcp_hubble__drop_table"}, remote: "drop_table"},
+		{stubTool: stubTool{name: "mcp_hubble__get_network_flows"}, remote: "get_network_flows", ann: &mcpToolAnnotations{ReadOnlyHint: boolPtr(false)}},
+		{stubTool: stubTool{name: "mcp_hubble__get_network_flows"}, remote: "get_network_flows", ann: &mcpToolAnnotations{DestructiveHint: boolPtr(true)}},
+	} {
+		_, err := before(nil, deniedTool, nil)
+		var denied *policy.DeniedError
+		if !errors.As(err, &denied) {
+			t.Fatalf("expected *policy.DeniedError for %s (%s), got %v", deniedTool.name, deniedTool.remote, err)
+		}
+	}
+
+	// Airgapped mode blocks remote Hubble HTTP endpoints and forbidden env vars while allowing localhost + safe stdio env.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	built := buildMCPToolsets(RuntimeConfig{
+		Airgapped: true,
+		MCPConfig: config.MCPConfig{
+			Servers: []config.MCPServerConfig{
+				{Name: "hubble-remote", Preset: config.MCPPresetHubble, Transport: config.MCPTransportHTTP, URL: "https://hubble.example.com/mcp", ReadOnly: true},
+				{Name: "hubble-forbid-env", Preset: config.MCPPresetHubble, Transport: config.MCPTransportHTTP, URL: "http://127.0.0.1:18080/mcp", APIKeyEnv: "KUBECONFIG", ReadOnly: true},
+				{Name: "hubble-local-http", Preset: config.MCPPresetHubble, Transport: config.MCPTransportHTTP, URL: "http://127.0.0.1:18080/mcp", ReadOnly: true},
+				{Name: "hubble-stdio-forbid", Preset: config.MCPPresetHubble, Transport: config.MCPTransportStdio, Command: exe, Args: []string{"-test.v"}, EnvFrom: []string{"KUBECONFIG"}, ReadOnly: true},
+				{Name: "hubble-stdio-ok", Preset: config.MCPPresetHubble, Transport: config.MCPTransportStdio, Command: exe, Args: []string{"-test.list=^$"}, ReadOnly: true},
+			},
+		},
+		Scrubber: redact.DefaultScrubber(),
+	}, engine.ModelProfile{})
+	defer func() {
+		for _, c := range built.closers {
+			_ = c.Close()
+		}
+	}()
+	if len(built.toolsets) != 2 {
+		t.Fatalf("expected 2 valid airgap Hubble toolsets (local-http + stdio-ok), got %d (warnings=%v)", len(built.toolsets), built.startupWarnings)
+	}
+	if len(built.startupWarnings) != 3 {
+		t.Fatalf("expected 3 startup warnings for blocked Hubble servers, got %v", built.startupWarnings)
+	}
+	if env := buildBaselineStdioEnv(); strings.Contains(strings.Join(env, "\n"), "KUBECONFIG=") || strings.Contains(strings.Join(env, "\n"), "HOME=") {
+		t.Fatalf("stdio baseline env must omit HOME and KUBECONFIG, got %v", env)
+	}
+}

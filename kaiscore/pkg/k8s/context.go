@@ -28,14 +28,15 @@ type readerBuildFunc func(raw kubeRawConfig, name string) (engine.ClusterReader,
 // contexts defined there; it never falls back to in-cluster config on switch and never
 // exposes server URLs, tokens, or certificates.
 type KubeContextManager struct {
-	mu      sync.Mutex
-	raw     kubeRawConfig
-	names   []string
-	current string
-	reader  engine.ClusterReader
-	build   readerBuildFunc
-	closed  bool
-	epoch   atomic.Uint64
+	mu        sync.Mutex
+	raw       kubeRawConfig
+	names     []string
+	current   string
+	reader    engine.ClusterReader
+	build     readerBuildFunc
+	closed    bool
+	airgapped bool
+	epoch     atomic.Uint64
 }
 
 var (
@@ -108,9 +109,21 @@ func (m *KubeContextManager) Current() (string, engine.ClusterReader, error) {
 		if err != nil {
 			return "", nil, fmt.Errorf("build reader for context %q: %w", m.current, err)
 		}
+		propagateAirgap(r, m.airgapped)
 		m.reader = r
 	}
 	return m.current, m.reader, nil
+}
+
+// SetAirgapped configures airgap policy on active and future context readers.
+func (m *KubeContextManager) SetAirgapped(airgapped bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.airgapped = airgapped
+	propagateAirgap(m.reader, airgapped)
 }
 
 // ListContexts returns sorted local contexts exposing only name, cluster alias, and active flag.
@@ -156,6 +169,7 @@ func (m *KubeContextManager) SwitchContext(name string) (engine.ClusterReader, e
 	if err != nil {
 		return nil, fmt.Errorf("build reader for context %q: %w", name, err)
 	}
+	propagateAirgap(next, m.airgapped)
 	changed := name != m.current
 	prev := m.reader
 	m.reader = next
@@ -196,6 +210,12 @@ func unknownContextError(name string, allowed []string) error {
 	return fmt.Errorf("kube context %q is not configured in local kubeconfig (allowed local contexts: %s)", name, strings.Join(allowed, ", "))
 }
 
+func propagateAirgap(r engine.ClusterReader, airgapped bool) {
+	if ac, ok := r.(engine.AirgapConfigurable); ok {
+		ac.SetAirgapped(airgapped)
+	}
+}
+
 // StaticContext describes one fixture context for StaticContextManager.
 type StaticContext struct {
 	Name    string
@@ -206,13 +226,14 @@ type StaticContext struct {
 // StaticContextManager is an in-memory engine.ContextManager over pre-built readers for
 // hermetic offline tests. Readers stay open across switches and are closed once on Close.
 type StaticContextManager struct {
-	mu       sync.Mutex
-	entries  map[string]StaticContext
-	names    []string
-	current  string
-	closed   bool
-	closeAll sync.Once
-	epoch    atomic.Uint64
+	mu        sync.Mutex
+	entries   map[string]StaticContext
+	names     []string
+	current   string
+	closed    bool
+	airgapped bool
+	closeAll  sync.Once
+	epoch     atomic.Uint64
 }
 
 var (
@@ -255,7 +276,21 @@ func (m *StaticContextManager) Current() (string, engine.ClusterReader, error) {
 	if !ok || e.Reader == nil {
 		return "", nil, fmt.Errorf("no active kube context (allowed local contexts: %s)", strings.Join(m.names, ", "))
 	}
+	propagateAirgap(e.Reader, m.airgapped)
 	return m.current, e.Reader, nil
+}
+
+// SetAirgapped configures airgap policy on all fixture readers.
+func (m *StaticContextManager) SetAirgapped(airgapped bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.airgapped = airgapped
+	for _, n := range m.names {
+		propagateAirgap(m.entries[n].Reader, airgapped)
+	}
 }
 
 // ListContexts returns the sorted fixture contexts.
@@ -293,6 +328,7 @@ func (m *StaticContextManager) SwitchContext(name string) (engine.ClusterReader,
 		m.epoch.Add(1)
 	}
 	m.current = name
+	propagateAirgap(e.Reader, m.airgapped)
 	return e.Reader, nil
 }
 

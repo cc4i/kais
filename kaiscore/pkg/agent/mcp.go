@@ -254,7 +254,7 @@ func buildHTTPMCPToolset(
 
 func defaultPresetAuth(preset string) (header, prefix string) {
 	switch preset {
-	case config.MCPPresetPrometheus, config.MCPPresetLoki, config.MCPPresetArgoCD:
+	case config.MCPPresetPrometheus, config.MCPPresetLoki, config.MCPPresetArgoCD, config.MCPPresetHubble:
 		return "Authorization", "Bearer "
 	case config.MCPPresetPagerDuty:
 		return "Authorization", "Token token="

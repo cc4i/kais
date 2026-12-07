@@ -128,19 +128,27 @@ func (h *restHelper) ServerGroupsAndResources() ([]*metav1.APIGroup, []*metav1.A
 	for i := range groupList.Groups {
 		g := groupList.Groups[i]
 		groups = append(groups, &g)
-		gv := g.PreferredVersion.GroupVersion
-		if gv == "" && len(g.Versions) > 0 {
-			gv = g.Versions[0].GroupVersion
-		}
-		if gv == "" {
-			continue
-		}
-		var rl metav1.APIResourceList
-		if err := h.getJSON(context.Background(), "/apis/"+gv, &rl); err == nil {
-			if rl.GroupVersion == "" {
-				rl.GroupVersion = gv
+
+		seenGV := make(map[string]bool, len(g.Versions)+1)
+		var groupVersions []string
+		for _, v := range g.Versions {
+			if v.GroupVersion != "" && !seenGV[v.GroupVersion] {
+				seenGV[v.GroupVersion] = true
+				groupVersions = append(groupVersions, v.GroupVersion)
 			}
-			lists = append(lists, &rl)
+		}
+		if g.PreferredVersion.GroupVersion != "" && !seenGV[g.PreferredVersion.GroupVersion] {
+			seenGV[g.PreferredVersion.GroupVersion] = true
+			groupVersions = append(groupVersions, g.PreferredVersion.GroupVersion)
+		}
+		for _, gv := range groupVersions {
+			var rl metav1.APIResourceList
+			if err := h.getJSON(context.Background(), "/apis/"+gv, &rl); err == nil {
+				if rl.GroupVersion == "" {
+					rl.GroupVersion = gv
+				}
+				lists = append(lists, &rl)
+			}
 		}
 	}
 	return groups, lists, nil
@@ -185,18 +193,23 @@ func (h *restHelper) PodLogs(ctx context.Context, ns, pod, container string, opt
 }
 
 func (h *restHelper) CheckAccess(ctx context.Context, ns string, gvr engine.GVR, name, verb string) (bool, error) {
+	res, sub, hasSub := strings.Cut(gvr.Resource, "/")
+	attrs := map[string]any{
+		"namespace": ns,
+		"verb":      verb,
+		"group":     gvr.Group,
+		"version":   gvr.Version,
+		"resource":  res,
+		"name":      name,
+	}
+	if hasSub && sub != "" {
+		attrs["subresource"] = sub
+	}
 	payload := map[string]any{
 		"apiVersion": "authorization.k8s.io/v1",
 		"kind":       "SelfSubjectAccessReview",
 		"spec": map[string]any{
-			"resourceAttributes": map[string]any{
-				"namespace": ns,
-				"verb":      verb,
-				"group":     gvr.Group,
-				"version":   gvr.Version,
-				"resource":  gvr.Resource,
-				"name":      name,
-			},
+			"resourceAttributes": attrs,
 		},
 	}
 	body, err := json.Marshal(payload)
@@ -251,4 +264,53 @@ func (h *restHelper) getJSON(ctx context.Context, path string, dst any) error {
 		return fmt.Errorf("GET %s HTTP %d", path, resp.StatusCode)
 	}
 	return json.NewDecoder(resp.Body).Decode(dst)
+}
+
+// ProxyGet performs a bounded read-only HTTP GET against a pod's proxy subresource port.
+func (h *restHelper) ProxyGet(ctx context.Context, ns, pod, port, subPath string, maxBytes int64) ([]byte, int, error) {
+	if h == nil || h.client == nil || h.baseURL == "" {
+		return nil, 0, fmt.Errorf("rest helper is not configured")
+	}
+	cleanSub := strings.TrimPrefix(strings.TrimSpace(subPath), "/")
+	target := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s:%s/proxy/%s",
+		h.baseURL,
+		url.PathEscape(ns),
+		url.PathEscape(pod),
+		url.PathEscape(port),
+		cleanSub,
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Accept", "text/plain; version=0.0.4, text/plain, */*")
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		switch resp.StatusCode {
+		case http.StatusForbidden:
+			return nil, resp.StatusCode, fmt.Errorf("%w: pod proxy GET %s HTTP %d", engine.ErrForbidden, cleanSub, resp.StatusCode)
+		case http.StatusNotFound:
+			return nil, resp.StatusCode, fmt.Errorf("%w: pod proxy GET %s HTTP %d", engine.ErrNotFound, cleanSub, resp.StatusCode)
+		default:
+			return nil, resp.StatusCode, fmt.Errorf("pod proxy GET %s HTTP %d", cleanSub, resp.StatusCode)
+		}
+	}
+
+	var reader io.Reader = resp.Body
+	if maxBytes > 0 {
+		reader = io.LimitReader(resp.Body, maxBytes+1)
+	}
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	if maxBytes > 0 && int64(len(body)) > maxBytes {
+		return nil, resp.StatusCode, fmt.Errorf("pod proxy response exceeded %d bytes cap", maxBytes)
+	}
+	return body, resp.StatusCode, nil
 }

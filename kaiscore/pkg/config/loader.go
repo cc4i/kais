@@ -332,7 +332,7 @@ func parseAndValidateMCPServers(rawServers []rawMCPServerConfig, profiles map[st
 			preset = MCPPresetCustom
 		}
 		switch preset {
-		case MCPPresetCustom, MCPPresetPrometheus, MCPPresetLoki, MCPPresetArgoCD, MCPPresetPagerDuty:
+		case MCPPresetCustom, MCPPresetPrometheus, MCPPresetLoki, MCPPresetArgoCD, MCPPresetPagerDuty, MCPPresetHubble:
 		default:
 			return nil, &ValidationError{Field: prefix + ".preset", Message: fmt.Sprintf("unsupported preset %q", preset)}
 		}
@@ -513,7 +513,7 @@ func parseAndValidateMCPServers(rawServers []rawMCPServerConfig, profiles map[st
 
 func presetAuthDefaults(preset string) (header, prefix string) {
 	switch preset {
-	case MCPPresetPrometheus, MCPPresetLoki, MCPPresetArgoCD:
+	case MCPPresetPrometheus, MCPPresetLoki, MCPPresetArgoCD, MCPPresetHubble:
 		return "Authorization", "Bearer "
 	case MCPPresetPagerDuty:
 		return "Authorization", "Token token="

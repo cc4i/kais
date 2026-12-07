@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -93,6 +94,7 @@ const baseAgentInstruction = `You are Kopilot, kais's AI Kubernetes SRE and Goog
   - To list objects (nodes, pods, deployments, services, or any kind) call list_resources. Use allNamespaces=true for "all"/cluster-wide requests.
   - To inspect one object call get_resource. For logs call get_pod_logs. For performance call get_workload_perf.
   - For overall health call get_cluster_health; for dependencies call get_blast_radius; for upgrades call run_upgrade_check.
+  - For Dataplane V2 eBPF kernel counters/drops call get_dataplane_signals; for live Hubble flow verdicts call get_network_flows.
   - Context switching is limited to contexts already configured in the user's local kubeconfig: call list_kube_contexts, then switch_kube_context with an exact name. Never accept URLs, tokens, or unknown names.
   - propose_resource_patch is a read-only dry-run preview and is refused in observe mode; report the refusal instead of retrying.
   - apply_resource_patch previews a JSON merge patch with Server-Side DryRunAll and PDB checks, pauses for explicit human confirmation, applies with optimistic-concurrency resourceVersion pinning, and watches rollout readiness. It is blocked in observe mode and on v1/secrets. Never set metadata.resourceVersion or metadata.uid in patchJson.`
@@ -123,6 +125,8 @@ func presetCapabilityHint(preset string) string {
 		return "use for read-only ArgoCD GitOps application sync state and diffs"
 	case config.MCPPresetPagerDuty:
 		return "use for read-only PagerDuty incidents, services, and on-call context"
+	case config.MCPPresetHubble:
+		return "use for read-only Hubble eBPF network flow queries and kernel drop verdict diagnostics"
 	default:
 		return "use for read-only external diagnostics and telemetry"
 	}
@@ -646,9 +650,12 @@ func CheckConfiguredModels(ctx context.Context, aiCfg config.AIConfig, airgapped
 }
 
 func buildGroundedPrompt(req engine.DeepAnalysisRequest, activeContext string, scrubber *redact.Scrubber) string {
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
 	var b strings.Builder
 	b.WriteString("User Query: ")
-	b.WriteString(scrubber.ScrubText(req.Query))
+	b.WriteString(scrubTextFull(req.Query, scrubber))
 	b.WriteString("\nWorkspace: context=")
 	b.WriteString(activeContext)
 	b.WriteString(" namespace=")
@@ -657,24 +664,89 @@ func buildGroundedPrompt(req engine.DeepAnalysisRequest, activeContext string, s
 	b.WriteString(string(req.Workspace.PolicyMode))
 
 	if req.Turn0Perf != nil {
-		if raw, err := json.Marshal(req.Turn0Perf); err == nil {
+		if raw, err := marshalNoEscapeJSON(cloneScrubbedPerf(req.Turn0Perf, scrubber)); err == nil {
 			b.WriteString("\nTurn-0 Performance Signals: ")
-			b.WriteString(scrubber.ScrubText(string(raw)))
+			b.WriteString(scrubTextFull(raw, scrubber))
 		}
 	}
 	if req.Turn0Health != nil {
-		if raw, err := json.Marshal(req.Turn0Health); err == nil {
+		if raw, err := marshalNoEscapeJSON(cloneScrubbedHealth(req.Turn0Health, scrubber)); err == nil {
 			b.WriteString("\nTurn-0 Health Report: ")
-			b.WriteString(scrubber.ScrubText(string(raw)))
+			b.WriteString(scrubTextFull(raw, scrubber))
 		}
 	}
 	if req.Turn0Graph != nil {
-		if raw, err := json.Marshal(req.Turn0Graph); err == nil {
+		if raw, err := marshalNoEscapeJSON(cloneScrubbedGraph(req.Turn0Graph, scrubber)); err == nil {
 			b.WriteString("\nTurn-0 Blast Radius Graph: ")
-			b.WriteString(scrubber.ScrubText(string(raw)))
+			b.WriteString(scrubTextFull(raw, scrubber))
 		}
 	}
 	return b.String()
+}
+
+func marshalNoEscapeJSON(v any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(buf.String()), nil
+}
+
+func cloneScrubbedPerf(rep *engine.AppPerformanceReport, s *redact.Scrubber) *engine.AppPerformanceReport {
+	cp := *rep
+	if len(rep.LogSamples) > 0 {
+		cp.LogSamples = append([]string(nil), rep.LogSamples...)
+	}
+	if len(rep.DegradedSources) > 0 {
+		cp.DegradedSources = append([]string(nil), rep.DegradedSources...)
+	}
+	if rep.NetworkSignals != nil {
+		ns := *rep.NetworkSignals
+		if len(rep.NetworkSignals.TopDropReasons) > 0 {
+			ns.TopDropReasons = append([]engine.DropReasonCount(nil), rep.NetworkSignals.TopDropReasons...)
+		}
+		cp.NetworkSignals = &ns
+	}
+	scrubPerformanceReportInPlace(&cp, s)
+	return &cp
+}
+
+func cloneScrubbedHealth(rep *engine.HealthReport, s *redact.Scrubber) *engine.HealthReport {
+	cp := *rep
+	if len(rep.Analyzers) > 0 {
+		cp.Analyzers = append([]engine.AnalyzerSummary(nil), rep.Analyzers...)
+	}
+	if len(rep.Findings) > 0 {
+		cp.Findings = append([]engine.Finding(nil), rep.Findings...)
+	}
+	if len(rep.Incidents) > 0 {
+		cp.Incidents = make([]engine.Incident, len(rep.Incidents))
+		for i, inc := range rep.Incidents {
+			cp.Incidents[i] = inc
+			if len(inc.Findings) > 0 {
+				cp.Incidents[i].Findings = append([]engine.Finding(nil), inc.Findings...)
+			}
+		}
+	}
+	scrubHealthReportInPlace(&cp, s)
+	return &cp
+}
+
+func cloneScrubbedGraph(g *engine.BlastRadiusView, s *redact.Scrubber) *engine.BlastRadiusView {
+	cp := *g
+	if len(g.Nodes) > 0 {
+		cp.Nodes = append([]engine.GraphNode(nil), g.Nodes...)
+	}
+	if len(g.Edges) > 0 {
+		cp.Edges = append([]engine.GraphEdge(nil), g.Edges...)
+	}
+	if len(g.Affected) > 0 {
+		cp.Affected = append([]engine.ResourceRef(nil), g.Affected...)
+	}
+	scrubBlastRadiusInPlace(&cp, s)
+	return &cp
 }
 
 func emitUnstreamedDelta(full, streamed string, emit func(string)) {

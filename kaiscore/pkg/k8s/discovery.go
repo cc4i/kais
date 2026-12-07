@@ -129,6 +129,18 @@ func defaultAliasMap() map[string]engine.GVR {
 		"referencegrant":                       engine.GVRReferenceGrants,
 		"referencegrants":                      engine.GVRReferenceGrants,
 		"referencegrants.gateway.networking.k8s.io": engine.GVRReferenceGrants,
+		"fqdnnp":                                engine.GVRFQDNNetworkPolicies,
+		"fqdnnetworkpolicy":                     engine.GVRFQDNNetworkPolicies,
+		"fqdnnetworkpolicies":                   engine.GVRFQDNNetworkPolicies,
+		"fqdnnetworkpolicies.networking.gke.io": engine.GVRFQDNNetworkPolicies,
+		"netlog":                                engine.GVRNetworkLoggings,
+		"networklogging":                        engine.GVRNetworkLoggings,
+		"networkloggings":                       engine.GVRNetworkLoggings,
+		"networkloggings.networking.gke.io":     engine.GVRNetworkLoggings,
+		"sneg":                                  engine.GVRServiceNetworkEndpointGroups,
+		"servicenetworkendpointgroup":           engine.GVRServiceNetworkEndpointGroups,
+		"servicenetworkendpointgroups":          engine.GVRServiceNetworkEndpointGroups,
+		"servicenetworkendpointgroups.networking.gke.io": engine.GVRServiceNetworkEndpointGroups,
 	}
 }
 
@@ -155,9 +167,9 @@ func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
 			caps.SPDYOverWebSocket = caps.Major > 1 || (caps.Major == 1 && caps.Minor >= 31)
 		}
 
-		lists, _ := r.disc.ServerPreferredResources()
+		_, lists, _ := r.disc.ServerGroupsAndResources()
 		if len(lists) == 0 {
-			_, lists, _ = r.disc.ServerGroupsAndResources()
+			lists, _ = r.disc.ServerPreferredResources()
 		}
 		type discoveredEntry struct {
 			gvr        engine.GVR
@@ -190,6 +202,14 @@ func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
 					caps.Flux = true
 				case gv.Group == "cert-manager.io":
 					caps.CertManager = true
+				case gv.Group == "networking.gke.io":
+					caps.DataplaneV2 = true
+					switch res.Name {
+					case "fqdnnetworkpolicies":
+						caps.FQDNNetworkPolicy = true
+					case "networkloggings":
+						caps.NetworkLogging = true
+					}
 				}
 				if strings.Contains(res.Name, "/") {
 					continue
@@ -237,6 +257,11 @@ func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
 			}
 			if isGatewayAPI {
 				for _, alias := range gatewayAPIFamilyAliases(resLower) {
+					r.aliases[alias] = entry.gvr
+				}
+			}
+			if strings.EqualFold(entry.gvr.Group, "networking.gke.io") {
+				for _, alias := range networkingGKEFamilyAliases(resLower) {
 					r.aliases[alias] = entry.gvr
 				}
 			}
@@ -343,6 +368,19 @@ func gatewayAPIFamilyAliases(resource string) []string {
 		return []string{"grpcroute", "grpcroutes"}
 	case "referencegrants":
 		return []string{"refgrant", "referencegrant", "referencegrants"}
+	default:
+		return nil
+	}
+}
+
+func networkingGKEFamilyAliases(resource string) []string {
+	switch resource {
+	case "fqdnnetworkpolicies":
+		return []string{"fqdnnp", "fqdnnetworkpolicy", "fqdnnetworkpolicies"}
+	case "networkloggings":
+		return []string{"netlog", "networklogging", "networkloggings"}
+	case "servicenetworkendpointgroups":
+		return []string{"sneg", "servicenetworkendpointgroup", "servicenetworkendpointgroups"}
 	default:
 		return nil
 	}

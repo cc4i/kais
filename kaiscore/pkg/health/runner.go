@@ -1,9 +1,10 @@
-// Package health executes 13 RBAC/API-isolated deterministic Tier-1 analyzers
+// Package health executes 17 RBAC/API-isolated deterministic Tier-1 analyzers
 // in a bounded worker pool (0 LLM tokens) and correlates cascading incidents.
 package health
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -17,6 +18,13 @@ import (
 
 const defaultConcurrency = 4
 
+// Structured analyzer skip sentinels checked via errors.Is so cross-namespace or
+// optional capability checks skip cleanly without escalating to AnalyzerError.
+var (
+	ErrAnalyzerSkippedAPI  = errors.New("analyzer skipped: API unavailable")
+	ErrAnalyzerSkippedRBAC = errors.New("analyzer skipped: RBAC denied")
+)
+
 // Analyzer is one deterministic Tier-1 check consuming zero LLM tokens.
 type Analyzer interface {
 	Name() string
@@ -24,7 +32,18 @@ type Analyzer interface {
 	Analyze(ctx context.Context, reader engine.ClusterReader, ns string) ([]engine.Finding, error)
 }
 
-// Runner executes all 13 built-in analyzers with RBAC and API-availability isolation.
+// MultiVersionAnalyzer optionally declares candidate GVR version groups where any
+// single discovered version satisfies the API prerequisite.
+type MultiVersionAnalyzer interface {
+	RequiredGVRGroups() [][]engine.GVR
+}
+
+// ReasonedAnalyzer optionally returns a summary reason even when AnalyzerPassed (0 findings).
+type ReasonedAnalyzer interface {
+	AnalyzeWithReason(ctx context.Context, reader engine.ClusterReader, ns string) ([]engine.Finding, string, error)
+}
+
+// Runner executes all 17 built-in analyzers with RBAC and API-availability isolation.
 type Runner struct {
 	reader         engine.ClusterReader
 	clusterContext string
@@ -32,7 +51,7 @@ type Runner struct {
 	analyzers      []Analyzer
 }
 
-// NewRunner constructs a Runner wired with all 13 built-in Tier-1 analyzers.
+// NewRunner constructs a Runner wired with all 17 built-in Tier-1 analyzers.
 func NewRunner(reader engine.ClusterReader, clusterContext string) *Runner {
 	return &Runner{
 		reader:         reader,
@@ -52,11 +71,15 @@ func NewRunner(reader engine.ClusterReader, clusterContext string) *Runner {
 			securityPostureAnalyzer{},
 			controlPlaneNSAnalyzer{},
 			upgradeReadinessAnalyzer{},
+			anetdDatapathHealthAnalyzer{},
+			fqdnNetworkPolicyAuditAnalyzer{},
+			dpv2ObservabilityReadinessAnalyzer{},
+			dpv2DropAnomalyAnalyzer{},
 		},
 	}
 }
 
-// Run executes all 13 analyzers concurrently (bounded pool), builds BlastRadiusGraph,
+// Run executes all 17 analyzers concurrently (bounded pool), builds BlastRadiusGraph,
 // correlates incidents, and computes a 0-100 cluster health score.
 func (r *Runner) Run(ctx context.Context, ns string) (*engine.HealthReport, error) {
 	return r.runSubset(ctx, ns, r.analyzers)
@@ -109,30 +132,62 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 			start := time.Now()
 			sum := engine.AnalyzerSummary{Name: a.Name()}
 
-			// Check API availability & RBAC isolation for every required GVR.
-			for _, reqGVR := range a.RequiredGVRs() {
-				_, found, pErr := r.reader.PreferredGVR(ctx, reqGVR)
+			// Check API availability & RBAC isolation for every required GVR (or multi-version group).
+			var gvrGroups [][]engine.GVR
+			if mva, ok := a.(MultiVersionAnalyzer); ok {
+				gvrGroups = mva.RequiredGVRGroups()
+			} else {
+				for _, g := range a.RequiredGVRs() {
+					gvrGroups = append(gvrGroups, []engine.GVR{g})
+				}
+			}
+
+			for _, candidates := range gvrGroups {
+				if len(candidates) == 0 {
+					continue
+				}
+				resolvedGVR, found, pErr := r.reader.PreferredGVR(ctx, candidates...)
 				if pErr != nil || !found {
 					sum.Status = engine.AnalyzerSkippedAPI
-					sum.Reason = fmt.Sprintf("API unavailable: %s", reqGVR.String())
+					sum.Reason = fmt.Sprintf("API unavailable: %s", formatGVRGroup(candidates))
 					sum.DurationMs = time.Since(start).Milliseconds()
 					results[idx] = result{summary: sum}
 					return
 				}
-				allowed, cErr := r.reader.CanI(ctx, ns, reqGVR, "", "list")
+				checkNS := ns
+				if engine.IsClusterScopedGVR(resolvedGVR) {
+					checkNS = ""
+				}
+				allowed, cErr := r.reader.CanI(ctx, checkNS, resolvedGVR, "", "list")
 				if cErr != nil || !allowed {
 					sum.Status = engine.AnalyzerSkippedRBAC
-					sum.Reason = fmt.Sprintf("RBAC denied list on %s", reqGVR.String())
+					sum.Reason = fmt.Sprintf("RBAC denied list on %s", resolvedGVR.String())
 					sum.DurationMs = time.Since(start).Milliseconds()
 					results[idx] = result{summary: sum}
 					return
 				}
 			}
 
-			findings, err := a.Analyze(ctx, r.reader, ns)
+			var (
+				findings   []engine.Finding
+				passReason string
+				err        error
+			)
+			if ra, ok := a.(ReasonedAnalyzer); ok {
+				findings, passReason, err = ra.AnalyzeWithReason(ctx, r.reader, ns)
+			} else {
+				findings, err = a.Analyze(ctx, r.reader, ns)
+			}
 			sum.DurationMs = time.Since(start).Milliseconds()
 			if err != nil {
-				sum.Status = engine.AnalyzerError
+				switch {
+				case errors.Is(err, ErrAnalyzerSkippedAPI):
+					sum.Status = engine.AnalyzerSkippedAPI
+				case errors.Is(err, ErrAnalyzerSkippedRBAC):
+					sum.Status = engine.AnalyzerSkippedRBAC
+				default:
+					sum.Status = engine.AnalyzerError
+				}
 				sum.Reason = err.Error()
 				results[idx] = result{summary: sum}
 				return
@@ -142,6 +197,9 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 				sum.Status = engine.AnalyzerFindings
 			} else {
 				sum.Status = engine.AnalyzerPassed
+				if passReason != "" {
+					sum.Reason = passReason
+				}
 			}
 			results[idx] = result{summary: sum, findings: findings}
 		}(i, an)
@@ -173,6 +231,14 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 	report.Incidents = Correlate(report.Findings, g)
 	report.Score = ComputeScore(report.Findings)
 	return report, nil
+}
+
+func formatGVRGroup(candidates []engine.GVR) string {
+	parts := make([]string, 0, len(candidates))
+	for _, g := range candidates {
+		parts = append(parts, g.String())
+	}
+	return strings.Join(parts, "|")
 }
 
 func severityRank(s engine.Severity) int {

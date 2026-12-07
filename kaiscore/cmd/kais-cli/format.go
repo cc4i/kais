@@ -97,6 +97,12 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		}
 		ew.flush(tw)
 	}
+	if view.Cockpit != nil && len(view.Cockpit.DegradedSources) > 0 {
+		ew.println("\nDegraded Sources:")
+		for _, src := range view.Cockpit.DegradedSources {
+			ew.printf("- %s\n", src)
+		}
+	}
 	ew.println()
 
 	if view.Performance != nil {
@@ -113,6 +119,9 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		ew.printfTo(tw, "Probe Failures\treadiness=%d liveness=%d\n", p.ReadinessFailures, p.LivenessFailures)
 		ew.printfTo(tw, "Ready Endpoints\t%d/%d\n", p.ReadyEndpoints, p.TotalEndpoints)
 		ew.printfTo(tw, "Log Error Rate\t%.2f/min (p50=%.1fms p95=%.1fms p99=%.1fms)\n", p.LogErrorRatePerMin, p.LatencyP50Ms, p.LatencyP95Ms, p.LatencyP99Ms)
+		for _, row := range networkSignalRows(p) {
+			ew.printfTo(tw, "%s\t%s\n", row[0], row[1])
+		}
 		ew.flush(tw)
 	}
 
@@ -214,6 +223,46 @@ func refList(refs []engine.ResourceRef) string {
 	return strings.Join(out, ", ")
 }
 
+func networkSignalRows(p *engine.AppPerformanceReport) [][2]string {
+	if p == nil {
+		return nil
+	}
+	var rows [][2]string
+	if sig := p.NetworkSignals; sig != nil {
+		if sig.Available {
+			rows = append(rows,
+				[2]string{"eBPF Flows (Egress/Ingress)", fmt.Sprintf("%.1f/s / %.1f/s", sig.EgressFlowsPerS, sig.IngressFlowsPerS)},
+				[2]string{"eBPF Drops / TCP RST", fmt.Sprintf("%.1f/s / %.1f/s", sig.DropRatePerS, sig.TCPRSTRatePerS)},
+			)
+			if sig.TotalAnetdPods > 0 || sig.ScrapedNodes > 0 {
+				rows = append(rows, [2]string{"anetd Ready / Nodes", fmt.Sprintf("%d/%d (%d scraped)", sig.HealthyAnetdPods, sig.TotalAnetdPods, sig.ScrapedNodes)})
+			}
+			rows = append(rows, [2]string{"Conntrack / BPF Pressure", fmt.Sprintf("%.1f%% / %.1f%%", sig.ConntrackUsagePct, sig.BPFMapPressurePct)})
+			dnsVal := "n/a (L7 off)"
+			if sig.DNSAvailable {
+				dnsVal = fmt.Sprintf("%.1f/s", sig.DNSErrorRatePerS)
+			}
+			httpVal := "n/a (L7 off)"
+			if sig.HTTPL7Available {
+				httpVal = fmt.Sprintf("%.1f/s (p95=%.1fms)", sig.HTTP5xxRatePerS, sig.HTTPP95Ms)
+			}
+			rows = append(rows,
+				[2]string{"DNS L7 Error Rate", dnsVal},
+				[2]string{"HTTP L7 5xx / p95", httpVal},
+			)
+			if len(sig.TopDropReasons) > 0 && strings.TrimSpace(sig.TopDropReasons[0].Reason) != "" {
+				rows = append(rows, [2]string{"Top eBPF Drop", fmt.Sprintf("%s (%d)", sig.TopDropReasons[0].Reason, sig.TopDropReasons[0].Total)})
+			}
+		} else if reason := strings.TrimSpace(sig.DegradedReason); reason != "" {
+			rows = append(rows, [2]string{"eBPF Telemetry", "unavailable (" + reason + ")"})
+		}
+	}
+	if len(p.DegradedSources) > 0 {
+		rows = append(rows, [2]string{"Degraded Sources", strings.Join(p.DegradedSources, "; ")})
+	}
+	return rows
+}
+
 func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 	ew := &errWriter{w: w}
 	ew.printf("# %s\n\n", view.Title)
@@ -233,6 +282,14 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 		}
 		ew.println()
 	}
+	if view.Cockpit != nil && len(view.Cockpit.DegradedSources) > 0 {
+		ew.println("## Degraded Sources")
+		ew.println()
+		for _, src := range view.Cockpit.DegradedSources {
+			ew.printf("- %s\n", src)
+		}
+		ew.println()
+	}
 	if view.Performance != nil {
 		p := view.Performance
 		ew.println("| Signal | Value |")
@@ -241,7 +298,11 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 		ew.printf("| OOMKills (24h) | %d |\n", p.OOMCount24h)
 		ew.printf("| HPA Saturation | %d/%d (%.1f%%) |\n", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
 		ew.printf("| Probe Failures | readiness=%d, liveness=%d |\n", p.ReadinessFailures, p.LivenessFailures)
-		ew.printf("| Log Error Rate / p95 | %.2f/min / %.1fms |\n\n", p.LogErrorRatePerMin, p.LatencyP95Ms)
+		ew.printf("| Log Error Rate / p95 | %.2f/min / %.1fms |\n", p.LogErrorRatePerMin, p.LatencyP95Ms)
+		for _, row := range networkSignalRows(p) {
+			ew.printf("| %s | %s |\n", row[0], row[1])
+		}
+		ew.println()
 	}
 	if l := view.LogAnomalies; l != nil {
 		ew.println("| Signal | Value |")

@@ -2,8 +2,11 @@ package graph_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -386,5 +389,345 @@ func TestNetworkPolicyHTTPRouteOverviewAndNetworkOverview(t *testing.T) {
 	}
 	if emptyNet := emptyG.NetworkOverview("empty"); emptyNet == nil || emptyNet.Root.Namespace != "empty" {
 		t.Fatalf("unexpected empty NetworkOverview: %+v", emptyNet)
+	}
+}
+
+func TestBlastRadiusGraphDPv2FQDNNetworkPolicyAndAnetdOutage(t *testing.T) {
+	t.Parallel()
+
+	reader := &graphFakeReader{
+		docs: map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRNodes: {
+				{
+					APIVersion: "v1", Kind: "Node",
+					Ref: engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "gke-node-1"},
+				},
+				{
+					APIVersion: "v1", Kind: "Node",
+					Ref: engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "gke-node-2"},
+				},
+			},
+			engine.GVRPods: {
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "payments-1"},
+					Labels: map[string]string{"app": "payments"},
+					Raw: map[string]any{
+						"spec": map[string]any{"nodeName": "gke-node-1"},
+					},
+				},
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "web-1"},
+					Labels: map[string]string{"app": "web"},
+					Raw: map[string]any{
+						"spec": map[string]any{"nodeName": "gke-node-2"},
+					},
+				},
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "kube-system", Name: "anetd-node1"},
+					Labels: map[string]string{"k8s-app": "anetd"},
+					Raw: map[string]any{
+						"spec": map[string]any{"nodeName": "gke-node-1"},
+						"status": map[string]any{
+							"phase": "Running",
+							"containerStatuses": []any{
+								map[string]any{
+									"name":         "cilium-agent",
+									"ready":        false,
+									"restartCount": int64(5),
+									"state":        map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}},
+								},
+							},
+						},
+					},
+				},
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "kube-system", Name: "anetd-node2"},
+					Labels: map[string]string{"k8s-app": "anetd"},
+					Raw: map[string]any{
+						"spec": map[string]any{"nodeName": "gke-node-2"},
+						"status": map[string]any{
+							"phase": "Running",
+							"containerStatuses": []any{
+								map[string]any{"name": "cilium-agent", "ready": true, "restartCount": int64(0)},
+							},
+						},
+					},
+				},
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "kube-system", Name: "coredns-1"},
+					Labels: map[string]string{"k8s-app": "kube-dns"},
+					Raw: map[string]any{
+						"spec":   map[string]any{"nodeName": "gke-node-2"},
+						"status": map[string]any{"phase": "Running"},
+					},
+				},
+			},
+			engine.GVRFQDNNetworkPoliciesV1Alpha1: {
+				{
+					APIVersion: "networking.gke.io/v1alpha1", Kind: "FQDNNetworkPolicy",
+					Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "payments-egress"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"podSelector": map[string]any{"matchLabels": map[string]any{"app": "payments"}},
+							"egress": []any{
+								map[string]any{
+									"to":    []any{map[string]any{"fqdns": []any{"api.stripe.com"}}},
+									"ports": []any{map[string]any{"protocol": "TCP", "port": int64(443)}},
+								},
+							},
+						},
+					},
+				},
+				{
+					APIVersion: "networking.gke.io/v1alpha1", Kind: "FQDNNetworkPolicy",
+					Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "web-egress"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"podSelector": map[string]any{"matchLabels": map[string]any{"app": "web"}},
+							"egress": []any{
+								map[string]any{
+									"to":    []any{map[string]any{"fqdns": []any{"example.com"}}},
+									"ports": []any{map[string]any{"protocol": "TCP", "port": int64(443)}},
+								},
+								map[string]any{
+									"to":    []any{map[string]any{"fqdns": []any{"kube-dns.kube-system.svc.cluster.local"}}},
+									"ports": []any{map[string]any{"protocol": "UDP", "port": int64(53)}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	g, err := graph.NewBuilder(reader).Build(context.Background(), "prod")
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	// BottomUp from Node gke-node-1 must connect both workload pod payments-1 and broken anetd-node1.
+	nodeBot := g.BottomUp(engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "gke-node-1"})
+	var sawBrokenDatapath bool
+	for _, e := range nodeBot.Edges {
+		if e.From == "pods/kube-system/anetd-node1" && e.To == "nodes/gke-node-1" && e.Relation == "datapath-on" && e.Broken {
+			sawBrokenDatapath = true
+		}
+	}
+	if !sawBrokenDatapath {
+		t.Fatalf("expected broken datapath-on edge from anetd-node1 to gke-node-1, got %+v", nodeBot.Edges)
+	}
+	affectedNames := make(map[string]bool)
+	for _, a := range nodeBot.Affected {
+		affectedNames[a.Name] = true
+	}
+	if !affectedNames["payments-1"] || !affectedNames["anetd-node1"] {
+		t.Fatalf("BottomUp(gke-node-1) missing payments-1 or anetd-node1, got %+v", nodeBot.Affected)
+	}
+
+	// NetworkOverview must include FQDNNetworkPolicy edges (missing-coredns-egress & allows-fqdn-egress)
+	// and datapath-on edges (and must NOT include non-anetd kube-system coredns-1).
+	netOv := g.NetworkOverview("prod")
+	var sawMissingDNS, sawAllowsFQDN, sawAnetd1, sawAnetd2 bool
+	for _, e := range netOv.Edges {
+		if e.From == "fqdnnetworkpolicies/prod/payments-egress" && e.To == "pods/prod/payments-1" && e.Relation == "missing-coredns-egress" && e.Broken {
+			sawMissingDNS = true
+		}
+		if e.From == "fqdnnetworkpolicies/prod/web-egress" && e.To == "pods/prod/web-1" && e.Relation == "allows-fqdn-egress" && !e.Broken {
+			sawAllowsFQDN = true
+		}
+		if e.From == "pods/kube-system/anetd-node1" && e.To == "nodes/gke-node-1" && e.Relation == "datapath-on" && e.Broken {
+			sawAnetd1 = true
+		}
+		if e.From == "pods/kube-system/anetd-node2" && e.To == "nodes/gke-node-2" && e.Relation == "datapath-on" && !e.Broken {
+			sawAnetd2 = true
+		}
+	}
+	if !sawMissingDNS || !sawAllowsFQDN || !sawAnetd1 || !sawAnetd2 {
+		t.Fatalf("NetworkOverview missing expected DPv2 edges (missingDNS=%v allowsFQDN=%v anetd1=%v anetd2=%v): %+v",
+			sawMissingDNS, sawAllowsFQDN, sawAnetd1, sawAnetd2, netOv.Edges)
+	}
+	for _, n := range netOv.Nodes {
+		if n.Ref.Name == "coredns-1" {
+			t.Fatalf("NetworkOverview unexpectedly included non-anetd kube-system pod coredns-1: %+v", n)
+		}
+	}
+}
+
+type flowFakeReader struct {
+	*graphFakeReader
+	mu      sync.Mutex
+	snap    *engine.FlowSnapshot
+	flowErr error
+}
+
+func (f *flowFakeReader) GetFlows(_ context.Context, _ engine.FlowQuery) (*engine.FlowSnapshot, error) {
+	f.mu.Lock()
+	snap, err := f.snap, f.flowErr
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+func TestBlastRadiusGraphRuntimeFlowAndFQDNOverlayBounded(t *testing.T) {
+	t.Parallel()
+
+	base := &graphFakeReader{
+		docs: map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRPods: {
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-0"},
+					Labels: map[string]string{"app": "api"},
+				},
+			},
+			engine.GVRServices: {
+				{
+					APIVersion: "v1", Kind: "Service",
+					Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "prod", Name: "db-svc"},
+				},
+			},
+			engine.GVRNetworkPolicies: {
+				{
+					APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy",
+					Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "prod", Name: "allow-dns"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"podSelector": map[string]any{"matchLabels": map[string]any{"app": "api"}},
+							"policyTypes": []any{"Egress"},
+							"egress": []any{
+								map[string]any{"ports": []any{map[string]any{"protocol": "UDP", "port": int64(53)}}},
+							},
+						},
+					},
+				},
+			},
+			engine.GVRFQDNNetworkPolicies: {
+				{
+					APIVersion: "networking.gke.io/v1alpha3", Kind: "FQDNNetworkPolicy",
+					Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "api-fqdn"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"podSelector": map[string]any{"matchLabels": map[string]any{"app": "api"}},
+							"egress": []any{
+								map[string]any{
+									"to":    []any{map[string]any{"fqdns": []any{"api.stripe.com"}}},
+									"ports": []any{map[string]any{"protocol": "TCP", "port": int64(443)}},
+								},
+							},
+						},
+					},
+				},
+				{
+					APIVersion: "networking.gke.io/v1alpha3", Kind: "FQDNNetworkPolicy",
+					Ref: engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha3", Resource: "fqdnnetworkpolicies", Namespace: "prod", Name: "orphan-fqdn"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"podSelector": map[string]any{"matchLabels": map[string]any{"app": "missing"}},
+							"egress":      []any{},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	flows := []engine.NetworkFlow{
+		{Verdict: "FORWARDED", Direction: "EGRESS", Source: "prod/api-0", Destination: "prod/db-svc", Protocol: "TCP", Port: 5432},
+		// Duplicate dropped flows must aggregate to one edge.
+		{Verdict: "DROPPED", Direction: "EGRESS", Source: "prod/api-0", Destination: "api.stripe.com", Protocol: "TCP", Port: 443, DropReason: "POLICY_DENIED"},
+		{Verdict: "DROPPED", Direction: "EGRESS", Source: "prod/api-0", Destination: "api.stripe.com", Protocol: "TCP", Port: 443, DropReason: "POLICY_DENIED"},
+	}
+	// Exceed the 40-edge cap with 55 forwarded edges plus a trailing dropped edge.
+	for i := range 55 {
+		flows = append(flows, engine.NetworkFlow{
+			Verdict:     "FORWARDED",
+			Direction:   "EGRESS",
+			Source:      "prod/api-0",
+			Destination: fmt.Sprintf("host-%02d.example.com", i),
+			Protocol:    "TCP",
+			Port:        443,
+		})
+	}
+	flows = append(flows, engine.NetworkFlow{
+		Verdict:     "DROPPED",
+		Direction:   "EGRESS",
+		Source:      "prod/api-0",
+		Destination: "blocked-tail.example.com",
+		Protocol:    "TCP",
+		Port:        443,
+		DropReason:  "POLICY_DENIED",
+	})
+
+	reader := &flowFakeReader{
+		graphFakeReader: base,
+		snap: &engine.FlowSnapshot{
+			Available: true,
+			Source:    "hubble-grpc",
+			Flows:     flows,
+		},
+	}
+
+	g, err := graph.NewBuilder(reader).Build(context.Background(), "prod")
+	if err != nil {
+		t.Fatalf("Build with NetworkFlowProvider: %v", err)
+	}
+
+	netOv := g.NetworkOverview("prod")
+	flowEdges := 0
+	var sawStripeDrop, sawTailDrop, sawDBObserved, sawCompanionDNSAllowed bool
+	for _, e := range netOv.Edges {
+		switch e.Relation {
+		case "observed-flow":
+			flowEdges++
+			if e.From == "pods/prod/api-0" && e.To == "services/prod/db-svc" && !e.Broken {
+				sawDBObserved = true
+			}
+		case "dropped-flow":
+			flowEdges++
+			if e.From == "pods/prod/api-0" && e.To == "fqdns/api.stripe.com" && e.Broken {
+				sawStripeDrop = true
+			}
+			if e.From == "pods/prod/api-0" && e.To == "fqdns/blocked-tail.example.com" && e.Broken {
+				sawTailDrop = true
+			}
+		case "allows-fqdn-egress":
+			if e.From == "fqdnnetworkpolicies/prod/api-fqdn" && e.To == "pods/prod/api-0" && !e.Broken {
+				sawCompanionDNSAllowed = true
+			}
+		}
+	}
+	if flowEdges == 0 || flowEdges > 40 {
+		t.Fatalf("runtime flow edge count = %d, want bounded in [1, 40]", flowEdges)
+	}
+	if !sawStripeDrop || !sawTailDrop || !sawDBObserved || !sawCompanionDNSAllowed {
+		t.Fatalf("missing expected runtime/FQDN edges (stripeDrop=%v tailDrop=%v dbObserved=%v companionDNS=%v): %+v",
+			sawStripeDrop, sawTailDrop, sawDBObserved, sawCompanionDNSAllowed, netOv.Edges)
+	}
+
+	var sawFQDNNode, sawZeroPodStatus bool
+	for _, n := range netOv.Nodes {
+		if n.ID == "fqdns/api.stripe.com" && n.Ref.Resource == "fqdns" && n.Ref.Name == "api.stripe.com" {
+			sawFQDNNode = true
+		}
+		if n.ID == "fqdnnetworkpolicies/prod/orphan-fqdn" && n.Status == "zero-pods" {
+			sawZeroPodStatus = true
+		}
+	}
+	if !sawFQDNNode || !sawZeroPodStatus {
+		t.Fatalf("missing expected nodes (fqdnNode=%v zeroPodStatus=%v): %+v", sawFQDNNode, sawZeroPodStatus, netOv.Nodes)
+	}
+
+	// Relay error must degrade gracefully without failing Build.
+	errReader := &flowFakeReader{graphFakeReader: base, flowErr: errors.New("hubble relay dial timeout")}
+	if _, err := graph.NewBuilder(errReader).Build(context.Background(), "prod"); err != nil {
+		t.Fatalf("Build with failing NetworkFlowProvider should degrade gracefully, got: %v", err)
 	}
 }
