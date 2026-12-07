@@ -1,7 +1,8 @@
 ---
 slug: gke-dataplane-v2-ebpf-observability
 kind: plan
-status: in-progress
+status: shipped
+shipped: 72e3cb0
 parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
 **Linked Spec**: [`docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md`](../specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md)  
 **Author**: @architect  
 **Date**: 2026-12-06  
-**Status**: In Progress  
+**Status**: Shipped  
 
 ---
 
@@ -189,11 +190,11 @@ parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
   - Update `docs/FEATURE-MAP.md` (Sections 3 & 4), stamp `docs/plans/2026-12-06-gke-dataplane-v2-ebpf-observability-plan.md` `status: in-progress -> shipped` with `shipped: <sha>`, update `docs/plans/00-ROADMAP.md` (`IN_CONSTRUCTION -> COMPLETED`), tick all Carry-Over and Plan checkboxes, regenerate `docs/INDEX.md` (`make docs-index`), and verify every Section 5 command exits `0` including `CGO_ENABLED=0 make build-cli` (`< 35 MiB`).
 
 ### Execution Group 4.5: Post-PR Live UX Fixes (Command Palette Enter-Accept, `:hubble` Alias, All-Namespaces)
-- [ ] **Step 4.5.1 (Orchestrator Red -> Green)**:
+- [x] **Step 4.5.1 (Orchestrator Red -> Green)**:
   - Add `:hubble` alias routing alongside `:flows` inside `kaiscore/pkg/orchestrator/orchestrator.go` and support `:ns -A` / `:ns --all-namespaces` in `kaiscore/pkg/orchestrator/tier0_verbs.go` with tests in `kaiscore/pkg/orchestrator/orchestrator_test.go`.
-- [ ] **Step 4.5.2 (TUI Red -> Green)**:
+- [x] **Step 4.5.2 (TUI Red -> Green)**:
   - Export `ResolveCommandSubmit` in `internal/tui/commands.go`, add `ActionAllNamespaces` (`0` hotkey) in `internal/tui/keymap.go`, wire `ResolveCommandSubmit` + `paletteNavigated`, `:ns` row-0 `all` (`All Namespaces`) injection, `d`/`y`/`l`/`I` guard, and `handleAllNamespaces()` in `internal/tui/model.go` with full TDD coverage in `commands_test.go`, `keymap_test.go`, and `model_test.go`.
-- [ ] **Step 4.5.3 (Docs, Full Proof & Two-Commit Push)**:
+- [x] **Step 4.5.3 (Docs, Full Proof & Two-Commit Push)**:
   - Update `docs/FEATURE-MAP.md`, run full Section 5 verification matrix + `check_docs_chain.py --require-plan-for-code --base main`, commit fix, re-stamp `status: shipped`, and verify PR #17 CI passes.
 
 ---

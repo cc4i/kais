@@ -1,6 +1,6 @@
 # `kais` Feature & Governance Surface Map
 
-**Verified against `ffeaa89` (2026-12-06).**
+**Verified against `72e3cb0` (2026-12-07).**
 
 Authoritative inventory of `kais` user-facing and developer-facing surfaces. `.sdlc/scripts/check_feature_map.py` enforces that branches modifying triggered paths in `.sdlc/surface.json` update this map or supply a `Feature-map: none - <reason>` git commit trailer.
 
