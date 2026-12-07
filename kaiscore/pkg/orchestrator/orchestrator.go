@@ -711,7 +711,7 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 	case "dash", "dashboard":
 		return o.handleDash(ctx, act, cmd, ns, ctxName, reader)
 
-	case "flows":
+	case "flows", "hubble":
 		return o.handleFlows(ctx, cmd, ns, ctxName, reader)
 
 	default:

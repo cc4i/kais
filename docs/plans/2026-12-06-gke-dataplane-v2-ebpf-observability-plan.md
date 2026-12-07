@@ -2,7 +2,7 @@
 slug: gke-dataplane-v2-ebpf-observability
 kind: plan
 status: shipped
-shipped: ffeaa89
+shipped: 72e3cb0
 parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
 ---
 
@@ -64,12 +64,13 @@ parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
 | `kaiscore/pkg/health/runner.go` | Modify | Group 2C | Add `ErrAnalyzerSkippedAPI` / `ErrAnalyzerSkippedRBAC` handling, `RequiredGVRGroups()` candidate version resolution, cluster-scoped `CanI` normalization, and register 4 DPv2 analyzers (`13 -> 17`) |
 | `kaiscore/pkg/health/analyzers_dpv2.go` | Create | Group 2C | Implement `anetd_datapath_health`, `fqdn_network_policy_audit`, `dpv2_observability_readiness` (asserting `engine.HubbleProbeProvider.DetectHubbleRelay` when `HubbleRelay == false`), and `dpv2_drop_anomaly` |
 | `kaiscore/pkg/health/health_test.go` | Modify | Group 2C | Update `13 -> 17` analyzer count assertions and add `TestDPv2AnalyzersCrossNamespaceAndNonDPv2Skip` + positive finding tests |
-| `kaiscore/pkg/orchestrator/orchestrator.go` | Modify | Group 3A | Append `get_dataplane_signals` & `get_network_flows` to `system2ToolNames`; route `:flows` inside `dispatchActiveClusterCommand` |
+| `kaiscore/pkg/orchestrator/orchestrator.go` | Modify | Group 3A / 4.5 | Append `get_dataplane_signals` & `get_network_flows` to `system2ToolNames`; route `:flows` and `:hubble` inside `dispatchActiveClusterCommand` |
 | `kaiscore/pkg/orchestrator/router_tier0.go` | Modify | Group 3A | Extend `parsedCommand` and `parseCommand` to parse & validate `--verdict` / `--limit` flags cleanly |
+| `kaiscore/pkg/orchestrator/tier0_verbs.go` | Modify | Group 4.5 | Support `:ns -A` / `:ns --all-namespaces` switching to all namespaces and listing `Pods (all namespaces)` |
 | `kaiscore/pkg/orchestrator/dash.go` | Modify | Group 3A | Update `case "net"` to run DPv2 analyzers, invoke `engine.NetworkTelemetryProvider` + `engine.HubbleProbeProvider.DetectHubbleRelay`, scrub `DegradedSources`, and call `FormatDashNetViewWithSignals` |
 | `kaiscore/pkg/orchestrator/views_state.go` | Modify | Group 3A | Implement `:flows` handler using `NetworkFlowProvider`, `ScrubText` cells, and `cacheFixedSortableView` (`ViewKey: "flows"`, `Customizable: false`) |
 | `kaiscore/pkg/orchestrator/views_state_test.go` | Modify | Group 3A | Add `TestFlowsCommandParsingAndTableMeta` and `:fqdnnp`/`:netlog`/`:sneg` cluster-scope + `views.yaml` override tests |
-| `kaiscore/pkg/orchestrator/orchestrator_test.go` | Modify | Group 3A | Test upgraded `:dash net` with DPv2 signals/Autopilot degradation and `:flows` dispatch |
+| `kaiscore/pkg/orchestrator/orchestrator_test.go` | Modify | Group 3A / 4.5 | Test upgraded `:dash net` with DPv2 signals/Autopilot degradation, `:flows`/`:hubble` alias routing, and `:ns -A` all-namespaces switch |
 | `kaiscore/pkg/agent/mcp.go` | Modify | Group 3B | Add `MCPPresetHubble` case in `defaultPresetAuth` (`"Authorization", "Bearer "`) |
 | `kaiscore/pkg/agent/runtime.go` | Modify | Group 3B | Add `MCPPresetHubble` hint in `presetCapabilityHint`; scrub `NetworkSignals` / `NetworkFlow` data in `buildGroundedPrompt` |
 | `kaiscore/pkg/agent/tools.go` | Modify | Group 3B | Update `get_cluster_health` description (`13 -> 17`); add read-only `get_dataplane_signals` and `get_network_flows` tools |
@@ -77,9 +78,13 @@ parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
 | `kaiscore/skills/network-policy-blackhole/SKILL.md` | Modify | Group 3B | Extend runbook with DPv2 `get_dataplane_signals`, `get_network_flows`, Autopilot GMP MCP fallback, `FQDNNetworkPolicy` DNS port 53 check, and `DryRunAll` HITL workflow |
 | `kaiscore/pkg/agent/mcp_test.go` | Modify | Group 3B | Add `TestHTTPMCPPresetHubbleAuthDefaults` and `TestMCPPresetHubbleSafetyAndToolFiltering` |
 | `kaiscore/pkg/agent/agent_test.go` | Modify | Group 3B | Add `TestScrubViewSpecAndPromptRedactsDPv2SignalsAndFlows` and System 2 `get_dataplane_signals` / `get_network_flows` tests |
-| `internal/tui/commands.go` | Modify | Group 3C | Add `fqdnnp`, `netlog`, `sneg` (`CategoryResources`) and `flows` (`CategoryInspection`) to `commandSpecs` |
+| `internal/tui/commands.go` | Modify | Group 3C / 4.5 | Add `fqdnnp`, `netlog`, `sneg` (`CategoryResources`) and `flows` (`CategoryInspection`) to `commandSpecs`; export `ResolveCommandSubmit` for Enter-accepting highlighted/prefix palette hints |
+| `internal/tui/keymap.go` | Modify | Group 4.5 | Add `ActionAllNamespaces` (`0` hotkey) in `FocusCanvas` and merge `0,1-4` help label to keep `40/40` Help ceiling |
+| `internal/tui/keymap_test.go` | Modify | Group 4.5 | Test `0` hotkey resolution across `FocusCanvas`, input modes, and overlays |
+| `internal/tui/model.go` | Modify | Group 4.5 | Wire `ResolveCommandSubmit` + `paletteNavigated` in `ActionSubmit`, prepend synthetic `all` row on `:ns` view in `applyView`, guard `d`/`y`/`l`/`I` on `all`, and implement `handleAllNamespaces()` (`0` hotkey) |
 | `internal/tui/views.go` | Modify | Group 3C | Strip `.networking.gke.io` and add DPv2/flows cases in `normalizeResourceTitleBase`; extend `shortGraphKind`, `classifyGraphNodeTier`, `classifyColRole`/`styleForCell` (`CONDITION`/`SYNCED`/`ALLOW-LOG`/`DENY-LOG`/`VERDICT` + `Error=False` safe), `renderPerformanceCanvas` eBPF card, and `:dash net` `Cockpit.DegradedSources` banner |
-| `internal/tui/commands_test.go` | Modify | Group 3C | Verify `RenderHelpCommands(theme, 40, 34)` fits `fqdnnp`, `netlog`, `sneg`, and `flows` without clipping |
+| `internal/tui/commands_test.go` | Modify | Group 3C / 4.5 | Verify `RenderHelpCommands(theme, 40, 34)` fits `fqdnnp`, `netlog`, `sneg`, and `flows` without clipping; test `ResolveCommandSubmit` |
+| `internal/tui/model_test.go` | Modify | Group 4.5 | Update `:ns` row-0 test for `all` (`All Namespaces`) and add tests for `:hub` + Enter, multi-hint `Down` + Enter, `:ns` `all`/namespace selection, and `0` hotkey |
 | `internal/tui/views_test.go` | Modify | Group 3C | Add `TestDashNetAndPerfDegradedSourcesRendering`, `TestFlowsCommandParsingSortAndPaneTitles`, and preserve `TestRenderHelpOverlayExact40LineCeiling` (`40/40`) |
 | `cmd/kais-tui/root.go` | Modify | Group 3C | Propagate `cfg.Airgapped` via `engine.AirgapConfigurable` on `mgr` and `reader` in `resolveTUICluster` consumer |
 | `cmd/kais-tui/root_test.go` | Modify | Group 3C | Add `TestTUIAirgapPropagatesToKubeContextManager` |
@@ -183,6 +188,14 @@ parent: docs/specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md
   - Update `kaiscore/cmd/kais-cli/root.go` and `kaiscore/cmd/kais-cli/format.go` per Spec Section 3.3.E.3 & `AirgapConfigurable` wiring.
 - [x] **Step 4.3 (Refactor, Docs & Full Verification Proof)**:
   - Update `docs/FEATURE-MAP.md` (Sections 3 & 4), stamp `docs/plans/2026-12-06-gke-dataplane-v2-ebpf-observability-plan.md` `status: in-progress -> shipped` with `shipped: <sha>`, update `docs/plans/00-ROADMAP.md` (`IN_CONSTRUCTION -> COMPLETED`), tick all Carry-Over and Plan checkboxes, regenerate `docs/INDEX.md` (`make docs-index`), and verify every Section 5 command exits `0` including `CGO_ENABLED=0 make build-cli` (`< 35 MiB`).
+
+### Execution Group 4.5: Post-PR Live UX Fixes (Command Palette Enter-Accept, `:hubble` Alias, All-Namespaces)
+- [x] **Step 4.5.1 (Orchestrator Red -> Green)**:
+  - Add `:hubble` alias routing alongside `:flows` inside `kaiscore/pkg/orchestrator/orchestrator.go` and support `:ns -A` / `:ns --all-namespaces` in `kaiscore/pkg/orchestrator/tier0_verbs.go` with tests in `kaiscore/pkg/orchestrator/orchestrator_test.go`.
+- [x] **Step 4.5.2 (TUI Red -> Green)**:
+  - Export `ResolveCommandSubmit` in `internal/tui/commands.go`, add `ActionAllNamespaces` (`0` hotkey) in `internal/tui/keymap.go`, wire `ResolveCommandSubmit` + `paletteNavigated`, `:ns` row-0 `all` (`All Namespaces`) injection, `d`/`y`/`l`/`I` guard, and `handleAllNamespaces()` in `internal/tui/model.go` with full TDD coverage in `commands_test.go`, `keymap_test.go`, and `model_test.go`.
+- [x] **Step 4.5.3 (Docs, Full Proof & Two-Commit Push)**:
+  - Update `docs/FEATURE-MAP.md`, run full Section 5 verification matrix + `check_docs_chain.py --require-plan-for-code --base main`, commit fix, re-stamp `status: shipped`, and verify PR #17 CI passes.
 
 ---
 

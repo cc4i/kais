@@ -208,10 +208,14 @@ func sortResourceDocs(docs []engine.ResourceDoc) {
 
 func (o *Orchestrator) handleNS(ctx context.Context, cmd parsedCommand, reader engine.ClusterReader) (*engine.ViewSpec, error) {
 	ctxName := o.Workspace().ClusterContext
-	if strings.TrimSpace(cmd.target) == "" {
+	if strings.TrimSpace(cmd.target) == "" && !cmd.allNamespaces {
 		return o.renderResourceList(ctx, "NS", engine.GVRNamespaces, "", ctxName, reader, cmd)
 	}
-	o.SetNamespace(cmd.target)
+	targetNS := cmd.target
+	if cmd.allNamespaces {
+		targetNS = ""
+	}
+	o.SetNamespace(targetNS)
 	norm := o.Workspace().Namespace
 	return o.renderResourceList(ctx, tier0Title("po", engine.GVRPods, norm, ctxName), engine.GVRPods, norm, ctxName, reader, cmd)
 }

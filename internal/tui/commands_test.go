@@ -390,3 +390,52 @@ func TestRenderHelpCommandsGreedyWrapIncludesDPv2VerbsAndFlowsUnder40x34(t *test
 		t.Errorf("MatchPalette(\"flows --verdict \") = %v, want DROPPED and FORWARDED", verdicts)
 	}
 }
+
+func TestResolveCommandSubmit(t *testing.T) {
+	t.Parallel()
+
+	cache := tui.PaletteCacheData{
+		Contexts:        []string{"prod-gke", "staging-eks"},
+		KopilotProfiles: []string{"gemini-fast", "local"},
+		RouterProfiles:  []string{"router-gemini"},
+		Namespaces:      []string{"all", "payments", "prod-us", "kube-system"},
+		Targets:         []string{"svc/payments", "deploy/api", "pay-0"},
+	}
+
+	tests := []struct {
+		name      string
+		input     string
+		cursor    int
+		navigated bool
+		wantCmd   string
+		wantOpen  bool
+	}{
+		{name: "empty no nav closes", input: "", cursor: 0, navigated: false, wantCmd: "", wantOpen: false},
+		{name: "empty navigated selects cursor", input: "", cursor: 1, navigated: true, wantCmd: "deploy", wantOpen: false},
+		{name: "single prefix alias accepts hubble", input: "hub", cursor: 0, navigated: false, wantCmd: "hubble", wantOpen: false},
+		{name: "multi prefix defaults top candidate", input: "mo", cursor: 0, navigated: false, wantCmd: "models", wantOpen: false},
+		{name: "multi prefix navigated down selects model", input: "mo", cursor: 1, navigated: true, wantCmd: "model", wantOpen: false},
+		{name: "multi prefix navigated down twice selects mode", input: "mo", cursor: 2, navigated: true, wantCmd: "mode", wantOpen: false},
+		{name: "exact verb unchanged", input: "po", cursor: 0, navigated: false, wantCmd: "po", wantOpen: false},
+		{name: "stage2 empty token no nav lists ns", input: "ns ", cursor: 0, navigated: false, wantCmd: "ns", wantOpen: false},
+		{name: "stage2 empty token navigated picks ns", input: "ns ", cursor: 1, navigated: true, wantCmd: "ns payments", wantOpen: false},
+		{name: "stage2 prefix accepts all", input: "ns a", cursor: 0, navigated: false, wantCmd: "ns all", wantOpen: false},
+		{name: "trailing space escape hatch keeps exact ns", input: "ns prod ", cursor: 0, navigated: false, wantCmd: "ns prod", wantOpen: false},
+		{name: "stage2 model subcommand keeps palette open", input: "model k", cursor: 0, navigated: false, wantCmd: "model kopilot ", wantOpen: true},
+		{name: "stage2 model profile submits", input: "model kopilot lo", cursor: 0, navigated: false, wantCmd: "model kopilot local", wantOpen: false},
+		{name: "non-prefix fuzzy crd unchanged", input: "vs", cursor: 0, navigated: false, wantCmd: "vs", wantOpen: false},
+		{name: "non-prefix fuzzy target arg unchanged", input: "perf p0", cursor: 0, navigated: false, wantCmd: "perf p0", wantOpen: false},
+		{name: "unmatched flag arg unchanged", input: "po -n empty-ns", cursor: 0, navigated: false, wantCmd: "po -n empty-ns", wantOpen: false},
+		{name: "flows verdict prefix accepts DROPPED", input: "flows --verdict d", cursor: 0, navigated: false, wantCmd: "flows --verdict DROPPED", wantOpen: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotCmd, gotOpen := tui.ResolveCommandSubmit(tc.input, tc.cursor, tc.navigated, cache)
+			if gotCmd != tc.wantCmd || gotOpen != tc.wantOpen {
+				t.Fatalf("ResolveCommandSubmit(%q, %d, %v) = (%q, %v), want (%q, %v)", tc.input, tc.cursor, tc.navigated, gotCmd, gotOpen, tc.wantCmd, tc.wantOpen)
+			}
+		})
+	}
+}

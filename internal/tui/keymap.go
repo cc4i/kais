@@ -99,6 +99,8 @@ const (
 	ActionChip3
 	// ActionChip4 executes ActionChip[3] ("4").
 	ActionChip4
+	// ActionAllNamespaces switches workspace scope to all namespaces ("0" in FocusCanvas).
+	ActionAllNamespaces
 	// ActionOpenCommand opens the ":" Tier-0 command bar.
 	ActionOpenCommand
 	// ActionOpenFilter opens the "/" live table filter input.
@@ -170,6 +172,7 @@ type KeyMap struct {
 	Chip2             key.Binding
 	Chip3             key.Binding
 	Chip4             key.Binding
+	AllNamespaces     key.Binding
 	OpenCommand       key.Binding
 	OpenFilter        key.Binding
 	FocusChat         key.Binding
@@ -218,6 +221,7 @@ func DefaultKeyMap() KeyMap {
 		Chip2:             key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "action chip 2")),
 		Chip3:             key.NewBinding(key.WithKeys("3"), key.WithHelp("3", "action chip 3")),
 		Chip4:             key.NewBinding(key.WithKeys("4"), key.WithHelp("4", "action chip 4")),
+		AllNamespaces:     key.NewBinding(key.WithKeys("0"), key.WithHelp("0", "all namespaces")),
 		OpenCommand:       key.NewBinding(key.WithKeys(":"), key.WithHelp(":", "command bar")),
 		OpenFilter:        key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter table")),
 		FocusChat:         key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "focus kopilot chat")),
@@ -360,6 +364,7 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		{km.CycleSort, ActionCycleSort},
 		{km.Refresh, ActionRefresh},
 		{km.ToggleLive, ActionToggleLive},
+		{km.AllNamespaces, ActionAllNamespaces},
 		{km.Chip1, ActionChip1},
 		{km.Chip2, ActionChip2},
 		{km.Chip3, ActionChip3},
@@ -427,7 +432,7 @@ func HelpSections(km KeyMap) []HelpSection {
 				km.Logs, km.Describe, km.YAML, km.Diagnose,
 				km.ToggleTopo, km.ToggleWrap, km.Refresh, km.ToggleLive,
 				key.NewBinding(key.WithKeys("c", "W", "s"), key.WithHelp("c/W/s", "cols / wide / sort")),
-				key.NewBinding(key.WithKeys("1", "2", "3", "4"), key.WithHelp("1-4", "action chips 1-4")),
+				key.NewBinding(key.WithKeys("0", "1", "2", "3", "4"), key.WithHelp("0,1-4", "all ns / action chips 1-4")),
 			},
 		},
 		{
