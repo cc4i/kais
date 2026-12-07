@@ -559,6 +559,36 @@ func AcceptCommandCompletion(input string, match PaletteMatch) (string, bool) {
 	return out, true
 }
 
+// ResolveCommandSubmit resolves raw input on Enter, accepting the highlighted candidate when the
+// user navigated the palette or when a visible prefix match applies, and reports whether the
+// command bar should stay open for multi-token Stage-2 arguments (e.g. ":model kopilot ").
+func ResolveCommandSubmit(input string, cursor int, navigated bool, cache PaletteCacheData) (string, bool) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" && !navigated {
+		return "", false
+	}
+	match := MatchPalette(input, cursor, cache)
+	if len(match.Candidates) == 0 {
+		return trimmed, false
+	}
+	sel := clampIndex(match.Selected, len(match.Candidates))
+	cand := match.Candidates[sel]
+	shouldAccept := navigated || (match.ActiveToken != "" &&
+		!strings.EqualFold(cand.Text, match.ActiveToken) &&
+		strings.HasPrefix(strings.ToLower(cand.Text), strings.ToLower(match.ActiveToken)))
+	if !shouldAccept {
+		return trimmed, false
+	}
+	next, ok := AcceptCommandCompletion(input, match)
+	if !ok {
+		return trimmed, false
+	}
+	if match.Stage == 2 && cand.NeedsSpaceAfterAccept {
+		return next, true
+	}
+	return strings.TrimSpace(next), false
+}
+
 // FormatGhostSuffix styles the prefix-safe completion preview using dim SGR styling.
 func FormatGhostSuffix(suffix string, theme Theme) string {
 	clean := SanitizeInline(suffix)

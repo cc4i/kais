@@ -149,13 +149,14 @@ type Model struct {
 	originCmd    string
 	originTarget *engine.ResourceRef
 
-	cmdInput       textinput.Model
-	filterInput    textinput.Model
-	chatInput      textarea.Model
-	cmdHistory     CommandHistory
-	paletteCursor  int
-	paletteCache   PaletteCacheData
-	seenNamespaces []string
+	cmdInput         textinput.Model
+	filterInput      textinput.Model
+	chatInput        textarea.Model
+	cmdHistory       CommandHistory
+	paletteCursor    int
+	paletteNavigated bool
+	paletteCache     PaletteCacheData
+	seenNamespaces   []string
 
 	prevPolicyMode     engine.PolicyMode
 	prevKopilotProfile string
@@ -1031,6 +1032,8 @@ func (m *Model) applyView(view *engine.ViewSpec, pushHistory bool, originCmd str
 		}
 	}
 
+	view = prependAllNamespacesRow(view)
+
 	nonInPlace := pushHistory || (m.currentView == nil) || (view.Kind != m.currentView.Kind) || (originCmd != m.originCmd)
 	var prevRowID string
 	if !nonInPlace && m.currentView != nil && m.currentView.Kind == engine.ViewDynamicTable {
@@ -1068,6 +1071,59 @@ func (m *Model) applyView(view *engine.ViewSpec, pushHistory bool, originCmd str
 	m.syncActiveResourceForView(view)
 	m.recordViewNamespaces(view)
 	m.clampAllScrollOffsets()
+}
+
+func isNamespacesTableView(view *engine.ViewSpec) bool {
+	if view == nil || view.Kind != engine.ViewDynamicTable || len(view.Columns) == 0 {
+		return false
+	}
+	if ClassifyDynamicTable(view) != TableSubModeResourceList {
+		return false
+	}
+	if view.TableMeta != nil && view.TableMeta.GVR == engine.GVRNamespaces {
+		return true
+	}
+	title := strings.TrimSpace(SanitizeInline(view.Title))
+	return strings.EqualFold(title, "Namespaces") || strings.EqualFold(title, "NS")
+}
+
+func isAllNamespacesRef(row engine.TableRow) bool {
+	if strings.EqualFold(strings.TrimSpace(row.ID), "all") {
+		return true
+	}
+	return row.Ref != nil && row.Ref.Resource == "namespaces" && strings.EqualFold(strings.TrimSpace(row.Ref.Name), "all")
+}
+
+func prependAllNamespacesRow(view *engine.ViewSpec) *engine.ViewSpec {
+	if !isNamespacesTableView(view) {
+		return view
+	}
+	for _, r := range view.Rows {
+		if isAllNamespacesRef(r) {
+			return view
+		}
+	}
+	cells := make([]string, len(view.Columns))
+	for i, col := range view.Columns {
+		switch strings.ToUpper(strings.TrimSpace(col.Name)) {
+		case "NAME":
+			cells[i] = "all"
+		case "STATUS":
+			cells[i] = "All Namespaces"
+		default:
+			cells[i] = "-"
+		}
+	}
+	allRow := engine.TableRow{
+		ID:    "all",
+		Cells: cells,
+		Ref:   &engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "all"},
+	}
+	cp := *view
+	cp.Rows = make([]engine.TableRow, 0, len(view.Rows)+1)
+	cp.Rows = append(cp.Rows, allRow)
+	cp.Rows = append(cp.Rows, view.Rows...)
+	return &cp
 }
 
 func (m *Model) recordViewNamespaces(view *engine.ViewSpec) {
@@ -1150,6 +1206,9 @@ func (m *Model) snapshotPaletteCache() {
 		if ClassifyDynamicTable(m.currentView) == TableSubModeResourceList {
 			for _, row := range m.currentView.Rows {
 				if row.Ref != nil {
+					if row.Ref.Resource == "namespaces" && strings.EqualFold(row.Ref.Name, "all") {
+						continue
+					}
 					addTarget(row.Ref, "")
 				}
 				if len(cache.Targets) >= 32 {
@@ -1260,7 +1319,7 @@ func (m *Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	case FocusCommand:
 		m.insertSingleLinePaste(&m.cmdInput, msg.Content)
 		m.cmdHistory.ResetBrowse()
-		m.paletteCursor = 0
+		m.resetPaletteNav()
 		return m, nil
 	case FocusFilter:
 		m.insertSingleLinePaste(&m.filterInput, msg.Content)
@@ -1652,12 +1711,17 @@ func (m *Model) setFocus(next FocusMode) {
 	}
 }
 
+func (m *Model) resetPaletteNav() {
+	m.paletteCursor = 0
+	m.paletteNavigated = false
+}
+
 func (m *Model) handleCommandKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch action {
 	case ActionCancelInput:
 		m.cmdInput.Reset()
 		m.cmdHistory.ResetBrowse()
-		m.paletteCursor = 0
+		m.resetPaletteNav()
 		m.setFocus(FocusCanvas)
 		return m, nil
 	case ActionCommandComplete:
@@ -1666,20 +1730,27 @@ func (m *Model) handleCommandKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mod
 			m.cmdInput.SetValue(next)
 			m.cmdInput.CursorEnd()
 			m.cmdHistory.ResetBrowse()
-			m.paletteCursor = 0
+			m.resetPaletteNav()
 		}
 		return m, nil
 	case ActionSubmit:
-		raw := strings.TrimSpace(m.cmdInput.Value())
-		m.cmdInput.Reset()
-		m.cmdHistory.ResetBrowse()
-		m.paletteCursor = 0
-		m.setFocus(FocusCanvas)
-		if raw == "" {
+		resolved, keepOpen := ResolveCommandSubmit(m.cmdInput.Value(), m.paletteCursor, m.paletteNavigated, m.paletteCache)
+		if keepOpen {
+			m.cmdInput.SetValue(resolved)
+			m.cmdInput.CursorEnd()
+			m.cmdHistory.ResetBrowse()
+			m.resetPaletteNav()
 			return m, nil
 		}
-		m.cmdHistory.Record(raw)
-		return m.dispatchColonCommand(raw, engine.ActionCLI)
+		m.cmdInput.Reset()
+		m.cmdHistory.ResetBrowse()
+		m.resetPaletteNav()
+		m.setFocus(FocusCanvas)
+		if resolved == "" {
+			return m, nil
+		}
+		m.cmdHistory.Record(resolved)
+		return m.dispatchColonCommand(resolved, engine.ActionCLI)
 	case ActionDelegateInput:
 		keyStr := msg.String()
 		switch keyStr {
@@ -1689,13 +1760,14 @@ func (m *Model) handleCommandKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mod
 				if val, ok := m.cmdHistory.StepUp(curVal == ""); ok {
 					m.cmdInput.SetValue(val)
 					m.cmdInput.CursorEnd()
-					m.paletteCursor = 0
+					m.resetPaletteNav()
 					return m, nil
 				}
 			}
 			match := MatchPalette(curVal, m.paletteCursor, m.paletteCache)
 			if len(match.Candidates) > 0 {
 				m.paletteCursor = clampIndex(m.paletteCursor-1, len(match.Candidates))
+				m.paletteNavigated = true
 			}
 			return m, nil
 		case "down", "ctrl+n":
@@ -1703,13 +1775,14 @@ func (m *Model) handleCommandKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mod
 				if val, _, handled := m.cmdHistory.StepDown(); handled {
 					m.cmdInput.SetValue(val)
 					m.cmdInput.CursorEnd()
-					m.paletteCursor = 0
+					m.resetPaletteNav()
 					return m, nil
 				}
 			}
 			match := MatchPalette(m.cmdInput.Value(), m.paletteCursor, m.paletteCache)
 			if len(match.Candidates) > 0 {
 				m.paletteCursor = clampIndex(m.paletteCursor+1, len(match.Candidates))
+				m.paletteNavigated = true
 			}
 			return m, nil
 		case "right":
@@ -1719,7 +1792,7 @@ func (m *Model) handleCommandKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mod
 					m.cmdInput.SetValue(next)
 					m.cmdInput.CursorEnd()
 					m.cmdHistory.ResetBrowse()
-					m.paletteCursor = 0
+					m.resetPaletteNav()
 					return m, nil
 				}
 			}
@@ -1734,7 +1807,7 @@ func (m *Model) handleCommandKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mod
 			m.cmdHistory.ResetBrowse()
 		}
 		if beforeVal != afterVal {
-			m.paletteCursor = 0
+			m.resetPaletteNav()
 		}
 		return m, cmd
 	default:
@@ -2008,7 +2081,7 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 	case ActionOpenCommand:
 		m.cmdInput.Reset()
 		m.cmdHistory.ResetBrowse()
-		m.paletteCursor = 0
+		m.resetPaletteNav()
 		m.snapshotPaletteCache()
 		m.setFocus(FocusCommand)
 		return m, nil
@@ -2061,6 +2134,8 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 		return m.handleRefresh()
 	case ActionToggleLive:
 		return m.handleToggleLive()
+	case ActionAllNamespaces:
+		return m.handleAllNamespaces()
 	case ActionChip1:
 		return m.handleChip(0)
 	case ActionChip2:
@@ -2281,6 +2356,10 @@ func (m *Model) jumpCanvasTopOrBottom(top bool) (tea.Model, tea.Cmd) {
 
 func (m *Model) dispatchTier0Target(verb string) (tea.Model, tea.Cmd) {
 	target := m.snapshotActiveResource()
+	if target != nil && target.Resource == "namespaces" && strings.EqualFold(target.Name, "all") {
+		m.statusMsg = fmt.Sprintf("Action %q is not available on All Namespaces (press Enter to select)", SanitizeInline(verb))
+		return m, nil
+	}
 	return m.dispatchTier0(
 		engine.Action{
 			Kind:   engine.ActionShortcut,
@@ -2292,6 +2371,82 @@ func (m *Model) dispatchTier0Target(verb string) (tea.Model, tea.Cmd) {
 		target,
 		true,
 	)
+}
+
+func (m *Model) handleAllNamespaces() (tea.Model, tea.Cmd) {
+	if m.disp == nil {
+		return m, nil
+	}
+	if m.aiStreaming {
+		m.statusMsg = "AI stream active — press Ctrl-C to cancel first"
+		return m, nil
+	}
+	norm := strings.TrimPrefix(strings.TrimSpace(m.originCmd), ":")
+	fields := strings.Fields(norm)
+	verb := ""
+	if len(fields) > 0 {
+		verb = strings.ToLower(fields[0])
+	}
+
+	switchToNSAll := m.currentView == nil || m.currentView.Kind == engine.ViewDiffConfirmation || verb == ""
+	pushHistory := false
+	switch verb {
+	case "ns", "namespace", "namespaces", "describe", "yaml", "logs", "diagnose", "perf", "topo", "graph":
+		switchToNSAll = true
+		pushHistory = true
+	case "ctx", "context", "contexts", "models", "model", "policy", "mode", "undo":
+		switchToNSAll = true
+	}
+
+	m.disp.SetNamespace("all")
+	m.reconcileWorkspaceState(m.disp.Workspace(), false)
+
+	if switchToNSAll {
+		return m.dispatchTier0(
+			engine.Action{Kind: engine.ActionCLI, Input: ":ns all"},
+			":ns all",
+			nil,
+			pushHistory,
+		)
+	}
+
+	cleaned := stripNamespaceFlags(m.originCmd)
+	return m.dispatchTier0(
+		engine.Action{Kind: engine.ActionCLI, Input: cleaned},
+		cleaned,
+		nil,
+		false,
+	)
+}
+
+func stripNamespaceFlags(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	out := make([]string, 0, len(fields))
+	for i := 0; i < len(fields); i++ {
+		tok := fields[i]
+		low := strings.ToLower(tok)
+		switch {
+		case tok == "-A" || low == "--all-namespaces":
+			continue
+		case tok == "-n" || low == "--namespace":
+			if i+1 < len(fields) {
+				i++
+			}
+			continue
+		case strings.HasPrefix(tok, "-n=") || strings.HasPrefix(low, "--namespace="):
+			continue
+		default:
+			out = append(out, tok)
+		}
+	}
+	if len(out) == 0 {
+		return ":po"
+	}
+	joined := strings.Join(out, " ")
+	if !strings.HasPrefix(joined, ":") {
+		joined = ":" + joined
+	}
+	return joined
 }
 
 func (m *Model) handleToggleTopo() (tea.Model, tea.Cmd) {
@@ -2711,7 +2866,7 @@ func (m *Model) dismissCommandOrFilter() bool {
 	case FocusCommand:
 		m.cmdInput.Reset()
 		m.cmdHistory.ResetBrowse()
-		m.paletteCursor = 0
+		m.resetPaletteNav()
 		return true
 	case FocusFilter:
 		m.filterInput.Blur()

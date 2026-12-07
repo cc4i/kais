@@ -289,8 +289,12 @@ func TestModelStartupNavigationContextAndEnter(t *testing.T) {
 				Columns: []engine.TableColumn{{Name: "NAME", Key: "name"}},
 				Rows:    []engine.TableRow{{ID: "payments", Cells: []string{"payments"}, Ref: nsRef}},
 			}, nil
-		case strings.HasPrefix(act.Input, "ns "):
-			disp.ws.Namespace = strings.TrimPrefix(act.Input, "ns ")
+		case strings.HasPrefix(strings.TrimPrefix(act.Input, ":"), "ns "):
+			nsArg := strings.TrimPrefix(strings.TrimPrefix(act.Input, ":"), "ns ")
+			if nsArg == "all" || nsArg == "-" {
+				nsArg = ""
+			}
+			disp.ws.Namespace = nsArg
 			disp.ws.ActiveResource = nil
 			return samplePodsTable(engine.TableRow{ID: "pay-0", Cells: []string{"payments", "pay-0", "Running"}, Ref: p0}), nil
 		case act.Input == "describe":
@@ -363,11 +367,17 @@ func TestModelStartupNavigationContextAndEnter(t *testing.T) {
 		t.Errorf("0-row table ActiveResource = %+v, want nil", ws.ActiveResource)
 	}
 
-	// :ns + Enter switches namespace to payments.
+	// :ns prepends row 0 "all" (All Namespaces); Enter selects all (""), and j + Enter selects payments.
 	typeCommand(t, m, "ns")
 	sendAndDrain(t, m, keyMsg("enter"))
+	if ws := disp.Workspace(); ws.Namespace != "" {
+		t.Errorf(":ns row-0 Enter Namespace = %q, want empty (all namespaces)", ws.Namespace)
+	}
+	typeCommand(t, m, "ns")
+	sendAndDrain(t, m, keyMsg("j"))
+	sendAndDrain(t, m, keyMsg("enter"))
 	if ws := disp.Workspace(); ws.Namespace != "payments" {
-		t.Errorf(":ns Enter Namespace = %q, want payments", ws.Namespace)
+		t.Errorf(":ns row-1 Enter Namespace = %q, want payments", ws.Namespace)
 	}
 
 	// :ctx calls SetActiveResource(nil), j selects prod-gke, Enter switches context, clears history/filter, rotates SessionID.
@@ -3524,4 +3534,260 @@ func TestModelColonColsSortWidePreserveOriginCmdFilterAndCursor(t *testing.T) {
 		t.Fatalf("W/s/c on fixed :ctx picker (TableMeta==nil) must no-op without Dispatch")
 	}
 	mu.Unlock()
+}
+
+func TestCommandPaletteEnterAcceptsSingleAndMultiHints(t *testing.T) {
+	t.Parallel()
+
+	rawDisp := newFakeDispatcher("dev-gke", "prod")
+	disp := &paletteTestDispatcher{
+		fakeDispatcher: rawDisp,
+		cache: engine.PaletteCache{
+			Contexts:        []string{"dev-gke", "prod-gke"},
+			KopilotProfiles: []string{"gemini-fast", "local"},
+			RouterProfiles:  []string{"router-fast"},
+		},
+	}
+	rawDisp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: act.Input, Tier: engine.TierLocalFast}, nil
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 100, 30)
+
+	// 1. Single hint ":hub" + Enter dispatches ":hubble" and exits FocusCommand.
+	typeCommand(t, m, "hub")
+	if m.Focus() != tui.FocusCanvas {
+		t.Fatalf("after :hub + Enter, focus = %v, want FocusCanvas", m.Focus())
+	}
+	allDispatches := rawDisp.snapshotDispatches()
+	last := allDispatches[len(allDispatches)-1]
+	if last.act.Input != ":hubble" {
+		t.Errorf(":hub + Enter dispatched %q, want %q", last.act.Input, ":hubble")
+	}
+
+	// 2. Multi hint ":mo" + Enter selects top candidate ":models"; ":mo" + Down + Enter selects ":model".
+	typeCommand(t, m, "mo")
+	allDispatches = rawDisp.snapshotDispatches()
+	if got := allDispatches[len(allDispatches)-1].act.Input; got != ":models" {
+		t.Errorf(":mo + Enter dispatched %q, want %q", got, ":models")
+	}
+
+	sendAndDrain(t, m, keyMsg(":"))
+	for _, r := range "mo" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	sendAndDrain(t, m, keyMsg("down"))
+	sendAndDrain(t, m, keyMsg("enter"))
+	allDispatches = rawDisp.snapshotDispatches()
+	if got := allDispatches[len(allDispatches)-1].act.Input; got != ":model" {
+		t.Errorf(":mo + Down + Enter dispatched %q, want %q", got, ":model")
+	}
+
+	// 3. Stage-2 NeedsSpaceAfterAccept (":model k" + Enter) keeps FocusCommand open with "model kopilot " and 0 extra dispatch.
+	beforeStage2 := len(rawDisp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg(":"))
+	for _, r := range "model k" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	sendAndDrain(t, m, keyMsg("enter"))
+	if m.Focus() != tui.FocusCommand {
+		t.Fatalf(":model k + Enter should keep FocusCommand open, got %v", m.Focus())
+	}
+	if len(rawDisp.snapshotDispatches()) != beforeStage2 {
+		t.Fatalf(":model k + Enter should not dispatch incomplete command")
+	}
+	for _, r := range "lo" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	sendAndDrain(t, m, keyMsg("enter"))
+	allDispatches = rawDisp.snapshotDispatches()
+	if got := allDispatches[len(allDispatches)-1].act.Input; got != ":model kopilot local" {
+		t.Errorf(":model kopilot local dispatched %q, want %q", got, ":model kopilot local")
+	}
+
+	// 4. Empty ":" + Down + Enter dispatches highlighted command ":deploy".
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, keyMsg("down"))
+	sendAndDrain(t, m, keyMsg("enter"))
+	allDispatches = rawDisp.snapshotDispatches()
+	if got := allDispatches[len(allDispatches)-1].act.Input; got != ":deploy" {
+		t.Errorf(": + Down + Enter dispatched %q, want %q", got, ":deploy")
+	}
+
+	// 5. Empty ":" + Enter closes FocusCommand with 0 dispatches.
+	beforeEmpty := len(rawDisp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, keyMsg("enter"))
+	if m.Focus() != tui.FocusCanvas || len(rawDisp.snapshotDispatches()) != beforeEmpty {
+		t.Errorf("empty : + Enter should close without dispatch: focus=%v dispatches=%d", m.Focus(), len(rawDisp.snapshotDispatches())-beforeEmpty)
+	}
+}
+
+func TestNamespacesPickerAllRowAndZeroHotkey(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "prod")
+	nsPayRef := &engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "payments"}
+	nsOrig := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		Title:     "Namespaces",
+		Tier:      engine.TierLocalFast,
+		TableMeta: &engine.TableMetadata{GVR: engine.GVRNamespaces},
+		Columns:   []engine.TableColumn{{Name: "NAME", Key: "name"}, {Name: "STATUS", Key: "status"}, {Name: "AGE", Key: "age"}},
+		Rows:      []engine.TableRow{{ID: "payments", Cells: []string{"payments", "Active", "5d"}, Ref: nsPayRef}},
+	}
+	nsAlreadyAll := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		Title:     "Namespaces",
+		Tier:      engine.TierLocalFast,
+		TableMeta: &engine.TableMetadata{GVR: engine.GVRNamespaces},
+		Columns:   []engine.TableColumn{{Name: "NAME", Key: "name"}, {Name: "STATUS", Key: "status"}, {Name: "AGE", Key: "age"}},
+		Rows: []engine.TableRow{
+			{ID: "all", Cells: []string{"all", "All Namespaces", "-"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "all"}},
+			{ID: "payments", Cells: []string{"payments", "Active", "5d"}, Ref: nsPayRef},
+		},
+	}
+
+	var mu sync.Mutex
+	var nsReturn = nsOrig
+	var dispatched []string
+	aiStarted := make(chan struct{})
+	var aiOnce sync.Once
+	disp.dispatchFunc = func(ctx context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		mu.Lock()
+		dispatched = append(dispatched, act.Input)
+		retNS := nsReturn
+		mu.Unlock()
+
+		norm := strings.TrimPrefix(strings.TrimSpace(act.Input), ":")
+		switch {
+		case act.Kind == engine.ActionNaturalLanguage:
+			aiOnce.Do(func() { close(aiStarted) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case norm == "ns":
+			return retNS, nil
+		case strings.HasPrefix(norm, "ns "):
+			nsArg := strings.TrimSpace(strings.TrimPrefix(norm, "ns "))
+			disp.SetNamespace(nsArg)
+			return samplePodsTable(engine.TableRow{ID: "pay-0", Cells: []string{"payments", "pay-0", "Running"}, Ref: samplePodRef("payments", "pay-0")}), nil
+		case strings.HasPrefix(norm, "gtw"):
+			return &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Title:   "Gateways",
+				Tier:    engine.TierLocalFast,
+				Columns: []engine.TableColumn{{Name: "NAMESPACE", Key: "ns"}, {Name: "NAME", Key: "name"}},
+				Rows:    []engine.TableRow{{ID: "gw-1", Cells: []string{"prod", "gw-1"}, Ref: &engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways", Namespace: "prod", Name: "gw-1"}}},
+			}, nil
+		case strings.HasPrefix(norm, "flows"):
+			return &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Title:   "Hubble Flows",
+				Tier:    engine.TierLocalFast,
+				Columns: []engine.TableColumn{{Name: "TIME", Key: "time"}, {Name: "VERDICT", Key: "verdict"}},
+				Rows:    []engine.TableRow{{ID: "f-1", Cells: []string{"1s", "DROPPED"}}},
+			}, nil
+		default:
+			return samplePodsTable(), nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 100, 30)
+
+	// 1. :ns injects synthetic row 0 "all" without mutating caller's nsOrig.Rows; d/y on "all" are local no-ops; Enter selects "".
+	typeCommand(t, m, "ns")
+	if len(nsOrig.Rows) != 1 {
+		t.Fatalf("prependAllNamespacesRow mutated caller nsOrig.Rows len=%d, want 1", len(nsOrig.Rows))
+	}
+	nsText := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(nsText, "all") || !strings.Contains(nsText, "All Namespaces") {
+		t.Fatalf(":ns view missing injected All Namespaces row:\n%s", nsText)
+	}
+	mu.Lock()
+	beforeNoop := len(dispatched)
+	mu.Unlock()
+	sendAndDrain(t, m, keyMsg("d"))
+	sendAndDrain(t, m, keyMsg("y"))
+	mu.Lock()
+	afterNoop := len(dispatched)
+	mu.Unlock()
+	if afterNoop != beforeNoop {
+		t.Errorf("d/y on synthetic 'all' row must make 0 dispatches (%d -> %d)", beforeNoop, afterNoop)
+	}
+	sendAndDrain(t, m, keyMsg("enter"))
+	if got := disp.Workspace().Namespace; got != "" {
+		t.Errorf(":ns Enter on row 0 'all' Namespace = %q, want empty", got)
+	}
+
+	// Idempotent when backend view already includes an "all" row.
+	mu.Lock()
+	nsReturn = nsAlreadyAll
+	mu.Unlock()
+	typeCommand(t, m, "ns")
+	sendAndDrain(t, m, keyMsg("j"))
+	sendAndDrain(t, m, keyMsg("enter"))
+	if got := disp.Workspace().Namespace; got != "payments" {
+		t.Errorf("idempotent :ns j+Enter Namespace = %q, want payments", got)
+	}
+
+	// 2. '0' hotkey on ":gtw -n prod" sets namespace "" and refreshes ":gtw" without -n flag.
+	typeCommand(t, m, "gtw -n prod")
+	sendAndDrain(t, m, keyMsg("0"))
+	mu.Lock()
+	lastGtw := dispatched[len(dispatched)-1]
+	mu.Unlock()
+	if disp.Workspace().Namespace != "" || lastGtw != ":gtw" {
+		t.Errorf("0 on :gtw -n prod -> ns=%q cmd=%q, want ns=\"\" cmd=\":gtw\"", disp.Workspace().Namespace, lastGtw)
+	}
+
+	// 3. '0' hotkey on ":flows --verdict DROPPED --namespace=prod" preserves --verdict while stripping --namespace.
+	typeCommand(t, m, "flows --verdict DROPPED --namespace=prod")
+	sendAndDrain(t, m, keyMsg("0"))
+	mu.Lock()
+	lastFlows := dispatched[len(dispatched)-1]
+	mu.Unlock()
+	if disp.Workspace().Namespace != "" || lastFlows != ":flows --verdict DROPPED" {
+		t.Errorf("0 on :flows -> ns=%q cmd=%q, want ns=\"\" cmd=\":flows --verdict DROPPED\"", disp.Workspace().Namespace, lastFlows)
+	}
+
+	// 4. '0' hotkey after picking payments via :ns j+Enter (originCmd == "ns payments") switches via ":ns all".
+	typeCommand(t, m, "ns")
+	sendAndDrain(t, m, keyMsg("j"))
+	sendAndDrain(t, m, keyMsg("enter"))
+	if disp.Workspace().Namespace != "payments" {
+		t.Fatalf("setup Namespace = %q, want payments", disp.Workspace().Namespace)
+	}
+	sendAndDrain(t, m, keyMsg("0"))
+	mu.Lock()
+	lastNSAll := dispatched[len(dispatched)-1]
+	mu.Unlock()
+	if disp.Workspace().Namespace != "" || lastNSAll != ":ns all" {
+		t.Errorf("0 after 'ns payments' -> ns=%q cmd=%q, want ns=\"\" cmd=\":ns all\"", disp.Workspace().Namespace, lastNSAll)
+	}
+
+	// 5. '0' hotkey while aiStreaming is active must NOT mutate workspace namespace.
+	typeCommand(t, m, "ns kube-system")
+	if disp.Workspace().Namespace != "kube-system" {
+		t.Fatalf("setup Namespace = %q, want kube-system", disp.Workspace().Namespace)
+	}
+	sendAndDrain(t, m, keyMsg("i"))
+	for _, r := range "stream" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, startCmd := m.Update(keyMsg("enter"))
+	if startCmd == nil {
+		t.Fatalf("expected non-nil AI stream cmd")
+	}
+	aiDone := make(chan tea.Msg, 1)
+	go func() { aiDone <- startCmd() }()
+	<-aiStarted
+	sendAndDrain(t, m, keyMsg("esc"))
+	sendAndDrain(t, m, keyMsg("0"))
+	if got := disp.Workspace().Namespace; got != "kube-system" {
+		t.Errorf("0 during aiStreaming mutated Namespace to %q, want kube-system", got)
+	}
+	sendAndDrain(t, m, keyMsg("ctrl+c"))
+	<-aiDone
 }

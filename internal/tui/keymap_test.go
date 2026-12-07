@@ -208,6 +208,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"j":           tui.ActionDelegateInput,
 				"q":           tui.ActionDelegateInput,
 				"1":           tui.ActionDelegateInput,
+				"0":           tui.ActionDelegateInput,
 				"I":           tui.ActionDelegateInput,
 				"?":           tui.ActionDelegateInput,
 				"a":           tui.ActionDelegateInput,
@@ -234,6 +235,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"j":         tui.ActionDelegateInput,
 				"q":         tui.ActionDelegateInput,
 				"1":         tui.ActionDelegateInput,
+				"0":         tui.ActionDelegateInput,
 				"shift+i":   tui.ActionDelegateInput,
 				"a":         tui.ActionDelegateInput,
 			},
@@ -266,6 +268,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"l":           tui.ActionDelegateInput,
 				"I":           tui.ActionDelegateInput,
 				"1":           tui.ActionDelegateInput,
+				"0":           tui.ActionDelegateInput,
 				":":           tui.ActionDelegateInput,
 				"?":           tui.ActionDelegateInput,
 				"q":           tui.ActionDelegateInput,
@@ -319,6 +322,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"2":           tui.ActionChip2,
 				"3":           tui.ActionChip3,
 				"4":           tui.ActionChip4,
+				"0":           tui.ActionAllNamespaces,
 				":":           tui.ActionOpenCommand,
 				"/":           tui.ActionOpenFilter,
 				"i":           tui.ActionFocusChat,
@@ -670,7 +674,7 @@ func TestKeyMapColumnsWideSortAndOverlayMatrix(t *testing.T) {
 
 	// Zero duplicate single-key bindings across FocusCanvas.
 	seenCanvas := make(map[string]tui.KeyAction)
-	for _, probe := range []string{"q", "i", ":", "/", "?", "j", "k", "g", "G", "t", "l", "d", "y", "I", "r", "p", "w", "W", "c", "s", "1", "2", "3", "4", "[", "]", "="} {
+	for _, probe := range []string{"q", "i", ":", "/", "?", "j", "k", "g", "G", "t", "l", "d", "y", "I", "r", "p", "w", "W", "c", "s", "0", "1", "2", "3", "4", "[", "]", "="} {
 		act := tui.ResolveKey(tui.OverlayNone, tui.FocusCanvas, keyMsg(probe), km)
 		if act == tui.ActionIgnore {
 			t.Errorf("expected FocusCanvas key %q to map to an action", probe)
@@ -708,6 +712,11 @@ func TestKeyMapColumnsWideSortAndOverlayMatrix(t *testing.T) {
 	for _, tc := range overlayCases {
 		if got := tui.ResolveKey(tui.OverlayColumns, tui.FocusCanvas, keyMsg(tc.key), km); got != tc.want {
 			t.Errorf("OverlayColumns %q = %v, want %v", tc.key, got, tc.want)
+		}
+	}
+	for _, ov := range []tui.OverlayKind{tui.OverlayHelp, tui.OverlayPayload, tui.OverlayColumns} {
+		if got := tui.ResolveKey(ov, tui.FocusCanvas, keyMsg("0"), km); got != tui.ActionIgnore {
+			t.Errorf("overlay %v key '0' = %v, want ActionIgnore", ov, got)
 		}
 	}
 }
