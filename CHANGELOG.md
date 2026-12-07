@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0](https://github.com/cc4i/kais/compare/v0.4.1...v0.5.0) (2026-12-07)
+
+
+### Features
+
+* **dpv2:** GKE Dataplane V2 eBPF/Hubble observability and network telemetry ([25905a0](https://github.com/cc4i/kais/commit/25905a0ac6deed7be95c0363a87f3ab4b0ce2f83))
+* **dpv2:** GKE Dataplane V2 eBPF/Hubble observability and network telemetry ([c8bcce3](https://github.com/cc4i/kais/commit/c8bcce3e701935a32ed7968aa2f7e8373ed98894))
+
 ## [0.4.1](https://github.com/cc4i/kais/compare/v0.4.0...v0.4.1) (2026-12-06)
 
 
