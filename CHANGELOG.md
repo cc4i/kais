@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](https://github.com/cc4i/kais/compare/v0.5.0...v0.5.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **tui:** accept palette hints on Enter, alias :hubble, and add all-namespaces picker/hotkey ([c45df16](https://github.com/cc4i/kais/commit/c45df1618cab52525aabd1290efd397f977d88e9))
+* **tui:** accept palette hints on Enter, alias :hubble, and add all-namespaces picker/hotkey ([72e3cb0](https://github.com/cc4i/kais/commit/72e3cb0999cabf6c1953200e8615c164f193279e))
+
 ## [0.5.0](https://github.com/cc4i/kais/compare/v0.4.1...v0.5.0) (2026-12-07)
 
 
