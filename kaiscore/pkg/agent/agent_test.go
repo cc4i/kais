@@ -3856,3 +3856,392 @@ func TestAnthropicAndOpenAICompatSSEStreamingEdgeCasesAndFallback(t *testing.T) 
 		t.Fatalf("openai mid-stream cancel err = %v, want context.Canceled", oaiCancelErr)
 	}
 }
+
+func TestCheckConfiguredModelsKeylessLocalParityWithIsLocalURL(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	var (
+		mu       sync.Mutex
+		reqPaths []string
+		reqAuth  []string
+		reqXKey  []string
+		reqAnthV []string
+		reqGoog  []string
+	)
+	var redirectTargetHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqPaths = append(reqPaths, r.Method+" "+r.URL.Path)
+		reqAuth = append(reqAuth, r.Header.Get("Authorization"))
+		reqXKey = append(reqXKey, r.Header.Get("x-api-key"))
+		reqAnthV = append(reqAnthV, r.Header.Get("anthropic-version"))
+		reqGoog = append(reqGoog, r.Header.Get("x-goog-api-key"))
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/redirect/v1/models":
+			http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusFound)
+			return
+		case "/unauth/v1/models":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("raw upstream body MUST NOT BE ECHOED secret_body_leak_999"))
+			return
+		case "/forbidden/v1/models":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("forbidden_body_leak"))
+			return
+		case "/ratelimit/v1/models":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("ratelimit_body_leak"))
+			return
+		case "/servererr/v1/models":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("servererr_body_leak"))
+			return
+		case "/v1/models", "/v1beta/models":
+			// Empty-body HTTP 200 on local keyless endpoint must report Healthy=true.
+			w.WriteHeader(http.StatusOK)
+			return
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	aiCfg := config.AIConfig{
+		Profiles: map[string]engine.ModelProfile{
+			"a-local-oai":      {Name: "a-local-oai", Provider: engine.ProviderOpenAICompat, Model: "gemma-4-26b-a4b-it", BaseURL: srv.URL},
+			"b-local-anth":     {Name: "b-local-anth", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", BaseURL: srv.URL},
+			"c-local-gem":      {Name: "c-local-gem", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", BaseURL: srv.URL},
+			"d-cloud-missing":  {Name: "d-cloud-missing", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5"},
+			"e-redirect":       {Name: "e-redirect", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: srv.URL + "/redirect/v1"},
+			"f-unauth":         {Name: "f-unauth", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", BaseURL: srv.URL + "/unauth"},
+			"f2-forbidden":     {Name: "f2-forbidden", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: srv.URL + "/forbidden/v1"},
+			"f3-ratelimit":     {Name: "f3-ratelimit", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: srv.URL + "/ratelimit/v1"},
+			"f4-servererr":     {Name: "f4-servererr", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: srv.URL + "/servererr/v1"},
+			"f5-notfound":      {Name: "f5-notfound", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: srv.URL + "/missing/v1"},
+			"g-metadata-ssrf":  {Name: "g-metadata-ssrf", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: "http://169.254.169.254/v1"},
+			"h-private-nokey":  {Name: "h-private-nokey", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: "http://10.255.255.1:1/v1"},
+			"i-external-nokey": {Name: "i-external-nokey", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: "https://api.openai.com/v1"},
+		},
+	}
+
+	// Pass an instant-fail dialer only via custom transport for 10.255.255.1 parity test?
+	// Instead test isLocalURL keyless parity directly by checking that h-private-nokey attempts network (does NOT return "missing OPENAI_API_KEY")
+	// while i-external-nokey and d-cloud-missing fail immediately with "missing <ENV>" and zero network calls.
+	customClient := &http.Client{
+		Transport: roundTripFuncTest(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "10.255.255.1" {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			}
+			return srv.Client().Transport.RoundTrip(req)
+		}),
+	}
+	res := agent.CheckConfiguredModelsWithKeys(context.Background(), aiCfg, false, map[string]string{ //nolint:gosec // synthetic test credentials
+		"e-redirect": "redirect_secret_must_not_follow",
+		"f-unauth":   "anth_key_must_not_echo",
+	}, customClient)
+
+	byProf := make(map[string]engine.ModelHealth, len(res))
+	for _, mh := range res {
+		byProf[mh.Profile] = mh
+	}
+
+	if !byProf["a-local-oai"].Healthy {
+		t.Errorf("a-local-oai (keyless loopback empty 200) should be Healthy, got %+v", byProf["a-local-oai"])
+	}
+	if !byProf["b-local-anth"].Healthy {
+		t.Errorf("b-local-anth (keyless loopback) should be Healthy, got %+v", byProf["b-local-anth"])
+	}
+	if !byProf["c-local-gem"].Healthy {
+		t.Errorf("c-local-gem (keyless loopback) should be Healthy, got %+v", byProf["c-local-gem"])
+	}
+	if byProf["d-cloud-missing"].Healthy || !strings.Contains(byProf["d-cloud-missing"].Message, "missing ANTHROPIC_API_KEY") {
+		t.Errorf("d-cloud-missing should fail with missing ANTHROPIC_API_KEY, got %+v", byProf["d-cloud-missing"])
+	}
+	if byProf["i-external-nokey"].Healthy || !strings.Contains(byProf["i-external-nokey"].Message, "missing OPENAI_API_KEY") {
+		t.Errorf("i-external-nokey should fail with missing OPENAI_API_KEY, got %+v", byProf["i-external-nokey"])
+	}
+	if !byProf["h-private-nokey"].Healthy {
+		t.Errorf("h-private-nokey (RFC1918 isLocalURL parity with BuildModel) should be allowed keyless, got %+v", byProf["h-private-nokey"])
+	}
+	if byProf["e-redirect"].Healthy {
+		t.Errorf("e-redirect (3xx) must be Healthy=false, got %+v", byProf["e-redirect"])
+	}
+	if redirectTargetHits.Load() != 0 {
+		t.Errorf("3xx redirect must NOT be followed, got %d hits on redirect target", redirectTargetHits.Load())
+	}
+	if byProf["f-unauth"].Healthy || strings.Contains(byProf["f-unauth"].Message, "secret_body_leak_999") || strings.Contains(byProf["f-unauth"].Message, "anth_key_must_not_echo") {
+		t.Errorf("f-unauth (401) must fail without echoing body or secret, got %+v", byProf["f-unauth"])
+	}
+	for _, tc := range []struct {
+		prof string
+		leak string
+	}{
+		{"f2-forbidden", "forbidden_body_leak"},
+		{"f3-ratelimit", "ratelimit_body_leak"},
+		{"f4-servererr", "servererr_body_leak"},
+		{"f5-notfound", ""},
+	} {
+		mh := byProf[tc.prof]
+		if mh.Healthy {
+			t.Errorf("%s must report Healthy=false, got %+v", tc.prof, mh)
+		}
+		if tc.leak != "" && strings.Contains(mh.Message, tc.leak) {
+			t.Errorf("%s echoed raw body %q in %q", tc.prof, tc.leak, mh.Message)
+		}
+	}
+	if byProf["g-metadata-ssrf"].Healthy {
+		t.Errorf("g-metadata-ssrf (169.254.169.254) must be blocked, got %+v", byProf["g-metadata-ssrf"])
+	}
+
+	// Verify openai-compat omitted dummy "ollama" Authorization header and anthropic sent anthropic-version: 2023-06-01.
+	mu.Lock()
+	defer mu.Unlock()
+	sawAnthropicVersion := false
+	for i, p := range reqPaths {
+		if strings.Contains(reqAuth[i], "ollama") {
+			t.Errorf("probe %s sent dummy Authorization %q; must omit dummy ollama key", p, reqAuth[i])
+		}
+		if reqAnthV[i] == "2023-06-01" {
+			sawAnthropicVersion = true
+		}
+	}
+	if !sawAnthropicVersion {
+		t.Errorf("expected anthropic probe to send anthropic-version: 2023-06-01, got %v", reqAnthV)
+	}
+}
+
+type roundTripFuncTest func(*http.Request) (*http.Response, error)
+
+func (f roundTripFuncTest) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCheckConfiguredModelsGeminiDecisionDefaultAndCustomBaseURL(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		gotPaths []string
+		gotKeys  []string
+		gotQuery []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPaths = append(gotPaths, r.Method+" "+r.URL.Path)
+		gotKeys = append(gotKeys, r.Header.Get("x-goog-api-key"))
+		gotQuery = append(gotQuery, r.URL.RawQuery)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// Route default generativelanguage.googleapis.com host to local httptest server for verification without live egress.
+	interceptClient := &http.Client{
+		Transport: roundTripFuncTest(func(req *http.Request) (*http.Response, error) {
+			cloned := req.Clone(req.Context())
+			if cloned.URL.Hostname() == "generativelanguage.googleapis.com" {
+				u := *cloned.URL
+				u.Scheme = "http"
+				u.Host = strings.TrimPrefix(srv.URL, "http://")
+				cloned.URL = &u
+			}
+			return srv.Client().Transport.RoundTrip(cloned)
+		}),
+	}
+
+	aiCfg := config.AIConfig{
+		Profiles: map[string]engine.ModelProfile{
+			"a-default":       {Name: "a-default", Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1"},
+			"b-decide-suffix": {Name: "b-decide-suffix", Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", BaseURL: srv.URL + "/v1beta/models/gemini-decision-1:decide"},
+			"c-custom-base":   {Name: "c-custom-base", Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", BaseURL: srv.URL + "/custom-router"},
+		},
+	}
+	res := agent.CheckConfiguredModelsWithKeys(context.Background(), aiCfg, false, map[string]string{
+		"a-default":       "key-default",
+		"b-decide-suffix": "key-suffix",
+		"c-custom-base":   "key-custom",
+	}, interceptClient)
+
+	if len(res) != 3 {
+		t.Fatalf("expected 3 results, got %d", len(res))
+	}
+	for _, mh := range res {
+		if !mh.Healthy {
+			t.Errorf("profile %s unhealthy: %+v", mh.Profile, mh)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantPaths := []string{"GET /v1beta/models", "GET /v1beta/models", "GET /custom-router/models"}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Errorf("probe paths = %v, want %v", gotPaths, wantPaths)
+	}
+	wantKeys := []string{"key-default", "key-suffix", "key-custom"}
+	if !slices.Equal(gotKeys, wantKeys) {
+		t.Errorf("x-goog-api-key headers = %v, want %v", gotKeys, wantKeys)
+	}
+	for i, q := range gotQuery {
+		if q != "" {
+			t.Errorf("probe[%d] must never put key in query string, got %q", i, q)
+		}
+	}
+}
+
+func TestRuntimeCheckModelsHonorsAPIKeyOverridesAndGoogleAPIKeyFallback(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "google-fallback-key-123")
+	t.Setenv("CUSTOM_UNSET_KEY", "")
+
+	var (
+		mu       sync.Mutex
+		seenKeys = make(map[string]string)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenKeys[r.URL.Path] = r.Header.Get("x-goog-api-key") + "|" + r.Header.Get("x-api-key")
+		mu.Unlock()
+		if r.Header.Get("x-goog-api-key") == "" && r.Header.Get("x-api-key") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	aiCfg := config.AIConfig{
+		System2Profile: "override-anth",
+		Profiles: map[string]engine.ModelProfile{
+			"override-anth": {Name: "override-anth", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", BaseURL: srv.URL + "/anth"},
+			"gem-fallback":  {Name: "gem-fallback", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", APIKeyEnv: "GEMINI_API_KEY", BaseURL: srv.URL + "/gem"},
+			"gem-custom":    {Name: "gem-custom", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", APIKeyEnv: "CUSTOM_UNSET_KEY", BaseURL: "https://generativelanguage.googleapis.com"}, //nolint:gosec // env var name fixture
+		},
+	}
+
+	rt, err := agent.NewRuntime(context.Background(), agent.RuntimeConfig{
+		AIConfig:   aiCfg,
+		APIKeys:    map[string]string{"override-anth": "override-anth-key-999"}, //nolint:gosec // synthetic test API key override
+		Reader:     newAgentReader("prod"),
+		SessionDir: filepath.Join(t.TempDir(), "rt-check-models"),
+		HTTPClient: srv.Client(),
+		Scrubber:   redact.DefaultScrubber(),
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	checked, err := rt.CheckModels(context.Background())
+	if err != nil {
+		t.Fatalf("Runtime.CheckModels: %v", err)
+	}
+	byProf := make(map[string]engine.ModelHealth, len(checked))
+	for _, mh := range checked {
+		byProf[mh.Profile] = mh
+	}
+
+	if !byProf["override-anth"].Healthy {
+		t.Errorf("override-anth should succeed using RuntimeConfig.APIKeys override, got %+v", byProf["override-anth"])
+	}
+	if !byProf["gem-fallback"].Healthy {
+		t.Errorf("gem-fallback should succeed using GOOGLE_API_KEY fallback when GEMINI_API_KEY unset, got %+v", byProf["gem-fallback"])
+	}
+	if byProf["gem-custom"].Healthy || !strings.Contains(byProf["gem-custom"].Message, "missing CUSTOM_UNSET_KEY") {
+		t.Errorf("gem-custom with explicit unset APIKeyEnv must NOT fall back to GOOGLE_API_KEY, got %+v", byProf["gem-custom"])
+	}
+
+	mu.Lock()
+	anthKey := seenKeys["/anth/v1/models"]
+	gemKey := seenKeys["/gem/v1beta/models"]
+	mu.Unlock()
+	if anthKey != "|override-anth-key-999" {
+		t.Errorf("anthropic key = %q, want |override-anth-key-999", anthKey)
+	}
+	if gemKey != "google-fallback-key-123|" {
+		t.Errorf("gemini fallback key = %q, want google-fallback-key-123|", gemKey)
+	}
+
+	// Verify ModelManager.DeepAgent().CheckModels also forwards mgr.cfg.APIKeys.
+	mgr, err := agent.NewModelManager(context.Background(), agent.ModelManagerConfig{
+		AIConfig:   aiCfg,
+		APIKeys:    map[string]string{"override-anth": "override-anth-key-999"}, //nolint:gosec // synthetic test API key override
+		Reader:     newAgentReader("prod"),
+		SessionDir: filepath.Join(t.TempDir(), "mgr-check-models"),
+		HTTPClient: srv.Client(),
+		Scrubber:   redact.DefaultScrubber(),
+	})
+	if err != nil {
+		t.Fatalf("NewModelManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	mgrChecked, err := mgr.DeepAgent().CheckModels(context.Background())
+	if err != nil {
+		t.Fatalf("managedDeepAgent.CheckModels: %v", err)
+	}
+	foundOverrideHealthy := false
+	for _, mh := range mgrChecked {
+		if mh.Profile == "override-anth" && mh.Healthy {
+			foundOverrideHealthy = true
+		}
+	}
+	if !foundOverrideHealthy {
+		t.Errorf("managedDeepAgent.CheckModels did not forward APIKeys override: %+v", mgrChecked)
+	}
+}
+
+type unavailableNodeStatsReader struct {
+	*agentReader
+}
+
+func (u *unavailableNodeStatsReader) NodeStats(context.Context, []string) (*engine.NodeStatsSnapshot, error) {
+	return &engine.NodeStatsSnapshot{
+		Timestamp:      time.Now().UTC(),
+		Available:      false,
+		DegradedReason: "kubelet nodes/proxy denied (RBAC); configure MCPPresetPrometheus for GMP PromQL",
+	}, nil
+}
+
+func TestGetWorkloadPerfToolExposesCFSAndMemoryUnavailableFlags(t *testing.T) {
+	t.Parallel()
+
+	baseReader := newAgentReader("prod")
+	// Add nodeName on pod without memory limits so NodeStatsProvider triggers CFSDataUnavailable=true and MemoryHeadroomUnavailable=true.
+	podSpec := baseReader.docs[engine.GVRPods][0].Raw["spec"].(map[string]any)
+	podSpec["nodeName"] = "prod-node-1"
+	reader := &unavailableNodeStatsReader{agentReader: baseReader}
+
+	mgr := k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: reader})
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, true, policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl")))
+
+	srv := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+		if n == 1 {
+			return toolCallMsg("tc-perf-unavail", "get_workload_perf", `{"namespace":"prod","workload":"api"}`)
+		}
+		return textMsg("CFS and memory headroom are unavailable.")
+	})
+	rt := newProviderRuntime(t, openAIProfile(srv.URL()), "", gate, mgr)
+	_, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "check perf for api",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod", PolicyMode: engine.PolicyObserve, SessionID: "sess-perf-unavail"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+
+	rawReqs, _ := json.Marshal(srv.Requests())
+	reqStr := string(rawReqs)
+	for _, want := range []string{`\"cfsDataUnavailable\":true`, `\"memoryHeadroomUnavailable\":true`} {
+		if !strings.Contains(reqStr, want) {
+			t.Errorf("get_workload_perf tool output missing %s; requests=%s", want, reqStr)
+		}
+	}
+}

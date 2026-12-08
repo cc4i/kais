@@ -19,12 +19,55 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 
 	switch sub {
 	case "sre":
-		rep, err := health.NewRunner(reader, ctxName).Run(ctx, ns)
+		runner := health.NewRunner(reader, ctxName)
+		var (
+			rep *engine.HealthReport
+			err error
+		)
+		opts := engine.DashSREOptions{IncludeAll: cmd.includeAll}
+		if cmd.includeAll {
+			rep, err = runner.Run(ctx, ns)
+		} else {
+			rep, err = runner.RunRuntime(ctx, ns)
+		}
 		if err != nil {
 			return nil, err
 		}
+		if !cmd.includeAll && rep != nil {
+			runtimeFindings := make([]engine.Finding, 0, len(rep.Findings))
+			hidden := 0
+			for _, f := range rep.Findings {
+				if engine.EffectiveFindingCategory(f) != engine.FindingCategoryRuntime {
+					hidden++
+					continue
+				}
+				runtimeFindings = append(runtimeFindings, f)
+			}
+			if hidden > 0 {
+				rep.Findings = runtimeFindings
+				rep.Score = health.ComputeScore(rep.Findings)
+				if len(rep.Incidents) > 0 {
+					filteredInc := make([]engine.Incident, 0, len(rep.Incidents))
+					for _, inc := range rep.Incidents {
+						rtIncFindings := make([]engine.Finding, 0, len(inc.Findings))
+						for _, f := range inc.Findings {
+							if engine.EffectiveFindingCategory(f) == engine.FindingCategoryRuntime {
+								rtIncFindings = append(rtIncFindings, f)
+							}
+						}
+						if len(rtIncFindings) > 0 {
+							inc.Findings = rtIncFindings
+							filteredInc = append(filteredInc, inc)
+						}
+					}
+					rep.Incidents = filteredInc
+				}
+				opts.HiddenAdvisories = hidden
+			}
+		}
+		o.scrubHealthReport(rep)
 		pods, _ := reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: ns})
-		view := engine.FormatDashSREView(rep, len(pods), tier0Mode)
+		view := engine.FormatDashSREViewWithOptions(rep, len(pods), opts, tier0Mode)
 		o.cacheFixedSortableView(ctxName, "dash-sre", view)
 		o.syncWorkspaceView(view)
 		return view, nil
@@ -37,6 +80,14 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		rows := make([]engine.TableRow, 0, len(rep.Rows))
 		for _, r := range rep.Rows {
 			ref := r.Target
+			cfsVal := fmt.Sprintf("%.1f%%", r.CFSThrottlePct)
+			if r.CFSDataUnavailable {
+				cfsVal = "n/a"
+			}
+			memVal := fmt.Sprintf("%.1f%%", r.MemoryHeadroomPct)
+			if r.MemoryHeadroomUnavailable {
+				memVal = "n/a"
+			}
 			hpaVal := "-"
 			if r.HPAMax > 0 {
 				hpaVal = fmt.Sprintf("%.0f%% (%d/%d)", r.HPASaturationPct, r.HPACurrent, r.HPAMax)
@@ -49,8 +100,8 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 				ID: r.Target.FQN(),
 				Cells: []string{
 					r.Target.FQN(),
-					fmt.Sprintf("%.1f%%", r.CFSThrottlePct),
-					fmt.Sprintf("%.1f%%", r.MemoryHeadroomPct),
+					cfsVal,
+					memVal,
 					fmt.Sprintf("%d", r.OOMCount24h),
 					hpaVal,
 					pdbVal,
@@ -59,23 +110,37 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 				Severity: r.Severity,
 			})
 		}
+		cfsKPI := engine.CockpitKPI{
+			Label:    "AVG CFS THROTTLE",
+			Value:    fmt.Sprintf("%.1f%%", rep.AvgCFSThrottlePct),
+			Detail:   fmt.Sprintf("%d workload(s)", len(rep.Rows)),
+			Pct:      rep.AvgCFSThrottlePct,
+			HasBar:   true,
+			Severity: computeDashSev(rep.AvgCFSThrottlePct >= 50, rep.AvgCFSThrottlePct >= 25),
+		}
+		if rep.CFSDataUnavailable {
+			cfsKPI.Value = "n/a"
+			cfsKPI.Pct = 0
+			cfsKPI.HasBar = false
+			cfsKPI.Severity = engine.SeverityInfo
+		}
+		memKPI := engine.CockpitKPI{
+			Label:    "MIN MEM HEADROOM",
+			Value:    fmt.Sprintf("%.1f%%", rep.MinMemoryHeadroomPct),
+			Detail:   "lowest container",
+			Pct:      100 - rep.MinMemoryHeadroomPct,
+			HasBar:   true,
+			Severity: computeDashSev(rep.MinMemoryHeadroomPct <= 15, rep.MinMemoryHeadroomPct <= 30),
+		}
+		if rep.MemoryHeadroomUnavailable {
+			memKPI.Value = "n/a"
+			memKPI.Pct = 0
+			memKPI.HasBar = false
+			memKPI.Severity = engine.SeverityInfo
+		}
 		kpis := []engine.CockpitKPI{
-			{
-				Label:    "AVG CFS THROTTLE",
-				Value:    fmt.Sprintf("%.1f%%", rep.AvgCFSThrottlePct),
-				Detail:   fmt.Sprintf("%d workload(s)", len(rep.Rows)),
-				Pct:      rep.AvgCFSThrottlePct,
-				HasBar:   true,
-				Severity: computeDashSev(rep.AvgCFSThrottlePct >= 50, rep.AvgCFSThrottlePct >= 25),
-			},
-			{
-				Label:    "MIN MEM HEADROOM",
-				Value:    fmt.Sprintf("%.1f%%", rep.MinMemoryHeadroomPct),
-				Detail:   "lowest container",
-				Pct:      100 - rep.MinMemoryHeadroomPct,
-				HasBar:   true,
-				Severity: computeDashSev(rep.MinMemoryHeadroomPct <= 15, rep.MinMemoryHeadroomPct <= 30),
-			},
+			cfsKPI,
+			memKPI,
 			{
 				Label:    "OOMKILLS (24H)",
 				Value:    fmt.Sprintf("%d", rep.TotalOOM24h),
@@ -144,6 +209,7 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		if err != nil {
 			return nil, err
 		}
+		o.scrubHealthReport(rep)
 		g, err := graph.NewBuilder(reader).Build(ctx, ns)
 		if err != nil {
 			return nil, err
@@ -195,11 +261,11 @@ func (o *Orchestrator) collectDashNetSignals(ctx context.Context, reader engine.
 		return nil
 	}
 	cp := *sig
-	cp.DegradedReason = o.scrubInline(cp.DegradedReason)
+	cp.DegradedReason = scrubFindingText(o.deps.Scrubber, cp.DegradedReason)
 	if len(sig.TopDropReasons) > 0 {
 		cp.TopDropReasons = make([]engine.DropReasonCount, len(sig.TopDropReasons))
 		for i, dr := range sig.TopDropReasons {
-			dr.Reason = o.scrubInline(dr.Reason)
+			dr.Reason = scrubFindingText(o.deps.Scrubber, dr.Reason)
 			cp.TopDropReasons[i] = dr
 		}
 	}
@@ -222,10 +288,10 @@ func (o *Orchestrator) scrubDashNetView(view *engine.ViewSpec) {
 	if view == nil {
 		return
 	}
-	view.Subtitle = o.scrubInline(view.Subtitle)
+	view.Subtitle = scrubFindingText(o.deps.Scrubber, view.Subtitle)
 	if view.Cockpit != nil {
 		for i := range view.Cockpit.DegradedSources {
-			view.Cockpit.DegradedSources[i] = o.scrubInline(view.Cockpit.DegradedSources[i])
+			view.Cockpit.DegradedSources[i] = scrubFindingText(o.deps.Scrubber, view.Cockpit.DegradedSources[i])
 		}
 	}
 }

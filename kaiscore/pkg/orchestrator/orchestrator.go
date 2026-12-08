@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,8 @@ import (
 )
 
 const tier0Mode = "tier0-local"
+
+var rePEMCertBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*CERTIFICATE-----(?:.*?-----END [A-Z0-9 ]*CERTIFICATE-----|[\sA-Za-z0-9+/=]*)`)
 
 type payloadResetter interface {
 	ResetOutboundPayload()
@@ -715,17 +718,22 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 		if err != nil {
 			return nil, err
 		}
+		o.scrubHealthReport(rep)
 		view := engine.FormatHealthView(rep, "Cluster Health Report", engine.TierLocalFast, tier0Mode, nil)
 		o.cacheFixedSortableView(ctxName, "health", view)
 		o.syncWorkspaceView(view)
 		return view, nil
 
 	case "upgrade-check":
-		rep, err := health.NewRunner(reader, ctxName).RunUpgradeReadiness(ctx, ns)
+		rep, err := health.NewRunner(reader, ctxName).RunUpgradeReadinessWithTarget(ctx, ns, cmd.targetVersion)
 		if err != nil {
 			return nil, err
 		}
+		o.scrubHealthReport(rep)
 		view := engine.FormatHealthView(rep, "Kubernetes Upgrade Readiness", engine.TierLocalFast, tier0Mode, nil)
+		if cmd.targetVersion != "" && !strings.HasPrefix(view.Subtitle, "Target ") {
+			view.Subtitle = fmt.Sprintf("Target %s | %s", cmd.targetVersion, view.Subtitle)
+		}
 		o.cacheFixedSortableView(ctxName, "upgrade-check", view)
 		o.syncWorkspaceView(view)
 		return view, nil
@@ -1091,6 +1099,7 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 	targetRef = resolveNamespacedRefIfEmpty(ctx, reader, targetRef, bareDefault)
 
 	healthRep, _ := health.NewRunner(reader, ctxName).Run(ctx, targetRef.Namespace)
+	o.scrubHealthReport(healthRep)
 	perfRep, perfErr := signals.NewCollector(reader, o.deps.Scrubber).AnalyzeWorkload(ctx, targetRef.Namespace, targetRef.Name)
 	if perfErr != nil {
 		return nil, perfErr
@@ -1265,6 +1274,50 @@ func (o *Orchestrator) outbound(res *engine.DeepAnalysisResult, da engine.DeepAg
 		return da.LastOutboundPayload()
 	}
 	return ""
+}
+
+func (o *Orchestrator) scrubHealthReport(rep *engine.HealthReport) {
+	scrubHealthReport(rep, o.deps.Scrubber)
+}
+
+func scrubFindingText(scrubber *redact.Scrubber, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
+	out := rePEMCertBlock.ReplaceAllString(raw, "<REDACTED:PEM_CERTIFICATE>")
+	out = redact.SanitizeURLsInText(out)
+	out = scrubber.ScrubInlineKV(scrubber.ScrubText(out))
+	return out
+}
+
+func scrubHealthReport(rep *engine.HealthReport, scrubber *redact.Scrubber) {
+	if rep == nil {
+		return
+	}
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
+	scrubFinding := func(f *engine.Finding) {
+		f.Title = scrubFindingText(scrubber, f.Title)
+		f.Message = scrubFindingText(scrubber, f.Message)
+		f.Evidence = scrubFindingText(scrubber, f.Evidence)
+		f.Remediation = scrubFindingText(scrubber, f.Remediation)
+	}
+	for i := range rep.Findings {
+		scrubFinding(&rep.Findings[i])
+	}
+	for i := range rep.Incidents {
+		rep.Incidents[i].Summary = scrubFindingText(scrubber, rep.Incidents[i].Summary)
+		for j := range rep.Incidents[i].Findings {
+			scrubFinding(&rep.Incidents[i].Findings[j])
+		}
+	}
+	for i := range rep.Analyzers {
+		rep.Analyzers[i].Reason = scrubFindingText(scrubber, rep.Analyzers[i].Reason)
+	}
 }
 
 func mergeScrubbedWarnings(scrubber *redact.Scrubber, groups ...[]string) []string {

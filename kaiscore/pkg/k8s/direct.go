@@ -62,7 +62,12 @@ type DirectReader struct {
 
 	anetdMu      sync.Mutex
 	anetdSamples map[string]anetdNodeSample
+
+	cadvisorMu      sync.Mutex
+	cadvisorSamples map[cadvisorSampleKey]cadvisorCounterSample
 }
+
+var _ engine.NodeStatsProvider = (*DirectReader)(nil)
 
 // NewDirectReader creates a DirectReader over a dynamic client and narrow ClusterHelper.
 func NewDirectReader(helper ClusterHelper, dyn dynamic.Interface, contextName string) *DirectReader {
@@ -73,13 +78,14 @@ func NewDirectReader(helper ClusterHelper, dyn dynamic.Interface, contextName st
 		disc = NewDiscoveryRegistry(nil)
 	}
 	return &DirectReader{
-		helper:       helper,
-		dyn:          dyn,
-		discovery:    disc,
-		contextName:  contextName,
-		metricsRing:  NewMetricsRing(60),
-		canICache:    make(map[string]canICacheEntry),
-		anetdSamples: make(map[string]anetdNodeSample),
+		helper:          helper,
+		dyn:             dyn,
+		discovery:       disc,
+		contextName:     contextName,
+		metricsRing:     NewMetricsRing(60),
+		canICache:       make(map[string]canICacheEntry),
+		anetdSamples:    make(map[string]anetdNodeSample),
+		cadvisorSamples: make(map[cadvisorSampleKey]cadvisorCounterSample),
 	}
 }
 

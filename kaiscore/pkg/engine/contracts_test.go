@@ -793,3 +793,64 @@ func TestFormatSkillsViewAndFormatSessionsView(t *testing.T) {
 		t.Errorf("inactive row ACTIVE cell = %q, want empty", sessView.Rows[1].Cells[0])
 	}
 }
+
+func TestS1AdditiveContractsFindingCategoryObservedAtNodeStatsAndDoctor(t *testing.T) {
+	t.Parallel()
+
+	obs := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	if got := engine.EffectiveFindingCategory(engine.Finding{}); got != engine.FindingCategoryRuntime {
+		t.Errorf("EffectiveFindingCategory(empty) = %q, want %q", got, engine.FindingCategoryRuntime)
+	}
+	if got := engine.EffectiveFindingCategory(engine.Finding{Category: engine.FindingCategoryPosture}); got != engine.FindingCategoryPosture {
+		t.Errorf("EffectiveFindingCategory(posture) = %q, want %q", got, engine.FindingCategoryPosture)
+	}
+	if got := engine.EffectiveFindingCategory(engine.Finding{Category: engine.FindingCategoryUpgrade}); got != engine.FindingCategoryUpgrade {
+		t.Errorf("EffectiveFindingCategory(upgrade) = %q, want %q", got, engine.FindingCategoryUpgrade)
+	}
+
+	f := engine.Finding{
+		ID:         "f1",
+		Category:   engine.FindingCategoryRuntime,
+		ObservedAt: &obs,
+	}
+	if f.ObservedAt == nil || !f.ObservedAt.Equal(obs) {
+		t.Fatalf("Finding.ObservedAt = %v, want %v", f.ObservedAt, obs)
+	}
+
+	snap := engine.NodeStatsSnapshot{
+		Timestamp: obs,
+		Available: true,
+		Containers: []engine.ContainerStatsSample{
+			{Namespace: "prod", Pod: "api-1", Container: "app", CFSPeriods: 100, CFSThrottled: 25, CFSThrottlePct: 25.0, WorkingSetBytes: 512 << 20, MemoryLimitBytes: 1 << 30},
+		},
+	}
+	if !snap.Available || len(snap.Containers) != 1 || snap.Containers[0].CFSThrottlePct != 25.0 {
+		t.Fatalf("unexpected NodeStatsSnapshot: %+v", snap)
+	}
+
+	perf := engine.AppPerformanceReport{CFSDataUnavailable: true, MemoryHeadroomUnavailable: true}
+	if !perf.CFSDataUnavailable || !perf.MemoryHeadroomUnavailable {
+		t.Fatalf("unexpected AppPerformanceReport unavailable flags: %+v", perf)
+	}
+
+	dr := engine.DoctorReport{
+		GeneratedAt: obs,
+		Checks: []engine.DoctorCheck{
+			{Name: "config", Status: engine.DoctorStatusPass, Summary: "ok"},
+			{Name: "ai-profiles", Status: engine.DoctorStatusFail, Summary: "401", Hint: "set key"},
+		},
+	}
+	if !dr.HasFailures() {
+		t.Errorf("DoctorReport.HasFailures() = false, want true")
+	}
+	drPass := engine.DoctorReport{
+		Checks: []engine.DoctorCheck{
+			{Name: "config", Status: engine.DoctorStatusPass},
+			{Name: "skills", Status: engine.DoctorStatusWarn},
+			{Name: "dk", Status: engine.DoctorStatusSkip},
+		},
+	}
+	if drPass.HasFailures() {
+		t.Errorf("DoctorReport.HasFailures() on pass/warn/skip = true, want false")
+	}
+}

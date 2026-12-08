@@ -647,7 +647,7 @@ func (a *managedDeepAgent) Analyze(ctx context.Context, req engine.DeepAnalysisR
 func (a *managedDeepAgent) CheckModels(ctx context.Context) ([]engine.ModelHealth, error) {
 	rt := a.mgr.currentRT()
 	if rt == nil {
-		return CheckConfiguredModels(ctx, a.mgr.cfg.AIConfig, a.mgr.cfg.Airgapped, a.mgr.cfg.HTTPClient), nil
+		return CheckConfiguredModelsWithKeys(ctx, a.mgr.cfg.AIConfig, a.mgr.cfg.Airgapped, a.mgr.cfg.APIKeys, a.mgr.cfg.HTTPClient), nil
 	}
 	return rt.CheckModels(ctx)
 }

@@ -311,6 +311,9 @@ func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []ca
 		if (verb == "flows" || verb == "hubble") && last == "--verdict" {
 			return stringPoolSeeds([]string{"DROPPED", "FORWARDED", "AUDIT", "ERROR"}, CategoryInspection, "Hubble flow verdict")
 		}
+		if isValueTakingFlag(last) {
+			return nil
+		}
 	}
 
 	sp, ok := lookupCommandSpec(verb)
@@ -347,7 +350,18 @@ func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []ca
 		if sp.Verb == "dash" && len(posArgs) == 1 && strings.EqualFold(posArgs[0], "topo") {
 			return stringPoolSeeds(cache.Targets, CategoryInspection, "Topology target")
 		}
+		if sp.Verb == "dash" && len(posArgs) == 1 && strings.EqualFold(posArgs[0], "sre") && !hasFlagInArgs(prevArgs, "--all") {
+			return []candidateSeed{
+				{text: "--all", desc: "Include posture & upgrade advisories", category: sp.Category},
+			}
+		}
 		return nil
+	case ArgNone:
+		if sp.Verb == "upgrade-check" && len(posArgs) == 0 && !hasFlagInArgs(prevArgs, "--target-version") {
+			return []candidateSeed{
+				{text: "--target-version", desc: "Target Kubernetes minor version (e.g. 1.34)", category: sp.Category, needsSpace: true},
+			}
+		}
 	case ArgCtx:
 		if len(posArgs) == 0 {
 			return stringPoolSeeds(cache.Contexts, sp.Category, "Kubeconfig context")
@@ -383,6 +397,27 @@ func lookupCommandSpec(verb string) (CommandSpec, bool) {
 	return CommandSpec{}, false
 }
 
+func isValueTakingFlag(tok string) bool {
+	switch tok {
+	case "-n", "--namespace", "-c", "--container",
+		"--since", "--tail", "--target-version",
+		"--verdict", "--limit", "--sort", "--cols":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasFlagInArgs(args []string, flag string) bool {
+	prefix := flag + "="
+	for _, tok := range args {
+		if tok == flag || strings.HasPrefix(tok, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func filterPositionalArgs(prevArgs []string) []string {
 	var pos []string
 	skipNext := false
@@ -391,7 +426,7 @@ func filterPositionalArgs(prevArgs []string) []string {
 			skipNext = false
 			continue
 		}
-		if tok == "-n" || tok == "--namespace" || tok == "-c" || tok == "--container" {
+		if isValueTakingFlag(tok) {
 			skipNext = true
 			continue
 		}

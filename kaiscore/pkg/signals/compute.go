@@ -6,34 +6,39 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
 // WorkloadComputeRow captures K8s-native compute headroom and resilience signals for one workload.
 type WorkloadComputeRow struct {
-	Target                engine.ResourceRef `json:"target"`
-	CFSThrottlePct        float64            `json:"cfsThrottlePct"`
-	MemoryHeadroomPct     float64            `json:"memoryHeadroomPct"`
-	OOMCount24h           int                `json:"oomCount24h"`
-	TotalRestarts         int                `json:"totalRestarts"`
-	HPACurrent            int32              `json:"hpaCurrent"`
-	HPAMax                int32              `json:"hpaMax"`
-	HPASaturationPct      float64            `json:"hpaSaturationPct"`
-	HasPDB                bool               `json:"hasPDB"`
-	PDBDisruptionsAllowed int32              `json:"pdbDisruptionsAllowed"`
-	Severity              engine.Severity    `json:"severity"`
+	Target                    engine.ResourceRef `json:"target"`
+	CFSThrottlePct            float64            `json:"cfsThrottlePct"`
+	CFSDataUnavailable        bool               `json:"cfsDataUnavailable,omitempty"`
+	MemoryHeadroomPct         float64            `json:"memoryHeadroomPct"`
+	MemoryHeadroomUnavailable bool               `json:"memoryHeadroomUnavailable,omitempty"`
+	OOMCount24h               int                `json:"oomCount24h"`
+	TotalRestarts             int                `json:"totalRestarts"`
+	HPACurrent                int32              `json:"hpaCurrent"`
+	HPAMax                    int32              `json:"hpaMax"`
+	HPASaturationPct          float64            `json:"hpaSaturationPct"`
+	HasPDB                    bool               `json:"hasPDB"`
+	PDBDisruptionsAllowed     int32              `json:"pdbDisruptionsAllowed"`
+	Severity                  engine.Severity    `json:"severity"`
 }
 
 // ComputeCockpitReport aggregates namespace or cluster-wide workload saturation rows sorted worst-first.
 type ComputeCockpitReport struct {
-	Namespace            string               `json:"namespace,omitempty"`
-	Rows                 []WorkloadComputeRow `json:"rows,omitempty"`
-	AvgCFSThrottlePct    float64              `json:"avgCfsThrottlePct"`
-	MinMemoryHeadroomPct float64              `json:"minMemoryHeadroomPct"`
-	TotalOOM24h          int                  `json:"totalOom24h"`
-	MaxHPASaturationPct  float64              `json:"maxHpaSaturationPct"`
-	DegradedSources      []string             `json:"degradedSources,omitempty"`
+	Namespace                 string               `json:"namespace,omitempty"`
+	Rows                      []WorkloadComputeRow `json:"rows,omitempty"`
+	AvgCFSThrottlePct         float64              `json:"avgCfsThrottlePct"`
+	CFSDataUnavailable        bool                 `json:"cfsDataUnavailable,omitempty"`
+	MinMemoryHeadroomPct      float64              `json:"minMemoryHeadroomPct"`
+	MemoryHeadroomUnavailable bool                 `json:"memoryHeadroomUnavailable,omitempty"`
+	TotalOOM24h               int                  `json:"totalOom24h"`
+	MaxHPASaturationPct       float64              `json:"maxHpaSaturationPct"`
+	DegradedSources           []string             `json:"degradedSources,omitempty"`
 }
 
 // AnalyzeNamespaceCompute aggregates CFS throttling, memory headroom, 24h OOMs, HPA saturation,
@@ -63,8 +68,7 @@ func (c *Collector) AnalyzeNamespaceCompute(ctx context.Context, ns string) (*Co
 	pdbs, _ := c.reader.List(ctx, engine.GVRPodDisruptionBudgets, opts)
 
 	rep := &ComputeCockpitReport{
-		Namespace:            ns,
-		MinMemoryHeadroomPct: 100,
+		Namespace: ns,
 	}
 
 	snap, mErr := c.reader.Metrics(ctx, ns)
@@ -73,31 +77,73 @@ func (c *Collector) AnalyzeNamespaceCompute(ctx context.Context, ns string) (*Co
 		if snap != nil && snap.DegradedReason != "" {
 			reason = snap.DegradedReason
 		}
-		rep.DegradedSources = append(rep.DegradedSources, reason)
+		rep.DegradedSources = appendUniqueString(rep.DegradedSources, c.scrubTelemetry(reason))
 	}
+	podMetricsByKey := indexPodMetrics(snap, ns)
 
-	podMetricsByKey := make(map[string]engine.PodMetrics)
-	if snap != nil && snap.Available {
-		for _, pm := range snap.Pods {
-			podMetricsByKey[pm.Namespace+"/"+pm.Name] = pm
+	matchedByWorkload := make([][]engine.ResourceDoc, len(workloads))
+	var allMatchedPods []engine.ResourceDoc
+	seenMatchedPod := make(map[string]bool)
+	for i, w := range workloads {
+		var selector map[string]string
+		if spec, ok := w.Raw["spec"].(map[string]any); ok {
+			selector = extractMatchLabels(spec["selector"])
+		}
+		var nsPods []engine.ResourceDoc
+		for _, p := range pods {
+			if p.Ref.Namespace == w.Ref.Namespace {
+				nsPods = append(nsPods, p)
+			}
+		}
+		matched := filterPodsForWorkload(nsPods, selector, w.Ref.Name)
+		matchedByWorkload[i] = matched
+		for _, p := range matched {
+			k := podKey(p.Ref.Namespace, ns, p.Ref.Name)
+			if !seenMatchedPod[k] {
+				seenMatchedPod[k] = true
+				allMatchedPods = append(allMatchedPods, p)
+			}
 		}
 	}
 
+	nodeStatsByPod, nsDegraded := c.collectNodeStats(ctx, allMatchedPods, ns)
+	for _, reason := range nsDegraded {
+		rep.DegradedSources = appendUniqueString(rep.DegradedSources, reason)
+	}
+	podLimits := extractPodMemoryLimits(allMatchedPods, ns)
+
+	now := time.Now().UTC()
 	var cfsSum float64
-	for _, w := range workloads {
-		row := computeWorkloadRow(w, pods, hpas, pdbs, podMetricsByKey)
+	cfsRows := 0
+	memRows := 0
+	minHeadroom := 100.0
+	for i, w := range workloads {
+		row := computeWorkloadRow(w, matchedByWorkload[i], hpas, pdbs, podMetricsByKey, nodeStatsByPod, podLimits, now)
 		rep.Rows = append(rep.Rows, row)
-		cfsSum += row.CFSThrottlePct
-		if row.MemoryHeadroomPct < rep.MinMemoryHeadroomPct {
-			rep.MinMemoryHeadroomPct = row.MemoryHeadroomPct
+		if !row.CFSDataUnavailable {
+			cfsSum += row.CFSThrottlePct
+			cfsRows++
+		}
+		if !row.MemoryHeadroomUnavailable {
+			if memRows == 0 || row.MemoryHeadroomPct < minHeadroom {
+				minHeadroom = row.MemoryHeadroomPct
+			}
+			memRows++
 		}
 		rep.TotalOOM24h += row.OOMCount24h
 		if row.HPASaturationPct > rep.MaxHPASaturationPct {
 			rep.MaxHPASaturationPct = row.HPASaturationPct
 		}
 	}
-	if len(rep.Rows) > 0 {
-		rep.AvgCFSThrottlePct = math.Round((cfsSum/float64(len(rep.Rows)))*100) / 100
+	if cfsRows > 0 {
+		rep.AvgCFSThrottlePct = math.Round((cfsSum/float64(cfsRows))*100) / 100
+	} else {
+		rep.CFSDataUnavailable = true
+	}
+	if memRows > 0 {
+		rep.MinMemoryHeadroomPct = minHeadroom
+	} else {
+		rep.MemoryHeadroomUnavailable = true
 	}
 	sort.Strings(rep.DegradedSources)
 
@@ -106,8 +152,8 @@ func (c *Collector) AnalyzeNamespaceCompute(ctx context.Context, ns string) (*Co
 		if ri != rj {
 			return ri < rj
 		}
-		scoreI := float64(rep.Rows[i].OOMCount24h*100) + rep.Rows[i].CFSThrottlePct + (100 - rep.Rows[i].MemoryHeadroomPct)
-		scoreJ := float64(rep.Rows[j].OOMCount24h*100) + rep.Rows[j].CFSThrottlePct + (100 - rep.Rows[j].MemoryHeadroomPct)
+		scoreI := computeRowPressureScore(rep.Rows[i])
+		scoreJ := computeRowPressureScore(rep.Rows[j])
 		if scoreI != scoreJ {
 			return scoreI > scoreJ
 		}
@@ -119,60 +165,29 @@ func (c *Collector) AnalyzeNamespaceCompute(ctx context.Context, ns string) (*Co
 
 func computeWorkloadRow(
 	w engine.ResourceDoc,
-	allPods []engine.ResourceDoc,
+	matched []engine.ResourceDoc,
 	hpas []engine.ResourceDoc,
 	pdbs []engine.ResourceDoc,
 	podMetrics map[string]engine.PodMetrics,
+	nodeStats map[string][]engine.ContainerStatsSample,
+	podLimits map[string]map[string]int64,
+	now time.Time,
 ) WorkloadComputeRow {
-	var selector map[string]string
-	if spec, ok := w.Raw["spec"].(map[string]any); ok {
-		selector = extractMatchLabels(spec["selector"])
-	}
-	var nsPods []engine.ResourceDoc
-	for _, p := range allPods {
-		if p.Ref.Namespace == w.Ref.Namespace {
-			nsPods = append(nsPods, p)
-		}
-	}
-	matched := filterPodsForWorkload(nsPods, selector, w.Ref.Name)
-	ooms, restarts, _ := ExtractPodLifecycleStats(matched)
+	ooms, restarts, _ := ExtractPodLifecycleStatsAt(matched, now)
+
+	cfsPct, cfsUnavailable, memHeadroomPct, memUnavailable := computeCFSAndMemoryHeadroom(
+		matched, w.Ref.Namespace, podMetrics, nodeStats, podLimits,
+	)
 
 	row := WorkloadComputeRow{
-		Target:            w.Ref,
-		MemoryHeadroomPct: 100,
-		OOMCount24h:       ooms,
-		TotalRestarts:     restarts,
-		Severity:          engine.SeverityInfo,
-	}
-
-	var totalPeriods, totalThrottled uint64
-	minHeadroom := 100.0
-	sawHeadroom := false
-	for _, p := range matched {
-		pm, ok := podMetrics[p.Ref.Namespace+"/"+p.Ref.Name]
-		if !ok {
-			continue
-		}
-		for _, cm := range pm.Containers {
-			totalPeriods += cm.CFSPeriods
-			totalThrottled += cm.CFSThrottled
-			if cm.CFSPeriods == 0 && cm.CFSThrottlePct > row.CFSThrottlePct {
-				row.CFSThrottlePct = cm.CFSThrottlePct
-			}
-			if cm.MemoryLimitBytes > 0 {
-				hr := ComputeMemoryHeadroomPct(cm.WorkingSetBytes, cm.MemoryLimitBytes)
-				if !sawHeadroom || hr < minHeadroom {
-					minHeadroom = hr
-					sawHeadroom = true
-				}
-			}
-		}
-	}
-	if totalPeriods > 0 {
-		row.CFSThrottlePct = ComputeCFSThrottlePct(totalPeriods, totalThrottled)
-	}
-	if sawHeadroom {
-		row.MemoryHeadroomPct = minHeadroom
+		Target:                    w.Ref,
+		CFSThrottlePct:            cfsPct,
+		CFSDataUnavailable:        cfsUnavailable,
+		MemoryHeadroomPct:         memHeadroomPct,
+		MemoryHeadroomUnavailable: memUnavailable,
+		OOMCount24h:               ooms,
+		TotalRestarts:             restarts,
+		Severity:                  engine.SeverityInfo,
 	}
 
 	for _, h := range hpas {
@@ -207,13 +222,29 @@ func computeWorkloadRow(
 		}
 	}
 
+	cfsCrit := !row.CFSDataUnavailable && row.CFSThrottlePct >= 50
+	cfsWarn := !row.CFSDataUnavailable && row.CFSThrottlePct >= 25
+	memCrit := !row.MemoryHeadroomUnavailable && row.MemoryHeadroomPct <= 15
+	memWarn := !row.MemoryHeadroomUnavailable && row.MemoryHeadroomPct <= 30
+
 	switch {
-	case row.OOMCount24h > 0 || row.CFSThrottlePct >= 50 || row.MemoryHeadroomPct <= 15 || (row.HasPDB && row.PDBDisruptionsAllowed == 0):
+	case row.OOMCount24h > 0 || cfsCrit || memCrit || (row.HasPDB && row.PDBDisruptionsAllowed == 0):
 		row.Severity = engine.SeverityCritical
-	case row.CFSThrottlePct >= 25 || row.MemoryHeadroomPct <= 30 || row.HPASaturationPct >= 90 || row.TotalRestarts > 0:
+	case cfsWarn || memWarn || row.HPASaturationPct >= 90 || row.TotalRestarts > 0:
 		row.Severity = engine.SeverityWarning
 	}
 	return row
+}
+
+func computeRowPressureScore(r WorkloadComputeRow) float64 {
+	score := float64(r.OOMCount24h * 100)
+	if !r.CFSDataUnavailable {
+		score += r.CFSThrottlePct
+	}
+	if !r.MemoryHeadroomUnavailable {
+		score += 100 - r.MemoryHeadroomPct
+	}
+	return score
 }
 
 func computeSeverityRank(s engine.Severity) int {

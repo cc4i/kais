@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -88,12 +89,20 @@ func newDirectReaderFromRESTConfig(restCfg *rest.Config, ctxName string) (*Direc
 	return reader, nil
 }
 
-// restHelper implements ClusterHelper & DiscoverySource directly over rest.HTTPClientFor
-// without importing kube-openapi or kubernetes/scheme.
+// NodeProxyGetter is optionally implemented by ClusterHelper backends to execute bounded
+// read-only HTTP GET requests via the Kubernetes API server node proxy subresource.
+type NodeProxyGetter interface {
+	NodeProxyGet(ctx context.Context, nodeName, subPath string) (io.ReadCloser, int, error)
+}
+
+// restHelper implements ClusterHelper, DiscoverySource, PodProxyGetter, and NodeProxyGetter
+// directly over rest.HTTPClientFor without importing kube-openapi or kubernetes/scheme.
 type restHelper struct {
 	baseURL string
 	client  *http.Client
 }
+
+var _ NodeProxyGetter = (*restHelper)(nil)
 
 func (h *restHelper) Discovery() DiscoverySource { return h }
 
@@ -313,4 +322,67 @@ func (h *restHelper) ProxyGet(ctx context.Context, ns, pod, port, subPath string
 		return nil, resp.StatusCode, fmt.Errorf("pod proxy response exceeded %d bytes cap", maxBytes)
 	}
 	return body, resp.StatusCode, nil
+}
+
+// NodeProxyGet performs a bounded read-only HTTP GET against a node's kubelet proxy
+// subresource (strictly allowlisted to metrics/cadvisor), validating nodeName against
+// RFC 1123 and refusing all 3xx redirects.
+func (h *restHelper) NodeProxyGet(ctx context.Context, nodeName, subPath string) (io.ReadCloser, int, error) {
+	if h == nil || h.client == nil || h.baseURL == "" {
+		return nil, 0, fmt.Errorf("rest helper is not configured")
+	}
+	if !isValidNodeName(nodeName) {
+		return nil, 0, fmt.Errorf("invalid node name")
+	}
+	cleanSub := strings.TrimPrefix(strings.TrimSpace(subPath), "/")
+	if cleanSub != cadvisorProxySubPath {
+		return nil, 0, fmt.Errorf("unsupported node proxy subpath")
+	}
+
+	target := fmt.Sprintf("%s/api/v1/nodes/%s/proxy/%s",
+		h.baseURL,
+		url.PathEscape(nodeName),
+		cadvisorProxySubPath,
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, 0, errors.New(scrubK8sErrorText(err.Error()))
+	}
+	req.Header.Set("Accept", "text/plain; version=0.0.4, text/plain, */*")
+
+	proxyClient := *h.client
+	proxyClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := proxyClient.Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, 0, fmt.Errorf("node proxy timeout: %w", context.DeadlineExceeded)
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, 0, fmt.Errorf("node proxy canceled: %w", context.Canceled)
+		}
+		return nil, 0, errors.New(scrubK8sErrorText(err.Error()))
+	}
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, resp.StatusCode, fmt.Errorf("node proxy redirect refused (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusForbidden:
+			return nil, resp.StatusCode, fmt.Errorf("%w: node proxy GET HTTP %d", engine.ErrForbidden, resp.StatusCode)
+		case http.StatusNotFound:
+			return nil, resp.StatusCode, fmt.Errorf("%w: node proxy GET HTTP %d", engine.ErrNotFound, resp.StatusCode)
+		default:
+			return nil, resp.StatusCode, fmt.Errorf("node proxy GET HTTP %d", resp.StatusCode)
+		}
+	}
+
+	return resp.Body, resp.StatusCode, nil
 }

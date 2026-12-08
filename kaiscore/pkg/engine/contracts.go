@@ -201,6 +201,33 @@ type MetricsSnapshot struct {
 	DegradedReason string        `json:"degradedReason,omitempty"`
 }
 
+// ContainerStatsSample captures per-container kubelet cAdvisor CFS and memory metrics.
+type ContainerStatsSample struct {
+	Namespace        string  `json:"namespace"`
+	Pod              string  `json:"pod"`
+	Container        string  `json:"container"`
+	Node             string  `json:"node,omitempty"`
+	CFSPeriods       uint64  `json:"cfsPeriods,omitempty"`
+	CFSThrottled     uint64  `json:"cfsThrottled,omitempty"`
+	CFSThrottlePct   float64 `json:"cfsThrottlePct,omitempty"`
+	WorkingSetBytes  int64   `json:"workingSetBytes,omitempty"`
+	MemoryLimitBytes int64   `json:"memoryLimitBytes,omitempty"`
+}
+
+// NodeStatsSnapshot captures bounded kubelet cAdvisor telemetry for a target node set.
+type NodeStatsSnapshot struct {
+	Timestamp      time.Time              `json:"timestamp"`
+	Available      bool                   `json:"available"`
+	DegradedReason string                 `json:"degradedReason,omitempty"`
+	ScrapedNodes   int                    `json:"scrapedNodes,omitempty"`
+	Containers     []ContainerStatsSample `json:"containers,omitempty"`
+}
+
+// NodeStatsProvider is optionally implemented by ClusterReaders supporting kubelet cAdvisor metrics.
+type NodeStatsProvider interface {
+	NodeStats(ctx context.Context, nodeNames []string) (*NodeStatsSnapshot, error)
+}
+
 // ClusterReader isolates all k8s.io/* access strictly inside kaiscore/pkg/k8s.
 type ClusterReader interface {
 	Capabilities(ctx context.Context) (*ServerCapabilities, error)
@@ -249,17 +276,45 @@ const (
 	AnalyzerError       AnalyzerStatus = "error"
 )
 
+// FindingCategory classifies findings into live runtime faults, static posture advisories, or upgrade readiness checks.
+type FindingCategory string
+
+// Finding categories assigned by deterministic analyzers.
+const (
+	FindingCategoryRuntime FindingCategory = "runtime"
+	FindingCategoryPosture FindingCategory = "posture"
+	FindingCategoryUpgrade FindingCategory = "upgrade"
+)
+
+// EffectiveFindingCategory normalizes empty or unknown Finding.Category values to FindingCategoryRuntime.
+func EffectiveFindingCategory(f Finding) FindingCategory {
+	switch f.Category {
+	case FindingCategoryPosture, FindingCategoryUpgrade:
+		return f.Category
+	default:
+		return FindingCategoryRuntime
+	}
+}
+
 // Finding is a deterministic Turn-0 diagnostic emitted with zero LLM tokens.
 type Finding struct {
-	ID          string      `json:"id"`
-	Analyzer    string      `json:"analyzer"`
-	Severity    Severity    `json:"severity"`
-	Resource    ResourceRef `json:"resource"`
-	Title       string      `json:"title"`
-	Message     string      `json:"message"`
-	Evidence    string      `json:"evidence,omitempty"`
-	Remediation string      `json:"remediation,omitempty"`
-	Timestamp   time.Time   `json:"timestamp"`
+	ID          string          `json:"id"`
+	Analyzer    string          `json:"analyzer"`
+	Category    FindingCategory `json:"category,omitempty"`
+	Severity    Severity        `json:"severity"`
+	Resource    ResourceRef     `json:"resource"`
+	Title       string          `json:"title"`
+	Message     string          `json:"message"`
+	Evidence    string          `json:"evidence,omitempty"`
+	Remediation string          `json:"remediation,omitempty"`
+	Timestamp   time.Time       `json:"timestamp"`
+	ObservedAt  *time.Time      `json:"observedAt,omitempty"`
+}
+
+// DashSREOptions configures :dash sre rendering scope and hidden advisory disclosure.
+type DashSREOptions struct {
+	IncludeAll       bool
+	HiddenAdvisories int
 }
 
 // AnalyzerSummary summarizes one analyzer execution in a HealthReport.
@@ -357,31 +412,33 @@ type LogAnomalyReport struct {
 
 // AppPerformanceReport captures K8s-native deep application performance beyond CPU/Mem.
 type AppPerformanceReport struct {
-	Target                 ResourceRef     `json:"target"`
-	GeneratedAt            time.Time       `json:"generatedAt"`
-	CFSThrottlePct         float64         `json:"cfsThrottlePct"`
-	MemoryHeadroomPct      float64         `json:"memoryHeadroomPct"`
-	OOMCount24h            int             `json:"oomCount24h"`
-	RestartVelocityPerHr   float64         `json:"restartVelocityPerHr"`
-	ExitCodes              map[int32]int   `json:"exitCodes,omitempty"`
-	HPACurrentReplicas     int32           `json:"hpaCurrentReplicas"`
-	HPAMaxReplicas         int32           `json:"hpaMaxReplicas"`
-	HPASaturationPct       float64         `json:"hpaSaturationPct"`
-	PDBDisruptionsAllowed  int32           `json:"pdbDisruptionsAllowed"`
-	HasPDB                 bool            `json:"hasPDB"`
-	ReadinessFailures      int             `json:"readinessFailures"`
-	LivenessFailures       int             `json:"livenessFailures"`
-	ReadyEndpoints         int             `json:"readyEndpoints"`
-	TotalEndpoints         int             `json:"totalEndpoints"`
-	IngressBackendsHealthy bool            `json:"ingressBackendsHealthy"`
-	LogErrorRatePerMin     float64         `json:"logErrorRatePerMin"`
-	LatencyP50Ms           float64         `json:"latencyP50Ms"`
-	LatencyP95Ms           float64         `json:"latencyP95Ms"`
-	LatencyP99Ms           float64         `json:"latencyP99Ms"`
-	LogSamples             []string        `json:"logSamples,omitempty"`
-	NetworkSignals         *NetworkSignals `json:"networkSignals,omitempty"`
-	DegradedSources        []string        `json:"degradedSources,omitempty"`
-	Summary                string          `json:"summary"`
+	Target                    ResourceRef     `json:"target"`
+	GeneratedAt               time.Time       `json:"generatedAt"`
+	CFSThrottlePct            float64         `json:"cfsThrottlePct"`
+	CFSDataUnavailable        bool            `json:"cfsDataUnavailable,omitempty"`
+	MemoryHeadroomPct         float64         `json:"memoryHeadroomPct"`
+	MemoryHeadroomUnavailable bool            `json:"memoryHeadroomUnavailable,omitempty"`
+	OOMCount24h               int             `json:"oomCount24h"`
+	RestartVelocityPerHr      float64         `json:"restartVelocityPerHr"`
+	ExitCodes                 map[int32]int   `json:"exitCodes,omitempty"`
+	HPACurrentReplicas        int32           `json:"hpaCurrentReplicas"`
+	HPAMaxReplicas            int32           `json:"hpaMaxReplicas"`
+	HPASaturationPct          float64         `json:"hpaSaturationPct"`
+	PDBDisruptionsAllowed     int32           `json:"pdbDisruptionsAllowed"`
+	HasPDB                    bool            `json:"hasPDB"`
+	ReadinessFailures         int             `json:"readinessFailures"`
+	LivenessFailures          int             `json:"livenessFailures"`
+	ReadyEndpoints            int             `json:"readyEndpoints"`
+	TotalEndpoints            int             `json:"totalEndpoints"`
+	IngressBackendsHealthy    bool            `json:"ingressBackendsHealthy"`
+	LogErrorRatePerMin        float64         `json:"logErrorRatePerMin"`
+	LatencyP50Ms              float64         `json:"latencyP50Ms"`
+	LatencyP95Ms              float64         `json:"latencyP95Ms"`
+	LatencyP99Ms              float64         `json:"latencyP99Ms"`
+	LogSamples                []string        `json:"logSamples,omitempty"`
+	NetworkSignals            *NetworkSignals `json:"networkSignals,omitempty"`
+	DegradedSources           []string        `json:"degradedSources,omitempty"`
+	Summary                   string          `json:"summary"`
 }
 
 // ActionKind categorizes unified inputs dispatched into the centralized Orchestrator.
@@ -786,6 +843,41 @@ type ModelHealth struct {
 	AirgappedAllowed bool   `json:"airgappedAllowed"`
 	LatencyMs        int64  `json:"latencyMs"`
 	Message          string `json:"message,omitempty"`
+}
+
+// DoctorStatus classifies one pre-flight diagnostic check result.
+type DoctorStatus string
+
+// Diagnostic check outcome statuses emitted by kais doctor / kais-cli doctor.
+const (
+	DoctorStatusPass DoctorStatus = "pass"
+	DoctorStatusWarn DoctorStatus = "warn"
+	DoctorStatusFail DoctorStatus = "fail"
+	DoctorStatusSkip DoctorStatus = "skip"
+)
+
+// DoctorCheck records one bounded read-only pre-flight diagnostic check.
+type DoctorCheck struct {
+	Name    string       `json:"name"`
+	Status  DoctorStatus `json:"status"`
+	Summary string       `json:"summary"`
+	Hint    string       `json:"hint,omitempty"`
+}
+
+// DoctorReport aggregates all pre-flight diagnostic checks from `kais doctor` and `kais-cli doctor`.
+type DoctorReport struct {
+	GeneratedAt time.Time     `json:"generatedAt"`
+	Checks      []DoctorCheck `json:"checks"`
+}
+
+// HasFailures reports whether any diagnostic check failed.
+func (r DoctorReport) HasFailures() bool {
+	for _, c := range r.Checks {
+		if c.Status == DoctorStatusFail {
+			return true
+		}
+	}
+	return false
 }
 
 // DeepAgent abstracts System 2 deep reasoning (implemented inside kaiscore/pkg/agent via ADK-Go v2).

@@ -553,6 +553,9 @@ func parseDynamicCellSortValue(col TableColumn, cell string) sortValue {
 		return sortValue{}
 	}
 	colKey := strings.ToLower(col.Key)
+	if colKey == "age" && strings.EqualFold(trimmed, "static") {
+		return sortValue{}
+	}
 	if colKey == "severity" || colKey == "sev" {
 		switch strings.ToLower(trimmed) {
 		case "critical":

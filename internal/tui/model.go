@@ -1172,7 +1172,7 @@ func (m *Model) reconcileWorkspaceState(ws engine.WorkspaceState, clusterChanged
 		if m.hasKopilotBaseline && (kp != m.prevKopilotProfile || km != m.prevKopilotModel) {
 			m.rotateSessionID()
 			m.scrubPendingConfirmations()
-			if km != "" && km != "key missing" && km != "unconfigured" {
+			if !isKopilotLabelUnconfigured(km) {
 				lowNotice := strings.ToLower(m.startupNotice)
 				if strings.Contains(lowNotice, "tier-0 mode: s2 profile") ||
 					strings.Contains(lowNotice, "api key") ||
@@ -4231,7 +4231,7 @@ func headerStatusColorsFor(policyMode engine.PolicyMode, kopModel string, theme 
 		modeColor = theme.StatusModify
 	}
 	s2Color := pal.AccentCyan
-	if strings.Contains(kopModel, "missing") || kopModel == "unconfigured" {
+	if isKopilotLabelUnconfigured(kopModel) {
 		s2Color = theme.StatusHighlight
 	}
 	return modeColor, s2Color
@@ -4418,7 +4418,7 @@ func (m *Model) renderKopilotPane(ws engine.WorkspaceState, width, height int) [
 		}
 	case m.aiStreaming:
 		badge = "◉ Thinking"
-	case kopModel == "" || kopModel == "unconfigured" || strings.Contains(kopModel, "missing"):
+	case isKopilotLabelUnconfigured(kopModel):
 		badge = "○ Tier-0 Only"
 	}
 
@@ -4605,12 +4605,51 @@ func (m *Model) visibleTranscriptSelectableLines(innerW, transH int) ([]Selectab
 	return out, back
 }
 
+func isKopilotLabelUnconfigured(label string) bool {
+	lower := strings.ToLower(strings.TrimSpace(SanitizeInline(label)))
+	return lower == "" ||
+		lower == "unconfigured" ||
+		lower == "disabled" ||
+		lower == "off" ||
+		strings.Contains(lower, "missing") ||
+		strings.Contains(lower, "disabled") ||
+		strings.Contains(lower, "airgap-blocked")
+}
+
+func (m *Model) activeKopilotLabel() string {
+	if m.disp != nil {
+		if km := strings.TrimSpace(SanitizeInline(m.disp.Workspace().ActiveKopilotModel)); km != "" {
+			return km
+		}
+	}
+	return strings.TrimSpace(SanitizeInline(m.s2Label))
+}
+
 func (m *Model) renderTranscriptSelectableLines(width int) []SelectableLine {
 	pal := m.theme.Palette()
 	if len(m.chatEntries) == 0 && !m.aiStreaming && m.streamingText == "" && m.streamingThoughts == "" && len(m.streamTools) == 0 && len(m.streamToolSteps) == 0 {
+		mutedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg))
+		if isKopilotLabelUnconfigured(m.activeKopilotLabel()) {
+			rawLines := []string{
+				"Tier-0 mode (no AI model configured).",
+				"Set GEMINI_API_KEY / ANTHROPIC_API_KEY",
+				"or Ollama; run 'kais init'/'kais doctor'.",
+			}
+			out := make([]SelectableLine, 0, len(rawLines))
+			for _, raw := range rawLines {
+				for _, wl := range wrapPlainLinesWithMeta(raw, width) {
+					out = append(out, SelectableLine{
+						Styled:         mutedStyle.Render(fitPlainCell(wl.Styled, width)),
+						WrapJoin:       wl.WrapJoin,
+						ContPrefixCols: wl.ContPrefixCols,
+					})
+				}
+			}
+			return out
+		}
 		return []SelectableLine{
-			{Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("Kopilot ready. Press 'i' to ask a cluster question,", width)), WrapJoin: WrapJoinNewline},
-			{Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("':' for Tier-0 commands, or 'Ctrl-V' to inspect egress.", width)), WrapJoin: WrapJoinNewline},
+			{Styled: mutedStyle.Render(fitPlainCell("Kopilot ready. Press 'i' to ask a cluster question,", width)), WrapJoin: WrapJoinNewline},
+			{Styled: mutedStyle.Render(fitPlainCell("':' for Tier-0 commands, or 'Ctrl-V' to inspect egress.", width)), WrapJoin: WrapJoinNewline},
 		}
 	}
 

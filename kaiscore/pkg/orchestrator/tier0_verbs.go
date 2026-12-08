@@ -402,11 +402,21 @@ func (o *Orchestrator) handleLogs(ctx context.Context, act engine.Action, cmd pa
 	container := strings.TrimSpace(cmd.container)
 	if container == "" {
 		if podDoc, gErr := reader.Get(ctx, engine.GVRPods, podRef.Namespace, podRef.Name); gErr == nil && podDoc != nil {
-			container = firstPodContainer(*podDoc)
+			container = signals.PickTargetContainer(*podDoc)
 		}
 	}
 
-	opts := engine.LogOptions{Container: container, TailLines: maxLogTailLines}
+	tailLines := cmd.tailLines
+	if tailLines <= 0 {
+		tailLines = maxLogTailLines
+	}
+
+	opts := engine.LogOptions{
+		Container:    container,
+		TailLines:    tailLines,
+		SinceSeconds: cmd.sinceSeconds,
+		Previous:     cmd.previous,
+	}
 	rc, err := reader.PodLogs(ctx, podRef.Namespace, podRef.Name, container, opts)
 	if err != nil {
 		return nil, err
@@ -425,7 +435,7 @@ func (o *Orchestrator) handleLogs(ctx context.Context, act engine.Action, cmd pa
 	}
 
 	view := engine.FormatLogAnomalyView(rep, engine.TierLocalFast, tier0Mode, nil)
-	view.Narrative = buildScrubbedLogTail(rawBytes, o.deps.Scrubber)
+	view.Narrative = buildScrubbedLogTail(rawBytes, o.deps.Scrubber, int(tailLines))
 	o.updateWorkspace(view, &podRef)
 	return view, nil
 }
@@ -507,22 +517,10 @@ func docLabelsMatch(labels, selector map[string]string) bool {
 	return true
 }
 
-func firstPodContainer(doc engine.ResourceDoc) string {
-	spec, _ := doc.Raw["spec"].(map[string]any)
-	containers, _ := spec["containers"].([]any)
-	for _, item := range containers {
-		cm, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if name, ok := cm["name"].(string); ok && strings.TrimSpace(name) != "" {
-			return name
-		}
+func buildScrubbedLogTail(raw []byte, scrubber *redact.Scrubber, tailLines int) string {
+	if tailLines <= 0 {
+		tailLines = maxLogTailLines
 	}
-	return ""
-}
-
-func buildScrubbedLogTail(raw []byte, scrubber *redact.Scrubber) string {
 	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	rawLines := strings.Split(text, "\n")
@@ -533,8 +531,8 @@ func buildScrubbedLogTail(raw []byte, scrubber *redact.Scrubber) string {
 		}
 		lines = append(lines, scrubber.ScrubText(line))
 	}
-	if len(lines) > maxLogTailLines {
-		lines = lines[len(lines)-maxLogTailLines:]
+	if len(lines) > tailLines {
+		lines = lines[len(lines)-tailLines:]
 	}
 	return truncateUTF8Inclusive(strings.Join(lines, "\n"), maxLogTailBytes)
 }

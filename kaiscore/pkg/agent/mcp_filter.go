@@ -29,6 +29,10 @@ type mcpToolMeta interface {
 	mcpAnnotations() *mcpToolAnnotations
 }
 
+type mcpPresetMeta interface {
+	mcpPreset() string
+}
+
 type mcpToolsetCloser interface {
 	Close() error
 	Warnings() []string
@@ -56,6 +60,29 @@ var unsafeMCPToolTokens = map[string]struct{}{
 	"shell": {}, "bash": {}, "sh": {}, "eval": {}, "cmd": {}, "command": {}, "cli": {},
 }
 
+var (
+	mcpReadLeadingVerbs = map[string]struct{}{
+		"get": {}, "list": {}, "read": {}, "show": {}, "describe": {},
+		"fetch": {}, "check": {}, "inspect": {}, "view": {}, "diff": {},
+		"status": {}, "history": {}, "explain": {},
+	}
+	mcpSyncReadNouns = map[string]struct{}{
+		"status": {}, "state": {}, "history": {}, "diff": {}, "policy": {},
+		"window": {}, "windows": {}, "info": {}, "result": {}, "summary": {},
+	}
+	mcpConjunctionTokens = map[string]struct{}{
+		"and": {}, "then": {}, "or": {},
+	}
+	mcpQueryQualifiers = map[string]struct{}{
+		"promql": {}, "logql": {}, "instant": {}, "range": {},
+		"metric": {}, "metrics": {}, "log": {}, "logs": {},
+	}
+	mcpExemptionDeniedTokens = map[string]struct{}{
+		"mutation": {}, "mutate": {}, "write": {}, "insert": {},
+		"alter": {}, "grant": {}, "revoke": {}, "ddl": {}, "dml": {},
+	}
+)
+
 func hasNonASCIIOrControl(s string) bool {
 	for _, r := range s {
 		if r < 0x20 || r > 0x7e {
@@ -65,9 +92,22 @@ func hasNonASCIIOrControl(s string) bool {
 	return false
 }
 
+// IsUnsafeMCPToolForPreset reports whether remoteName must be blocked under read-only
+// MCP enforcement for the given server preset (with nil ToolAnnotations).
+func IsUnsafeMCPToolForPreset(remoteName, preset string) bool {
+	return isUnsafeMCPToolForPreset(remoteName, nil, preset)
+}
+
 // isUnsafeMCPTool reports whether a remote MCP tool must be blocked under unconditional
-// read-only enforcement using ASCII hygiene, MCP ToolAnnotations, and token-aware verb matching.
+// read-only enforcement using the conservative MCPPresetCustom preset.
 func isUnsafeMCPTool(remoteName string, ann *mcpToolAnnotations) bool {
+	return isUnsafeMCPToolForPreset(remoteName, ann, config.MCPPresetCustom)
+}
+
+// isUnsafeMCPToolForPreset evaluates ASCII hygiene, explicit ToolAnnotations, the full
+// 98-token unsafeMCPToolTokens denylist, and the two closed read-only exemptions
+// (non-leading sync read-noun patterns and PromQL/LogQL/preset-scoped query compounds).
+func isUnsafeMCPToolForPreset(remoteName string, ann *mcpToolAnnotations, preset string) bool {
 	if strings.TrimSpace(remoteName) == "" || hasNonASCIIOrControl(remoteName) {
 		return true
 	}
@@ -82,12 +122,88 @@ func isUnsafeMCPTool(remoteName string, ann *mcpToolAnnotations) bool {
 			return true
 		}
 	}
-	for _, tok := range tokenizeMCPName(remoteName) {
+
+	tokens := tokenizeMCPName(remoteName)
+	if len(tokens) == 0 {
+		return true
+	}
+
+	var unsafeIdx []int
+	for i, tok := range tokens {
 		if _, unsafe := unsafeMCPToolTokens[tok]; unsafe {
+			unsafeIdx = append(unsafeIdx, i)
+		}
+	}
+	if len(unsafeIdx) == 0 {
+		return false
+	}
+	// Reject any tool containing multiple unsafe tokens (including repeated exempted tokens
+	// such as execute_execute_query, run_run_promql, or get_sync_sync_status).
+	if len(unsafeIdx) != 1 {
+		return true
+	}
+	for _, tok := range tokens {
+		if _, denied := mcpExemptionDeniedTokens[tok]; denied {
 			return true
 		}
 	}
-	return false
+
+	idx := unsafeIdx[0]
+	switch tokens[idx] {
+	case "sync":
+		return !isSyncReadOnlyExemption(tokens, idx)
+	case "run", "execute":
+		return !isObservabilityQueryExemption(tokens, idx, preset, ann)
+	default:
+		return true
+	}
+}
+
+func isSyncReadOnlyExemption(tokens []string, syncIdx int) bool {
+	if syncIdx <= 0 || syncIdx+1 >= len(tokens) {
+		return false
+	}
+	if _, ok := mcpReadLeadingVerbs[tokens[0]]; !ok {
+		return false
+	}
+	if _, conj := mcpConjunctionTokens[tokens[syncIdx-1]]; conj {
+		return false
+	}
+	_, ok := mcpSyncReadNouns[tokens[syncIdx+1]]
+	return ok
+}
+
+func isObservabilityQueryExemption(tokens []string, verbIdx int, preset string, ann *mcpToolAnnotations) bool {
+	if verbIdx > 0 {
+		if _, conj := mcpConjunctionTokens[tokens[verbIdx-1]]; conj {
+			return false
+		}
+	}
+	suffix := tokens[verbIdx+1:]
+	if len(suffix) == 0 {
+		return false
+	}
+	last := suffix[len(suffix)-1]
+	if last != "query" && last != "promql" && last != "logql" {
+		return false
+	}
+	hasExplicitLang := last == "promql" || last == "logql"
+	for _, q := range suffix[:len(suffix)-1] {
+		if _, ok := mcpQueryQualifiers[q]; !ok {
+			return false
+		}
+		if q == "promql" || q == "logql" {
+			hasExplicitLang = true
+		}
+	}
+	if hasExplicitLang {
+		return true
+	}
+	switch strings.TrimSpace(preset) {
+	case config.MCPPresetPrometheus, config.MCPPresetLoki, config.MCPPresetHubble:
+		return true
+	}
+	return ann != nil && ann.ReadOnlyHint != nil && *ann.ReadOnlyHint
 }
 
 // tokenizeMCPName splits a tool name on separator characters, camelCase, acronym

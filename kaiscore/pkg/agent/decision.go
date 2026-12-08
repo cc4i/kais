@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -275,11 +276,7 @@ func isLocalURL(raw string) bool {
 	return config.IsAllowedAirgappedHost(u.Hostname())
 }
 
-var (
-	reAgentURLUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s'"]+@`)
-	reAgentURLQuery    = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]*?)\?[^\s'"]*`)
-	reAgentURLFragment = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]*?)#[^\s'"]*`)
-)
+var reAgentURLUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s'"]+@`)
 
 func sanitizeEndpointURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
@@ -303,52 +300,227 @@ func sanitizeEndpointURL(raw string) string {
 }
 
 func sanitizeURLsInErrorText(s string) string {
-	s = reAgentURLUserinfo.ReplaceAllString(s, "${1}")
-	s = reAgentURLQuery.ReplaceAllString(s, "${1}")
-	s = reAgentURLFragment.ReplaceAllString(s, "${1}")
-	return s
+	return redact.SanitizeURLsInText(s)
 }
 
 func resolveProfileAPIKey(profile engine.ModelProfile, overrides map[string]string) string {
 	if overrides != nil {
-		if k, ok := overrides[profile.Name]; ok && k != "" {
+		if k := strings.TrimSpace(overrides[profile.Name]); k != "" {
 			return k
 		}
+		if envName := strings.TrimSpace(profile.APIKeyEnv); envName != "" {
+			if k := strings.TrimSpace(overrides[envName]); k != "" {
+				return k
+			}
+		}
 	}
-	if profile.APIKeyEnv != "" {
-		if v := os.Getenv(profile.APIKeyEnv); v != "" {
+	if envName := strings.TrimSpace(profile.APIKeyEnv); envName != "" {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
 			return v
 		}
+		if (profile.Provider == engine.ProviderGemini || profile.Provider == engine.ProviderGeminiDecision) && envName == "GEMINI_API_KEY" {
+			if overrides != nil {
+				if k := strings.TrimSpace(overrides["GOOGLE_API_KEY"]); k != "" {
+					return k
+				}
+			}
+			return strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+		}
+		return ""
 	}
 	switch profile.Provider {
 	case engine.ProviderGemini, engine.ProviderGeminiDecision:
-		if v := os.Getenv("GEMINI_API_KEY"); v != "" {
+		if v := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); v != "" {
 			return v
 		}
-		return os.Getenv("GOOGLE_API_KEY")
+		return strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
 	case engine.ProviderAnthropic:
-		return os.Getenv("ANTHROPIC_API_KEY")
+		return strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
 	case engine.ProviderOpenAICompat:
-		return os.Getenv("OPENAI_API_KEY")
+		return strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 	}
 	return ""
 }
 
-func checkEndpointReachable(ctx context.Context, client *http.Client, endpoint string) (bool, int64, string) {
-	if endpoint == "" {
+const modelProbeTimeout = 3 * time.Second
+
+func cloneModelProbeHTTPClient(base *http.Client, airgapped bool) *http.Client {
+	var client http.Client
+	if base != nil {
+		client = *base
+	}
+	// Enforce per-profile 3s timeout via context.WithTimeout and refuse ALL 3xx redirects.
+	client.Timeout = 0
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	switch tr := client.Transport.(type) {
+	case nil:
+		if def, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := def.Clone()
+			cloned.DialContext = wrapMCPDialContext(cloned.DialContext, airgapped)
+			client.Transport = cloned
+		}
+	case *http.Transport:
+		cloned := tr.Clone()
+		cloned.DialContext = wrapMCPDialContext(cloned.DialContext, airgapped)
+		client.Transport = cloned
+	default:
+		client.Transport = &mcpGuardRoundTripper{base: tr, airgapped: airgapped}
+	}
+	return &client
+}
+
+func buildProviderProbeSpec(prof engine.ModelProfile, endpoint, apiKey string) (string, map[string]string, error) {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil {
+		return "", nil, fmt.Errorf("invalid endpoint URL: %s", redact.SanitizeURLsInText(err.Error()))
+	}
+	baseURL := *u
+	baseURL.User = nil
+	baseURL.RawQuery = ""
+	baseURL.ForceQuery = false
+	baseURL.Fragment = ""
+	baseURL.RawFragment = ""
+
+	trimmedPath := strings.TrimRight(baseURL.Path, "/")
+	origin := baseURL.Scheme + "://" + baseURL.Host
+	headers := make(map[string]string, 2)
+
+	switch prof.Provider {
+	case engine.ProviderGemini:
+		switch {
+		case strings.HasSuffix(trimmedPath, "/models"):
+			baseURL.Path = trimmedPath
+		case strings.HasSuffix(trimmedPath, "/v1beta"), strings.HasSuffix(trimmedPath, "/v1"):
+			baseURL.Path = trimmedPath + "/models"
+		default:
+			baseURL.Path = trimmedPath + "/v1beta/models"
+		}
+		if apiKey != "" {
+			headers["x-goog-api-key"] = apiKey
+		}
+		return baseURL.String(), headers, nil
+
+	case engine.ProviderGeminiDecision:
+		var probeURL string
+		switch {
+		case strings.Contains(baseURL.Path, "/v1beta/"), strings.HasSuffix(trimmedPath, ":decide"):
+			probeURL = origin + "/v1beta/models"
+		case strings.HasSuffix(trimmedPath, "/models"):
+			baseURL.Path = trimmedPath
+			probeURL = baseURL.String()
+		default:
+			baseURL.Path = trimmedPath + "/models"
+			probeURL = baseURL.String()
+		}
+		if apiKey != "" {
+			headers["x-goog-api-key"] = apiKey
+		}
+		return probeURL, headers, nil
+
+	case engine.ProviderAnthropic:
+		switch {
+		case strings.HasSuffix(trimmedPath, "/models"):
+			baseURL.Path = trimmedPath
+		case strings.HasSuffix(trimmedPath, "/v1"):
+			baseURL.Path = trimmedPath + "/models"
+		default:
+			baseURL.Path = trimmedPath + "/v1/models"
+		}
+		headers["anthropic-version"] = "2023-06-01"
+		if apiKey != "" {
+			headers["x-api-key"] = apiKey
+		}
+		return baseURL.String(), headers, nil
+
+	case engine.ProviderOpenAICompat:
+		switch {
+		case strings.HasSuffix(trimmedPath, "/models"):
+			baseURL.Path = trimmedPath
+		case strings.HasSuffix(trimmedPath, "/v1"), strings.Contains(trimmedPath, "/v1/"):
+			baseURL.Path = trimmedPath + "/models"
+		default:
+			baseURL.Path = trimmedPath + "/v1/models"
+		}
+		if apiKey != "" {
+			headers["Authorization"] = "Bearer " + apiKey
+		}
+		return baseURL.String(), headers, nil
+
+	default:
+		return "", nil, fmt.Errorf("unsupported provider %q", prof.Provider)
+	}
+}
+
+func scrubModelProbeError(raw, apiKey string) string {
+	out := raw
+	if apiKey != "" {
+		out = strings.ReplaceAll(out, apiKey, redactedValue)
+	}
+	out = redact.SanitizeURLsInText(out)
+	var secrets []string
+	if apiKey != "" {
+		secrets = []string{apiKey}
+	}
+	redactor := newMCPSecretRedactor(redact.DefaultScrubber(), secrets)
+	return scrubAndTruncateMCPError(out, redactor)
+}
+
+func probeModelProfile(ctx context.Context, baseClient *http.Client, prof engine.ModelProfile, apiKey string, airgapped bool) (bool, int64, string) {
+	if !isSupportedProfileProvider(prof.Provider) {
+		return false, 0, fmt.Sprintf("unsupported provider %q", prof.Provider)
+	}
+	ep := strings.TrimSpace(resolveDefaultEndpoint(prof))
+	if ep == "" {
 		return false, 0, "no endpoint URL configured"
 	}
-	start := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
-	if err != nil {
-		return false, 0, fmt.Sprintf("invalid endpoint URL: %s", sanitizeURLsInErrorText(err.Error()))
+	if err := validateRuntimeHTTPURL(ep, airgapped); err != nil {
+		return false, 0, scrubModelProbeError(err.Error(), apiKey)
 	}
+	if apiKey == "" && !isLocalURL(ep) {
+		return false, 0, fmt.Sprintf("missing %s", profileAPIKeyEnvName(prof))
+	}
+	if hasCRLFNUL(apiKey) {
+		return false, 0, "API key contains CR/LF/NUL characters"
+	}
+
+	probeURL, headers, err := buildProviderProbeSpec(prof, ep, apiKey)
+	if err != nil {
+		return false, 0, scrubModelProbeError(err.Error(), apiKey)
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, modelProbeTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return false, 0, scrubModelProbeError(err.Error(), apiKey)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	client := cloneModelProbeHTTPClient(baseClient, airgapped)
+	start := time.Now()
 	resp, err := client.Do(req)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
-		return false, lat, sanitizeURLsInErrorText(err.Error())
+		return false, lat, scrubModelProbeError(err.Error(), apiKey)
 	}
-	_ = resp.Body.Close()
-	// Any HTTP response (including 401/404/405 on HEAD) confirms network reachability to the host.
-	return true, lat, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		return true, lat, "HTTP 200"
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		return false, lat, fmt.Sprintf("HTTP %d (redirect refused)", resp.StatusCode)
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return false, lat, fmt.Sprintf("HTTP %d (authentication failed)", resp.StatusCode)
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return false, lat, "HTTP 429 (rate limited)"
+	default:
+		return false, lat, fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
 }

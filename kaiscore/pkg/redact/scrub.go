@@ -43,6 +43,9 @@ var (
 
 	reSensitiveKeyName   = regexp.MustCompile(`(?i)(?:secret|token|pass|pwd|key|auth|cred|dsn|conn|private|cookie|bearer|api[_-]?key|session[_-]?id)`)
 	reExactRedactedToken = regexp.MustCompile(`^<REDACTED(?::[A-Za-z0-9_ .-]+)?>$`)
+	reURLUserinfo        = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s'"]+@`)
+	reURLQuery           = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]+?)\?[^\s'"]*`)
+	reURLFragment        = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]*?)#[^\s'"]*`)
 )
 
 func isExactRedactedToken(val string) bool {
@@ -211,6 +214,18 @@ func (s *Scrubber) HasUnredactedSecret(in string) bool {
 // IsSensitiveKey reports whether a map or env key name matches credential patterns.
 func IsSensitiveKey(key string) bool {
 	return reSensitiveKeyName.MatchString(key)
+}
+
+// SanitizeURLsInText strips embedded URL userinfo credentials, query parameters,
+// and fragments from any http/https/scheme URLs embedded inside arbitrary text or errors.
+func SanitizeURLsInText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = reURLUserinfo.ReplaceAllString(s, "${1}<redacted>@")
+	s = reURLQuery.ReplaceAllString(s, "${1}?<redacted>")
+	s = reURLFragment.ReplaceAllString(s, "${1}")
+	return s
 }
 
 func scrubHighEntropyTokens(in string) string {

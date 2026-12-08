@@ -16,6 +16,20 @@ func clampChips(chips []ActionChip) []ActionChip {
 	return chips
 }
 
+func formatFindingAge(f Finding, now time.Time) string {
+	if f.ObservedAt != nil && !f.ObservedAt.IsZero() {
+		if disp, _, ok := formatAgeSince(*f.ObservedAt, now); ok {
+			return disp
+		}
+	}
+	switch EffectiveFindingCategory(f) {
+	case FindingCategoryPosture, FindingCategoryUpgrade:
+		return "static"
+	default:
+		return "-"
+	}
+}
+
 // FormatHealthView renders a HealthReport as a DynamicTableView shared by Tier 0 and System 2 tools.
 func FormatHealthView(rep *HealthReport, title string, tier RoutingTier, routerMode string, chips []ActionChip) *ViewSpec {
 	if title == "" {
@@ -24,12 +38,16 @@ func FormatHealthView(rep *HealthReport, title string, tier RoutingTier, routerM
 	if rep == nil {
 		rep = &HealthReport{}
 	}
+	now := rep.GeneratedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	rows := make([]TableRow, 0, len(rep.Findings))
 	for _, f := range rep.Findings {
 		ref := f.Resource
 		rows = append(rows, TableRow{
 			ID:       f.ID,
-			Cells:    []string{string(f.Severity), f.Analyzer, f.Resource.FQN(), f.Title, f.Message},
+			Cells:    []string{string(f.Severity), formatFindingAge(f, now), f.Analyzer, f.Resource.FQN(), f.Title, f.Message},
 			Ref:      &ref,
 			Severity: f.Severity,
 		})
@@ -46,7 +64,7 @@ func FormatHealthView(rep *HealthReport, title string, tier RoutingTier, routerM
 		Subtitle:   fmt.Sprintf("Score %d/100 | %d finding(s) | %d incident(s) | %d analyzer(s)", rep.Score, len(rep.Findings), len(rep.Incidents), len(rep.Analyzers)),
 		Tier:       tier,
 		RouterMode: routerMode,
-		Columns:    tableColumns("SEVERITY", "ANALYZER", "RESOURCE", "TITLE", "MESSAGE"),
+		Columns:    tableColumns("SEVERITY", "AGE", "ANALYZER", "RESOURCE", "TITLE", "MESSAGE"),
 		Rows:       rows,
 		Health:     rep,
 		Chips:      clampChips(chips),
@@ -297,8 +315,13 @@ func scopeLabel(ns string) string {
 	return ns
 }
 
-// FormatDashSREView formats the :dash sre cluster reliability cockpit ViewSpec.
+// FormatDashSREView formats the :dash sre cluster reliability cockpit ViewSpec in runtime scope.
 func FormatDashSREView(rep *HealthReport, podCount int, routerMode string) *ViewSpec {
+	return FormatDashSREViewWithOptions(rep, podCount, DashSREOptions{IncludeAll: false, HiddenAdvisories: 0}, routerMode)
+}
+
+// FormatDashSREViewWithOptions formats the :dash sre cockpit with explicit runtime/all scope and hidden advisory count.
+func FormatDashSREViewWithOptions(rep *HealthReport, podCount int, opts DashSREOptions, routerMode string) *ViewSpec {
 	if rep == nil {
 		rep = &HealthReport{}
 	}
@@ -315,12 +338,23 @@ func FormatDashSREView(rep *HealthReport, podCount int, routerMode string) *View
 			{Hotkey: "4", Label: "Upgrade", Command: "upgrade-check", Tier: TierLocalFast},
 		},
 	)
-	critPods := 0
-	for _, f := range rep.Findings {
-		if f.Severity == SeverityCritical && strings.EqualFold(f.Resource.Resource, "pods") {
-			critPods++
+	if view.TableMeta != nil {
+		view.TableMeta.ViewKey = "dash-sre"
+	}
+	if !opts.IncludeAll {
+		if opts.HiddenAdvisories > 0 {
+			view.Subtitle += fmt.Sprintf(" | %d advisory(ies) hidden (--all to show)", opts.HiddenAdvisories)
+		} else {
+			view.Subtitle += " | runtime scope (--all for posture/upgrade)"
 		}
 	}
+	critPodSet := make(map[string]struct{})
+	for _, f := range rep.Findings {
+		if f.Severity == SeverityCritical && strings.EqualFold(f.Resource.Resource, "pods") && strings.TrimSpace(f.Resource.Name) != "" {
+			critPodSet[f.Resource.FQN()] = struct{}{}
+		}
+	}
+	critPods := len(critPodSet)
 	view.Cockpit = &CockpitSummary{
 		Kind: "sre",
 		KPIs: []CockpitKPI{

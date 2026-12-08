@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path/filepath"
 	"strings"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/cc4i/kais/internal/tui"
 	"github.com/cc4i/kais/kaiscore/pkg/agent"
 	"github.com/cc4i/kais/kaiscore/pkg/config"
+	"github.com/cc4i/kais/kaiscore/pkg/doctor"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
@@ -34,6 +37,8 @@ type tuiDeps struct {
 	sessionDir            string
 	readerFactory         readerFactoryFunc
 	contextManagerFactory contextManagerFactoryFunc
+	ollamaProbe           func(context.Context) (string, bool)
+	httpClient            *http.Client
 	runProgram            func(model tea.Model) error
 }
 
@@ -69,12 +74,13 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 		root.SetErr(deps.stderr)
 	}
 
-	root.Flags().StringVarP(&flags.namespace, "namespace", "n", "", "Kubernetes namespace scope (empty, \"all\", or \"-\" for all namespaces)")
-	root.Flags().StringVar(&flags.context, "context", "", "kubeconfig context to start in (must exist in local kubeconfig)")
-	root.Flags().StringVar(&flags.kubeconfig, "kubeconfig", "", "explicit kubeconfig file path")
-	root.Flags().StringVar(&flags.configDir, "config", "", "kais config directory containing kais.yaml")
-	root.Flags().BoolVar(&flags.readOnly, "readonly", false, "enforce read-only observe policy mode")
-	root.Flags().BoolVar(&flags.airgapped, "airgapped", false, "block non-local AI endpoints (local Ollama remains allowed)")
+	root.PersistentFlags().StringVarP(&flags.namespace, "namespace", "n", "", "Kubernetes namespace scope (empty, \"all\", or \"-\" for all namespaces)")
+	root.PersistentFlags().StringVar(&flags.context, "context", "", "kubeconfig context to start in (must exist in local kubeconfig)")
+	root.PersistentFlags().StringVar(&flags.kubeconfig, "kubeconfig", "", "explicit kubeconfig file path")
+	root.PersistentFlags().StringVar(&flags.configDir, "config", "", "kais config directory containing kais.yaml")
+	root.PersistentFlags().BoolVar(&flags.readOnly, "readonly", false, "enforce read-only observe policy mode")
+	root.PersistentFlags().BoolVar(&flags.airgapped, "airgapped", false, "block non-local AI endpoints (local Ollama remains allowed)")
+
 	root.Flags().BoolVar(&flags.mouse, "mouse", true, "enable terminal mouse mode (overrides ui.mouse)")
 	root.Flags().StringVar(&flags.view, "view", ":po", "initial Tier-0 view command (overridden to :ctx if current-context is unset)")
 	root.Flags().StringVarP(&flags.session, "session", "s", "", "Kopilot JSONL session ID to resume (or \"last\" for most recent)")
@@ -87,7 +93,72 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 		}
 	})
 
+	var initForce bool
+	initCmd := &cobra.Command{
+		Use:   "init",
+		Short: "Write a schema-valid starter kais.yaml (0600, env-var references only)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			path, err := config.WriteStarterConfig(flags.configDir, initForce)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s (0600). Export GEMINI_API_KEY or ANTHROPIC_API_KEY and run 'kais doctor'.\n", path)
+			return err
+		},
+	}
+	initCmd.Flags().BoolVar(&initForce, "force", false, "atomically overwrite an existing regular kais.yaml")
+
+	var doctorFormat string
+	doctorCmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "Run bounded, read-only pre-flight diagnostics for cluster access, RBAC, AI profiles, MCP, and skills",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := validateDoctorFormat(doctorFormat); err != nil {
+				return err
+			}
+			var readerFn func(kubeconfig, kubeContext string) (engine.ClusterReader, error)
+			if deps.readerFactory != nil {
+				readerFn = func(kubeconfig, kubeContext string) (engine.ClusterReader, error) {
+					r, _, err := deps.readerFactory(kubeconfig, kubeContext)
+					return r, err
+				}
+			}
+			rep := doctor.Run(cmd.Context(), doctor.Options{
+				ConfigDir:             flags.configDir,
+				Kubeconfig:            flags.kubeconfig,
+				Context:               flags.context,
+				Airgapped:             flags.airgapped,
+				ReadOnly:              flags.readOnly,
+				ContextManagerFactory: deps.contextManagerFactory,
+				ReaderFactory:         readerFn,
+				OllamaProbe:           deps.ollamaProbe,
+				HTTPClient:            deps.httpClient,
+			})
+			if err := doctor.FormatReport(cmd.OutOrStdout(), rep, doctorFormat); err != nil {
+				return err
+			}
+			if rep.HasFailures() {
+				return errors.New("doctor found one or more failing checks")
+			}
+			return nil
+		},
+	}
+	doctorCmd.Flags().StringVar(&doctorFormat, "format", "table", "output format: table | json | md")
+
+	root.AddCommand(initCmd, doctorCmd)
+
 	return root
+}
+
+func validateDoctorFormat(format string) error {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "table", "json", "md", "markdown":
+		return nil
+	default:
+		return fmt.Errorf("unsupported output format %q (expected table, json, or md)", format)
+	}
 }
 
 func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
@@ -100,9 +171,11 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	}
 
 	cfg, err := config.Load(config.LoadOptions{
-		ConfigDir: flags.configDir,
-		Airgapped: flags.airgapped,
-		ReadOnly:  flags.readOnly,
+		ConfigDir:     flags.configDir,
+		Airgapped:     flags.airgapped,
+		ReadOnly:      flags.readOnly,
+		AutoBootstrap: true,
+		OllamaProbe:   deps.ollamaProbe,
 	})
 	if err != nil {
 		return err

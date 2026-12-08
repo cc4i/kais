@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
@@ -31,6 +32,7 @@ func (eventStormAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, n
 	}
 	counts := make(map[stormKey]int)
 	refs := make(map[stormKey]engine.ResourceRef)
+	latestObs := make(map[stormKey]*time.Time)
 	for _, ev := range events {
 		if fmt.Sprint(ev.Raw["type"]) != "Warning" {
 			continue
@@ -50,6 +52,7 @@ func (eventStormAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, n
 		k := stormKey{obj: invNS + "/" + invName, reason: reason}
 		counts[k] += c
 		refs[k] = engine.ResourceRef{Version: "v1", Resource: invKind, Namespace: invNS, Name: invName}
+		latestObs[k] = latestK8sTime(latestObs[k], eventObservedAt(ev))
 	}
 	var out []engine.Finding
 	for k, total := range counts {
@@ -58,7 +61,7 @@ func (eventStormAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, n
 			if total >= 15 {
 				sev = engine.SeverityCritical
 			}
-			out = append(out, newFinding("event_storm", sev, refs[k],
+			out = append(out, newFindingWithMeta("event_storm", engine.FindingCategoryRuntime, sev, refs[k], latestObs[k],
 				"Warning Event Storm",
 				fmt.Sprintf("Object %s emitted %d Warning events with reason %s", k.obj, total, k.reason),
 				fmt.Sprintf("reason=%s count=%d", k.reason, total),
@@ -68,12 +71,23 @@ func (eventStormAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, n
 	return out, nil
 }
 
+func eventObservedAt(ev engine.ResourceDoc) *time.Time {
+	return firstK8sTime(
+		parseK8sTime(asMap(ev.Raw, "series")["lastObservedTime"]),
+		parseK8sTime(ev.Raw["lastTimestamp"]),
+		parseK8sTime(ev.Raw["eventTime"]),
+		parseK8sTime(ev.Raw["firstTimestamp"]),
+		docCreatedAt(ev),
+	)
+}
+
 // helmReleaseMetadata extracts ONLY safe release status and manifest headers; config/values are never read.
 type helmReleaseMetadata struct {
 	Name    string `json:"name"`
 	Version int    `json:"version"`
 	Info    struct {
-		Status string `json:"status"`
+		Status       string `json:"status"`
+		LastDeployed string `json:"last_deployed"`
 	} `json:"info"`
 	Manifest string `json:"manifest"`
 }
@@ -134,7 +148,8 @@ func (helmGitOpsAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, n
 		}
 		st := strings.ToLower(meta.Info.Status)
 		if st == "failed" || strings.HasPrefix(st, "pending-") {
-			out = append(out, newFinding("helm_gitops", engine.SeverityCritical, s.Ref,
+			obs := firstK8sTime(parseK8sTime(meta.Info.LastDeployed), docCreatedAt(s))
+			out = append(out, newFindingWithMeta("helm_gitops", engine.FindingCategoryRuntime, engine.SeverityCritical, s.Ref, obs,
 				"Helm Release "+st,
 				fmt.Sprintf("Helm release %s (rev %d) in status %q", meta.Name, meta.Version, meta.Info.Status),
 				fmt.Sprintf("release=%s status=%s", meta.Name, meta.Info.Status),
@@ -148,7 +163,13 @@ func (helmGitOpsAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, n
 			syncStatus := fmt.Sprint(asMap(status, "sync")["status"])
 			healthStatus := fmt.Sprint(asMap(status, "health")["status"])
 			if syncStatus == "OutOfSync" || healthStatus == "Degraded" {
-				out = append(out, newFinding("helm_gitops", engine.SeverityWarning, app.Ref,
+				obs := firstK8sTime(
+					parseK8sTime(asMap(status, "operationState")["finishedAt"]),
+					parseK8sTime(status["reconciledAt"]),
+					latestConditionTime(status),
+					docCreatedAt(app),
+				)
+				out = append(out, newFindingWithMeta("helm_gitops", engine.FindingCategoryRuntime, engine.SeverityWarning, app.Ref, obs,
 					"ArgoCD Drift/Degraded",
 					fmt.Sprintf("ArgoCD Application %s sync=%s health=%s", app.Ref.FQN(), syncStatus, healthStatus),
 					fmt.Sprintf("sync=%s health=%s", syncStatus, healthStatus),
@@ -175,7 +196,7 @@ func (securityPostureAnalyzer) Analyze(ctx context.Context, r engine.ClusterRead
 	for _, p := range pods {
 		spec := asMap(p.Raw, "spec")
 		if hn, _ := spec["hostNetwork"].(bool); hn {
-			out = append(out, newFinding("security_posture", engine.SeverityWarning, p.Ref,
+			out = append(out, newFindingWithMeta("security_posture", engine.FindingCategoryPosture, engine.SeverityWarning, p.Ref, nil,
 				"Pod HostNetwork Enabled",
 				fmt.Sprintf("Pod %s runs with hostNetwork=true", p.Ref.FQN()),
 				"hostNetwork=true",
@@ -187,7 +208,7 @@ func (securityPostureAnalyzer) Analyze(ctx context.Context, r engine.ClusterRead
 				continue
 			}
 			if priv, _ := asMap(cm, "securityContext")["privileged"].(bool); priv {
-				out = append(out, newFinding("security_posture", engine.SeverityCritical, p.Ref,
+				out = append(out, newFindingWithMeta("security_posture", engine.FindingCategoryPosture, engine.SeverityCritical, p.Ref, nil,
 					"Privileged Container",
 					fmt.Sprintf("Pod %s container %s runs privileged=true", p.Ref.FQN(), fmt.Sprint(cm["name"])),
 					"privileged=true",
@@ -212,7 +233,7 @@ func (securityPostureAnalyzer) Analyze(ctx context.Context, r engine.ClusterRead
 			}
 			subName := fmt.Sprint(sm["name"])
 			if !strings.HasPrefix(subName, "system:") {
-				out = append(out, newFinding("security_posture", engine.SeverityWarning, crb.Ref,
+				out = append(out, newFindingWithMeta("security_posture", engine.FindingCategoryPosture, engine.SeverityWarning, crb.Ref, nil,
 					"Broad cluster-admin Binding",
 					fmt.Sprintf("ClusterRoleBinding %s grants cluster-admin to %s", crb.Ref.Name, subName),
 					"subject="+subName,
@@ -238,7 +259,12 @@ func (controlPlaneNSAnalyzer) Analyze(ctx context.Context, r engine.ClusterReade
 	var out []engine.Finding
 	for _, n := range namespaces {
 		if fmt.Sprint(asMap(n.Raw, "status")["phase"]) == "Terminating" {
-			out = append(out, newFinding("control_plane_ns", engine.SeverityCritical, n.Ref,
+			obs := firstK8sTime(
+				parseK8sTime(asMap(n.Raw, "metadata")["deletionTimestamp"]),
+				latestConditionTime(asMap(n.Raw, "status")),
+				docCreatedAt(n),
+			)
+			out = append(out, newFindingWithMeta("control_plane_ns", engine.FindingCategoryRuntime, engine.SeverityCritical, n.Ref, obs,
 				"Namespace Stuck Terminating",
 				fmt.Sprintf("Namespace %s is stuck Terminating with finalizers: %v", n.Ref.Name, n.Finalizers),
 				fmt.Sprintf("finalizers=%v", n.Finalizers),

@@ -20,7 +20,9 @@ import (
 
 	"github.com/cc4i/kais/kaiscore/pkg/agent"
 	"github.com/cc4i/kais/kaiscore/pkg/config"
+	"github.com/cc4i/kais/kaiscore/pkg/doctor"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/health"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
@@ -47,6 +49,8 @@ type cliDeps struct {
 	rolloutPollInterval   time.Duration
 	readerFactory         readerFactoryFunc
 	contextManagerFactory contextManagerFactoryFunc
+	ollamaProbe           func(context.Context) (string, bool)
+	httpClient            *http.Client
 }
 
 type hitlFlags struct {
@@ -67,7 +71,8 @@ type globalFlags struct {
 }
 
 type buildOptions struct {
-	needDeep bool
+	needDeep      bool
+	autoBootstrap bool
 	// allowInClusterFallback permits falling back to readerFactory when local kubeconfig has
 	// zero contexts and no --kubeconfig/--context flag was given (never for `ctx`).
 	allowInClusterFallback bool
@@ -134,9 +139,11 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 
 	buildOrch := func(ctx context.Context, opts buildOptions) (*orchestrator.Orchestrator, func(), error) {
 		cfg, err := config.Load(config.LoadOptions{
-			ConfigDir: flags.configDir,
-			Airgapped: flags.airgapped,
-			ReadOnly:  flags.readOnly,
+			ConfigDir:     flags.configDir,
+			Airgapped:     flags.airgapped,
+			ReadOnly:      flags.readOnly,
+			AutoBootstrap: opts.autoBootstrap,
+			OllamaProbe:   deps.ollamaProbe,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -355,17 +362,22 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		Use:   "upgrade-check",
 		Short: "Audit Kubernetes upgrade readiness (kubelet skew, deprecated APIs, PDB blockers, webhooks)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: "upgrade-check"})
+			input := "upgrade-check"
+			if strings.TrimSpace(targetVersion) != "" {
+				_, _, norm, err := health.ParseTargetK8sVersion(targetVersion)
+				if err != nil {
+					return err
+				}
+				input += " --target-version " + norm
+			}
+			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: input})
 			if err != nil {
 				return err
-			}
-			if targetVersion != "" {
-				view.Subtitle = fmt.Sprintf("Target %s | %s", targetVersion, view.Subtitle)
 			}
 			return renderViewSpec(deps.stdout, view, flags.format)
 		},
 	}
-	upgradeCmd.Flags().StringVar(&targetVersion, "target-version", "", "optional target Kubernetes version label")
+	upgradeCmd.Flags().StringVar(&targetVersion, "target-version", "", "optional target Kubernetes version (e.g. 1.35 or v1.35)")
 
 	// 3. perf
 	perfCmd := &cobra.Command{
@@ -400,7 +412,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			if err := validateHITLFlags(diagHITL, flags.readOnly, deepFlag, true); err != nil {
 				return err
 			}
-			return dispatchWithHITL(cmd, buildOptions{needDeep: deepFlag, allowInClusterFallback: true},
+			return dispatchWithHITL(cmd, buildOptions{needDeep: deepFlag, autoBootstrap: deepFlag, allowInClusterFallback: true},
 				engine.Action{Kind: engine.ActionCLI, Input: "diagnose " + args[0], Deep: deepFlag, SessionID: sessID}, diagHITL, wantLast)
 		},
 	}
@@ -426,7 +438,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			if err := validateHITLFlags(askHITL, flags.readOnly, true, false); err != nil {
 				return err
 			}
-			return dispatchWithHITL(cmd, buildOptions{needDeep: true, allowInClusterFallback: true}, engine.Action{
+			return dispatchWithHITL(cmd, buildOptions{needDeep: true, autoBootstrap: true, allowInClusterFallback: true}, engine.Action{
 				Kind:      engine.ActionNaturalLanguage,
 				Input:     strings.Join(args, " "),
 				SessionID: sessID,
@@ -464,16 +476,21 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		Short: "Inspect and probe configured System 1 / System 2 AI model profiles",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := config.Load(config.LoadOptions{
-				ConfigDir: flags.configDir,
-				Airgapped: flags.airgapped,
-				ReadOnly:  flags.readOnly,
+				ConfigDir:     flags.configDir,
+				Airgapped:     flags.airgapped,
+				ReadOnly:      flags.readOnly,
+				AutoBootstrap: checkFlag,
+				OllamaProbe:   deps.ollamaProbe,
 			})
 			if err != nil {
 				return err
 			}
 			var results []engine.ModelHealth
 			if checkFlag {
-				client := &http.Client{Timeout: 3 * time.Second}
+				client := deps.httpClient
+				if client == nil {
+					client = &http.Client{Timeout: 3 * time.Second}
+				}
 				results = agent.CheckConfiguredModels(cmd.Context(), cfg.AI, cfg.Airgapped, client)
 			} else {
 				results = agent.ListConfiguredModels(cfg.AI, cfg.Airgapped)
@@ -555,17 +572,29 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 
 	// 10. dash [sre|compute|topo|net]
 	var dashBottomUp bool
+	var dashAll bool
 	dashCmd := &cobra.Command{
 		Use:   "dash [sre|compute|topo|net] [target]",
 		Short: "Render one of the 4 built-in SRE cockpits (sre, compute, topo, net) with zero LLM tokens",
 		Args:  cobra.RangeArgs(0, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if dashAll {
+				if len(args) > 1 {
+					return errors.New("--all is only supported on 'dash' or 'dash sre'")
+				}
+				if len(args) == 1 && !strings.EqualFold(strings.TrimSpace(args[0]), "sre") {
+					return fmt.Errorf("--all is only supported on 'dash sre', not 'dash %s'", strings.TrimSpace(args[0]))
+				}
+			}
 			input := "dash"
 			if len(args) > 0 {
 				input += " " + strings.Join(args, " ")
 			}
 			if dashBottomUp {
 				input += " --bottom-up"
+			}
+			if dashAll {
+				input += " --all"
 			}
 			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: input})
 			if err != nil {
@@ -575,6 +604,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		},
 	}
 	dashCmd.Flags().BoolVar(&dashBottomUp, "bottom-up", false, "reverse blast-radius traversal direction for dash topo/net")
+	dashCmd.Flags().BoolVar(&dashAll, "all", false, "include posture and upgrade advisories on dash sre")
 
 	// 11. flows
 	var flowsVerdict, flowsSort string
@@ -637,7 +667,66 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		},
 	}
 
-	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, auditCmd, undoCmd, dashCmd, flowsCmd, sessionsCmd)
+	// 13. init
+	var initForce bool
+	initCmd := &cobra.Command{
+		Use:   "init",
+		Short: "Write a schema-valid starter kais.yaml (0600, env-var references only)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			path, err := config.WriteStarterConfig(flags.configDir, initForce)
+			if err != nil {
+				return err
+			}
+			out := deps.stdout
+			if out == nil {
+				out = cmd.OutOrStdout()
+			}
+			_, err = fmt.Fprintf(out, "Wrote %s (0600). Export GEMINI_API_KEY or ANTHROPIC_API_KEY and run 'kais doctor'.\n", path)
+			return err
+		},
+	}
+	initCmd.Flags().BoolVar(&initForce, "force", false, "atomically overwrite an existing regular kais.yaml")
+
+	// 14. doctor
+	doctorCmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "Run bounded, read-only pre-flight diagnostics for cluster access, RBAC, AI profiles, MCP, and skills",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			var readerFn func(kubeconfig, kubeContext string) (engine.ClusterReader, error)
+			if deps.readerFactory != nil {
+				readerFn = func(kubeconfig, kubeContext string) (engine.ClusterReader, error) {
+					r, _, err := deps.readerFactory(kubeconfig, kubeContext)
+					return r, err
+				}
+			}
+			rep := doctor.Run(cmd.Context(), doctor.Options{
+				ConfigDir:             flags.configDir,
+				Kubeconfig:            flags.kubeconfig,
+				Context:               flags.context,
+				Airgapped:             flags.airgapped,
+				ReadOnly:              flags.readOnly,
+				ContextManagerFactory: deps.contextManagerFactory,
+				ReaderFactory:         readerFn,
+				OllamaProbe:           deps.ollamaProbe,
+				HTTPClient:            deps.httpClient,
+			})
+			out := deps.stdout
+			if out == nil {
+				out = cmd.OutOrStdout()
+			}
+			if err := doctor.FormatReport(out, rep, flags.format); err != nil {
+				return err
+			}
+			if rep.HasFailures() {
+				return errors.New("doctor found one or more failing checks")
+			}
+			return nil
+		},
+	}
+
+	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, auditCmd, undoCmd, dashCmd, flowsCmd, sessionsCmd, initCmd, doctorCmd)
 
 	registerResourceCLI := func(kind string, aliases []string, short string) {
 		var wide bool

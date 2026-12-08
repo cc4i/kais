@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
@@ -605,5 +606,107 @@ func TestFormatDashNetViewWithSignalsAndFlowsView(t *testing.T) {
 	}
 	if len(flowsView.Rows) != 2 || flowsView.Rows[0].Severity != engine.SeverityCritical || flowsView.Rows[0].Cells[1] != "DROPPED" {
 		t.Fatalf("FormatFlowsView rows = %+v", flowsView.Rows)
+	}
+}
+
+func TestSortDynamicTableViewAGESortsStaticAndDashLastInAscAndDescWithoutAffectingOtherColumns(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	obs12s := now.Add(-12 * time.Second)
+	obs5m := now.Add(-5 * time.Minute)
+	obsFuture := now.Add(30 * time.Second)
+
+	rep := &engine.HealthReport{
+		GeneratedAt: now,
+		Score:       75,
+		Findings: []engine.Finding{
+			{ID: "f-static", Category: engine.FindingCategoryPosture, Severity: engine.SeverityWarning, Analyzer: "security_posture", Resource: engine.ResourceRef{Name: "p1"}, Title: "Static", Message: "posture"},
+			{ID: "f-5m", Category: engine.FindingCategoryRuntime, ObservedAt: &obs5m, Severity: engine.SeverityCritical, Analyzer: "pod_crash_oom", Resource: engine.ResourceRef{Name: "p2"}, Title: "Old", Message: "5m"},
+			{ID: "f-nil", Category: engine.FindingCategoryRuntime, Severity: engine.SeverityWarning, Analyzer: "dpv2_drop_anomaly", Resource: engine.ResourceRef{Name: "p3"}, Title: "Nil", Message: "none"},
+			{ID: "f-12s", Category: engine.FindingCategoryRuntime, ObservedAt: &obs12s, Severity: engine.SeverityCritical, Analyzer: "event_storm", Resource: engine.ResourceRef{Name: "p4"}, Title: "Recent", Message: "12s"},
+			{ID: "f-future", Category: engine.FindingCategoryRuntime, ObservedAt: &obsFuture, Severity: engine.SeverityWarning, Analyzer: "event_storm", Resource: engine.ResourceRef{Name: "p5"}, Title: "Skew", Message: "future"},
+		},
+	}
+
+	hv := engine.FormatHealthView(rep, "Health", engine.TierLocalFast, "tier0-local", nil)
+	if got, want := columnNames(hv), []string{"SEVERITY", "AGE", "ANALYZER", "RESOURCE", "TITLE", "MESSAGE"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("FormatHealthView columns = %v, want %v", got, want)
+	}
+
+	ageByID := make(map[string]string, len(hv.Rows))
+	for _, r := range hv.Rows {
+		ageByID[r.ID] = r.Cells[1]
+	}
+	if ageByID["f-static"] != "static" || ageByID["f-nil"] != "-" || ageByID["f-12s"] != "12s" || ageByID["f-5m"] != "5m" || ageByID["f-future"] != "0s" {
+		t.Fatalf("AGE cells = %v, want static/-/12s/5m/0s", ageByID)
+	}
+
+	asc := engine.SortDynamicTableView(hv, engine.SortSpec{Column: "AGE", Ascending: true})
+	gotAsc := []string{asc.Rows[0].ID, asc.Rows[1].ID, asc.Rows[2].ID, asc.Rows[3].ID, asc.Rows[4].ID}
+	wantAsc := []string{"f-future", "f-12s", "f-5m", "f-nil", "f-static"}
+	if !reflect.DeepEqual(gotAsc, wantAsc) {
+		t.Errorf("AGE asc order = %v, want %v", gotAsc, wantAsc)
+	}
+
+	desc := engine.SortDynamicTableView(hv, engine.SortSpec{Column: "AGE", Ascending: false})
+	gotDesc := []string{desc.Rows[0].ID, desc.Rows[1].ID, desc.Rows[2].ID, desc.Rows[3].ID, desc.Rows[4].ID}
+	wantDesc := []string{"f-5m", "f-12s", "f-future", "f-nil", "f-static"}
+	if !reflect.DeepEqual(gotDesc, wantDesc) {
+		t.Errorf("AGE desc order = %v, want %v", gotDesc, wantDesc)
+	}
+
+	// Non-AGE column with literal value "static" must still sort as a valid string, not last.
+	other := &engine.ViewSpec{
+		Kind: engine.ViewDynamicTable,
+		Columns: []engine.TableColumn{
+			{Name: "NAME", Key: "name"},
+			{Name: "TYPE", Key: "type"},
+		},
+		Rows: []engine.TableRow{
+			{ID: "r1", Cells: []string{"z", "static"}},
+			{ID: "r2", Cells: []string{"a", "alpha"}},
+			{ID: "r3", Cells: []string{"m", "zeta"}},
+		},
+		TableMeta: &engine.TableMetadata{ViewKey: "custom"},
+	}
+	otherAsc := engine.SortDynamicTableView(other, engine.SortSpec{Column: "TYPE", Ascending: true})
+	if otherAsc.Rows[0].Cells[1] != "alpha" || otherAsc.Rows[1].Cells[1] != "static" || otherAsc.Rows[2].Cells[1] != "zeta" {
+		t.Errorf("non-AGE TYPE asc order = [%s %s %s], want [alpha static zeta]", otherAsc.Rows[0].Cells[1], otherAsc.Rows[1].Cells[1], otherAsc.Rows[2].Cells[1])
+	}
+}
+
+func TestFormatDashSREViewWithOptionsSubtitleCoversRuntimeZeroHiddenHiddenCountAndIncludeAll(t *testing.T) {
+	t.Parallel()
+
+	rep := &engine.HealthReport{
+		Namespace: "prod",
+		Score:     70,
+		Findings: []engine.Finding{
+			{ID: "f1", Severity: engine.SeverityCritical, Analyzer: "pod_crash_oom", Resource: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-1"}, Title: "CrashLoopBackOff"},
+			{ID: "f2", Severity: engine.SeverityCritical, Analyzer: "event_storm", Resource: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-1"}, Title: "Warning Event Storm"},
+			{ID: "f3", Severity: engine.SeverityCritical, Analyzer: "pod_crash_oom", Resource: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: ""}, Title: "Malformed Empty Name"},
+		},
+	}
+
+	// Default wrapper delegates with IncludeAll=false, HiddenAdvisories=0 -> runtime scope hint + deduped 1 critical pod.
+	vDefault := engine.FormatDashSREView(rep, 4, "tier0-local")
+	if !strings.Contains(vDefault.Subtitle, "runtime scope (--all for posture/upgrade)") {
+		t.Errorf("default FormatDashSREView Subtitle = %q, want runtime scope hint", vDefault.Subtitle)
+	}
+	if vDefault.Cockpit == nil || len(vDefault.Cockpit.KPIs) != 4 || vDefault.Cockpit.KPIs[3].Detail != "1 critical" {
+		t.Fatalf("WORKLOAD PODS KPI = %+v, want 1 critical (deduped + empty-name ignored)", vDefault.Cockpit)
+	}
+
+	// HiddenAdvisories > 0 -> displays hidden advisory count and --all hint.
+	vHidden := engine.FormatDashSREViewWithOptions(rep, 4, engine.DashSREOptions{IncludeAll: false, HiddenAdvisories: 3}, "tier0-local")
+	if !strings.Contains(vHidden.Subtitle, "3 advisory(ies) hidden (--all to show)") {
+		t.Errorf("hidden FormatDashSREViewWithOptions Subtitle = %q, want 3 advisory(ies) hidden hint", vHidden.Subtitle)
+	}
+
+	// IncludeAll=true -> omits runtime scope and hidden advisory suffixes.
+	vAll := engine.FormatDashSREViewWithOptions(rep, 4, engine.DashSREOptions{IncludeAll: true, HiddenAdvisories: 0}, "tier0-local")
+	if strings.Contains(vAll.Subtitle, "runtime scope") || strings.Contains(vAll.Subtitle, "hidden") {
+		t.Errorf("IncludeAll FormatDashSREViewWithOptions Subtitle = %q, should omit runtime/hidden suffix", vAll.Subtitle)
 	}
 }

@@ -109,8 +109,8 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		p := view.Performance
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 		ew.printlnTo(tw, "SIGNAL\tVALUE")
-		ew.printfTo(tw, "CFS Throttle\t%.1f%%\n", p.CFSThrottlePct)
-		ew.printfTo(tw, "Memory Headroom\t%.1f%%\n", p.MemoryHeadroomPct)
+		ew.printfTo(tw, "CFS Throttle\t%s\n", formatPerfPct(p.CFSThrottlePct, p.CFSDataUnavailable))
+		ew.printfTo(tw, "Memory Headroom\t%s\n", formatPerfPct(p.MemoryHeadroomPct, p.MemoryHeadroomUnavailable))
 		ew.printfTo(tw, "OOMKills (24h)\t%d\n", p.OOMCount24h)
 		ew.printfTo(tw, "HPA Saturation\t%d/%d (%.1f%%)\n", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
 		if p.HasPDB {
@@ -212,6 +212,13 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 	return ew.err
 }
 
+func formatPerfPct(val float64, unavailable bool) string {
+	if unavailable {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.1f%%", val)
+}
+
 func refList(refs []engine.ResourceRef) string {
 	if len(refs) == 0 {
 		return "-"
@@ -294,7 +301,8 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 		p := view.Performance
 		ew.println("| Signal | Value |")
 		ew.println("| :--- | :--- |")
-		ew.printf("| CFS Throttle | %.1f%% |\n", p.CFSThrottlePct)
+		ew.printf("| CFS Throttle | %s |\n", formatPerfPct(p.CFSThrottlePct, p.CFSDataUnavailable))
+		ew.printf("| Memory Headroom | %s |\n", formatPerfPct(p.MemoryHeadroomPct, p.MemoryHeadroomUnavailable))
 		ew.printf("| OOMKills (24h) | %d |\n", p.OOMCount24h)
 		ew.printf("| HPA Saturation | %d/%d (%.1f%%) |\n", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
 		ew.printf("| Probe Failures | readiness=%d, liveness=%d |\n", p.ReadinessFailures, p.LivenessFailures)

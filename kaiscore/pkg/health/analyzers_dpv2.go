@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
@@ -79,9 +80,10 @@ func (anetdDatapathHealthAnalyzer) Analyze(ctx context.Context, r engine.Cluster
 		}
 
 		unhealthy, reason, maxRestarts := inspectAnetdPod(p)
+		obs := anetdPodObservedAt(p)
 		if unhealthy {
 			podOutages++
-			out = append(out, newFinding("anetd_datapath_health", engine.SeverityCritical, targetRef,
+			out = append(out, newFindingWithMeta("anetd_datapath_health", engine.FindingCategoryRuntime, engine.SeverityCritical, targetRef, obs,
 				"Dataplane V2 anetd Unhealthy",
 				fmt.Sprintf("Dataplane V2 agent %s on node %s is %s (restarts=%d)", p.Ref.FQN(), nodeLabel, reason, maxRestarts),
 				fmt.Sprintf("pod=%s status=%s restarts=%d", p.Ref.FQN(), reason, maxRestarts),
@@ -89,7 +91,7 @@ func (anetdDatapathHealthAnalyzer) Analyze(ctx context.Context, r engine.Cluster
 			continue
 		}
 		if maxRestarts > 3 {
-			out = append(out, newFinding("anetd_datapath_health", engine.SeverityWarning, targetRef,
+			out = append(out, newFindingWithMeta("anetd_datapath_health", engine.FindingCategoryRuntime, engine.SeverityWarning, targetRef, obs,
 				"Dataplane V2 anetd High Restarts",
 				fmt.Sprintf("Dataplane V2 agent %s on node %s restarted %d times", p.Ref.FQN(), nodeLabel, maxRestarts),
 				fmt.Sprintf("pod=%s restarts=%d", p.Ref.FQN(), maxRestarts),
@@ -110,7 +112,8 @@ func (anetdDatapathHealthAnalyzer) Analyze(ctx context.Context, r engine.Cluster
 		if ready == 0 || unavail > 0 {
 			sev = engine.SeverityCritical
 		}
-		out = append(out, newFinding("anetd_datapath_health", sev, ds.Ref,
+		dsObs := firstK8sTime(latestConditionTime(status), docCreatedAt(ds))
+		out = append(out, newFindingWithMeta("anetd_datapath_health", engine.FindingCategoryRuntime, sev, ds.Ref, dsObs,
 			"Dataplane V2 anetd DaemonSet Degraded",
 			fmt.Sprintf("DaemonSet %s has %d/%d ready pods (%d unavailable)", ds.Ref.FQN(), ready, desired, unavail),
 			fmt.Sprintf("ready=%d/%d unavailable=%d", ready, desired, unavail),
@@ -159,6 +162,7 @@ func (fqdnNetworkPolicyAuditAnalyzer) Analyze(ctx context.Context, r engine.Clus
 	var out []engine.Finding
 	for _, fnp := range policies {
 		spec := asMap(fnp.Raw, "spec")
+		fnpObs := firstK8sTime(latestConditionTime(asMap(fnp.Raw, "status")), docCreatedAt(fnp))
 		var matched []engine.ResourceDoc
 		for _, p := range pods {
 			if p.Ref.Namespace == fnp.Ref.Namespace && matchesPodSelector(p.Labels, spec["podSelector"]) {
@@ -166,7 +170,7 @@ func (fqdnNetworkPolicyAuditAnalyzer) Analyze(ctx context.Context, r engine.Clus
 			}
 		}
 		if len(matched) == 0 {
-			out = append(out, newFinding("fqdn_network_policy_audit", engine.SeverityWarning, fnp.Ref,
+			out = append(out, newFindingWithMeta("fqdn_network_policy_audit", engine.FindingCategoryRuntime, engine.SeverityWarning, fnp.Ref, fnpObs,
 				"FQDNNetworkPolicy Zero Matching Pods",
 				fmt.Sprintf("FQDNNetworkPolicy %s matches 0 Pods in namespace %s", fnp.Ref.FQN(), fnp.Ref.Namespace),
 				"matchedPods=0",
@@ -176,7 +180,7 @@ func (fqdnNetworkPolicyAuditAnalyzer) Analyze(ctx context.Context, r engine.Clus
 		egressSlice, hasEgress := spec["egress"].([]any)
 		if hasEgress && len(egressSlice) == 0 {
 			if !allPodsCoveredByCompanionDNS(matched, fnp.Ref.Namespace, spec["podSelector"], netPols) {
-				out = append(out, newFinding("fqdn_network_policy_audit", engine.SeverityWarning, fnp.Ref,
+				out = append(out, newFindingWithMeta("fqdn_network_policy_audit", engine.FindingCategoryRuntime, engine.SeverityWarning, fnp.Ref, fnpObs,
 					"FQDNNetworkPolicy Empty Egress Rules",
 					fmt.Sprintf("FQDNNetworkPolicy %s defines spec.egress=[] with no allow rules (blocks CoreDNS port 53 and all FQDN egress)", fnp.Ref.FQN()),
 					"egress=[]",
@@ -186,7 +190,7 @@ func (fqdnNetworkPolicyAuditAnalyzer) Analyze(ctx context.Context, r engine.Clus
 		}
 		if len(egressSlice) > 0 && !fqdnSpecAllowsCoreDNS(spec) {
 			if !allPodsCoveredByCompanionDNS(matched, fnp.Ref.Namespace, spec["podSelector"], netPols) {
-				out = append(out, newFinding("fqdn_network_policy_audit", engine.SeverityWarning, fnp.Ref,
+				out = append(out, newFindingWithMeta("fqdn_network_policy_audit", engine.FindingCategoryRuntime, engine.SeverityWarning, fnp.Ref, fnpObs,
 					"FQDNNetworkPolicy Missing CoreDNS Egress",
 					fmt.Sprintf("FQDNNetworkPolicy %s restricts egress without permitting UDP/TCP port 53 (CoreDNS) directly or via companion NetworkPolicy", fnp.Ref.FQN()),
 					"corednsPort53=missing",
@@ -222,7 +226,7 @@ func (dpv2ObservabilityReadinessAnalyzer) AnalyzeWithReason(ctx context.Context,
 	var out []engine.Finding
 	for _, nl := range netLogs {
 		if condIssue := networkLoggingConditionIssue(nl.Raw); condIssue != "" {
-			out = append(out, newFinding("dpv2_observability_readiness", engine.SeverityWarning, nl.Ref,
+			out = append(out, newFindingWithMeta("dpv2_observability_readiness", engine.FindingCategoryPosture, engine.SeverityWarning, nl.Ref, nil,
 				"NetworkLogging Condition Degraded",
 				fmt.Sprintf("NetworkLogging %s reports unhealthy condition %s", nl.Ref.Name, condIssue),
 				"condition="+condIssue,
@@ -231,7 +235,7 @@ func (dpv2ObservabilityReadinessAnalyzer) AnalyzeWithReason(ctx context.Context,
 		denyLog, denyOK := networkLoggingClusterBool(nl.Raw, "deny", "log")
 		allowLog, allowOK := networkLoggingClusterBool(nl.Raw, "allow", "log")
 		if (denyOK && !denyLog) || (allowOK && !allowLog && !denyOK) {
-			out = append(out, newFinding("dpv2_observability_readiness", engine.SeverityWarning, nl.Ref,
+			out = append(out, newFindingWithMeta("dpv2_observability_readiness", engine.FindingCategoryPosture, engine.SeverityWarning, nl.Ref, nil,
 				"NetworkLogging Deny Logging Disabled",
 				fmt.Sprintf("NetworkLogging %s has deny.log=%v allow.log=%v, reducing policy drop visibility", nl.Ref.Name, denyLog, allowLog),
 				fmt.Sprintf("deny.log=%v allow.log=%v", denyLog, allowLog),
@@ -256,8 +260,9 @@ func (dpv2ObservabilityReadinessAnalyzer) AnalyzeWithReason(ctx context.Context,
 	}
 
 	if !hubbleReady && !metricsActive {
-		out = append(out, newFinding("dpv2_observability_readiness", engine.SeverityInfo,
+		out = append(out, newFindingWithMeta("dpv2_observability_readiness", engine.FindingCategoryPosture, engine.SeverityInfo,
 			engine.ResourceRef{Group: "networking.gke.io", Version: "v1alpha1", Resource: "networkloggings", Name: "dpv2-observability"},
+			nil,
 			"DPv2 Telemetry Partially Disabled",
 			"Dataplane V2 metrics and Hubble Relay are both unavailable or disabled",
 			"metricsActive=false hubbleRelay=false",
@@ -327,13 +332,13 @@ func (dpv2DropAnomalyAnalyzer) Analyze(ctx context.Context, r engine.ClusterRead
 	}
 
 	if ctMapFull || sig.ConntrackUsagePct >= 90 || sig.BPFMapPressurePct >= 90 {
-		out = append(out, newFinding("dpv2_drop_anomaly", engine.SeverityCritical, targetRef,
+		out = append(out, newFindingWithMeta("dpv2_drop_anomaly", engine.FindingCategoryRuntime, engine.SeverityCritical, targetRef, nil,
 			"Dataplane V2 Conntrack/BPF Map Exhaustion",
 			fmt.Sprintf("eBPF map saturation detected (ctMapFull=%v conntrack=%.1f%% bpfPressure=%.1f%%)", ctMapFull, sig.ConntrackUsagePct, sig.BPFMapPressurePct),
 			fmt.Sprintf("conntrack=%.1f%% bpfPressure=%.1f%%", sig.ConntrackUsagePct, sig.BPFMapPressurePct),
 			"Reduce connection churn, scale nodes, or tune Cilium/DPv2 conntrack GC and map limits."))
 	} else if sig.ConntrackUsagePct >= 75 || sig.BPFMapPressurePct >= 75 {
-		out = append(out, newFinding("dpv2_drop_anomaly", engine.SeverityWarning, targetRef,
+		out = append(out, newFindingWithMeta("dpv2_drop_anomaly", engine.FindingCategoryRuntime, engine.SeverityWarning, targetRef, nil,
 			"Dataplane V2 Conntrack/BPF Map Pressure",
 			fmt.Sprintf("Elevated eBPF map utilization (conntrack=%.1f%% bpfPressure=%.1f%%)", sig.ConntrackUsagePct, sig.BPFMapPressurePct),
 			fmt.Sprintf("conntrack=%.1f%% bpfPressure=%.1f%%", sig.ConntrackUsagePct, sig.BPFMapPressurePct),
@@ -341,7 +346,7 @@ func (dpv2DropAnomalyAnalyzer) Analyze(ctx context.Context, r engine.ClusterRead
 	}
 
 	if policyDenied != nil {
-		out = append(out, newFinding("dpv2_drop_anomaly", engine.SeverityCritical, targetRef,
+		out = append(out, newFindingWithMeta("dpv2_drop_anomaly", engine.FindingCategoryRuntime, engine.SeverityCritical, targetRef, nil,
 			"Dataplane V2 Policy Denied Drops",
 			fmt.Sprintf("Active kernel POLICY_DENIED drops (rate=%.2f/s total=%d dir=%s)", policyDenied.RatePerS, policyDenied.Total, policyDenied.Direction),
 			fmt.Sprintf("reason=%s rate=%.2f/s total=%d", policyDenied.Reason, policyDenied.RatePerS, policyDenied.Total),
@@ -351,7 +356,7 @@ func (dpv2DropAnomalyAnalyzer) Analyze(ctx context.Context, r engine.ClusterRead
 		if sig.DropRatePerS >= 10 {
 			sev = engine.SeverityCritical
 		}
-		out = append(out, newFinding("dpv2_drop_anomaly", sev, targetRef,
+		out = append(out, newFindingWithMeta("dpv2_drop_anomaly", engine.FindingCategoryRuntime, sev, targetRef, nil,
 			"Dataplane V2 Packet Drops Detected",
 			fmt.Sprintf("Active kernel packet drops at %.2f/s", sig.DropRatePerS),
 			fmt.Sprintf("dropRate=%.2f/s", sig.DropRatePerS),
@@ -359,21 +364,21 @@ func (dpv2DropAnomalyAnalyzer) Analyze(ctx context.Context, r engine.ClusterRead
 	}
 
 	if sig.TCPRSTRatePerS >= 5 {
-		out = append(out, newFinding("dpv2_drop_anomaly", engine.SeverityWarning, targetRef,
+		out = append(out, newFindingWithMeta("dpv2_drop_anomaly", engine.FindingCategoryRuntime, engine.SeverityWarning, targetRef, nil,
 			"Dataplane V2 Elevated TCP RST Rate",
 			fmt.Sprintf("Kernel eBPF TCP RST rate elevated at %.2f/s", sig.TCPRSTRatePerS),
 			fmt.Sprintf("tcpRstRate=%.2f/s", sig.TCPRSTRatePerS),
 			"Check backend pod readiness, EndpointSlice churn, and conntrack resets."))
 	}
 	if sig.DNSAvailable && sig.DNSErrorRatePerS > 0 {
-		out = append(out, newFinding("dpv2_drop_anomaly", engine.SeverityWarning, targetRef,
+		out = append(out, newFindingWithMeta("dpv2_drop_anomaly", engine.FindingCategoryRuntime, engine.SeverityWarning, targetRef, nil,
 			"Dataplane V2 DNS Error Spike",
 			fmt.Sprintf("Observed active DNS errors/drops at %.2f/s", sig.DNSErrorRatePerS),
 			fmt.Sprintf("dnsErrorRate=%.2f/s", sig.DNSErrorRatePerS),
 			"Inspect CoreDNS health and FQDNNetworkPolicy port 53 egress rules."))
 	}
 	if sig.HTTPL7Available && sig.HTTP5xxRatePerS > 0 {
-		out = append(out, newFinding("dpv2_drop_anomaly", engine.SeverityWarning, targetRef,
+		out = append(out, newFindingWithMeta("dpv2_drop_anomaly", engine.FindingCategoryRuntime, engine.SeverityWarning, targetRef, nil,
 			"Dataplane V2 HTTP 5xx Spike",
 			fmt.Sprintf("Observed Hubble L7 HTTP 5xx rate at %.2f/s", sig.HTTP5xxRatePerS),
 			fmt.Sprintf("http5xxRate=%.2f/s", sig.HTTP5xxRatePerS),
@@ -499,6 +504,25 @@ func inspectAnetdPod(p engine.ResourceDoc) (unhealthy bool, reason string, maxRe
 		}
 	}
 	return unhealthy, reason, maxRestarts
+}
+
+func anetdPodObservedAt(p engine.ResourceDoc) *time.Time {
+	status := asMap(p.Raw, "status")
+	var best *time.Time
+	for _, field := range []string{"containerStatuses", "initContainerStatuses"} {
+		for _, item := range asSlice(status, field) {
+			cs, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			best = latestK8sTime(best,
+				parseK8sTime(asMap(asMap(cs, "state"), "terminated")["finishedAt"]),
+				parseK8sTime(asMap(asMap(cs, "lastState"), "terminated")["finishedAt"]),
+				parseK8sTime(asMap(asMap(cs, "state"), "running")["startedAt"]),
+			)
+		}
+	}
+	return firstK8sTime(best, latestConditionTime(status), parseK8sTime(status["startTime"]), docCreatedAt(p))
 }
 
 func networkLoggingClusterBool(raw map[string]any, section, field string) (bool, bool) {

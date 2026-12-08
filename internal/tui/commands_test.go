@@ -587,3 +587,141 @@ func TestCommandPaletteAndHelpIncludeCopyUnderCeiling(t *testing.T) {
 		}
 	}
 }
+
+// TestCommandPaletteLogsSinceAndTailFlagsPreserveStage2TargetCompletion verifies CO-5:
+// value-taking flags (--since, --tail, --target-version) and boolean flags (-p, --previous, --all)
+// preserve Stage-2 positional completion via filterPositionalArgs, :dash sre surfaces --all,
+// and HelpSections stays strictly at the 40/40 ceiling.
+func TestCommandPaletteLogsSinceAndTailFlagsPreserveStage2TargetCompletion(t *testing.T) {
+	t.Parallel()
+
+	cache := tui.PaletteCacheData{
+		Contexts:        []string{"prod-gke"},
+		KopilotProfiles: []string{"gemini-fast"},
+		RouterProfiles:  []string{"router-gemini"},
+		Namespaces:      []string{"all", "payments", "kube-system"},
+		Targets:         []string{"svc/payments", "deploy/api", "pod/checkout-0"},
+	}
+
+	candTexts := func(m tui.PaletteMatch) []string {
+		out := make([]string, 0, len(m.Candidates))
+		for _, c := range m.Candidates {
+			out = append(out, c.Text)
+		}
+		return out
+	}
+
+	// 1. :logs value-taking flags (--since, --tail) and boolean flags (-p, --previous) preserve Stage-2 target completion.
+	preserveCases := []string{
+		":logs --since 5m ",
+		":logs --tail 200 ",
+		":logs -p --since 10m ",
+		":logs --previous --tail 500 ",
+		":logs --since=5m --tail=200 ",
+		":logs --target-version 1.32 ",
+	}
+	for _, input := range preserveCases {
+		m := tui.MatchPalette(input, 0, cache)
+		if m.Stage != 2 {
+			t.Errorf("MatchPalette(%q).Stage = %d, want 2", input, m.Stage)
+		}
+		got := candTexts(m)
+		for _, want := range cache.Targets {
+			if !slices.Contains(got, want) {
+				t.Errorf("MatchPalette(%q) = %v, missing target %q", input, got, want)
+			}
+		}
+	}
+
+	// Prefix completion after :logs --since 5m dep accepts deploy/api cleanly.
+	prefMatch := tui.MatchPalette(":logs --since 5m dep", 0, cache)
+	if prefMatch.GhostSuffix != "loy/api" {
+		t.Errorf("MatchPalette(\":logs --since 5m dep\").GhostSuffix = %q, want \"loy/api\"", prefMatch.GhostSuffix)
+	}
+	acc, ok := tui.AcceptCommandCompletion(":logs --since 5m dep", prefMatch)
+	if !ok || acc != ":logs --since 5m deploy/api" {
+		t.Errorf("AcceptCommandCompletion = (%q, %v), want (\":logs --since 5m deploy/api\", true)", acc, ok)
+	}
+
+	// Awaiting a flag value must NOT falsely complete pod targets as the flag value.
+	for _, awaitingVal := range []string{":logs --since ", ":logs --tail ", ":logs -c ", ":upgrade-check --target-version "} {
+		m := tui.MatchPalette(awaitingVal, 0, cache)
+		if len(m.Candidates) != 0 {
+			t.Errorf("MatchPalette(%q) returned %v while awaiting flag value, want empty", awaitingVal, candTexts(m))
+		}
+	}
+
+	// 2. :upgrade-check --target-version Stage-2 behavior and namespace flag completion after --target-version 1.32.
+	upgHint := tui.MatchPalette(":upgrade-check ", 0, cache)
+	if !slices.Contains(candTexts(upgHint), "--target-version") {
+		t.Errorf("MatchPalette(\":upgrade-check \") = %v, want --target-version hint", candTexts(upgHint))
+	}
+	if len(upgHint.Candidates) > 0 && !upgHint.Candidates[0].NeedsSpaceAfterAccept {
+		t.Errorf("expected --target-version candidate NeedsSpaceAfterAccept=true")
+	}
+	upgDone := tui.MatchPalette(":upgrade-check --target-version 1.32 ", 0, cache)
+	if upgDone.Stage != 2 || len(upgDone.Candidates) != 0 {
+		t.Errorf("MatchPalette(\":upgrade-check --target-version 1.32 \") = stage %d cands %v, want stage 2 empty", upgDone.Stage, candTexts(upgDone))
+	}
+	upgNS := tui.MatchPalette(":upgrade-check --target-version 1.32 -n ", 0, cache)
+	if got := candTexts(upgNS); !slices.Contains(got, "payments") {
+		t.Errorf("MatchPalette(\":upgrade-check --target-version 1.32 -n \") = %v, missing namespace \"payments\"", got)
+	}
+
+	// 3. :dash sre surfaces --all Stage-2 completion hint (scoped strictly to sre, boolean --all does not eat subcommand).
+	dashSRE := tui.MatchPalette(":dash sre ", 0, cache)
+	if got := candTexts(dashSRE); !slices.Equal(got, []string{"--all"}) {
+		t.Errorf("MatchPalette(\":dash sre \") = %v, want [\"--all\"]", got)
+	}
+	dashSRENs := tui.MatchPalette(":dash sre -n payments ", 0, cache)
+	if got := candTexts(dashSRENs); !slices.Equal(got, []string{"--all"}) {
+		t.Errorf("MatchPalette(\":dash sre -n payments \") = %v, want [\"--all\"]", got)
+	}
+	dashSREPref := tui.MatchPalette(":dash sre --a", 0, cache)
+	if dashSREPref.GhostSuffix != "ll" {
+		t.Errorf("MatchPalette(\":dash sre --a\").GhostSuffix = %q, want \"ll\"", dashSREPref.GhostSuffix)
+	}
+	if gotCmd, gotOpen := tui.ResolveCommandSubmit(":dash sre --a", 0, false, cache); gotCmd != ":dash sre --all" || gotOpen {
+		t.Errorf("ResolveCommandSubmit(\":dash sre --a\") = (%q, %v), want (\":dash sre --all\", false)", gotCmd, gotOpen)
+	}
+	// Pressing Enter on ":dash sre " without navigating submits ":dash sre" without forcing --all.
+	if gotCmd, gotOpen := tui.ResolveCommandSubmit(":dash sre ", 0, false, cache); gotCmd != ":dash sre" || gotOpen {
+		t.Errorf("ResolveCommandSubmit(\":dash sre \", navigated=false) = (%q, %v), want (\":dash sre\", false)", gotCmd, gotOpen)
+	}
+	// Already specifying --all does not re-suggest --all.
+	if got := candTexts(tui.MatchPalette(":dash sre --all ", 0, cache)); len(got) != 0 {
+		t.Errorf("MatchPalette(\":dash sre --all \") = %v, want empty", got)
+	}
+	// Boolean --all before subcommand still preserves :dash subcommand completion.
+	if got := candTexts(tui.MatchPalette(":dash --all ", 0, cache)); !slices.Contains(got, "sre") || !slices.Contains(got, "compute") {
+		t.Errorf("MatchPalette(\":dash --all \") = %v, want dash subcommands", got)
+	}
+	// Non-sre :dash subcommands must NOT surface --all.
+	for _, nonSRE := range []string{":dash compute ", ":dash net "} {
+		if got := candTexts(tui.MatchPalette(nonSRE, 0, cache)); slices.Contains(got, "--all") {
+			t.Errorf("MatchPalette(%q) unexpectedly suggested --all: %v", nonSRE, got)
+		}
+	}
+
+	// 4. Strictly preserve 40/40 HelpSections ceiling and 40x34 RenderHelpCommands budget.
+	sections := tui.HelpSections(tui.DefaultKeyMap())
+	totalHelpLines := 0
+	for i, s := range sections {
+		if i > 0 {
+			totalHelpLines++
+		}
+		totalHelpLines += 1 + len(s.Bindings)
+	}
+	if totalHelpLines != 40 {
+		t.Errorf("HelpSections total lines = %d, want exact 40/40 ceiling", totalHelpLines)
+	}
+	helpLines := tui.RenderHelpCommands(tui.DefaultTheme(), 40, 34)
+	if len(helpLines) == 0 || len(helpLines) > 34 {
+		t.Errorf("RenderHelpCommands(40, 34) len = %d, want 1..34", len(helpLines))
+	}
+	for i, line := range helpLines {
+		if w := lipgloss.Width(line); w > 40 {
+			t.Errorf("RenderHelpCommands(40, 34) line %d width = %d > 40", i, w)
+		}
+	}
+}

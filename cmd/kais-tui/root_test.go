@@ -21,6 +21,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/cc4i/kais/internal/tui"
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
@@ -1977,4 +1978,243 @@ func TestSessionResumeCLIAndTUIScrubbedHydrationTraversalRejectionAndFullExitCmd
 			t.Fatalf("pure Tier-0 exit must not print resume command, got:\n%s", errBuf.String())
 		}
 	})
+}
+
+func TestTUIRootAutoBootstrapHermeticWithInjectedOllamaProbe(t *testing.T) {
+	isolateTUIEnv(t)
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "empty-cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Airgapped + GEMINI_API_KEY + injected OllamaProbe -> blocks cloud Gemini, synthesizes auto-ollama.
+	t.Setenv("GEMINI_API_KEY", "test-gem-key-123456")
+	var probeCalls atomic.Int32
+	var headerPlain string
+	rd := newFakeTUIReader()
+	mgr := k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd})
+	cmd := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		ollamaProbe: func(context.Context) (string, bool) {
+			probeCalls.Add(1)
+			return "gemma-4-26b-a4b-it", true
+		},
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			m, _ := driveModel(t, model.(*tui.Model), 120, 36)
+			headerPlain = tui.SanitizeMultiline(m.View().Content)
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgDir, "--airgapped", "--readonly", "--view", ":po"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("airgapped auto-ollama Execute failed: %v", err)
+	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("ollamaProbe calls = %d, want 1", probeCalls.Load())
+	}
+	if !strings.Contains(headerPlain, "gemma-4-26b-a4b-it") {
+		t.Errorf("expected auto-ollama model gemma-4-26b-a4b-it in header:\n%s", headerPlain)
+	}
+
+	// 2. Non-airgapped + GEMINI_API_KEY + nil ollamaProbe -> synthesizes auto-gemini without touching Ollama.
+	var gemHeader string
+	rd2 := newFakeTUIReader()
+	mgr2 := k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd2})
+	cmdGem := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit2.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions2"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr2, nil
+		},
+		runProgram: func(model tea.Model) error {
+			m, _ := driveModel(t, model.(*tui.Model), 120, 36)
+			gemHeader = tui.SanitizeMultiline(m.View().Content)
+			return nil
+		},
+	})
+	cmdGem.SetArgs([]string{"--config", cfgDir, "--readonly", "--view", ":po"})
+	if err := cmdGem.Execute(); err != nil {
+		t.Fatalf("auto-gemini Execute failed: %v", err)
+	}
+	if !strings.Contains(gemHeader, config.DefaultAutoGeminiModel) {
+		t.Errorf("expected auto-gemini model %s in header:\n%s", config.DefaultAutoGeminiModel, gemHeader)
+	}
+}
+
+func TestTUIAndCLIInitDoctorFlagInheritanceAndFormatValidation(t *testing.T) {
+	isolateTUIEnv(t)
+
+	cfgDir := filepath.Join(t.TempDir(), "starter-cfg")
+	var out bytes.Buffer
+	cmd := newRootCmd(tuiDeps{
+		stdout: &out,
+		stderr: io.Discard,
+		runProgram: func(tea.Model) error {
+			t.Fatal("init must not start TUI")
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgDir, "init"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("kais --config <dir> init failed: %v", err)
+	}
+	wantPath := filepath.Join(cfgDir, "kais.yaml")
+	wantLine := fmt.Sprintf("Wrote %s (0600). Export GEMINI_API_KEY or ANTHROPIC_API_KEY and run 'kais doctor'.", wantPath)
+	if !strings.Contains(out.String(), wantLine) {
+		t.Fatalf("init stdout = %q, want %q", out.String(), wantLine)
+	}
+
+	// Re-run without --force must fail; with --force after subcommand inheriting --config succeeds.
+	cmdDup := newRootCmd(tuiDeps{stdout: io.Discard, stderr: io.Discard})
+	cmdDup.SetArgs([]string{"init", "--config", cfgDir})
+	if err := cmdDup.Execute(); err == nil {
+		t.Fatalf("kais init without --force must fail when kais.yaml exists")
+	}
+
+	out.Reset()
+	cmdForce := newRootCmd(tuiDeps{stdout: &out, stderr: io.Discard})
+	cmdForce.SetArgs([]string{"init", "--config", cfgDir, "--force"})
+	if err := cmdForce.Execute(); err != nil {
+		t.Fatalf("kais init --config <dir> --force failed: %v", err)
+	}
+
+	// Doctor inherits persistent flags (including -n / --namespace) both before and after subcommand and renders markdown.
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "persistent_flags_before_subcommand_with_short_namespace",
+			args: []string{"--config", cfgDir, "--airgapped", "-n", "prod", "doctor", "--format", "md"},
+		},
+		{
+			name: "persistent_flags_after_subcommand_with_short_namespace",
+			args: []string{"doctor", "--config", cfgDir, "--airgapped", "-n", "prod", "--format", "md"},
+		},
+		{
+			name: "persistent_long_namespace_flag_on_subcommand",
+			args: []string{"doctor", "--config", cfgDir, "--airgapped", "--namespace", "prod", "--format", "md"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var docOut bytes.Buffer
+			rd := newFakeTUIReader()
+			mgr := k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd})
+			cmdDoc := newRootCmd(tuiDeps{
+				stdout: &docOut,
+				stderr: io.Discard,
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					return mgr, nil
+				},
+				runProgram: func(tea.Model) error {
+					t.Fatal("doctor must not start TUI")
+					return nil
+				},
+			})
+			cmdDoc.SetArgs(tc.args)
+			if err := cmdDoc.Execute(); err != nil && strings.Contains(err.Error(), "unknown") {
+				t.Fatalf("doctor rejected inherited persistent flag (%v): %v", tc.args, err)
+			}
+			if !strings.Contains(docOut.String(), "| Check | Status | Summary | Hint |") {
+				t.Fatalf("doctor --format md output unexpected for %v:\n%s", tc.args, docOut.String())
+			}
+		})
+	}
+}
+
+func TestDoctorExitCodeReturnsErrorAfterRenderingCleanJSONStdoutAndValidatesFormatLocallyOnTUI(t *testing.T) {
+	isolateTUIEnv(t)
+
+	cfgDir := t.TempDir()
+	// Invalid --format xml fails fast BEFORE calling factories or ollamaProbe.
+	var badOut bytes.Buffer
+	cmdBad := newRootCmd(tuiDeps{
+		stdout: &badOut,
+		stderr: io.Discard,
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			t.Fatal("invalid --format must fail before contextManagerFactory")
+			return nil, nil
+		},
+		ollamaProbe: func(context.Context) (string, bool) {
+			t.Fatal("invalid --format must fail before ollamaProbe")
+			return "", false
+		},
+	})
+	cmdBad.SetArgs([]string{"doctor", "--config", cfgDir, "--format", "xml"})
+	if err := cmdBad.Execute(); err == nil || !strings.Contains(err.Error(), "unsupported output format") {
+		t.Fatalf("expected unsupported output format error, got %v", err)
+	}
+	if badOut.Len() != 0 {
+		t.Fatalf("expected empty stdout on format error, got %q", badOut.String())
+	}
+
+	// Failing kubeconfig check renders pure parseable JSON to stdout FIRST, then returns non-nil error.
+	var jsonOut bytes.Buffer
+	cmdFail := newRootCmd(tuiDeps{
+		stdout: &jsonOut,
+		stderr: io.Discard,
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return nil, errors.New("fake kubeconfig broken")
+		},
+	})
+	cmdFail.SetArgs([]string{"doctor", "--config", cfgDir, "--airgapped", "--format", "json"})
+	err := cmdFail.Execute()
+	if err == nil {
+		t.Fatalf("expected non-nil error when doctor has failing checks")
+	}
+	var rep engine.DoctorReport
+	if decErr := json.Unmarshal(jsonOut.Bytes(), &rep); decErr != nil {
+		t.Fatalf("doctor JSON stdout must remain pure parseable JSON even on failure: err=%v stdout=%q", decErr, jsonOut.String())
+	}
+	if !rep.HasFailures() || len(rep.Checks) != 8 {
+		t.Fatalf("unexpected doctor report: %+v", rep)
+	}
+}
+
+func TestCLIAndTUIDoctorInjectFakeFactoriesAndNeverDialRealKubeconfigOrOllama(t *testing.T) {
+	isolateTUIEnv(t)
+
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "nonexistent-kubeconfig.yaml"))
+	cfgDir := t.TempDir()
+	var factoryCalled, probeCalled atomic.Int32
+	rd := newFakeTUIReader()
+	mgr := k8s.NewStaticContextManager("fake-ctx", k8s.StaticContext{Name: "fake-ctx", Cluster: "fake-cluster", Reader: rd})
+
+	var out bytes.Buffer
+	cmd := newRootCmd(tuiDeps{
+		stdout: &out,
+		stderr: io.Discard,
+		contextManagerFactory: func(kc, ctxName string) (engine.ContextManager, error) {
+			factoryCalled.Add(1)
+			return mgr, nil
+		},
+		ollamaProbe: func(context.Context) (string, bool) {
+			probeCalled.Add(1)
+			return "", false
+		},
+	})
+	cmd.SetArgs([]string{"doctor", "--config", cfgDir, "--airgapped", "--format", "json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("doctor with healthy fake factories should pass, got err=%v out=%s", err, out.String())
+	}
+	if factoryCalled.Load() != 1 || probeCalled.Load() != 1 {
+		t.Fatalf("expected fake factory (1) and fake ollamaProbe (1) to be called, got factory=%d probe=%d", factoryCalled.Load(), probeCalled.Load())
+	}
+	var rep engine.DoctorReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("decode doctor json: %v", err)
+	}
+	if rep.HasFailures() {
+		t.Fatalf("expected zero failures with fake healthy cluster, got %+v", rep.Checks)
+	}
 }

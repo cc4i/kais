@@ -473,3 +473,21 @@ func TestScrubExplicitPatternsInlineKVAndDigestPreservation(t *testing.T) {
 		t.Errorf("ScrubText altered OCI digests:\ngot:  %s\nwant: %s", got, digests)
 	}
 }
+
+func TestSanitizeURLsInTextStripsCredentialsQueryAndFragments(t *testing.T) {
+	t.Parallel()
+
+	in := "failed calling https://admin:s3cr3t@api.example.com/v1/models?key=AIzaFakeKey123#frag and http://user@127.0.0.1:8080/path?token=xyz"
+	got := redact.SanitizeURLsInText(in)
+	for _, leaked := range []string{"admin", "s3cr3t", "AIzaFakeKey123", "token=xyz", "#frag"} {
+		if strings.Contains(got, leaked) {
+			t.Errorf("SanitizeURLsInText leaked %q in %q", leaked, got)
+		}
+	}
+	if !strings.Contains(got, "https://<redacted>@api.example.com/v1/models?<redacted>") {
+		t.Errorf("SanitizeURLsInText unexpected https output: %q", got)
+	}
+	if !strings.Contains(got, "http://<redacted>@127.0.0.1:8080/path?<redacted>") {
+		t.Errorf("SanitizeURLsInText unexpected http output: %q", got)
+	}
+}

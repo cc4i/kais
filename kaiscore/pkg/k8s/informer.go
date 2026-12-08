@@ -55,6 +55,8 @@ type InformerReader struct {
 	evictedCount int
 }
 
+var _ engine.NodeStatsProvider = (*InformerReader)(nil)
+
 // NewInformerReader creates an LRU-bounded InformerReader backed by dynamic client & ClusterHelper.
 func NewInformerReader(helper ClusterHelper, dyn dynamic.Interface, contextName string, opts InformerOptions) *InformerReader {
 	if opts.MaxNamespaces <= 0 {

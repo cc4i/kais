@@ -76,6 +76,26 @@ func NewSkillsToolsetWithReport(ctx context.Context, opts SkillsOptions) (*skill
 	return ts, src.ListSkills(), src.Warnings(), nil
 }
 
+// InspectUserSkills inspects user SKILL.md runbooks under dir using the confined os.Root
+// safe skill loader, returning sorted SkillInfo metadata and scrubbed warnings.
+func InspectUserSkills(dir string) ([]engine.SkillInfo, []string) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return nil, nil
+	}
+	s := &safeSkillSource{
+		entries:  make(map[string]loadedSkill),
+		scrubber: redact.DefaultScrubber(),
+	}
+	s.loadUserDir(trimmed)
+	s.order = make([]string, 0, len(s.entries))
+	for name := range s.entries {
+		s.order = append(s.order, name)
+	}
+	sort.Strings(s.order)
+	return s.ListSkills(), s.Warnings()
+}
+
 type loadedSkill struct {
 	info         engine.SkillInfo
 	frontmatter  *skill.Frontmatter

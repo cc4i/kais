@@ -710,9 +710,9 @@ func (r *Runtime) ResetOutboundPayload() {
 	r.guard.ResetOutboundPayload()
 }
 
-// CheckModels probes every configured model profile in AIConfig for reachability and airgap compliance.
+// CheckModels probes every configured model profile in AIConfig for authenticated health and airgap compliance.
 func (r *Runtime) CheckModels(ctx context.Context) ([]engine.ModelHealth, error) {
-	return CheckConfiguredModels(ctx, r.cfg.AIConfig, r.cfg.Airgapped, r.cfg.HTTPClient), nil
+	return CheckConfiguredModelsWithKeys(ctx, r.cfg.AIConfig, r.cfg.Airgapped, r.cfg.APIKeys, r.cfg.HTTPClient), nil
 }
 
 // ListConfiguredModels returns configured profile metadata and airgap compliance without network probes.
@@ -765,8 +765,14 @@ func resolveDefaultEndpoint(p engine.ModelProfile) string {
 
 // CheckConfiguredModels inspects all profiles in aiCfg without requiring an initialized ADK Runtime.
 func CheckConfiguredModels(ctx context.Context, aiCfg config.AIConfig, airgapped bool, httpClient *http.Client) []engine.ModelHealth {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 3 * time.Second}
+	return CheckConfiguredModelsWithKeys(ctx, aiCfg, airgapped, nil, httpClient)
+}
+
+// CheckConfiguredModelsWithKeys probes all profiles in aiCfg using per-provider header authentication,
+// optional apiKeys overrides, redirect refusal, and dial-time metadata/airgap IP guards.
+func CheckConfiguredModelsWithKeys(ctx context.Context, aiCfg config.AIConfig, airgapped bool, apiKeys map[string]string, httpClient *http.Client) []engine.ModelHealth {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	names := make([]string, 0, len(aiCfg.Profiles))
 	for name := range aiCfg.Profiles {
@@ -777,6 +783,9 @@ func CheckConfiguredModels(ctx context.Context, aiCfg config.AIConfig, airgapped
 	results := make([]engine.ModelHealth, 0, len(names))
 	for _, name := range names {
 		p := aiCfg.Profiles[name]
+		if strings.TrimSpace(p.Name) == "" {
+			p.Name = name
+		}
 		ep := resolveDefaultEndpoint(p)
 		airOK := !airgapped || isLocalURL(ep)
 		mh := engine.ModelHealth{
@@ -792,7 +801,8 @@ func CheckConfiguredModels(ctx context.Context, aiCfg config.AIConfig, airgapped
 			results = append(results, mh)
 			continue
 		}
-		ok, lat, msg := checkEndpointReachable(ctx, httpClient, ep)
+		apiKey := resolveProfileAPIKey(p, apiKeys)
+		ok, lat, msg := probeModelProfile(ctx, httpClient, p, apiKey, airgapped)
 		mh.Healthy = ok
 		mh.LatencyMs = lat
 		mh.Message = msg

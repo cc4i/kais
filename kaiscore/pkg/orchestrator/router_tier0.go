@@ -4,8 +4,17 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/health"
+)
+
+const (
+	minLogSinceDuration = time.Second
+	maxLogSinceDuration = 7 * 24 * time.Hour // 168h
+	minLogTailLines     = 1
+	maxLogTailLinesCap  = 2000
 )
 
 func normalizeNamespace(ns string) string {
@@ -33,6 +42,11 @@ type parsedCommand struct {
 	colsSpec      string
 	verdict       string
 	limit         int
+	previous      bool
+	sinceSeconds  int64
+	tailLines     int64
+	targetVersion string
+	includeAll    bool
 	parseErr      error
 }
 
@@ -158,15 +172,124 @@ func parseCommand(input, defaultNS string) parsedCommand {
 				return cmd
 			}
 			cmd.limit = lim
+		case f == "-p" || f == "--previous":
+			cmd.previous = true
+		case f == "--since":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --since requires a duration value (1s..168h)")
+				return cmd
+			}
+			secs, err := validateSinceFlag(fields[i+1])
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.sinceSeconds = secs
+			i++
+		case strings.HasPrefix(f, "--since="):
+			val := strings.TrimPrefix(f, "--since=")
+			secs, err := validateSinceFlag(val)
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.sinceSeconds = secs
+		case f == "--tail":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --tail requires an integer value (1..2000)")
+				return cmd
+			}
+			tail, err := validateTailFlag(fields[i+1])
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.tailLines = tail
+			i++
+		case strings.HasPrefix(f, "--tail="):
+			val := strings.TrimPrefix(f, "--tail=")
+			tail, err := validateTailFlag(val)
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.tailLines = tail
+		case f == "--target-version":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --target-version requires a Kubernetes minor version (expected \"1.XX\" or \"v1.XX\")")
+				return cmd
+			}
+			_, _, norm, err := health.ParseTargetK8sVersion(fields[i+1])
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.targetVersion = norm
+			i++
+		case strings.HasPrefix(f, "--target-version="):
+			val := strings.TrimPrefix(f, "--target-version=")
+			_, _, norm, err := health.ParseTargetK8sVersion(val)
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.targetVersion = norm
+		case f == "--all":
+			cmd.includeAll = true
 		case f == "-" || !strings.HasPrefix(f, "-"):
 			if cmd.target == "" {
 				cmd.target = f
 			} else {
 				cmd.extraTargets = append(cmd.extraTargets, f)
 			}
+		default:
+			cmd.parseErr = fmt.Errorf("unknown flag %q", f)
+			return cmd
 		}
 	}
+	if cmd.includeAll {
+		sub := strings.ToLower(strings.TrimSpace(cmd.target))
+		if (cmd.verb != "dash" && cmd.verb != "dashboard") || (sub != "" && sub != "sre") || len(cmd.extraTargets) > 0 {
+			cmd.parseErr = fmt.Errorf("flag --all is only supported on ':dash sre'")
+			return cmd
+		}
+	}
+	if cmd.targetVersion != "" && cmd.verb != "upgrade-check" {
+		cmd.parseErr = fmt.Errorf("flag --target-version is only supported on 'upgrade-check'")
+		return cmd
+	}
+	if (cmd.previous || cmd.sinceSeconds > 0 || cmd.tailLines > 0) && cmd.verb != "logs" {
+		cmd.parseErr = fmt.Errorf("log flags (-p/--previous, --since, --tail) are only supported on ':logs'")
+		return cmd
+	}
 	return cmd
+}
+
+func validateSinceFlag(raw string) (int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, fmt.Errorf("flag --since requires a duration value (1s..168h)")
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("invalid --since duration %q: %w", raw, err)
+	}
+	if d < minLogSinceDuration || d > maxLogSinceDuration {
+		return 0, fmt.Errorf("invalid --since duration %q (must be between 1s and 168h)", raw)
+	}
+	return int64(d / time.Second), nil
+}
+
+func validateTailFlag(raw string) (int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, fmt.Errorf("flag --tail requires an integer value (1..2000)")
+	}
+	n, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || n < minLogTailLines || n > maxLogTailLinesCap {
+		return 0, fmt.Errorf("invalid --tail %q (must be an integer between 1 and 2000)", raw)
+	}
+	return n, nil
 }
 
 func validateVerdictFlag(raw string) (string, error) {

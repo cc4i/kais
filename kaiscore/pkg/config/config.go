@@ -3,6 +3,7 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -35,14 +36,22 @@ const (
 
 	// DefaultMCPTimeoutSeconds is the default per-call MCP request timeout.
 	DefaultMCPTimeoutSeconds = 15
+
+	// Default auto-bootstrap models and local Ollama endpoints (used only when LoadOptions.AutoBootstrap is enabled).
+	DefaultAutoGeminiModel    = "gemini-3.8-flash"
+	DefaultAutoAnthropicModel = "claude-sonnet-5"
+	DefaultOllamaBaseURL      = "http://127.0.0.1:11434/v1"
+	DefaultOllamaTagsURL      = "http://127.0.0.1:11434/api/tags"
 )
 
 // LoadOptions controls configuration paths and CLI security overrides.
 type LoadOptions struct {
-	ConfigDir    string // overrides KAIS_CONFIG_DIR / XDG_CONFIG_HOME/kais
-	K9sConfigDir string // overrides K9S_CONFIG_DIR / XDG_CONFIG_HOME/k9s
-	Airgapped    bool   // CLI --airgapped override (OR'd with file airgapped)
-	ReadOnly     bool   // CLI --readonly override (forces PolicyObserve)
+	ConfigDir     string // overrides KAIS_CONFIG_DIR / XDG_CONFIG_HOME/kais
+	K9sConfigDir  string // overrides K9S_CONFIG_DIR / XDG_CONFIG_HOME/k9s
+	Airgapped     bool   // CLI --airgapped override (OR'd with file airgapped)
+	ReadOnly      bool   // CLI --readonly override (forces PolicyObserve)
+	AutoBootstrap bool   // opt-in ephemeral AI profile bootstrap when no profiles are configured
+	OllamaProbe   func(context.Context) (string, bool)
 }
 
 // PolicyConfig configures cluster write guardrails globally and per context.
@@ -68,12 +77,13 @@ type RedactionConfig struct {
 
 // AIConfig configures System 1 decision routing, System 2 deep reasoning, and model profiles.
 type AIConfig struct {
-	DefaultProfile  string                         `json:"defaultProfile,omitempty" yaml:"defaultProfile,omitempty"`
-	System1Profile  string                         `json:"system1Profile,omitempty" yaml:"system1Profile,omitempty"`
-	System2Profile  string                         `json:"system2Profile,omitempty" yaml:"system2Profile,omitempty"`
-	AsyncEnrichment bool                           `json:"asyncEnrichment" yaml:"asyncEnrichment"`
-	GoogleSearch    bool                           `json:"googleSearch" yaml:"googleSearch"`
-	Profiles        map[string]engine.ModelProfile `json:"profiles,omitempty" yaml:"profiles,omitempty"`
+	DefaultProfile   string                         `json:"defaultProfile,omitempty" yaml:"defaultProfile,omitempty"`
+	System1Profile   string                         `json:"system1Profile,omitempty" yaml:"system1Profile,omitempty"`
+	System2Profile   string                         `json:"system2Profile,omitempty" yaml:"system2Profile,omitempty"`
+	AsyncEnrichment  bool                           `json:"asyncEnrichment" yaml:"asyncEnrichment"`
+	GoogleSearch     bool                           `json:"googleSearch" yaml:"googleSearch"`
+	Profiles         map[string]engine.ModelProfile `json:"profiles,omitempty" yaml:"profiles,omitempty"`
+	AutoBootstrapped bool                           `json:"autoBootstrapped,omitempty" yaml:"-"`
 }
 
 // DeveloperKnowledgeConfig configures the managed Google Developer Knowledge MCP connection.

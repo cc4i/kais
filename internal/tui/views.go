@@ -457,7 +457,10 @@ func computeTableLayout(cols []engine.TableColumn, sortSpec *engine.SortSpec, ro
 		case upper == "ACTIVE":
 			floors[i] = min(natural[i], max(hw, 6))
 			weights[i] = 1
-		case upper == "AGE" || upper == "SEV" || upper == "SEVERITY" || upper == "POLICY" ||
+		case upper == "AGE":
+			floors[i] = min(natural[i], max(hw, 6))
+			weights[i] = 1
+		case upper == "SEV" || upper == "SEVERITY" || upper == "ANALYZER" || upper == "POLICY" ||
 			upper == "TYPE" || upper == "COUNT" || upper == "QOS" || upper == "PCT" ||
 			upper == "P95" || upper == "NS" || upper == "FIELD" ||
 			upper == "CPU" || upper == "MEM" ||
@@ -468,7 +471,7 @@ func computeTableLayout(cols []engine.TableColumn, sortSpec *engine.SortSpec, ro
 			upper == "ACCEPTED" || upper == "ATTACHED-ROUTES" || upper == "RESOLVED-REFS":
 			floors[i] = min(natural[i], max(hw, 5))
 			weights[i] = 1
-		case roles[i] == roleName:
+		case roles[i] == roleName || upper == "MESSAGE":
 			floors[i] = min(natural[i], max(hw, 10))
 			weights[i] = 4
 		case upper == "NAMESPACE" || upper == "CLUSTER" || upper == "CONTEXT":
@@ -884,7 +887,20 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 	}
 
 	cfsColor := thresholdHighColor(p.CFSThrottlePct, 25, 50, theme)
+	cfsLine := fmt.Sprintf("%s %.1f%%", renderColoredBar(p.CFSThrottlePct, 12, cfsColor, theme), p.CFSThrottlePct)
+	if p.CFSDataUnavailable {
+		cfsColor = pal.MutedFg
+		cfsLine = lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("n/a")
+	}
 	memColor := thresholdHighColor(p.MemoryHeadroomPct, 75, 90, theme)
+	memLine := fmt.Sprintf("%s %.1f%%", renderColoredBar(p.MemoryHeadroomPct, 12, memColor, theme), p.MemoryHeadroomPct)
+	if p.MemoryHeadroomUnavailable {
+		memColor = pal.MutedFg
+		if p.OOMCount24h > 0 {
+			memColor = theme.StatusError
+		}
+		memLine = lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("n/a")
+	}
 	hpaColor := thresholdHighColor(p.HPASaturationPct, 80, 95, theme)
 
 	exitLine := "Exit Codes: none"
@@ -929,12 +945,12 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 	}
 
 	cfsBody := []string{
-		fmt.Sprintf("%s %.1f%%", renderColoredBar(p.CFSThrottlePct, 12, cfsColor, theme), p.CFSThrottlePct),
+		cfsLine,
 		fmt.Sprintf("RestartVel: %.1f/hr", p.RestartVelocityPerHr),
 		exitLine,
 	}
 	memBody := []string{
-		fmt.Sprintf("%s %.1f%%", renderColoredBar(p.MemoryHeadroomPct, 12, memColor, theme), p.MemoryHeadroomPct),
+		memLine,
 		lipgloss.NewStyle().Foreground(lipgloss.Color(oomColor)).Bold(p.OOMCount24h > 0).Render(
 			fmt.Sprintf("OOMKills (24h): %d", p.OOMCount24h),
 		),
@@ -3158,7 +3174,11 @@ func extractPerformanceCopy(p *engine.AppPerformanceReport) string {
 			lines = append(lines, "Degraded Sources: "+strings.Join(cleaned, ", "))
 		}
 	}
-	lines = append(lines, fmt.Sprintf("CFS Throttling: %.1f%% | Restart Velocity: %.1f/hr", p.CFSThrottlePct, p.RestartVelocityPerHr))
+	cfsVal := fmt.Sprintf("%.1f%%", p.CFSThrottlePct)
+	if p.CFSDataUnavailable {
+		cfsVal = "n/a"
+	}
+	lines = append(lines, fmt.Sprintf("CFS Throttling: %s | Restart Velocity: %.1f/hr", cfsVal, p.RestartVelocityPerHr))
 	if len(p.ExitCodes) > 0 {
 		codes := make([]int32, 0, len(p.ExitCodes))
 		for code := range p.ExitCodes {
@@ -3171,8 +3191,12 @@ func extractPerformanceCopy(p *engine.AppPerformanceReport) string {
 		}
 		lines = append(lines, "Exit Codes: "+strings.Join(parts, "  "))
 	}
-	lines = append(lines, fmt.Sprintf("Memory Headroom: %.1f%% | OOMKills (24h): %d | Endpoints: %d/%d ready",
-		p.MemoryHeadroomPct, p.OOMCount24h, p.ReadyEndpoints, p.TotalEndpoints))
+	memVal := fmt.Sprintf("%.1f%%", p.MemoryHeadroomPct)
+	if p.MemoryHeadroomUnavailable {
+		memVal = "n/a"
+	}
+	lines = append(lines, fmt.Sprintf("Memory Headroom: %s | OOMKills (24h): %d | Endpoints: %d/%d ready",
+		memVal, p.OOMCount24h, p.ReadyEndpoints, p.TotalEndpoints))
 
 	hpaStr := "HPA: none"
 	if p.HPAMaxReplicas > 0 {

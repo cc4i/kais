@@ -506,6 +506,64 @@ func ParseQuantityBytes(raw string) (int64, bool) {
 	return int64(math.Round(scaled)), true
 }
 
+// ParseQuantityDecimal parses a non-negative Kubernetes decimal or binary-IEC quantity string into a float64 count.
+func ParseQuantityDecimal(raw string) (float64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.HasPrefix(s, "-") {
+		return 0, false
+	}
+	type unitSuffix struct {
+		suffix string
+		mult   float64
+	}
+	units := []unitSuffix{
+		{"Ei", 1024 * 1024 * 1024 * 1024 * 1024 * 1024},
+		{"Pi", 1024 * 1024 * 1024 * 1024 * 1024},
+		{"Ti", 1024 * 1024 * 1024 * 1024},
+		{"Gi", 1024 * 1024 * 1024},
+		{"Mi", 1024 * 1024},
+		{"Ki", 1024},
+		{"E", 1e18},
+		{"P", 1e15},
+		{"T", 1e12},
+		{"G", 1e9},
+		{"M", 1e6},
+		{"k", 1e3},
+		{"m", 1e-3},
+		{"u", 1e-6},
+		{"n", 1e-9},
+	}
+	mult := 1.0
+	numStr := s
+	matched := false
+	for _, u := range units {
+		if strings.HasSuffix(s, u.suffix) {
+			mult = u.mult
+			numStr = s[:len(s)-len(u.suffix)]
+			matched = true
+			break
+		}
+	}
+	if !matched && len(s) > 0 {
+		last := s[len(s)-1]
+		if (last < '0' || last > '9') && last != '.' {
+			return 0, false
+		}
+	}
+	if numStr == "" {
+		return 0, false
+	}
+	val, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+		return 0, false
+	}
+	scaled := val * mult
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) {
+		return 0, false
+	}
+	return scaled, true
+}
+
 // EffectiveCreatedAt returns doc.CreatedAt or parses metadata.creationTimestamp when zero.
 func EffectiveCreatedAt(doc ResourceDoc) time.Time {
 	if !doc.CreatedAt.IsZero() {

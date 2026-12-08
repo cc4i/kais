@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 )
@@ -38,6 +39,7 @@ func main() {
 		stopSignal:            stop,
 		readerFactory:         k8s.NewDirectReaderFromKubeconfig,
 		contextManagerFactory: newLocalContextManager,
+		ollamaProbe:           config.DefaultOllamaProbe,
 	}, nil); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

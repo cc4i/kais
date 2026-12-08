@@ -62,6 +62,9 @@ func checkImports(relPath string, imports []string) []firewallViolation {
 		if inOrchestratorBoundary && hasImportPrefix(imp, "github.com/cc4i/kais/kaiscore/pkg/agent") {
 			violations = append(violations, firewallViolation{rule: "Layering (pkg/orchestrator must not import pkg/agent)", file: rel, importPath: imp})
 		}
+		if inOrchestratorBoundary && hasImportPrefix(imp, "github.com/cc4i/kais/kaiscore/pkg/doctor") {
+			violations = append(violations, firewallViolation{rule: "Layering (pkg/orchestrator must not import pkg/doctor)", file: rel, importPath: imp})
+		}
 		if strings.HasPrefix(rel, "pkg/k8s/") && !isTestFile {
 			for _, denied := range k8sUmbrellaDenied {
 				if hasImportPrefix(imp, denied) {
@@ -334,5 +337,33 @@ import _ "github.com/cc4i/kais/kaiscore/pkg/agent"
 	}
 	if !strings.Contains(got[0].String(), "pkg/orchestrator must not import pkg/agent") {
 		t.Errorf("violation message = %q, want pkg/orchestrator must not import pkg/agent", got[0].String())
+	}
+}
+
+func TestFirewallRejectsOrchestratorImportingDoctor(t *testing.T) {
+	t.Parallel()
+
+	fset := token.NewFileSet()
+	src := `package orchestrator
+import _ "github.com/cc4i/kais/kaiscore/pkg/doctor"
+`
+	fileAST, err := parser.ParseFile(fset, "pkg/orchestrator/doctor_violation.go", src, parser.ImportsOnly)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	var imports []string
+	for _, spec := range fileAST.Imports {
+		unquoted, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			t.Fatalf("unquote: %v", err)
+		}
+		imports = append(imports, unquoted)
+	}
+	got := checkImports("pkg/orchestrator/doctor_violation.go", imports)
+	if len(got) != 1 {
+		t.Fatalf("checkImports(pkg/orchestrator/doctor_violation.go) = %v, want 1 violation", got)
+	}
+	if !strings.Contains(got[0].String(), "pkg/orchestrator must not import pkg/doctor") {
+		t.Errorf("violation message = %q, want pkg/orchestrator must not import pkg/doctor", got[0].String())
 	}
 }

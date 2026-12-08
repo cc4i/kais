@@ -16,6 +16,7 @@ import (
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
@@ -426,7 +427,13 @@ func (g *CallbackGuard) BeforeToolCallback() llmagent.BeforeToolCallback {
 		}
 
 		if meta, ok := t.(mcpToolMeta); ok {
-			if isUnsafeMCPTool(meta.mcpRemoteName(), meta.mcpAnnotations()) {
+			preset := config.MCPPresetCustom
+			if pm, hasPreset := t.(mcpPresetMeta); hasPreset {
+				if p := strings.TrimSpace(pm.mcpPreset()); p != "" {
+					preset = p
+				}
+			}
+			if isUnsafeMCPToolForPreset(meta.mcpRemoteName(), meta.mcpAnnotations(), preset) {
 				return nil, &policy.DeniedError{
 					Context: live,
 					Mode:    mode,
@@ -437,7 +444,7 @@ func (g *CallbackGuard) BeforeToolCallback() llmagent.BeforeToolCallback {
 			return nil, nil
 		}
 		if toolSeg, isMCP := extractMCPToolSegment(t.Name()); isMCP {
-			if isUnsafeMCPTool(toolSeg, nil) {
+			if isUnsafeMCPToolForPreset(toolSeg, nil, config.MCPPresetCustom) {
 				return nil, &policy.DeniedError{
 					Context: live,
 					Mode:    mode,

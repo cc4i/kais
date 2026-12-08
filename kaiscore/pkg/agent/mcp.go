@@ -83,6 +83,7 @@ func buildMCPToolsets(cfg RuntimeConfig, activeProfile engine.ModelProfile) mcpB
 			if apiKey := resolveDeveloperKnowledgeAPIKey(dk.APIKeyEnv, activeProfile, cfg.APIKeys); apiKey != "" && !hasCRLFNUL(apiKey) {
 				ts := newStreamableMCPToolset(streamableMCPConfig{
 					name:           devKnowledgeName,
+					preset:         config.MCPPresetCustom,
 					isDevKnowledge: true,
 					endpoint:       endpoint,
 					headers:        map[string]string{"X-Goog-Api-Key": apiKey},
@@ -140,7 +141,7 @@ func buildMCPToolsets(cfg RuntimeConfig, activeProfile engine.ModelProfile) mcpB
 			out.closers = append(out.closers, ts)
 			out.userHints = append(out.userHints, mcpServerHint{server: sanitized, preset: preset})
 		case config.MCPTransportStdio:
-			ts, warn := buildStdioMCPToolset(sanitized, srv, timeout, cfg, configuredSecretEnvs, profileNames, scrubber)
+			ts, warn := buildStdioMCPToolset(sanitized, preset, srv, timeout, cfg, configuredSecretEnvs, profileNames, scrubber)
 			if warn != "" {
 				addStartupWarning(warn)
 				continue
@@ -242,6 +243,7 @@ func buildHTTPMCPToolset(
 
 	return newStreamableMCPToolset(streamableMCPConfig{
 		name:         sanitized,
+		preset:       preset,
 		endpoint:     ep,
 		headers:      hdrs,
 		exactSecrets: exactSecrets,
@@ -551,6 +553,7 @@ func (e *mcpHTTPStatusError) Error() string {
 
 type streamableMCPConfig struct {
 	name           string
+	preset         string
 	isDevKnowledge bool
 	endpoint       string
 	headers        map[string]string
@@ -686,7 +689,7 @@ func (ts *streamableMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, e
 	tools := make([]tool.Tool, 0, len(listed))
 	seenExposed := make(map[string]struct{}, len(listed))
 	for _, mt := range listed {
-		if isUnsafeMCPTool(mt.Name, mt.Annotations) {
+		if isUnsafeMCPToolForPreset(mt.Name, mt.Annotations, ts.cfg.preset) {
 			continue
 		}
 		exposedName, ok := formatMCPToolName(ts.cfg.name, ts.cfg.isDevKnowledge, mt.Name)
@@ -714,6 +717,7 @@ func (ts *streamableMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, e
 		tools = append(tools, &remoteMCPTool{
 			name:        exposedName,
 			remoteName:  mt.Name,
+			preset:      ts.cfg.preset,
 			description: cleanDesc,
 			annotations: mt.Annotations,
 			decl:        decl,
@@ -1078,6 +1082,7 @@ type mcpToolCaller interface {
 type remoteMCPTool struct {
 	name        string
 	remoteName  string
+	preset      string
 	description string
 	annotations *mcpToolAnnotations
 	decl        *genai.FunctionDeclaration
@@ -1089,6 +1094,9 @@ func (t *remoteMCPTool) Description() string                 { return t.descript
 func (t *remoteMCPTool) IsLongRunning() bool                 { return false }
 func (t *remoteMCPTool) mcpRemoteName() string               { return t.remoteName }
 func (t *remoteMCPTool) mcpAnnotations() *mcpToolAnnotations { return t.annotations }
+func (t *remoteMCPTool) mcpPreset() string                   { return t.preset }
+
+var _ mcpPresetMeta = (*remoteMCPTool)(nil)
 
 func (t *remoteMCPTool) ProcessRequest(_ agent.Context, req *model.LLMRequest) error {
 	return toolutils.PackTool(req, t)
@@ -1100,4 +1108,282 @@ func (t *remoteMCPTool) Declaration() *genai.FunctionDeclaration {
 
 func (t *remoteMCPTool) Run(ctx agent.Context, args any) (map[string]any, error) {
 	return t.caller.callTool(ctx, t.remoteName, args)
+}
+
+// HTTPMCPProbeOptions customizes ProbeHTTPMCPServerWithOptions for bounded read-only diagnostics.
+type HTTPMCPProbeOptions struct {
+	Airgapped            bool
+	HTTPClient           *http.Client
+	APIKeys              map[string]string
+	ConfiguredSecretEnvs []string
+	ProfileNames         []string
+	Scrubber             *redact.Scrubber
+}
+
+// ProbeHTTPMCPServer executes a bounded, read-only initialize handshake against a configured
+// Streamable HTTP MCP server, enforcing URL/airgap/metadata checks, env-var denylist,
+// exact-secret + URL redaction, <= 4 KiB error body discard, and session DELETE cleanup.
+func ProbeHTTPMCPServer(ctx context.Context, srv config.MCPServerConfig, airgapped bool) error {
+	return ProbeHTTPMCPServerWithOptions(ctx, srv, HTTPMCPProbeOptions{Airgapped: airgapped})
+}
+
+// ProbeHTTPMCPServerWithOptions executes ProbeHTTPMCPServer with injectable HTTP client,
+// API key overrides, and configured secret env isolation.
+func ProbeHTTPMCPServerWithOptions(ctx context.Context, srv config.MCPServerConfig, opts HTTPMCPProbeOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	scrubber := opts.Scrubber
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
+
+	transport := strings.TrimSpace(srv.Transport)
+	if transport != "" && transport != config.MCPTransportHTTP {
+		return fmt.Errorf("unsupported MCP probe transport %q", transport)
+	}
+	if err := validateRuntimeHTTPURL(srv.URL, opts.Airgapped); err != nil {
+		return errors.New(scrubMCPProbeError(err.Error(), newMCPSecretRedactor(scrubber, nil)))
+	}
+	ep := strings.TrimSpace(srv.URL)
+	preset := strings.TrimSpace(srv.Preset)
+	if preset == "" {
+		preset = config.MCPPresetCustom
+	}
+
+	configuredSecretEnvs := make(map[string]struct{}, len(opts.ConfiguredSecretEnvs))
+	for _, k := range opts.ConfiguredSecretEnvs {
+		if u := strings.ToUpper(strings.TrimSpace(k)); u != "" {
+			configuredSecretEnvs[u] = struct{}{}
+		}
+	}
+	profileNames := make(map[string]struct{}, len(opts.ProfileNames))
+	for _, n := range opts.ProfileNames {
+		if trimmed := strings.TrimSpace(n); trimmed != "" {
+			profileNames[trimmed] = struct{}{}
+		}
+	}
+
+	hdrs := make(map[string]string, len(srv.Headers)+2)
+	var exactSecrets []string
+	if len(srv.Headers) > 0 {
+		keys := make([]string, 0, len(srv.Headers))
+		for k := range srv.Headers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := srv.Headers[k]
+			if hasCRLFNUL(k) || hasCRLFNUL(v) {
+				return errors.New("MCP header contains CR/LF/NUL")
+			}
+			canon := http.CanonicalHeaderKey(strings.TrimSpace(k))
+			if canon == "" || config.IsForbiddenMCPHeader(canon) {
+				return fmt.Errorf("forbidden MCP header %q", canon)
+			}
+			hdrs[canon] = v
+			if redact.IsSensitiveKey(canon) && len(v) >= minExactSecretChars {
+				exactSecrets = append(exactSecrets, v)
+			}
+		}
+	}
+
+	if apiKeyEnv := strings.TrimSpace(srv.APIKeyEnv); apiKeyEnv != "" {
+		if isBlockedMCPEnv(apiKeyEnv, configuredSecretEnvs) {
+			return fmt.Errorf("forbidden credential env var %q", apiKeyEnv)
+		}
+		apiKey := resolveMCPUserSecret(apiKeyEnv, opts.APIKeys, profileNames)
+		if apiKey == "" {
+			return fmt.Errorf("environment variable %s is not set", apiKeyEnv)
+		}
+		if hasCRLFNUL(apiKey) || hasCRLFNUL(srv.APIKeyHeader) || hasCRLFNUL(srv.AuthPrefix) {
+			return errors.New("resolved API key or auth header contains CR/LF/NUL")
+		}
+		hName := strings.TrimSpace(srv.APIKeyHeader)
+		authPrefix := srv.AuthPrefix
+		if hName == "" {
+			defH, defP := defaultPresetAuth(preset)
+			hName = defH
+			if authPrefix == "" {
+				authPrefix = defP
+			}
+		}
+		hName = http.CanonicalHeaderKey(hName)
+		if config.IsForbiddenMCPHeader(hName) {
+			return fmt.Errorf("forbidden MCP header %q", hName)
+		}
+		hdrs[hName] = authPrefix + apiKey
+		exactSecrets = append(exactSecrets, apiKey)
+		if authPrefix != "" {
+			exactSecrets = append(exactSecrets, authPrefix+apiKey)
+		}
+	}
+
+	if bearerEnv := strings.TrimSpace(srv.BearerTokenEnv); bearerEnv != "" {
+		if isBlockedMCPEnv(bearerEnv, configuredSecretEnvs) {
+			return fmt.Errorf("forbidden credential env var %q", bearerEnv)
+		}
+		bearer := resolveMCPUserSecret(bearerEnv, opts.APIKeys, profileNames)
+		if bearer == "" {
+			return fmt.Errorf("environment variable %s is not set", bearerEnv)
+		}
+		if hasCRLFNUL(bearer) {
+			return errors.New("resolved bearer token contains CR/LF/NUL")
+		}
+		hdrs["Authorization"] = "Bearer " + bearer
+		exactSecrets = append(exactSecrets, bearer)
+	}
+
+	name := config.SanitizeMCPIdentifier(srv.Name)
+	if name == "" {
+		name = "probe"
+	}
+	timeout := min(time.Duration(clampMCPTimeoutSeconds(srv.TimeoutSeconds))*time.Second, mcpDiscoveryTimeout)
+	ts := newStreamableMCPToolset(streamableMCPConfig{
+		name:         name,
+		preset:       preset,
+		endpoint:     ep,
+		headers:      hdrs,
+		exactSecrets: exactSecrets,
+		timeout:      timeout,
+		airgapped:    opts.Airgapped,
+		httpClient:   opts.HTTPClient,
+		scrubber:     scrubber,
+	})
+	defer func() { _ = ts.Close() }()
+
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return ts.probeInitialize(probeCtx)
+}
+
+// ProbeDeveloperKnowledgeMCP probes the managed Google Developer Knowledge Streamable HTTP
+// MCP endpoint using hardened transport, exact-secret redaction, body discard, and session cleanup.
+func ProbeDeveloperKnowledgeMCP(ctx context.Context, dk config.DeveloperKnowledgeConfig, apiKey string, airgapped bool, httpClient *http.Client) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rawEndpoint := strings.TrimSpace(dk.Endpoint)
+	if rawEndpoint == "" {
+		rawEndpoint = devKnowledgeEndpoint
+	}
+	if err := validateRuntimeHTTPURL(rawEndpoint, airgapped); err != nil {
+		return errors.New(scrubMCPProbeError(err.Error(), newMCPSecretRedactor(redact.DefaultScrubber(), []string{apiKey})))
+	}
+	if strings.TrimSpace(apiKey) == "" {
+		return errors.New("Developer Knowledge API key is not set")
+	}
+	if hasCRLFNUL(apiKey) {
+		return errors.New("Developer Knowledge API key contains CR/LF/NUL")
+	}
+	ts := newStreamableMCPToolset(streamableMCPConfig{
+		name:           devKnowledgeName,
+		preset:         config.MCPPresetCustom,
+		isDevKnowledge: true,
+		endpoint:       rawEndpoint,
+		headers:        map[string]string{"X-Goog-Api-Key": apiKey},
+		exactSecrets:   []string{apiKey},
+		timeout:        mcpDiscoveryTimeout,
+		airgapped:      airgapped,
+		httpClient:     httpClient,
+		scrubber:       redact.DefaultScrubber(),
+	})
+	defer func() { _ = ts.Close() }()
+
+	probeCtx, cancel := context.WithTimeout(ctx, mcpDiscoveryTimeout)
+	defer cancel()
+	return ts.probeInitialize(probeCtx)
+}
+
+func (ts *streamableMCPToolset) probeInitialize(ctx context.Context) error {
+	reqID := ts.nextID.Add(1)
+	payload := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      reqID,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": mcpProtocolVersion,
+			"capabilities":    map[string]any{},
+			"clientInfo": map[string]any{
+				"name":    "kais",
+				"version": "0.2.0-dev",
+			},
+		},
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return errors.New(scrubMCPProbeError(err.Error(), ts.redactor))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.cfg.endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return errors.New(scrubMCPProbeError(err.Error(), ts.redactor))
+	}
+	ts.applyHeaders(req, "")
+
+	resp, err := ts.client.Do(req)
+	if err != nil {
+		return errors.New(scrubMCPProbeError(err.Error(), ts.redactor))
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respSessID := strings.TrimSpace(resp.Header.Get("MCP-Session-Id"))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("MCP HTTP %d", resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusAccepted {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	} else {
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(ct, "text/event-stream") {
+			rpc, sseErr := readSSEResponseByID(resp.Body, reqID, true)
+			if sseErr != nil {
+				return errors.New(scrubMCPProbeError(sseErr.Error(), ts.redactor))
+			}
+			if rpc != nil && rpc.Error != nil {
+				return fmt.Errorf("MCP error %d: %s", rpc.Error.Code, scrubMCPProbeError(rpc.Error.Message, ts.redactor))
+			}
+		} else {
+			rawResp, rErr := io.ReadAll(io.LimitReader(resp.Body, maxMCPSSETotalBytes))
+			if rErr != nil {
+				return errors.New(scrubMCPProbeError(rErr.Error(), ts.redactor))
+			}
+			if len(bytes.TrimSpace(rawResp)) > 0 {
+				var rpc mcpRPCResponse
+				if uErr := json.Unmarshal(rawResp, &rpc); uErr != nil {
+					return fmt.Errorf("parse MCP JSON-RPC response: %s", scrubMCPProbeError(uErr.Error(), ts.redactor))
+				}
+				if rpc.Error != nil {
+					return fmt.Errorf("MCP error %d: %s", rpc.Error.Code, scrubMCPProbeError(rpc.Error.Message, ts.redactor))
+				}
+			}
+		}
+	}
+
+	ts.mu.Lock()
+	ts.sessID = respSessID
+	ts.mu.Unlock()
+
+	if notifBytes, nErr := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/initialized",
+	}); nErr == nil {
+		if notifReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, ts.cfg.endpoint, bytes.NewReader(notifBytes)); rErr == nil {
+			ts.applyHeaders(notifReq, respSessID)
+			if notifResp, dErr := ts.client.Do(notifReq); dErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(notifResp.Body, 4096))
+				_ = notifResp.Body.Close()
+			}
+		}
+	}
+	return nil
+}
+
+func scrubMCPProbeError(raw string, r *mcpSecretRedactor) string {
+	cleaned := redact.SanitizeURLsInText(raw)
+	if r != nil {
+		cleaned = r.ScrubString(cleaned)
+	}
+	cleaned = redact.SanitizeURLsInText(cleaned)
+	return scrubAndTruncateMCPError(cleaned, r)
 }

@@ -2791,3 +2791,284 @@ func TestExtractCanvasDefaultAndViewCopyAllKindsAndSubModes(t *testing.T) {
 		t.Errorf("empty diff copy = (%q,%q), want Nothing to copy", got, msg)
 	}
 }
+
+// TestRenderHealthAndDashSRESixColumnWeightsAndNarrowWidthBounds verifies CO-14:
+// 6-column health and :dash sre tables (SEVERITY, AGE, ANALYZER, RESOURCE, TITLE, MESSAGE)
+// keep SEVERITY/AGE/ANALYZER compact (weight 1), prioritize MESSAGE expansion (weight 4),
+// and remain strictly bounded across narrow and wide widths.
+func TestRenderHealthAndDashSRESixColumnWeightsAndNarrowWidthBounds(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	obs5m := now.Add(-5 * time.Minute)
+
+	healthRep := &engine.HealthReport{
+		ClusterContext: "prod-gke",
+		Namespace:      "chaos-boss",
+		GeneratedAt:    now,
+		Score:          65,
+		Analyzers: []engine.AnalyzerSummary{
+			{Name: "pod_crash_oom", Status: engine.AnalyzerFindings, FindingCount: 1},
+			{Name: "k8s_upgrade_readiness", Status: engine.AnalyzerFindings, FindingCount: 1},
+			{Name: "deployment_rollout", Status: engine.AnalyzerFindings, FindingCount: 1},
+		},
+		Findings: []engine.Finding{
+			{
+				ID:         "f-runtime",
+				Analyzer:   "pod_crash_oom",
+				Category:   engine.FindingCategoryRuntime,
+				Severity:   engine.SeverityCritical,
+				Resource:   *samplePodRef("chaos-boss", "payments-api-7f8b9c-x4k2p"),
+				Title:      "CrashLoopBackOff",
+				Message:    "Container payments-api exited with OOMKilled (exit 137) after 5 restarts in the last 10m window",
+				ObservedAt: &obs5m,
+			},
+			{
+				ID:       "f-upgrade",
+				Analyzer: "k8s_upgrade_readiness",
+				Category: engine.FindingCategoryUpgrade,
+				Severity: engine.SeverityWarning,
+				Resource: engine.ResourceRef{Version: "v1", Resource: "validatingwebhookconfigurations", Name: "gatekeeper-validating-webhook"},
+				Title:    "Admission Webhook Fail-Closed",
+				Message:  "Webhook intercepts core control-plane pods without kube-system namespaceSelector exclusion",
+			},
+			{
+				ID:       "f-legacy",
+				Analyzer: "deployment_rollout",
+				Category: engine.FindingCategoryRuntime,
+				Severity: engine.SeverityWarning,
+				Resource: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "chaos-boss", Name: "checkout-worker"},
+				Title:    "ProgressDeadlineExceeded",
+				Message:  "ReplicaSet checkout-worker-6d94f timed out waiting for ready pods across all availability zones",
+			},
+		},
+	}
+
+	sreRep := &engine.HealthReport{
+		ClusterContext: "prod-gke",
+		Namespace:      "chaos-boss",
+		GeneratedAt:    now,
+		Score:          70,
+		Analyzers: []engine.AnalyzerSummary{
+			{Name: "pod_crash_oom", Status: engine.AnalyzerFindings, FindingCount: 1},
+			{Name: "deployment_rollout", Status: engine.AnalyzerFindings, FindingCount: 1},
+		},
+		Findings: []engine.Finding{healthRep.Findings[0], healthRep.Findings[2]},
+	}
+
+	healthView := engine.FormatHealthView(healthRep, "Cluster Health Report", engine.TierLocalFast, "tier0-local", nil)
+	sreView := engine.FormatDashSREViewWithOptions(sreRep, 12, engine.DashSREOptions{IncludeAll: false, HiddenAdvisories: 3}, "tier0-local")
+
+	measureSixColSpans := func(t *testing.T, label, plain string) map[string]int {
+		t.Helper()
+		headers := []string{"SEVERITY", "AGE", "ANALYZER", "RESOURCE", "TITLE", "MESSAGE"}
+		for _, line := range strings.Split(plain, "\n") {
+			allFound := true
+			cols := make([]int, len(headers))
+			for i, h := range headers {
+				idx := strings.Index(line, h)
+				if idx < 0 {
+					allFound = false
+					break
+				}
+				cols[i] = lipgloss.Width(line[:idx])
+			}
+			if !allFound {
+				continue
+			}
+			for i := 1; i < len(cols); i++ {
+				if cols[i] <= cols[i-1] {
+					t.Fatalf("%s: header columns out of order %v in %q", label, cols, line)
+				}
+			}
+			lineW := lipgloss.Width(line)
+			spans := make(map[string]int, len(headers))
+			for i, h := range headers {
+				if i+1 < len(headers) {
+					spans[h] = cols[i+1] - cols[i] - 1
+				} else {
+					spans[h] = lineW - cols[i]
+				}
+			}
+			return spans
+		}
+		t.Fatalf("%s: missing full 6-column header row in:\n%s", label, plain)
+		return nil
+	}
+
+	views := []struct {
+		name           string
+		view           *engine.ViewSpec
+		wantTexts      []string
+		wantWideSubStr string
+	}{
+		{name: "health", view: healthView, wantTexts: []string{"5m", "static", "-"}},
+		{name: "dash-sre", view: sreView, wantTexts: []string{"5m"}, wantWideSubStr: "3 advisory(ies) hidden"},
+	}
+
+	for _, vc := range views {
+		for _, w := range []int{40, 72, 80, 110, 140} {
+			res := tui.RenderCanvas(vc.view, tui.CanvasState{Cursor: 0}, theme, w, 26)
+			assertRenderBoundsAndClean(t, fmt.Sprintf("%s-w%d", vc.name, w), res.Content, w, 26)
+			if w < 72 {
+				continue
+			}
+			plain := tui.SanitizeMultiline(res.Content)
+			for _, want := range vc.wantTexts {
+				if !strings.Contains(plain, want) {
+					t.Errorf("%s width=%d missing %q in:\n%s", vc.name, w, want, plain)
+				}
+			}
+			if vc.wantWideSubStr != "" && w >= 110 && !strings.Contains(plain, vc.wantWideSubStr) {
+				t.Errorf("%s width=%d missing %q in:\n%s", vc.name, w, vc.wantWideSubStr, plain)
+			}
+			spans := measureSixColSpans(t, fmt.Sprintf("%s-w%d", vc.name, w), plain)
+			if spans["MESSAGE"] <= spans["ANALYZER"] {
+				t.Errorf("%s width=%d expected MESSAGE span (%d) > ANALYZER span (%d); spans=%v", vc.name, w, spans["MESSAGE"], spans["ANALYZER"], spans)
+			}
+			if spans["MESSAGE"] <= spans["RESOURCE"] {
+				t.Errorf("%s width=%d expected MESSAGE span (%d) > RESOURCE span (%d); spans=%v", vc.name, w, spans["MESSAGE"], spans["RESOURCE"], spans)
+			}
+			if spans["MESSAGE"] <= spans["TITLE"] {
+				t.Errorf("%s width=%d expected MESSAGE span (%d) > TITLE span (%d); spans=%v", vc.name, w, spans["MESSAGE"], spans["TITLE"], spans)
+			}
+			if spans["AGE"] > 8 {
+				t.Errorf("%s width=%d expected compact AGE span <= 8, got %d; spans=%v", vc.name, w, spans["AGE"], spans)
+			}
+			if spans["SEVERITY"] > 12 {
+				t.Errorf("%s width=%d expected compact SEVERITY span <= 12, got %d; spans=%v", vc.name, w, spans["SEVERITY"], spans)
+			}
+		}
+	}
+}
+
+// TestRenderPerformanceCanvasAndCopyUnavailableMetrics verifies Story 1 Scenario 1.2:
+// opt-in CFSDataUnavailable and MemoryHeadroomUnavailable render honest "n/a" (suppressing
+// fake 0.0%/100.0% bars) in both RenderCanvas and extractPerformanceCopy without breaking
+// legacy zero-valued AppPerformanceReport fixtures.
+func TestRenderPerformanceCanvasAndCopyUnavailableMetrics(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	t.Run("both CFS and memory headroom unavailable", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:  engine.ViewPerformanceCanvas,
+			Title: "Performance: prod/unbounded-worker",
+			Tier:  engine.TierLocalFast,
+			Performance: &engine.AppPerformanceReport{
+				Target:                    engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "unbounded-worker"},
+				CFSThrottlePct:            0,
+				CFSDataUnavailable:        true,
+				MemoryHeadroomPct:         100,
+				MemoryHeadroomUnavailable: true,
+				OOMCount24h:               0,
+				RestartVelocityPerHr:      0.5,
+				HPAMaxReplicas:            0,
+				HasPDB:                    false,
+			},
+		}
+
+		for _, dims := range [][2]int{{100, 22}, {56, 28}} {
+			res := tui.RenderCanvas(view, tui.CanvasState{}, theme, dims[0], dims[1])
+			assertRenderBoundsAndClean(t, fmt.Sprintf("perf-both-unavail-%dx%d", dims[0], dims[1]), res.Content, dims[0], dims[1])
+			plain := tui.SanitizeMultiline(res.Content)
+			if strings.Count(plain, "n/a") < 2 {
+				t.Errorf("width=%d expected 'n/a' in both CFS and Memory cards:\n%s", dims[0], plain)
+			}
+			if strings.Contains(plain, "0.0%") || strings.Contains(plain, "100.0%") {
+				t.Errorf("width=%d must not render placeholder 0.0%%/100.0%% when unavailable:\n%s", dims[0], plain)
+			}
+			if strings.ContainsAny(plain, "█░") {
+				t.Errorf("width=%d must suppress bar glyphs when CFS, Memory, and HPA have no bars:\n%s", dims[0], plain)
+			}
+		}
+
+		copyText, msg := tui.ExtractCanvasDefaultCopyForTest(view, 0, "")
+		if msg != "" {
+			t.Fatalf("ExtractCanvasDefaultCopyForTest msg = %q, want empty", msg)
+		}
+		if !strings.Contains(copyText, "CFS Throttling: n/a") {
+			t.Errorf("copy missing 'CFS Throttling: n/a':\n%s", copyText)
+		}
+		if !strings.Contains(copyText, "Memory Headroom: n/a") {
+			t.Errorf("copy missing 'Memory Headroom: n/a':\n%s", copyText)
+		}
+		if strings.Contains(copyText, "0.0%") || strings.Contains(copyText, "100.0%") {
+			t.Errorf("copy must not include placeholder 0.0%%/100.0%%:\n%s", copyText)
+		}
+		if viewCopy, _ := tui.ExtractCanvasViewCopyForTest(view, ""); viewCopy != copyText {
+			t.Errorf("ExtractCanvasViewCopyForTest diverged from default copy")
+		}
+	})
+
+	t.Run("CFS unavailable with pod-spec memory headroom available", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:  engine.ViewPerformanceCanvas,
+			Title: "Performance: prod/autopilot-api",
+			Tier:  engine.TierLocalFast,
+			Performance: &engine.AppPerformanceReport{
+				Target:                    engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "autopilot-api"},
+				CFSThrottlePct:            0,
+				CFSDataUnavailable:        true,
+				MemoryHeadroomPct:         25.0,
+				MemoryHeadroomUnavailable: false,
+				DegradedSources:           []string{"kubelet nodes/proxy RBAC denied"},
+			},
+		}
+
+		res := tui.RenderCanvas(view, tui.CanvasState{}, theme, 100, 22)
+		assertRenderBoundsAndClean(t, "perf-cfs-unavail", res.Content, 100, 22)
+		plain := tui.SanitizeMultiline(res.Content)
+		if !strings.Contains(plain, "n/a") || !strings.Contains(plain, "25.0%") {
+			t.Errorf("expected 'n/a' for CFS and '25.0%%' for memory headroom:\n%s", plain)
+		}
+		if strings.Contains(plain, "0.0%") {
+			t.Errorf("must not render placeholder 0.0%% for unavailable CFS:\n%s", plain)
+		}
+
+		copyText, msg := tui.ExtractCanvasDefaultCopyForTest(view, 0, "")
+		if msg != "" {
+			t.Fatalf("copy msg = %q", msg)
+		}
+		if !strings.Contains(copyText, "CFS Throttling: n/a") || !strings.Contains(copyText, "Memory Headroom: 25.0%") {
+			t.Errorf("unexpected copy output:\n%s", copyText)
+		}
+	})
+
+	t.Run("CFS available with unbounded memory headroom unavailable", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:  engine.ViewPerformanceCanvas,
+			Title: "Performance: prod/cpu-bound",
+			Tier:  engine.TierLocalFast,
+			Performance: &engine.AppPerformanceReport{
+				Target:                    engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "cpu-bound"},
+				CFSThrottlePct:            33.5,
+				CFSDataUnavailable:        false,
+				MemoryHeadroomPct:         100,
+				MemoryHeadroomUnavailable: true,
+			},
+		}
+
+		res := tui.RenderCanvas(view, tui.CanvasState{}, theme, 100, 22)
+		assertRenderBoundsAndClean(t, "perf-mem-unavail", res.Content, 100, 22)
+		plain := tui.SanitizeMultiline(res.Content)
+		if !strings.Contains(plain, "33.5%") || !strings.Contains(plain, "n/a") {
+			t.Errorf("expected '33.5%%' for CFS and 'n/a' for memory headroom:\n%s", plain)
+		}
+		if strings.Contains(plain, "100.0%") {
+			t.Errorf("must not render placeholder 100.0%% for unavailable memory headroom:\n%s", plain)
+		}
+
+		copyText, msg := tui.ExtractCanvasDefaultCopyForTest(view, 0, "")
+		if msg != "" {
+			t.Fatalf("copy msg = %q", msg)
+		}
+		if !strings.Contains(copyText, "CFS Throttling: 33.5%") || !strings.Contains(copyText, "Memory Headroom: n/a") {
+			t.Errorf("unexpected copy output:\n%s", copyText)
+		}
+	})
+}

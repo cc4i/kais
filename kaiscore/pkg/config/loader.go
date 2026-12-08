@@ -2,10 +2,15 @@ package config
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -13,11 +18,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gopkg.in/yaml.v3"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
 //go:embed schema/kais.v1alpha1.json
@@ -152,6 +159,10 @@ func Load(opts LoadOptions) (*Config, error) {
 		if err := validateAirgappedMCPServers(cfg.MCP.Servers); err != nil {
 			return nil, err
 		}
+	}
+
+	if opts.AutoBootstrap && len(cfg.AI.Profiles) == 0 {
+		applyAutoBootstrap(cfg, opts.OllamaProbe)
 	}
 
 	if cfg.K9sFallback.Enabled {
@@ -580,12 +591,6 @@ func isValidHTTPHeaderName(name string) bool {
 	return true
 }
 
-var (
-	reURLUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s'"]+@`)
-	reURLQuery    = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]+?)\?[^\s'"]*`)
-	reURLFragment = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]*?)#[^\s'"]*`)
-)
-
 func sanitizeURLForError(raw string) string {
 	if u, err := url.Parse(raw); err == nil && u.Scheme != "" {
 		clone := *u
@@ -599,14 +604,321 @@ func sanitizeURLForError(raw string) string {
 		clone.RawFragment = ""
 		return clone.String()
 	}
-	return sanitizeURLsInText(raw)
+	return redact.SanitizeURLsInText(raw)
 }
 
 func sanitizeURLsInText(s string) string {
-	s = reURLUserinfo.ReplaceAllString(s, "${1}<redacted>@")
-	s = reURLQuery.ReplaceAllString(s, "${1}?<redacted>")
-	s = reURLFragment.ReplaceAllString(s, "${1}")
-	return s
+	return redact.SanitizeURLsInText(s)
+}
+
+const (
+	ollamaProbeTimeout      = 300 * time.Millisecond
+	ollamaProbeMaxBodyBytes = 64 * 1024
+)
+
+func applyAutoBootstrap(cfg *Config, probe func(context.Context) (string, bool)) {
+	if cfg == nil || len(cfg.AI.Profiles) > 0 {
+		return
+	}
+	if !cfg.Airgapped {
+		if strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" {
+			setAutoProfile(cfg, engine.ModelProfile{
+				Name:      "auto-gemini",
+				Provider:  engine.ProviderGemini,
+				Model:     DefaultAutoGeminiModel,
+				APIKeyEnv: "GEMINI_API_KEY",
+			})
+			return
+		}
+		if strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != "" {
+			setAutoProfile(cfg, engine.ModelProfile{
+				Name:      "auto-gemini",
+				Provider:  engine.ProviderGemini,
+				Model:     DefaultAutoGeminiModel,
+				APIKeyEnv: "GOOGLE_API_KEY",
+			})
+			return
+		}
+		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
+			setAutoProfile(cfg, engine.ModelProfile{
+				Name:      "auto-anthropic",
+				Provider:  engine.ProviderAnthropic,
+				Model:     DefaultAutoAnthropicModel,
+				APIKeyEnv: "ANTHROPIC_API_KEY",
+			})
+			return
+		}
+	}
+	if probe != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ollamaProbeTimeout)
+		defer cancel()
+		if model, ok := probe(ctx); ok && strings.TrimSpace(model) != "" {
+			setAutoProfile(cfg, engine.ModelProfile{
+				Name:     "auto-ollama",
+				Provider: engine.ProviderOpenAICompat,
+				Model:    strings.TrimSpace(model),
+				BaseURL:  DefaultOllamaBaseURL,
+			})
+		}
+	}
+}
+
+func setAutoProfile(cfg *Config, prof engine.ModelProfile) {
+	if cfg.AI.Profiles == nil {
+		cfg.AI.Profiles = make(map[string]engine.ModelProfile, 1)
+	}
+	cfg.AI.Profiles[prof.Name] = prof
+	cfg.AI.DefaultProfile = prof.Name
+	cfg.AI.System2Profile = prof.Name
+	cfg.AI.AutoBootstrapped = true
+}
+
+// DefaultOllamaProbe probes the loopback Ollama /api/tags endpoint with strict bounds.
+func DefaultOllamaProbe(ctx context.Context) (string, bool) {
+	return ProbeOllamaTagsURL(ctx, DefaultOllamaTagsURL)
+}
+
+// ProbeOllamaTagsURL probes an Ollama /api/tags endpoint strictly on loopback with zero redirects,
+// a 300ms bound, and a 64 KiB body cap, returning the lexicographically first model name.
+func ProbeOllamaTagsURL(ctx context.Context, tagsURL string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(tagsURL))
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	host := normalizeHost(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	if host != "localhost" {
+		addr, parseErr := netip.ParseAddr(host)
+		if parseErr != nil || !addr.WithZone("").Unmap().IsLoopback() {
+			return "", false
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, ollamaProbeTimeout)
+	defer cancel()
+
+	dialer := &net.Dialer{Timeout: ollamaProbeTimeout}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			h, port, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				return nil, splitErr
+			}
+			ips, lookupErr := net.DefaultResolver.LookupNetIP(dctx, "ip", h)
+			if lookupErr != nil || len(ips) == 0 {
+				return nil, errors.New("loopback lookup failed")
+			}
+			for _, ip := range ips {
+				unmapped := ip.WithZone("").Unmap()
+				if !unmapped.IsLoopback() {
+					return nil, errors.New("non-loopback ollama target blocked")
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, dialErr := dialer.DialContext(dctx, network, net.JoinHostPort(ip.WithZone("").Unmap().String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+				if dctx.Err() != nil {
+					return nil, dctx.Err()
+				}
+			}
+			return nil, lastErr
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Timeout:   ollamaProbeTimeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, ollamaProbeMaxBodyBytes+1))
+	if err != nil || len(body) > ollamaProbeMaxBodyBytes {
+		return "", false
+	}
+
+	var parsed struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", false
+	}
+	names := make([]string, 0, len(parsed.Models))
+	for _, m := range parsed.Models {
+		if n := strings.TrimSpace(m.Name); n != "" {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		return "", false
+	}
+	sort.Strings(names)
+	return names[0], true
+}
+
+const starterKaisYAML = `apiVersion: kais.io/v1alpha1
+airgapped: false
+policy:
+  defaultMode: observe
+redaction:
+  mode: safe-projection
+ai:
+  defaultProfile: gemini
+  system2Profile: gemini
+  asyncEnrichment: true
+  googleSearch: true
+  profiles:
+    gemini:
+      provider: gemini
+      model: ` + DefaultAutoGeminiModel + `
+      apiKeyEnv: GEMINI_API_KEY
+    anthropic:
+      provider: anthropic
+      model: ` + DefaultAutoAnthropicModel + `
+      apiKeyEnv: ANTHROPIC_API_KEY
+    # Uncomment for local Ollama (works in --airgapped mode):
+    # local-ollama:
+    #   provider: openai-compat
+    #   model: gemma-4-26b-a4b-it
+    #   baseURL: ` + DefaultOllamaBaseURL + `
+mcp:
+  developerKnowledge:
+    enabled: true
+`
+
+// WriteStarterConfig writes a schema-valid starter kais.yaml (mode 0600, apiKeyEnv names only)
+// into dir, rejecting symlinked leaf config directories and symlink/non-regular target paths.
+func WriteStarterConfig(dir string, force bool) (string, error) {
+	resolved := strings.TrimSpace(dir)
+	if resolved == "" {
+		resolved = DefaultConfigDir()
+	}
+	if resolved == "" {
+		return "", errors.New("cannot resolve kais config directory")
+	}
+	resolved = filepath.Clean(resolved)
+
+	if info, err := os.Lstat(resolved); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to write starter config into symlinked config directory %s", resolved)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("config path %s is not a directory", resolved)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect config directory %s: %w", resolved, err)
+	}
+
+	if err := os.MkdirAll(resolved, 0o700); err != nil {
+		return "", fmt.Errorf("create config directory %s: %w", resolved, err)
+	}
+	if info, err := os.Lstat(resolved); err != nil {
+		return "", fmt.Errorf("verify config directory %s: %w", resolved, err)
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("refusing to write starter config into symlinked or non-directory path %s", resolved)
+	}
+
+	target := filepath.Join(resolved, "kais.yaml")
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", fmt.Errorf("refusing to overwrite symlink or non-regular file %s", target)
+		}
+		if !force {
+			return "", fmt.Errorf("starter config already exists at %s (re-run with --force to overwrite)", target)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect %s: %w", target, err)
+	}
+
+	if !force {
+		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // target validated locally against symlinks
+		if err != nil {
+			return "", fmt.Errorf("create %s: %w", target, err)
+		}
+		if _, err := f.WriteString(starterKaisYAML); err != nil {
+			_ = f.Close()
+			_ = os.Remove(target)
+			return "", fmt.Errorf("write %s: %w", target, err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(target)
+			return "", fmt.Errorf("sync %s: %w", target, err)
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(target)
+			return "", fmt.Errorf("close %s: %w", target, err)
+		}
+		return target, nil
+	}
+
+	tmp, err := os.CreateTemp(resolved, ".kais.yaml.tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp starter config in %s: %w", resolved, err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("chmod temp starter config: %w", err)
+	}
+	if _, err := tmp.WriteString(starterKaisYAML); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("write temp starter config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("sync temp starter config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("close temp starter config: %w", err)
+	}
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			_ = os.Remove(tmpPath)
+			return "", fmt.Errorf("refusing to overwrite symlink or non-regular file %s", target)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("re-verify %s: %w", target, err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("replace %s: %w", target, err)
+	}
+	return target, nil
 }
 
 func validateAirgappedMCPServers(servers []MCPServerConfig) error {

@@ -5963,6 +5963,7 @@ func TestModelMouseComposerExclusionEscPrecedenceAndDegenerateBounds(t *testing.
 	m := tui.NewModel(tui.Options{
 		Dispatcher:   disp,
 		InitialView:  ":po",
+		S2Label:      "gemini-3.8-flash",
 		MouseEnabled: true,
 		Clipboard:    clip,
 		Now:          clk.Now,
@@ -6337,6 +6338,135 @@ func TestModelDualTransportClipboardSizingRemoteAndFallback(t *testing.T) {
 		}
 		if !strings.HasPrefix(got, "SAFE\n") {
 			t.Fatalf("expected sanitized prefix SAFE\\n, got %q", got[:min(len(got), 40)])
+		}
+	})
+}
+
+// TestModelUnconfiguredKopilotDrawerRendersWrappedGuidanceWithin43Cols verifies Spec S1 Scenario 6.2:
+// when Kopilot is unconfigured or S2 is disabled (empty, "unconfigured", "key missing", "disabled",
+// or "airgap-blocked"), the empty Kopilot drawer never displays "Kopilot ready" and renders
+// concise 3-line wrapped guidance cleanly inside default 120-col split innerW <= 43 without clipping.
+func TestModelUnconfiguredKopilotDrawerRendersWrappedGuidanceWithin43Cols(t *testing.T) {
+	t.Parallel()
+
+	extractKopilotTranscriptLines := func(t *testing.T, rendered string, termW int) []string {
+		t.Helper()
+		plain := tui.SanitizeMultiline(rendered)
+		divX := (termW * 62) / 100
+		var lines []string
+		inTranscript := false
+		for _, row := range strings.Split(plain, "\n") {
+			runes := []rune(row)
+			if len(runes) <= divX+2 {
+				continue
+			}
+			right := string(runes[divX+1:])
+			if strings.HasPrefix(right, "│") && strings.HasSuffix(right, "│") {
+				inner := strings.TrimSuffix(strings.TrimPrefix(right, "│"), "│")
+				trimmed := strings.TrimSpace(inner)
+				if strings.HasPrefix(trimmed, "Session:") {
+					inTranscript = true
+					continue
+				}
+				if strings.HasPrefix(trimmed, "╭") && strings.Contains(trimmed, "Ask Kopilot") {
+					break
+				}
+				if inTranscript && trimmed != "" {
+					lines = append(lines, trimmed)
+				}
+			}
+		}
+		return lines
+	}
+
+	unconfiguredCases := []struct {
+		name    string
+		s2Label string
+	}{
+		{name: "empty_default", s2Label: ""},
+		{name: "unconfigured", s2Label: "unconfigured"},
+		{name: "key_missing", s2Label: "key missing"},
+		{name: "disabled", s2Label: "disabled"},
+		{name: "airgap_blocked", s2Label: "airgap-blocked"},
+	}
+
+	for _, tc := range unconfiguredCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			disp := newFakeDispatcher("dev-gke", "payments")
+			m := tui.NewModel(tui.Options{
+				Dispatcher:  disp,
+				InitialView: ":po",
+				S2Label:     tc.s2Label,
+			})
+			initAndResize(t, m, 120, 30)
+
+			raw120 := m.View().Content
+			assertRenderBoundsAndClean(t, "unconfigured-120-"+tc.name, raw120, 120, 30)
+			plain120 := tui.SanitizeMultiline(raw120)
+			if strings.Contains(plain120, "Kopilot ready") {
+				t.Fatalf("%s: unconfigured drawer must NOT display 'Kopilot ready':\n%s", tc.name, plain120)
+			}
+			if !strings.Contains(plain120, "Tier-0 Only") {
+				t.Errorf("%s: expected 'Tier-0 Only' Kopilot pane badge in:\n%s", tc.name, plain120)
+			}
+
+			tLines := extractKopilotTranscriptLines(t, raw120, 120)
+			if len(tLines) != 3 {
+				t.Fatalf("%s: expected 3-line wrapped Kopilot guidance at 120-col split (innerW=43), got %d lines: %q", tc.name, len(tLines), tLines)
+			}
+			for i, l := range tLines {
+				if w := lipgloss.Width(l); w > 43 {
+					t.Errorf("%s: line %d exceeds innerW=43 (width=%d): %q", tc.name, i, w, l)
+				}
+				if strings.Contains(l, "…") {
+					t.Errorf("%s: line %d unexpectedly clipped with ellipsis: %q", tc.name, i, l)
+				}
+			}
+			joined := strings.Join(tLines, " ")
+			for _, want := range []string{"Tier-0 mode", "GEMINI_API_KEY", "ANTHROPIC_API_KEY", "Ollama", "kais init", "kais doctor"} {
+				if !strings.Contains(joined, want) {
+					t.Errorf("%s: unconfigured guidance missing %q in %q", tc.name, want, joined)
+				}
+			}
+
+			// Narrower split (100x30 -> right innerW = 35): wraps cleanly without clipping or overflow.
+			sendAndDrain(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
+			raw100 := m.View().Content
+			assertRenderBoundsAndClean(t, "unconfigured-100-"+tc.name, raw100, 100, 30)
+			narrowLines := extractKopilotTranscriptLines(t, raw100, 100)
+			narrowJoined := strings.Join(narrowLines, " ")
+			for i, l := range narrowLines {
+				if w := lipgloss.Width(l); w > 35 {
+					t.Errorf("%s: narrow line %d exceeds innerW=35 (width=%d): %q", tc.name, i, w, l)
+				}
+				if strings.Contains(l, "…") {
+					t.Errorf("%s: narrow line %d clipped with ellipsis instead of wrapping: %q", tc.name, i, l)
+				}
+			}
+			for _, want := range []string{"GEMINI_API_KEY", "ANTHROPIC_API_KEY", "kais init", "kais doctor"} {
+				if !strings.Contains(narrowJoined, want) {
+					t.Errorf("%s: narrow wrapped guidance missing %q in %q", tc.name, want, narrowJoined)
+				}
+			}
+		})
+	}
+
+	t.Run("configured_s2_keeps_kopilot_ready_copy", func(t *testing.T) {
+		t.Parallel()
+		disp := newFakeDispatcher("dev-gke", "payments")
+		m := tui.NewModel(tui.Options{
+			Dispatcher:  disp,
+			InitialView: ":po",
+			S2Label:     "gemini-3.8-flash",
+		})
+		initAndResize(t, m, 120, 30)
+		plain := tui.SanitizeMultiline(m.View().Content)
+		if !strings.Contains(plain, "Kopilot ready") || !strings.Contains(plain, "● Ready") {
+			t.Fatalf("configured S2 must keep 'Kopilot ready' and '● Ready' badge:\n%s", plain)
+		}
+		if strings.Contains(plain, "Tier-0 mode (no AI model configured)") {
+			t.Errorf("configured S2 must not render unconfigured guidance:\n%s", plain)
 		}
 	})
 }

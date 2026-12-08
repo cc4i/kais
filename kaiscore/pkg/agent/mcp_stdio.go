@@ -50,7 +50,7 @@ func buildBaselineStdioEnv() []string {
 }
 
 func buildStdioMCPToolset(
-	sanitized string,
+	sanitized, preset string,
 	srv config.MCPServerConfig,
 	timeout time.Duration,
 	cfg RuntimeConfig,
@@ -115,6 +115,7 @@ func buildStdioMCPToolset(
 	argsCopy := append([]string(nil), srv.Args...)
 	return newStdioMCPToolset(stdioMCPConfig{
 		name:         sanitized,
+		preset:       preset,
 		command:      cmdPath,
 		args:         argsCopy,
 		env:          envSlice,
@@ -126,6 +127,7 @@ func buildStdioMCPToolset(
 
 type stdioMCPConfig struct {
 	name         string
+	preset       string
 	command      string
 	args         []string
 	env          []string
@@ -274,7 +276,7 @@ func (ts *stdioMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error)
 	tools := make([]tool.Tool, 0, len(listed))
 	seenExposed := make(map[string]struct{}, len(listed))
 	for _, mt := range listed {
-		if isUnsafeMCPTool(mt.Name, mt.Annotations) {
+		if isUnsafeMCPToolForPreset(mt.Name, mt.Annotations, ts.cfg.preset) {
 			continue
 		}
 		exposedName, ok := formatMCPToolName(ts.cfg.name, false, mt.Name)
@@ -302,6 +304,7 @@ func (ts *stdioMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error)
 		tools = append(tools, &remoteMCPTool{
 			name:        exposedName,
 			remoteName:  mt.Name,
+			preset:      ts.cfg.preset,
 			description: cleanDesc,
 			annotations: mt.Annotations,
 			decl:        decl,
