@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0](https://github.com/cc4i/kais/compare/v0.5.1...v0.6.0) (2026-12-08)
+
+
+### Features
+
+* **kopilot,tui:** overhaul Kopilot precision/skills/sessions and add pane-scoped clipboard copy ([5c6a859](https://github.com/cc4i/kais/commit/5c6a859c9340f5b24ed6575af5c5c8e3c3d370f0))
+* **kopilot,tui:** overhaul Kopilot precision/skills/sessions and add pane-scoped clipboard copy ([16b9ac9](https://github.com/cc4i/kais/commit/16b9ac9d71d741f8b7cd5d55607f440541778d0b))
+
 ## [0.5.1](https://github.com/cc4i/kais/compare/v0.5.0...v0.5.1) (2026-12-07)
 
 
