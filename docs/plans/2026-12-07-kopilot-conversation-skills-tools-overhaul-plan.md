@@ -1,7 +1,8 @@
 ---
 slug: kopilot-conversation-skills-tools-overhaul
 kind: plan
-status: in-progress
+status: shipped
+shipped: 16b9ac9
 parent: docs/specs/2026-12-07-kopilot-conversation-skills-tools-overhaul-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-07-kopilot-conversation-skills-tools-overhaul-design.
 **Linked Spec**: [`docs/specs/2026-12-07-kopilot-conversation-skills-tools-overhaul-design.md`](../specs/2026-12-07-kopilot-conversation-skills-tools-overhaul-design.md)  
 **Author**: @engineer  
 **Date**: 2026-12-07  
-**Status**: In Progress (Approved by @cc4i on 2026-12-07)
+**Status**: Shipped (`16b9ac9`)
 
 ---
 
@@ -129,7 +130,7 @@ parent: docs/specs/2026-12-07-kopilot-conversation-skills-tools-overhaul-design.
 - [x] **Step 5.1**: Finalize `docs/FEATURE-MAP.md` with all Milestone 014 surfaces and add Milestone 014 to `docs/plans/00-ROADMAP.md`.
 - [x] **Step 5.2**: Run `make docs-index && make verify && make eval && make build-cli && make build && make cover`.
 - [x] **Step 5.3**: Verify binary size (`bin/kais-cli < 35 MiB`), zero `TODO:`/`FIXME:`, `>= 80%` core coverage, and run independent read-only verifier (`.agents/agents/verifier.md`) before PR creation (`VERDICT: pass`, Pass 2 of 2, `0` Blockers, `0` Importants).
-- [ ] **Step 5.4**: Commit changes on `feat/kopilot-conversation-skills-tools-overhaul`, open PR, merge via `gh pr merge --merge`, and stamp `status: shipped` with the merge SHA.
+- [x] **Step 5.4**: Commit changes on `feat/kopilot-conversation-skills-tools-overhaul`, open PR, merge via `gh pr merge --merge`, and stamp `status: shipped` with the merge SHA.
 
 ---
 

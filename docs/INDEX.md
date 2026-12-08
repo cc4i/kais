@@ -45,7 +45,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 |---|---|---|---|
 | [2026-12-07-kopilot-conversation-skills-tools-overhaul-intent.md](intent/2026-12-07-kopilot-conversation-skills-tools-overhaul-intent.md) | intent | accepted | - |
 | [2026-12-07-kopilot-conversation-skills-tools-overhaul-design.md](specs/2026-12-07-kopilot-conversation-skills-tools-overhaul-design.md) | spec | approved | - |
-| [2026-12-07-kopilot-conversation-skills-tools-overhaul-plan.md](plans/2026-12-07-kopilot-conversation-skills-tools-overhaul-plan.md) | plan | in-progress | - |
+| [2026-12-07-kopilot-conversation-skills-tools-overhaul-plan.md](plans/2026-12-07-kopilot-conversation-skills-tools-overhaul-plan.md) | plan | shipped | 16b9ac9 |
 
 ## kopilot-live-voice-steering
 
@@ -159,7 +159,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 |---|---|---|---|
 | [2026-12-07-tui-pane-selection-clipboard-copy-intent.md](intent/2026-12-07-tui-pane-selection-clipboard-copy-intent.md) | intent | accepted | - |
 | [2026-12-07-tui-pane-selection-clipboard-copy-design.md](specs/2026-12-07-tui-pane-selection-clipboard-copy-design.md) | spec | approved | - |
-| [2026-12-07-tui-pane-selection-clipboard-copy-plan.md](plans/2026-12-07-tui-pane-selection-clipboard-copy-plan.md) | plan | in-progress | - |
+| [2026-12-07-tui-pane-selection-clipboard-copy-plan.md](plans/2026-12-07-tui-pane-selection-clipboard-copy-plan.md) | plan | shipped | 16b9ac9 |
 
 ## tui-ux-resize-header-models-palette
 

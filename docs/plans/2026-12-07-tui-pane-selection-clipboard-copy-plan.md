@@ -1,7 +1,8 @@
 ---
 slug: tui-pane-selection-clipboard-copy
 kind: plan
-status: in-progress
+status: shipped
+shipped: 16b9ac9
 parent: docs/specs/2026-12-07-tui-pane-selection-clipboard-copy-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-07-tui-pane-selection-clipboard-copy-design.md
 **Linked Spec**: [`docs/specs/2026-12-07-tui-pane-selection-clipboard-copy-design.md`](../specs/2026-12-07-tui-pane-selection-clipboard-copy-design.md)  
 **Author**: @engineer  
 **Date**: 2026-12-07  
-**Status**: In Progress (Approved by @cc4i on 2026-12-07)  
+**Status**: Shipped (`16b9ac9`)  
 
 ---
 
@@ -95,7 +96,7 @@ parent: docs/specs/2026-12-07-tui-pane-selection-clipboard-copy-design.md
 
 - [x] **Step 4.1**: Update `docs/FEATURE-MAP.md` (Section 4) and `docs/plans/00-ROADMAP.md` (move Milestone 015 into Active Release table), then run `make docs-index`.
 - [x] **Step 4.2**: Run full verification harness: `make verify`, `make eval` (`47/47`), `make audit`, `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`, `make check-bands`, `make build-cli` (`< 35 MiB`), `make build`, and `make cover` (`>= 80%`).
-- [ ] **Step 4.3**: Run independent read-only PR Verifier (`.agents/agents/verifier.md`) and resolve any findings before commit/PR creation.
+- [x] **Step 4.3**: Run independent read-only PR Verifier (`.agents/agents/verifier.md`) and resolve any findings before commit/PR creation.
 
 ---
 
