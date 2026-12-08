@@ -24,13 +24,22 @@ const (
 )
 
 type tier0DoneMsg struct {
-	reqID        uint64
-	view         *engine.ViewSpec
-	err          error
-	originCmd    string
-	originTarget *engine.ResourceRef
-	pushHistory  bool
-	prevCluster  string
+	reqID         uint64
+	view          *engine.ViewSpec
+	err           error
+	originCmd     string
+	originTarget  *engine.ResourceRef
+	pushHistory   bool
+	prevCluster   string
+	isLiveRefresh bool
+}
+
+type clipboardDoneMsg struct {
+	reqID         uint64
+	text          string
+	truncated     bool
+	fallbackOSC52 bool
+	err           error
 }
 
 type aiDeltaMsg struct {
@@ -61,6 +70,14 @@ type liveTickMsg struct {
 	seq uint64
 }
 
+type sessionHistoryLoadedMsg struct {
+	reqID     uint64
+	sessionID string
+	messages  []engine.SessionMessage
+	existed   bool
+	err       error
+}
+
 func runTier0Cmd(
 	reqCtx context.Context,
 	cancel context.CancelFunc,
@@ -71,18 +88,51 @@ func runTier0Cmd(
 	originTarget *engine.ResourceRef,
 	pushHistory bool,
 	prevCluster string,
+	isLiveRefresh bool,
 ) tea.Cmd {
 	return func() tea.Msg {
 		defer cancel()
 		view, err := disp.Dispatch(reqCtx, act, nil)
 		return tier0DoneMsg{
-			reqID:        reqID,
-			view:         view,
-			err:          err,
-			originCmd:    originCmd,
-			originTarget: cloneResourceRef(originTarget),
-			pushHistory:  pushHistory,
-			prevCluster:  prevCluster,
+			reqID:         reqID,
+			view:          view,
+			err:           err,
+			originCmd:     originCmd,
+			originTarget:  cloneResourceRef(originTarget),
+			pushHistory:   pushHistory,
+			prevCluster:   prevCluster,
+			isLiveRefresh: isLiveRefresh,
+		}
+	}
+}
+
+func runLocalClipboardCmd(
+	reqCtx context.Context,
+	cancel context.CancelFunc,
+	reqID uint64,
+	writer ClipboardWriter,
+	text string,
+	truncated bool,
+	fallbackOSC52 bool,
+) tea.Cmd {
+	return func() tea.Msg {
+		defer cancel()
+		if writer == nil {
+			return clipboardDoneMsg{
+				reqID:         reqID,
+				text:          text,
+				truncated:     truncated,
+				fallbackOSC52: fallbackOSC52,
+				err:           ErrClipboardUnavailable,
+			}
+		}
+		err := writer.WriteLocal(reqCtx, text)
+		return clipboardDoneMsg{
+			reqID:         reqID,
+			text:          text,
+			truncated:     truncated,
+			fallbackOSC52: fallbackOSC52,
+			err:           err,
 		}
 	}
 }
@@ -182,4 +232,38 @@ func scheduleLiveTickCmd(seq uint64, interval time.Duration) tea.Cmd {
 	return tea.Tick(interval, func(time.Time) tea.Msg {
 		return liveTickMsg{seq: seq}
 	})
+}
+
+func loadSessionHistoryCmd(
+	reqCtx context.Context,
+	cancel context.CancelFunc,
+	reqID uint64,
+	catalog engine.SessionCatalogProvider,
+	sessionID string,
+) tea.Cmd {
+	return func() tea.Msg {
+		defer cancel()
+		if catalog == nil {
+			return sessionHistoryLoadedMsg{reqID: reqID, sessionID: sessionID}
+		}
+		msgs, err := catalog.LoadSessionHistory(reqCtx, sessionID, 50)
+		existed := len(msgs) > 0
+		if err == nil && !existed {
+			if list, lErr := catalog.ListSessions(reqCtx, sessionID); lErr == nil {
+				for _, s := range list {
+					if s.ID == sessionID {
+						existed = true
+						break
+					}
+				}
+			}
+		}
+		return sessionHistoryLoadedMsg{
+			reqID:     reqID,
+			sessionID: sessionID,
+			messages:  msgs,
+			existed:   existed,
+			err:       err,
+		}
+	}
 }

@@ -5,7 +5,14 @@ description: Diagnose Kubernetes container OOMKilled (ExitCode 137) events, work
 
 # OOMKill Triage Runbook
 
-1. Inspect `pod_crash_oom` findings and `pkg/signals` `MemoryHeadroomPct` + `OOMCount24h`.
-2. Distinguish sudden memory spikes from gradual leaks by comparing container restart cadence and working-set trends.
-3. Check JVM/Go/Node heap flags (`GOMEMLIMIT`, `-XX:MaxRAMPercentage`) against container `resources.limits.memory`.
-4. Propose safe memory limit bump or heap tuning under `propose` policy with Server-Side DryRunAll preview.
+## When to use
+- Use when a Pod or container exits with code `137` (`OOMKilled`), shows high working-set memory usage, low memory headroom, or recurring memory-driven restarts.
+
+## When NOT to use
+- Do not use for non-memory crashes, pending scheduling failures, or conceptual memory-limit questions where no live workload is being investigated.
+
+## Workflow
+1. Inspect workload memory saturation via `get_workload_perf` (`MemoryHeadroomPct`, `OOMCount24h`, `RestartVelocityPerHr`, `ExitCodes`) and optionally scope cluster findings via `get_cluster_health(namespace=..., analyzers=["pod_crash_oom"])`.
+2. Inspect the workload or Pod manifest via `get_resource` to compare container `resources.requests.memory` and `resources.limits.memory` against runtime heap flags (`GOMEMLIMIT`, `-XX:MaxRAMPercentage`, `--max-old-space-size`).
+3. Fetch scrubbed logs via `get_pod_logs(namespace=..., pod=..., previous=true)` to distinguish sudden allocation spikes from gradual memory leaks.
+4. Propose a safe memory limit adjustment or heap flag update strictly through `propose_resource_patch` (`DryRunAll`) before requesting explicit human confirmation via `apply_resource_patch`.

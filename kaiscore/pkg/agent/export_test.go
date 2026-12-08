@@ -13,3 +13,13 @@ func ScrubMapForTest(m map[string]any, s *redact.Scrubber) { scrubMapInPlace(m, 
 
 // ScrubViewSpecForTest exposes CapturedView scrubbing.
 func ScrubViewSpecForTest(v *engine.ViewSpec, s *redact.Scrubber) { scrubViewSpec(v, s) }
+
+// NewCallbackGuardForTest exposes CallbackGuard for unit tests verifying SystemInstruction auditing.
+func NewCallbackGuardForTest(s *redact.Scrubber) *CallbackGuard {
+	return newCallbackGuard(s, nil, nil)
+}
+
+// LoadedCountForTest returns the number of sessions lazily hydrated into memory.
+func (s *JSONLSessionService) LoadedCountForTest() int {
+	return s.loadedCount()
+}

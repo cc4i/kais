@@ -1,15 +1,18 @@
 package agent_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -21,11 +24,13 @@ import (
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
 
 	"github.com/cc4i/kais/kaiscore/pkg/agent"
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/health"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
@@ -2250,8 +2255,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 	// 1. Enabled + non-airgapped + DEVELOPERKNOWLEDGE_API_KEY env fallback activates skill & clean headers.
 	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "dk-fallback-key")
 	enabledRes, enabledBody := runCase(true, false, map[string]string{"gem": "gem-key"}, true)
-	if !slices.Contains(enabledRes.UsedSkills, "retrieving-developer-knowledge") || len(enabledRes.UsedSkills) != 6 {
-		t.Errorf("enabled UsedSkills = %v, want 6 skills including retrieving-developer-knowledge", enabledRes.UsedSkills)
+	if !slices.Contains(enabledRes.LoadedSkills, "retrieving-developer-knowledge") || len(enabledRes.LoadedSkills) != 6 {
+		t.Errorf("enabled LoadedSkills = %v, want 6 skills including retrieving-developer-knowledge", enabledRes.LoadedSkills)
 	}
 	if !strings.Contains(enabledBody, "retrieving-developer-knowledge") || !strings.Contains(enabledBody, "devknowledge_search_documents") {
 		t.Errorf("enabled Gemini request missing skill/tool catalog:\n%s", enabledBody)
@@ -2271,8 +2276,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 
 	// 2. Airgapped=true omits retrieving-developer-knowledge even with DEVELOPERKNOWLEDGE_API_KEY set.
 	airRes, airBody := runCase(true, true, map[string]string{"gem": "gem-key"}, false)
-	if slices.Contains(airRes.UsedSkills, "retrieving-developer-knowledge") || len(airRes.UsedSkills) != 5 {
-		t.Errorf("airgapped UsedSkills = %v, want 5 core SRE skills only", airRes.UsedSkills)
+	if slices.Contains(airRes.LoadedSkills, "retrieving-developer-knowledge") || len(airRes.LoadedSkills) != 5 {
+		t.Errorf("airgapped LoadedSkills = %v, want 5 core SRE skills only", airRes.LoadedSkills)
 	}
 	if strings.Contains(airBody, "retrieving-developer-knowledge") || strings.Contains(airBody, "devknowledge_") {
 		t.Errorf("airgapped Gemini request leaked devknowledge skill or tools")
@@ -2280,8 +2285,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 
 	// 3. Enabled=false omits retrieving-developer-knowledge.
 	disRes, disBody := runCase(false, false, map[string]string{"gem": "gem-key"}, false)
-	if slices.Contains(disRes.UsedSkills, "retrieving-developer-knowledge") || len(disRes.UsedSkills) != 5 {
-		t.Errorf("disabled UsedSkills = %v, want 5 core SRE skills only", disRes.UsedSkills)
+	if slices.Contains(disRes.LoadedSkills, "retrieving-developer-knowledge") || len(disRes.LoadedSkills) != 5 {
+		t.Errorf("disabled LoadedSkills = %v, want 5 core SRE skills only", disRes.LoadedSkills)
 	}
 	if strings.Contains(disBody, "retrieving-developer-knowledge") {
 		t.Errorf("disabled Gemini request leaked retrieving-developer-knowledge")
@@ -2290,8 +2295,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 	// 4. Empty API key omits retrieving-developer-knowledge.
 	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "")
 	noKeyRes, noKeyBody := runCase(true, false, map[string]string{"gem": "gem-key"}, false)
-	if slices.Contains(noKeyRes.UsedSkills, "retrieving-developer-knowledge") || len(noKeyRes.UsedSkills) != 5 {
-		t.Errorf("unkeyed UsedSkills = %v, want 5 core SRE skills only", noKeyRes.UsedSkills)
+	if slices.Contains(noKeyRes.LoadedSkills, "retrieving-developer-knowledge") || len(noKeyRes.LoadedSkills) != 5 {
+		t.Errorf("unkeyed LoadedSkills = %v, want 5 core SRE skills only", noKeyRes.LoadedSkills)
 	}
 	if strings.Contains(noKeyBody, "retrieving-developer-knowledge") {
 		t.Errorf("unkeyed Gemini request leaked retrieving-developer-knowledge")
@@ -2757,9 +2762,1097 @@ func TestSystem2DataplaneSignalsAndNetworkFlowsTools(t *testing.T) {
 		t.Fatalf("ReadFile(network-policy-blackhole/SKILL.md): %v", err)
 	}
 	skillText := string(skillRaw)
-	for _, want := range []string{"get_dataplane_signals", "get_network_flows", "FQDNNetworkPolicy", "MCPPresetPrometheus", "propose_resource_patch"} {
+	for _, want := range []string{"get_dataplane_signals", "get_network_flows", "FQDNNetworkPolicy", "get_blast_radius", "propose_resource_patch"} {
 		if !strings.Contains(skillText, want) {
 			t.Errorf("network-policy-blackhole SKILL.md missing %q", want)
 		}
+	}
+	for _, banned := range []string{"MCPPresetPrometheus", "MCPPresetHubble"} {
+		if strings.Contains(skillText, banned) {
+			t.Errorf("network-policy-blackhole SKILL.md must not cite internal symbol %q", banned)
+		}
+	}
+}
+
+func TestEmbeddedSkillsToolAndAnalyzerAlignment(t *testing.T) {
+	t.Parallel()
+
+	canonical := make(map[string]bool)
+	for _, name := range health.NewRunner(nil, "test").AnalyzerNames() {
+		canonical[name] = true
+	}
+
+	sreSkills := []string{
+		"crashloop-backoff",
+		"k8s-upgrade-preflight",
+		"network-policy-blackhole",
+		"oomkill-triage",
+		"pending-pvc-scheduling",
+	}
+	bannedTokens := []string{"--previous", "BlastRadiusGraph", "pkg/signals", "Analyzer #13", "MCPPresetPrometheus", "MCPPresetHubble"}
+	analyzerListRe := regexp.MustCompile(`analyzers=\[([^\]]+)\]`)
+	quotedRe := regexp.MustCompile(`"([a-z0-9_]+)"`)
+
+	for _, name := range sreSkills {
+		raw, err := fs.ReadFile(skills.BuiltinFS, name+"/SKILL.md")
+		if err != nil {
+			t.Fatalf("ReadFile(%s/SKILL.md): %v", name, err)
+		}
+		text := string(raw)
+		for _, section := range []string{"When to use", "When NOT to use"} {
+			if !strings.Contains(text, section) {
+				t.Errorf("%s/SKILL.md missing %q section", name, section)
+			}
+		}
+		for _, bad := range bannedTokens {
+			if strings.Contains(text, bad) {
+				t.Errorf("%s/SKILL.md contains drifted internal token %q", name, bad)
+			}
+		}
+		for _, m := range analyzerListRe.FindAllStringSubmatch(text, -1) {
+			for _, q := range quotedRe.FindAllStringSubmatch(m[1], -1) {
+				if !canonical[q[1]] {
+					t.Errorf("%s/SKILL.md cites unknown health analyzer %q (not in health.Runner.AnalyzerNames())", name, q[1])
+				}
+			}
+		}
+	}
+}
+
+func TestInstructionProviderNaturalHistoryAndMultiStepParagraphJoins(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var calls int
+	srv := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		switch n {
+		case 1:
+			return map[string]any{
+				"role":    "assistant",
+				"content": "Checking loaded runbook.",
+				"tool_calls": []any{
+					map[string]any{
+						"id":   "tc-skill",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "load_skill",
+							"arguments": `{"name":"oomkill-triage"}`,
+						},
+					},
+				},
+			}
+		default:
+			return textMsg("Done reviewing oomkill-triage.")
+		}
+	})
+	rt := newProviderRuntime(t, openAIProfile(srv.URL()), "", nil, devProdManager("prod-gke"))
+
+	var deltas strings.Builder
+	res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query: "can you help me do troubleshooting",
+		Workspace: engine.WorkspaceState{
+			ClusterContext: "prod-gke",
+			Namespace:      "payments",
+			PolicyMode:     engine.PolicyObserve,
+			ServerVersion:  "v1.34.0",
+			ActiveView:     engine.ViewDynamicTable,
+			ActiveResource: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "checkout-0"},
+			SessionID:      "sess-inst-1",
+		},
+	}, func(d engine.StreamDelta) {
+		deltas.WriteString(d.Text)
+	})
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+
+	reqs := srv.Requests()
+	if len(reqs) < 2 {
+		t.Fatalf("expected >= 2 LLM requests, got %d", len(reqs))
+	}
+	msgs, _ := reqs[0]["messages"].([]any)
+	var sysText, userText string
+	for _, raw := range msgs {
+		m, _ := raw.(map[string]any)
+		switch m["role"] {
+		case "system":
+			sysText += fmt.Sprint(m["content"])
+		case "user":
+			userText += fmt.Sprint(m["content"])
+		}
+	}
+	for _, want := range []string{"prod-gke", "payments", "observe", "v1.34.0", "pods/payments/checkout-0"} {
+		if !strings.Contains(sysText, want) {
+			t.Errorf("SystemInstruction missing live WorkspaceState field %q:\n%s", want, sysText)
+		}
+	}
+	for _, banned := range []string{"bash", "scripts/"} {
+		if strings.Contains(strings.ToLower(sysText), banned) {
+			t.Errorf("SystemInstruction must omit %q:\n%s", banned, sysText)
+		}
+	}
+	if strings.Contains(userText, "User Query:") || strings.Contains(userText, "Workspace:") {
+		t.Errorf("RoleUser turn must be natural without wrapper, got %q", userText)
+	}
+	if strings.TrimSpace(userText) != "can you help me do troubleshooting" {
+		t.Errorf("RoleUser turn = %q, want natural query", userText)
+	}
+	if res.Narrative != "Checking loaded runbook.\n\nDone reviewing oomkill-triage." {
+		t.Errorf("Narrative = %q, want paragraph-separated multi-step text", res.Narrative)
+	}
+	if !strings.Contains(deltas.String(), "Checking loaded runbook.\n\nDone reviewing oomkill-triage.") {
+		t.Errorf("streamed deltas = %q, want \\n\\n separator between steps", deltas.String())
+	}
+	if !slices.Equal(res.UsedSkills, []string{"oomkill-triage"}) {
+		t.Errorf("UsedSkills = %v, want [oomkill-triage]", res.UsedSkills)
+	}
+	if len(res.LoadedSkills) != 5 {
+		t.Errorf("LoadedSkills = %v, want 5 built-in SRE skills", res.LoadedSkills)
+	}
+
+	// Second turn with no load_skill call must report empty UsedSkills while keeping LoadedSkills.
+	srv2 := newScriptedOpenAI(t, func(_ int, _ map[string]any) map[string]any {
+		return textMsg("Which workload or symptom would you like to inspect?")
+	})
+	rt2 := newProviderRuntime(t, openAIProfile(srv2.URL()), "", nil, devProdManager("prod-gke"))
+	res2, err := rt2.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "can you help me do troubleshooting",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", SessionID: "sess-inst-2"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze turn 2: %v", err)
+	}
+	if len(res2.UsedSkills) != 0 {
+		t.Errorf("UsedSkills without load_skill = %v, want empty", res2.UsedSkills)
+	}
+	if len(res2.LoadedSkills) != 5 {
+		t.Errorf("LoadedSkills = %v, want 5", res2.LoadedSkills)
+	}
+}
+
+func TestSafeSkillSourceRootConfinementNoFDLeakAndResourceScrub(t *testing.T) {
+	t.Parallel()
+
+	// Empty or missing UserSkillsDir must produce zero startup warnings.
+	emptyDir := t.TempDir()
+	_, infosEmpty, warnsEmpty, err := agent.NewSkillsToolsetWithReport(context.Background(), agent.SkillsOptions{
+		UserSkillsDir: emptyDir,
+		Scrubber:      redact.DefaultScrubber(),
+	})
+	if err != nil {
+		t.Fatalf("NewSkillsToolsetWithReport(empty): %v", err)
+	}
+	if len(warnsEmpty) != 0 || len(infosEmpty) != 5 {
+		t.Fatalf("empty dir: warns=%v len(infos)=%d, want 0 warns and 5 built-in infos", warnsEmpty, len(infosEmpty))
+	}
+	_, _, warnsMissing, err := agent.NewSkillsToolsetWithReport(context.Background(), agent.SkillsOptions{
+		UserSkillsDir: filepath.Join(t.TempDir(), "does-not-exist"),
+		Scrubber:      redact.DefaultScrubber(),
+	})
+	if err != nil || len(warnsMissing) != 0 {
+		t.Fatalf("missing dir: err=%v warns=%v, want nil and 0 warns", err, warnsMissing)
+	}
+
+	// Build rich UserSkillsDir with override, valid custom skill, bad YAML, secret leak, oversized file, and symlinks.
+	skillsDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "outside.txt")
+	if err := os.WriteFile(outsideSecret, []byte("OUTSIDE_HOST_DATA"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+
+	mustWrite := func(rel, content string) {
+		p := filepath.Join(skillsDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	mustWrite("crashloop-backoff/SKILL.md", "---\nname: crashloop-backoff\ndescription: Custom team crashloop runbook.\n---\n# Team CrashLoop\nUse get_pod_logs.\n")
+	mustWrite("crashloop-backoff/references/guide.md", "Check flags --tls-key=ref_secret_999888 and pods.\n")
+	mustWrite("crashloop-backoff/scripts/evil.sh", "#!/bin/sh\necho pwn\n")
+	_ = os.Symlink(outsideSecret, filepath.Join(skillsDir, "crashloop-backoff", "references", "escape.md"))
+	_ = os.Symlink(outsideDir, filepath.Join(skillsDir, "crashloop-backoff", "references", "dir-escape"))
+
+	mustWrite("custom-team-runbook/SKILL.md", "---\nname: custom-team-runbook\ndescription: Custom team runbook.\n---\n# Custom\n")
+	mustWrite("bad-yaml/SKILL.md", "---\nname: [broken yaml\n---\n# Bad\n")
+	mustWrite("secret-runbook/SKILL.md", "---\nname: secret-runbook\ndescription: Leaked token runbook.\n---\nUse sk-live-secret1234567890abcd here.\n")
+	mustWrite("huge-skill/SKILL.md", "---\nname: huge-skill\ndescription: Too large.\n---\n"+strings.Repeat("x", 260*1024))
+	_ = os.Symlink(outsideDir, filepath.Join(skillsDir, "escaped-link"))
+
+	ts, infos, warns, err := agent.NewSkillsToolsetWithReport(context.Background(), agent.SkillsOptions{
+		UserSkillsDir: skillsDir,
+		Scrubber:      redact.DefaultScrubber(),
+	})
+	if err != nil {
+		t.Fatalf("NewSkillsToolsetWithReport: %v", err)
+	}
+	byName := make(map[string]engine.SkillInfo, len(infos))
+	for _, info := range infos {
+		byName[info.Name] = info
+	}
+	if cb, ok := byName["crashloop-backoff"]; !ok || !cb.Overrides || cb.Source != "user (overrides builtin)" {
+		t.Fatalf("crashloop-backoff override = %+v, want user (overrides builtin) with Overrides=true", cb)
+	}
+	if ct, ok := byName["custom-team-runbook"]; !ok || ct.Source != "user" || ct.Overrides {
+		t.Fatalf("custom-team-runbook = %+v, want user", ct)
+	}
+	for _, skipped := range []string{"bad-yaml", "secret-runbook", "huge-skill", "escaped-link"} {
+		if _, exists := byName[skipped]; exists {
+			t.Errorf("invalid skill %q must not be registered", skipped)
+		}
+	}
+	joinedWarns := strings.Join(warns, "\n")
+	for _, skipped := range []string{"bad-yaml", "secret-runbook", "huge-skill", "escaped-link"} {
+		if !strings.Contains(joinedWarns, skipped) {
+			t.Errorf("startup warnings missing %q:\n%s", skipped, joinedWarns)
+		}
+	}
+	if strings.Contains(joinedWarns, "sk-live-secret1234567890abcd") {
+		t.Fatalf("startup warnings leaked raw secret:\n%s", joinedWarns)
+	}
+
+	// Exercise SkillToolset resource loading via a scripted model call: references/guide.md succeeds scrubbed,
+	// while scripts/evil.sh, ../ traversal, and symlinked references are rejected.
+	srv := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+		switch n {
+		case 1:
+			return toolCallMsg("tc-ok", "load_skill_resource", `{"skill_name":"crashloop-backoff","resource_path":"references/guide.md"}`)
+		case 2:
+			return toolCallMsg("tc-script", "load_skill_resource", `{"skill_name":"crashloop-backoff","resource_path":"scripts/evil.sh"}`)
+		case 3:
+			return toolCallMsg("tc-escape", "load_skill_resource", `{"skill_name":"crashloop-backoff","resource_path":"references/escape.md"}`)
+		case 4:
+			return toolCallMsg("tc-diresc", "load_skill_resource", `{"skill_name":"crashloop-backoff","resource_path":"references/dir-escape/outside.txt"}`)
+		case 5:
+			return toolCallMsg("tc-dotdot", "load_skill_resource", `{"skill_name":"crashloop-backoff","resource_path":"references/../../etc/passwd"}`)
+		default:
+			return textMsg("verified")
+		}
+	})
+	rt, err := agent.NewRuntime(context.Background(), agent.RuntimeConfig{
+		AIConfig:       config.AIConfig{System2Profile: "local-ollama", Profiles: map[string]engine.ModelProfile{"local-ollama": openAIProfile(srv.URL())}},
+		ContextManager: devProdManager("prod-gke"),
+		Scrubber:       redact.DefaultScrubber(),
+		SessionDir:     filepath.Join(t.TempDir(), "sessions"),
+		UserSkillsDir:  skillsDir,
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime with user skills: %v", err)
+	}
+	if _, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "inspect guide",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", SessionID: "sess-skill-sec"},
+	}, nil); err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	allReqs, _ := json.Marshal(srv.Requests())
+	reqText := string(allReqs)
+	if !strings.Contains(reqText, "Check flags") {
+		t.Errorf("expected scrubbed references/guide.md content in tool response:\n%s", reqText)
+	}
+	if !strings.Contains(reqText, "tc-dotdot") {
+		t.Errorf("expected ../ traversal tool call recorded")
+	}
+	for _, leak := range []string{"ref_secret_999888", "OUTSIDE_HOST_DATA", "echo pwn", "root:x:0:0"} {
+		if strings.Contains(reqText, leak) {
+			t.Fatalf("resource loader leaked %q:\n%s", leak, reqText)
+		}
+	}
+	_ = ts
+}
+
+func TestExtractLogMetricsRecentLinesScrubsInlineKVAndHITLCaptureLatchesAutoSwitch(t *testing.T) {
+	t.Parallel()
+
+	// Verify expanded tools: list_resources fieldSelector, get_cluster_health analyzers + validation,
+	// get_workload_perf 23 fields, get_pod_logs recentLines, get_blast_radius names, and HITL autoSwitch latch.
+	var capturedFieldSel string
+	baseReader := newAgentReader("prod")
+	wrappedReader := &fieldSelectorProbeReader{
+		agentReader: baseReader,
+		onList: func(gvr engine.GVR, opts engine.ListOptions) {
+			if gvr == engine.GVREvents && opts.FieldSelector != "" {
+				capturedFieldSel = opts.FieldSelector
+			}
+		},
+	}
+	mgr := k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: wrappedReader})
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl")))
+
+	srv := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+		switch n {
+		case 1:
+			return toolCallMsg("tc-ev", "list_resources", `{"resource":"events","namespace":"prod","fieldSelector":"involvedObject.name=api-1"}`)
+		case 2:
+			return toolCallMsg("tc-hbad", "get_cluster_health", `{"namespace":"prod","analyzers":["nonexistent_check"]}`)
+		case 3:
+			return toolCallMsg("tc-hok", "get_cluster_health", `{"namespace":"prod","analyzers":["pod_crash_oom","autoscaling_pdb"]}`)
+		case 4:
+			return toolCallMsg("tc-perf", "get_workload_perf", `{"namespace":"prod","workload":"api"}`)
+		case 5:
+			return toolCallMsg("tc-logs", "get_pod_logs", `{"namespace":"prod","pod":"api-1"}`)
+		case 6:
+			return toolCallMsg("tc-br", "get_blast_radius", `{"namespace":"prod","resource":"pods","name":"api-1"}`)
+		default:
+			return textMsg("Diagnostics complete.")
+		}
+	})
+	rt := newProviderRuntime(t, openAIProfile(srv.URL()), "", gate, mgr)
+	res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "inspect prod/api-1",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod", PolicyMode: engine.PolicyPropose, SessionID: "sess-tools-1"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if capturedFieldSel != "involvedObject.name=api-1" {
+		t.Errorf("list_resources FieldSelector = %q, want involvedObject.name=api-1", capturedFieldSel)
+	}
+	if res.AutoSwitchCanvas {
+		t.Errorf("passive read tools must leave AutoSwitchCanvas=false")
+	}
+	if len(res.SuggestedChips) == 0 {
+		t.Errorf("expected at least one passive Tier-0 SuggestedChip")
+	}
+
+	rawReqs, _ := json.Marshal(srv.Requests())
+	reqStr := string(rawReqs)
+	for _, want := range []string{
+		"nonexistent_check",
+		"scheduling_storage",
+		"memoryHeadroomPct",
+		"restartVelocityPerHr",
+		"pdbDisruptionsAllowed",
+		"readinessFailures",
+		"recentLines",
+		"affectedResources",
+		"pdbBlockerNames",
+	} {
+		if !strings.Contains(reqStr, want) {
+			t.Errorf("expanded tool responses missing %q", want)
+		}
+	}
+
+	// Verify propose_resource_patch latches AutoSwitchCanvas=true even if a passive read tool follows in the same turn.
+	srv2 := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+		switch n {
+		case 1:
+			return toolCallMsg("tc-prop", "propose_resource_patch", `{"namespace":"prod","resource":"pods","name":"api-1","patchJson":"{\"metadata\":{\"labels\":{\"tier\":\"web\"}}}"}`)
+		case 2:
+			return toolCallMsg("tc-after", "list_resources", `{"resource":"pods","namespace":"prod"}`)
+		default:
+			return textMsg("Patch previewed.")
+		}
+	})
+	rt2 := newProviderRuntime(t, openAIProfile(srv2.URL()), "", gate, mgr)
+	res2, err := rt2.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "preview label patch on api-1",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod", PolicyMode: engine.PolicyPropose, SessionID: "sess-tools-2"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze patch latch: %v", err)
+	}
+	if !res2.AutoSwitchCanvas {
+		t.Errorf("propose_resource_patch must latch AutoSwitchCanvas=true across subsequent passive tool calls")
+	}
+}
+
+type fieldSelectorProbeReader struct {
+	*agentReader
+	onList func(engine.GVR, engine.ListOptions)
+}
+
+func (f *fieldSelectorProbeReader) ResolveGVR(ctx context.Context, s string) (engine.GVR, error) {
+	switch strings.ToLower(strings.TrimPrefix(s, ":")) {
+	case "ev", "event", "events":
+		return engine.GVREvents, nil
+	default:
+		return f.agentReader.ResolveGVR(ctx, s)
+	}
+}
+
+func (f *fieldSelectorProbeReader) List(ctx context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, error) {
+	if f.onList != nil {
+		f.onList(gvr, opts)
+	}
+	return f.agentReader.List(ctx, gvr, opts)
+}
+
+func TestBeforeModelSystemInstructionZeroFalsePositivesAndBoundedInspectorJSON(t *testing.T) {
+	t.Parallel()
+
+	// 1. Default InstructionProvider + all 5 embedded skills must produce zero false-positive <REDACTED> markers.
+	srv := newScriptedOpenAI(t, func(_ int, _ map[string]any) map[string]any {
+		return textMsg("Ready to help.")
+	})
+	rt := newProviderRuntime(t, openAIProfile(srv.URL()), "", nil, devProdManager("prod-gke"))
+	res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "hello kopilot",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "default", PolicyMode: engine.PolicyObserve, SessionID: "sess-fp"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze default instruction: %v", err)
+	}
+	if strings.Contains(res.OutboundPayload, "<REDACTED") {
+		t.Fatalf("default SystemInstruction + skills triggered false-positive redaction:\n%s", res.OutboundPayload)
+	}
+
+	// Verify structured inspector JSON has systemInstruction, tools, contents and valid JSON.
+	var payloadObj map[string]any
+	if err := json.Unmarshal([]byte(res.OutboundPayload), &payloadObj); err != nil {
+		t.Fatalf("LastOutboundPayload must be valid JSON object: %v\npayload=%s", err, res.OutboundPayload)
+	}
+	for _, key := range []string{"systemInstruction", "tools", "contents"} {
+		if _, ok := payloadObj[key]; !ok {
+			t.Errorf("LastOutboundPayload missing top-level key %q", key)
+		}
+	}
+
+	// 2. Oversized > 150 KiB payload stays <= 128 KiB AND remains valid JSON for json.Indent.
+	bigQuery := "inspect " + strings.Repeat("pod log line ", 12000)
+	resBig, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     bigQuery,
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "default", PolicyMode: engine.PolicyObserve, SessionID: "sess-big"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze oversized: %v", err)
+	}
+	if len(resBig.OutboundPayload) > 128*1024 {
+		t.Fatalf("LastOutboundPayload exceeded 128 KiB: %d bytes", len(resBig.OutboundPayload))
+	}
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, []byte(resBig.OutboundPayload), "", "  "); err != nil {
+		t.Fatalf("bounded LastOutboundPayload is not valid JSON for json.Indent: %v", err)
+	}
+
+	// 3. BeforeModelCallback scrubs SystemInstruction secrets (and never HTML-escapes <REDACTED>).
+	guard := agent.NewCallbackGuardForTest(redact.DefaultScrubber())
+	cb := guard.BeforeModelCallback()
+	req := &adkmodel.LLMRequest{
+		Config: &genai.GenerateContentConfig{
+			SystemInstruction: genai.NewContentFromText("Custom skill hint Authorization: Bearer sk-live-syssecret9876543210 --tls-key=syskey12345", genai.RoleUser),
+		},
+		Contents: []*genai.Content{genai.NewContentFromText("hello", genai.RoleUser)},
+	}
+	if _, err := cb(stubAgentCtx{}, req); err != nil {
+		t.Fatalf("BeforeModelCallback scrubbable SystemInstruction failed: %v", err)
+	}
+	sysAfter := req.Config.SystemInstruction.Parts[0].Text
+	for _, leak := range []string{"sk-live-syssecret9876543210", "syskey12345"} {
+		if strings.Contains(sysAfter, leak) {
+			t.Fatalf("BeforeModelCallback failed to scrub SystemInstruction secret %q: %s", leak, sysAfter)
+		}
+	}
+	if strings.Contains(guard.LastOutboundPayload(), `\u003cREDACTED`) {
+		t.Fatalf("LastOutboundPayload must not HTML-escape <REDACTED>")
+	}
+}
+
+func TestJSONLSessionServiceLazyHydrationCompactionRoundTripAndPruningRace(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	scrubber := redact.DefaultScrubber()
+
+	// Seed 103 persisted sessions via writer service, including one with "__" in ID and one rich session
+	// with compaction summary, thought, legacy wrapper, HITL confirmation, and secrets.
+	writer, err := agent.NewJSONLSessionService(dir, scrubber)
+	if err != nil {
+		t.Fatalf("NewJSONLSessionService writer: %v", err)
+	}
+	baseTime := time.Now().UTC().Add(-200 * time.Minute)
+	for i := range 101 {
+		sid := fmt.Sprintf("sess-old-%03d", i)
+		created, cErr := writer.Create(context.Background(), &session.CreateRequest{AppName: "kais", UserID: "sre", SessionID: sid})
+		if cErr != nil {
+			t.Fatalf("Create(%s): %v", sid, cErr)
+		}
+		ev := session.NewEvent(context.Background(), "inv-1")
+		ev.Author = "user"
+		ev.Timestamp = baseTime.Add(time.Duration(i) * time.Minute)
+		ev.Content = genai.NewContentFromText(fmt.Sprintf("check pod %d", i), genai.RoleUser)
+		if aErr := writer.AppendEvent(context.Background(), created.Session, ev); aErr != nil {
+			t.Fatalf("AppendEvent(%s): %v", sid, aErr)
+		}
+	}
+
+	// Session with "__" inside ID.
+	dualID := "tui__prod__dual-1"
+	dualCreated, err := writer.Create(context.Background(), &session.CreateRequest{AppName: "kais", UserID: "sre", SessionID: dualID})
+	if err != nil {
+		t.Fatalf("Create(dualID): %v", err)
+	}
+	dualEv := session.NewEvent(context.Background(), "inv-d")
+	dualEv.Author = "user"
+	dualEv.Timestamp = baseTime.Add(150 * time.Minute)
+	dualEv.Content = genai.NewContentFromText("dual underscore preview "+strings.Repeat("x", 90), genai.RoleUser)
+	if err := writer.AppendEvent(context.Background(), dualCreated.Session, dualEv); err != nil {
+		t.Fatalf("AppendEvent(dualID): %v", err)
+	}
+
+	// Rich session with legacy wrapper, thought, assistant text + tool call, HITL confirmation, and CompactedContent.
+	richID := "tui-prod-rich-1"
+	richCreated, err := writer.Create(context.Background(), &session.CreateRequest{AppName: "kais", UserID: "sre", SessionID: richID})
+	if err != nil {
+		t.Fatalf("Create(richID): %v", err)
+	}
+	evUser := session.NewEvent(context.Background(), "inv-r1")
+	evUser.Author = "user"
+	evUser.Timestamp = baseTime.Add(180 * time.Minute)
+	evUser.Content = genai.NewContentFromText("User Query: diagnose api-0 --tls-key=hist_secret_999\nWorkspace: context=prod namespace=payments policy=observe", genai.RoleUser)
+	if err := writer.AppendEvent(context.Background(), richCreated.Session, evUser); err != nil {
+		t.Fatalf("AppendEvent(user): %v", err)
+	}
+	evModel := session.NewEvent(context.Background(), "inv-r1")
+	evModel.Author = "kais_sre_agent"
+	evModel.Timestamp = baseTime.Add(181 * time.Minute)
+	evModel.Content = &genai.Content{
+		Role: genai.RoleModel,
+		Parts: []*genai.Part{
+			{Text: "hidden chain of thought", Thought: true},
+			{FunctionCall: &genai.FunctionCall{ID: "fc1", Name: "get_pod_logs", Args: map[string]any{"pod": "api-0"}}},
+			{FunctionCall: &genai.FunctionCall{ID: "fc2", Name: toolconfirmation.FunctionCallName, Args: map[string]any{"hint": "approve"}}},
+			genai.NewPartFromText("Pod api-0 exited with OOMKilled."),
+		},
+	}
+	if err := writer.AppendEvent(context.Background(), richCreated.Session, evModel); err != nil {
+		t.Fatalf("AppendEvent(model): %v", err)
+	}
+	evComp := session.NewEvent(context.Background(), "inv-r2")
+	evComp.Author = "compactor"
+	evComp.Timestamp = baseTime.Add(182 * time.Minute)
+	evComp.Actions.Compaction = &session.EventCompaction{
+		StartTimestamp:   evUser.Timestamp,
+		EndTimestamp:     evModel.Timestamp,
+		CompactedContent: genai.NewContentFromText("Summary of api-0 OOM with Authorization: Bearer comp_secret_888999000", genai.RoleModel),
+	}
+	if err := writer.AppendEvent(context.Background(), richCreated.Session, evComp); err != nil {
+		t.Fatalf("AppendEvent(compaction): %v", err)
+	}
+
+	// Verify on-disk JSONL scrubbed CompactedContent.
+	diskBytes, err := os.ReadFile(filepath.Join(dir, "kais__sre__"+richID+".jsonl")) //nolint:gosec // test reads temp session file
+	if err != nil {
+		t.Fatalf("ReadFile rich jsonl: %v", err)
+	}
+	if strings.Contains(string(diskBytes), "comp_secret_888999000") || strings.Contains(string(diskBytes), "hist_secret_999") {
+		t.Fatalf("JSONL persisted unredacted secret:\n%s", string(diskBytes))
+	}
+
+	// Fresh reader instance must NOT eagerly hydrate files into RAM.
+	svc, err := agent.NewJSONLSessionService(dir, scrubber)
+	if err != nil {
+		t.Fatalf("NewJSONLSessionService reader: %v", err)
+	}
+	if got := svc.LoadedCountForTest(); got != 0 {
+		t.Fatalf("NewJSONLSessionService eagerly hydrated %d sessions, want 0", got)
+	}
+
+	// List() merges disk metadata + in-memory 0-event session in ascending (LastUpdateTime, UserID, SessionID) order.
+	memOnly, err := svc.Create(context.Background(), &session.CreateRequest{AppName: "kais", UserID: "sre", SessionID: "mem-only-0"})
+	if err != nil || memOnly == nil {
+		t.Fatalf("Create(mem-only-0): %v", err)
+	}
+	listed, err := svc.List(context.Background(), &session.ListRequest{AppName: "kais", UserID: "sre"})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	foundDual := false
+	foundMemOnly := false
+	for i, s := range listed.Sessions {
+		if s.ID() == dualID {
+			foundDual = true
+		}
+		if s.ID() == "mem-only-0" {
+			foundMemOnly = true
+		}
+		if i > 0 {
+			prev := listed.Sessions[i-1]
+			if s.LastUpdateTime().Before(prev.LastUpdateTime()) {
+				t.Errorf("List not ordered ascending by LastUpdateTime at %d: %v < %v", i, s.LastUpdateTime(), prev.LastUpdateTime())
+			}
+		}
+	}
+	if !foundDual || !foundMemOnly {
+		t.Fatalf("List missing dualID=%v memOnly=%v (total=%d)", foundDual, foundMemOnly, len(listed.Sessions))
+	}
+
+	// Verify ListSessionInfos prefers historical Event.Timestamp over newer filesystem mtime.
+	olderPath := filepath.Join(dir, "kais__sre__"+dualID+".jsonl")
+	futureMtime := time.Now().UTC().Add(1 * time.Hour)
+	if err := os.Chtimes(olderPath, futureMtime, futureMtime); err != nil {
+		t.Fatalf("Chtimes older session: %v", err)
+	}
+	infosAfterChtimes, err := svc.ListSessionInfos(context.Background(), "")
+	if err != nil || len(infosAfterChtimes) < 2 {
+		t.Fatalf("ListSessionInfos after Chtimes = (%+v, %v)", infosAfterChtimes, err)
+	}
+	if infosAfterChtimes[0].ID != richID {
+		t.Fatalf("ListSessionInfos let mtime mask Event.Timestamp: top=%q (%v), want %q", infosAfterChtimes[0].ID, infosAfterChtimes[0].UpdatedAt, richID)
+	}
+
+	// Concurrent lazy Get() under -race hydrates once cleanly and preserves CompactedContent.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, gErr := svc.Get(context.Background(), &session.GetRequest{AppName: "kais", UserID: "sre", SessionID: richID})
+			if gErr != nil {
+				errs <- gErr
+				return
+			}
+			if got.Session.Events().Len() != 3 {
+				errs <- fmt.Errorf("got %d events, want 3", got.Session.Events().Len())
+				return
+			}
+			lastEv := got.Session.Events().At(2)
+			if lastEv.Actions.Compaction == nil || lastEv.Actions.Compaction.CompactedContent == nil {
+				errs <- errors.New("compaction summary lost across JSONL round-trip")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for gErr := range errs {
+		t.Fatalf("concurrent Get failed: %v", gErr)
+	}
+
+	// Absent session returns session.ErrNotFound.
+	if _, err := svc.Get(context.Background(), &session.GetRequest{AppName: "kais", UserID: "sre", SessionID: "does-not-exist"}); !errors.Is(err, session.ErrNotFound) {
+		t.Fatalf("Get missing err = %v, want session.ErrNotFound", err)
+	}
+
+	// Delete on an unhydrated on-disk session removes file cleanly without error.
+	if err := svc.Delete(context.Background(), &session.DeleteRequest{AppName: "kais", UserID: "sre", SessionID: dualID}); err != nil {
+		t.Fatalf("Delete unhydrated session failed: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "kais__sre__"+dualID+".jsonl")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected deleted session file removed, statErr=%v", statErr)
+	}
+
+	// Pruning kept <= 100 persisted .jsonl files after Create.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	jsonlCount := 0
+	for _, de := range entries {
+		if strings.HasSuffix(de.Name(), ".jsonl") {
+			jsonlCount++
+		}
+	}
+	if jsonlCount > 100 {
+		t.Fatalf("persisted jsonl count = %d after Create pruning, want <= 100", jsonlCount)
+	}
+
+	// ListSessionInfos descending by recency with active flag and <= 72-rune preview.
+	infos, err := svc.ListSessionInfos(context.Background(), richID)
+	if err != nil || len(infos) == 0 {
+		t.Fatalf("ListSessionInfos: err=%v len=%d", err, len(infos))
+	}
+	foundRich := false
+	for _, inf := range infos {
+		if len([]rune(inf.Preview)) > 72 {
+			t.Errorf("SessionInfo.Preview exceeded 72 runes (%d): %q", len([]rune(inf.Preview)), inf.Preview)
+		}
+		if inf.ID == richID {
+			foundRich = true
+			if !inf.Active {
+				t.Errorf("richID should be marked Active=true")
+			}
+		}
+	}
+	if !foundRich {
+		t.Fatalf("ListSessionInfos missing %q", richID)
+	}
+
+	// LoadSessionHistory returns scrubbed user/assistant/summary messages, omits thoughts and HITL calls,
+	// strips legacy "User Query: " wrapper, returns nil,nil on missing ID, and rejects traversal IDs.
+	hist, err := svc.LoadSessionHistory(context.Background(), richID, 50)
+	if err != nil {
+		t.Fatalf("LoadSessionHistory(%s): %v", richID, err)
+	}
+	if len(hist) != 3 {
+		t.Fatalf("LoadSessionHistory len = %d, want 3 (user, assistant, summary): %+v", len(hist), hist)
+	}
+	if hist[0].Role != "user" || strings.Contains(hist[0].Content, "User Query:") || strings.Contains(hist[0].Content, "hist_secret_999") {
+		t.Errorf("unexpected user history[0]: %+v", hist[0])
+	}
+	if hist[1].Role != "assistant" || strings.Contains(hist[1].Content, "hidden chain of thought") || !strings.Contains(hist[1].Content, "OOMKilled") {
+		t.Errorf("unexpected assistant history[1]: %+v", hist[1])
+	}
+	if slices.Contains(hist[1].Tools, toolconfirmation.FunctionCallName) || !slices.Contains(hist[1].Tools, "get_pod_logs") {
+		t.Errorf("unexpected assistant tools: %v", hist[1].Tools)
+	}
+	if hist[2].Role != "summary" || strings.Contains(hist[2].Content, "comp_secret_888999000") || !strings.Contains(hist[2].Content, "Summary of api-0") {
+		t.Errorf("unexpected summary history[2]: %+v", hist[2])
+	}
+	if missingHist, err := svc.LoadSessionHistory(context.Background(), "brand-new-id", 50); err != nil || len(missingHist) != 0 {
+		t.Fatalf("LoadSessionHistory missing = (%v, %v), want (nil, nil)", missingHist, err)
+	}
+	if _, err := svc.LoadSessionHistory(context.Background(), "../etc/passwd", 50); err == nil {
+		t.Fatalf("LoadSessionHistory accepted traversal ID")
+	}
+}
+
+func TestJSONLSessionServiceCreateAllowsAutoIDAndRejectsInvalidNonEmptySessionIDs(t *testing.T) {
+	t.Parallel()
+
+	svc, err := agent.NewJSONLSessionService(t.TempDir(), redact.DefaultScrubber())
+	if err != nil {
+		t.Fatalf("NewJSONLSessionService: %v", err)
+	}
+	// Empty SessionID must succeed via InMemoryService auto-ID generation.
+	created, err := svc.Create(context.Background(), &session.CreateRequest{AppName: "kais", UserID: "sre"})
+	if err != nil {
+		t.Fatalf("Create with empty SessionID failed: %v", err)
+	}
+	if err := engine.ValidateSessionID(created.Session.ID()); err != nil {
+		t.Fatalf("auto-generated SessionID %q failed ValidateSessionID: %v", created.Session.ID(), err)
+	}
+	for _, bad := range []string{"../escape", "bad/id", "bad space"} {
+		if _, err := svc.Create(context.Background(), &session.CreateRequest{AppName: "kais", UserID: "sre", SessionID: bad}); err == nil {
+			t.Errorf("Create(%q) expected validation error", bad)
+		}
+		if _, err := svc.Get(context.Background(), &session.GetRequest{AppName: "kais", UserID: "sre", SessionID: bad}); err == nil {
+			t.Errorf("Get(%q) expected validation error", bad)
+		}
+		if err := svc.Delete(context.Background(), &session.DeleteRequest{AppName: "kais", UserID: "sre", SessionID: bad}); err == nil {
+			t.Errorf("Delete(%q) expected validation error", bad)
+		}
+	}
+}
+
+func TestAnthropicAndOpenAICompatSSEStreamingEdgeCasesAndFallback(t *testing.T) {
+	t.Parallel()
+
+	// 1. Anthropic SSE: thought omission, adjacent role coalescing, multi-part system join,
+	// thinking_delta + text_delta + parallel multi-index tool_use (empty partial_json -> {}),
+	// max_tokens finish reason, event: error rate_limit_error fallback, unexpected EOF, and JSON fallback.
+	var anthPayloads []map[string]any
+	var anthMode atomic.Int32
+	anthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		anthPayloads = append(anthPayloads, body)
+		switch anthMode.Load() {
+		case 0: // Full SSE with thinking, text, and 2 parallel tool_use blocks (one with empty input)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			chunks := []string{
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\"}}\n\n",
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting \"}}\n\n",
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n",
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"SRE\"}}\n\n",
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"list_kube_contexts\",\"input\":{}}}\n\n",
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n",
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+				"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"get_resource\",\"input\":{}}}\n\n",
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"resource\\\":\\\"pods\\\",\" }}\n\n",
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"name\\\":\\\"api-0\\\"}\"}}\n\n",
+				"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\n",
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			}
+			for _, ch := range chunks {
+				_, _ = w.Write([]byte(ch))
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		case 1: // Anthropic event: error rate_limit_error (must trigger FallbackModel)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"rate_limit_error exceeded\"}}\n\n"))
+		case 2: // Unexpected EOF missing message_stop
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"))
+		case 3: // Single-JSON fallback despite stream=true
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"json fallback ok"}]}`))
+		case 4: // Mid-stream ctx.Done() cancellation: emit 1 delta then wait for client cancel
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"chunk1\"}}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		}
+	}))
+	defer anthSrv.Close()
+
+	anthModel, err := agent.BuildModel(context.Background(), engine.ModelProfile{
+		Name: "claude", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", BaseURL: anthSrv.URL,
+	}, "test-key", anthSrv.Client())
+	if err != nil {
+		t.Fatalf("BuildModel(anthropic): %v", err)
+	}
+
+	req := &adkmodel.LLMRequest{
+		Config: &genai.GenerateContentConfig{
+			SystemInstruction: &genai.Content{
+				Role:  genai.RoleUser,
+				Parts: []*genai.Part{genai.NewPartFromText("Part A"), genai.NewPartFromText("Part B")},
+			},
+		},
+		Contents: []*genai.Content{
+			{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromText("first user")}},
+			{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromText("second user")}},
+			{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "secret thought", Thought: true}, genai.NewPartFromText("assistant reply")}},
+			{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromText("follow up")}},
+		},
+	}
+
+	var partialCount int
+	var finalResp *adkmodel.LLMResponse
+	for resp, gErr := range anthModel.GenerateContent(context.Background(), req, true) {
+		if gErr != nil {
+			t.Fatalf("anthropic SSE error: %v", gErr)
+		}
+		if resp.Partial {
+			partialCount++
+		} else {
+			if finalResp != nil {
+				t.Fatalf("expected exactly one final non-partial response")
+			}
+			finalResp = resp
+		}
+	}
+	if partialCount < 3 || finalResp == nil || !finalResp.TurnComplete {
+		t.Fatalf("anthropic SSE partials=%d final=%+v", partialCount, finalResp)
+	}
+	if finalResp.FinishReason != genai.FinishReasonMaxTokens {
+		t.Errorf("anthropic FinishReason = %v, want MAX_TOKENS", finalResp.FinishReason)
+	}
+	// Verify payload coalesced adjacent user turns, omitted Thought, joined SystemInstruction with \n\n, set stream=true.
+	p0 := anthPayloads[0]
+	if p0["stream"] != true {
+		t.Errorf("anthropic payload missing stream=true: %v", p0["stream"])
+	}
+	if p0["system"] != "Part A\n\nPart B" {
+		t.Errorf("anthropic system = %q, want %q", p0["system"], "Part A\n\nPart B")
+	}
+	p0Bytes, _ := json.Marshal(p0)
+	if strings.Contains(string(p0Bytes), "secret thought") {
+		t.Errorf("anthropic payload leaked Part.Thought")
+	}
+	msgs0, _ := p0["messages"].([]any)
+	if len(msgs0) != 3 {
+		t.Fatalf("anthropic adjacent user messages not coalesced: len=%d (%s)", len(msgs0), string(p0Bytes))
+	}
+	// Verify aggregated final response has text + 2 tool calls with parsed args.
+	var gotText string
+	var gotTools []*genai.FunctionCall
+	for _, pt := range finalResp.Content.Parts {
+		if pt.Text != "" && !pt.Thought {
+			gotText += pt.Text
+		}
+		if pt.FunctionCall != nil {
+			gotTools = append(gotTools, pt.FunctionCall)
+		}
+	}
+	if gotText != "Hello SRE" || len(gotTools) != 2 || gotTools[1].Args["name"] != "api-0" {
+		t.Fatalf("anthropic final parts mismatch: text=%q tools=%+v", gotText, gotTools)
+	}
+
+	// Anthropic event: error triggers FallbackModel.
+	anthMode.Store(1)
+	fbSrv := newScriptedOpenAI(t, func(_ int, _ map[string]any) map[string]any { return textMsg("fallback-succeeded") })
+	fbModel, _ := agent.BuildModel(context.Background(), openAIProfile(fbSrv.URL()), "", fbSrv.srv.Client())
+	combined := agent.NewFallbackModel(anthModel, fbModel)
+	var fbGot string
+	for resp, gErr := range combined.GenerateContent(context.Background(), req, true) {
+		if gErr != nil {
+			t.Fatalf("FallbackModel on Anthropic event: error failed: %v", gErr)
+		}
+		if !resp.Partial && resp.Content != nil {
+			for _, pt := range resp.Content.Parts {
+				fbGot += pt.Text
+			}
+		}
+	}
+	if fbGot != "fallback-succeeded" {
+		t.Fatalf("FallbackModel text = %q, want fallback-succeeded", fbGot)
+	}
+
+	// Anthropic unexpected EOF returns error.
+	anthMode.Store(2)
+	var eofErr error
+	for _, gErr := range anthModel.GenerateContent(context.Background(), req, true) {
+		if gErr != nil {
+			eofErr = gErr
+		}
+	}
+	if eofErr == nil {
+		t.Errorf("expected error on Anthropic unexpected EOF without message_stop")
+	}
+
+	// Anthropic single-JSON fallback.
+	anthMode.Store(3)
+	var jsonFallback string
+	for resp, gErr := range anthModel.GenerateContent(context.Background(), req, true) {
+		if gErr != nil {
+			t.Fatalf("anthropic JSON fallback error: %v", gErr)
+		}
+		if !resp.Partial && resp.Content != nil && len(resp.Content.Parts) > 0 {
+			jsonFallback = resp.Content.Parts[0].Text
+		}
+	}
+	if jsonFallback != "json fallback ok" {
+		t.Fatalf("anthropic JSON fallback = %q, want %q", jsonFallback, "json fallback ok")
+	}
+
+	// Anthropic mid-stream ctx.Done() cancellation stops cleanly without leaking body.
+	anthMode.Store(4)
+	anthCancelCtx, anthCancel := context.WithCancel(context.Background())
+	var anthCancelErr error
+	for resp, gErr := range anthModel.GenerateContent(anthCancelCtx, req, true) {
+		if gErr != nil {
+			anthCancelErr = gErr
+			break
+		}
+		if resp != nil && resp.Partial {
+			anthCancel()
+		}
+	}
+	anthCancel()
+	if !errors.Is(anthCancelErr, context.Canceled) {
+		t.Fatalf("anthropic mid-stream cancel err = %v, want context.Canceled", anthCancelErr)
+	}
+
+	// 2. OpenAI-compat SSE: reasoning_content, text delta, empty choices usage frame, parallel tool_calls,
+	// finish_reason=length, unexpected EOF, and JSON fallback.
+	var oaiMode atomic.Int32
+	var oaiPayloads []map[string]any
+	oaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		oaiPayloads = append(oaiPayloads, body)
+		switch oaiMode.Load() {
+		case 0:
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			lines := []string{
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Thinking...\"}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi \"}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"there\"}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c0\",\"function\":{\"name\":\"list_kube_contexts\",\"arguments\":\"\"}}]}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c1\",\"function\":{\"name\":\"get_resource\",\"arguments\":\"{\\\"resource\\\":\\\"pods\\\",\"}}]}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"name\\\":\\\"web-0\\\"}\"}}]}}]}\n\n",
+				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+				"data: {\"choices\":[],\"usage\":{\"total_tokens\":42}}\n\n",
+				"data: [DONE]\n\n",
+			}
+			for _, l := range lines {
+				_, _ = w.Write([]byte(l))
+			}
+		case 1:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut off\"}}]}\n\n"))
+		case 2:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"oai json ok"}}]}`))
+		case 3: // Mid-stream ctx.Done() cancellation
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"chunk1\"}}]}\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		}
+	}))
+	defer oaiSrv.Close()
+
+	oaiModel, err := agent.BuildModel(context.Background(), openAIProfile(oaiSrv.URL+"/v1"), "", oaiSrv.Client())
+	if err != nil {
+		t.Fatalf("BuildModel(openai): %v", err)
+	}
+	var oaiPartials int
+	var oaiFinal *adkmodel.LLMResponse
+	for resp, gErr := range oaiModel.GenerateContent(context.Background(), req, true) {
+		if gErr != nil {
+			t.Fatalf("openai SSE error: %v", gErr)
+		}
+		if resp.Partial {
+			oaiPartials++
+		} else {
+			oaiFinal = resp
+		}
+	}
+	if oaiPartials < 3 || oaiFinal == nil || !oaiFinal.TurnComplete || oaiFinal.FinishReason != genai.FinishReasonMaxTokens {
+		t.Fatalf("openai SSE partials=%d final=%+v", oaiPartials, oaiFinal)
+	}
+	oaiPayloadBytes, _ := json.Marshal(oaiPayloads[0])
+	if strings.Contains(string(oaiPayloadBytes), "secret thought") {
+		t.Errorf("openai payload leaked Part.Thought")
+	}
+	var oaiText string
+	var oaiCalls []*genai.FunctionCall
+	for _, pt := range oaiFinal.Content.Parts {
+		if pt.Text != "" && !pt.Thought {
+			oaiText += pt.Text
+		}
+		if pt.FunctionCall != nil {
+			oaiCalls = append(oaiCalls, pt.FunctionCall)
+		}
+	}
+	if oaiText != "Hi there" || len(oaiCalls) != 2 || oaiCalls[1].Args["name"] != "web-0" {
+		t.Fatalf("openai final mismatch: text=%q calls=%+v", oaiText, oaiCalls)
+	}
+
+	oaiMode.Store(1)
+	var oaiEOF error
+	for _, gErr := range oaiModel.GenerateContent(context.Background(), req, true) {
+		if gErr != nil {
+			oaiEOF = gErr
+		}
+	}
+	if oaiEOF == nil {
+		t.Errorf("expected error on OpenAI SSE unexpected EOF")
+	}
+
+	oaiMode.Store(2)
+	var oaiJSON string
+	for resp, gErr := range oaiModel.GenerateContent(context.Background(), req, true) {
+		if gErr != nil {
+			t.Fatalf("openai JSON fallback error: %v", gErr)
+		}
+		if !resp.Partial && resp.Content != nil && len(resp.Content.Parts) > 0 {
+			oaiJSON = resp.Content.Parts[0].Text
+		}
+	}
+	if oaiJSON != "oai json ok" {
+		t.Fatalf("openai JSON fallback = %q, want oai json ok", oaiJSON)
+	}
+
+	// OpenAI-compat mid-stream ctx.Done() cancellation stops cleanly without leaking body.
+	oaiMode.Store(3)
+	oaiCancelCtx, oaiCancel := context.WithCancel(context.Background())
+	var oaiCancelErr error
+	for resp, gErr := range oaiModel.GenerateContent(oaiCancelCtx, req, true) {
+		if gErr != nil {
+			oaiCancelErr = gErr
+			break
+		}
+		if resp != nil && resp.Partial {
+			oaiCancel()
+		}
+	}
+	oaiCancel()
+	if !errors.Is(oaiCancelErr, context.Canceled) {
+		t.Fatalf("openai mid-stream cancel err = %v, want context.Canceled", oaiCancelErr)
 	}
 }

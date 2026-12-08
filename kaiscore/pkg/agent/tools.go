@@ -35,13 +35,15 @@ type sessionContext struct {
 	// toolMu serializes intra-turn tool execution (ADK runs parallel calls concurrently).
 	toolMu sync.Mutex
 
-	mu           sync.Mutex
-	ctxMgr       engine.ContextManager
-	reader       engine.ClusterReader
-	clusterCtx   string
-	defaultNS    string
-	captured     *engine.ViewSpec
-	patchLatched bool
+	mu             sync.Mutex
+	ctxMgr         engine.ContextManager
+	reader         engine.ClusterReader
+	clusterCtx     string
+	defaultNS      string
+	captured       *engine.ViewSpec
+	autoSwitch     bool
+	suggestedChips []engine.ActionChip
+	patchLatched   bool
 }
 
 func (s *sessionContext) ContextEpoch() uint64 {
@@ -77,6 +79,8 @@ func (s *sessionContext) resetTurn(ns string, allowPatch bool) {
 	defer s.mu.Unlock()
 	s.defaultNS = ns
 	s.captured = nil
+	s.autoSwitch = false
+	s.suggestedChips = nil
 	s.patchLatched = allowPatch
 }
 
@@ -104,18 +108,48 @@ func (s *sessionContext) setNamespace(ns string) {
 	s.defaultNS = ns
 }
 
-func (s *sessionContext) capture(v *engine.ViewSpec) {
+func (s *sessionContext) capture(v *engine.ViewSpec, autoSwitch bool, chip *engine.ActionChip) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.captured = v
+	if autoSwitch {
+		s.autoSwitch = true
+	}
+	if chip != nil && strings.TrimSpace(chip.Command) != "" {
+		dup := false
+		for _, existing := range s.suggestedChips {
+			if existing.Command == chip.Command {
+				dup = true
+				break
+			}
+		}
+		if !dup && len(s.suggestedChips) < 4 {
+			cp := *chip
+			cp.Hotkey = fmt.Sprintf("%d", len(s.suggestedChips)+1)
+			s.suggestedChips = append(s.suggestedChips, cp)
+		}
+	}
 }
 
-func (s *sessionContext) takeCaptured() *engine.ViewSpec {
+func (s *sessionContext) clearCapturedKeepAutoSwitch(autoSwitch bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.captured = nil
+	if autoSwitch {
+		s.autoSwitch = true
+	}
+}
+
+func (s *sessionContext) takeCaptured() (*engine.ViewSpec, bool, []engine.ActionChip) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v := s.captured
+	auto := s.autoSwitch
+	chips := append([]engine.ActionChip(nil), s.suggestedChips...)
 	s.captured = nil
-	return v
+	s.autoSwitch = false
+	s.suggestedChips = nil
+	return v, auto, chips
 }
 
 type toolDeps struct {
@@ -132,12 +166,12 @@ func (d toolDeps) policyFor(ctxName string) engine.PolicyMode {
 	return d.gate.EffectiveMode(ctxName)
 }
 
-func (d toolDeps) capture(v *engine.ViewSpec) {
+func (d toolDeps) capture(v *engine.ViewSpec, autoSwitch bool, chip *engine.ActionChip) {
 	if d.hitl != nil && d.hitl.hasPending() {
 		return
 	}
 	scrubViewSpec(v, d.scrubber)
-	d.sc.capture(v)
+	d.sc.capture(v, autoSwitch, chip)
 }
 
 // scopedNamespace resolves the namespace for a tool call: cluster-scoped kinds clear it,
@@ -167,6 +201,7 @@ type listResourcesArgs struct {
 	Namespace     string `json:"namespace,omitempty" jsonschema:"namespace; defaults to the workspace namespace"`
 	AllNamespaces bool   `json:"allNamespaces,omitempty" jsonschema:"list across all namespaces"`
 	LabelSelector string `json:"labelSelector,omitempty" jsonschema:"optional Kubernetes label selector"`
+	FieldSelector string `json:"fieldSelector,omitempty" jsonschema:"optional Kubernetes field selector (for example involvedObject.name=pod-0)"`
 }
 
 type getResourceArgs struct {
@@ -185,6 +220,11 @@ type podLogsArgs struct {
 
 type namespaceArgs struct {
 	Namespace string `json:"namespace,omitempty" jsonschema:"namespace; defaults to the workspace namespace (empty = all)"`
+}
+
+type healthToolArgs struct {
+	Namespace string   `json:"namespace,omitempty" jsonschema:"namespace; defaults to the workspace namespace (empty = all)"`
+	Analyzers []string `json:"analyzers,omitempty" jsonschema:"optional subset of canonical analyzer names to run instead of all 17 analyzers"`
 }
 
 type perfToolArgs struct {
@@ -280,7 +320,7 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		for _, i := range infos {
 			out = append(out, map[string]any{"name": i.Name, "cluster": i.Cluster, "active": i.Active, "policyMode": string(d.policyFor(i.Name))})
 		}
-		d.capture(contextsView(infos))
+		d.capture(contextsView(infos), false, &engine.ActionChip{Label: "Contexts", Command: ":ctx", Tier: engine.TierLocalFast})
 		return map[string]any{"activeContext": d.sc.ClusterContext(), "contexts": out, "switchingAvailable": true}, nil
 	})); err != nil {
 		return nil, fmt.Errorf("build list_kube_contexts tool: %w", err)
@@ -303,9 +343,9 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		}
 		name := d.sc.ctxMgr.CurrentContext()
 		d.sc.setNamespace("")
-		d.sc.capture(nil)
+		d.sc.clearCapturedKeepAutoSwitch(true)
 		if infos, err := d.sc.ctxMgr.ListContexts(); err == nil {
-			d.capture(contextsView(infos))
+			d.capture(contextsView(infos), true, nil)
 		}
 		return map[string]any{"switched": true, "activeContext": name, "policyMode": string(d.policyFor(name))}, nil
 	})); err != nil {
@@ -314,7 +354,7 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 
 	if err := add(functiontool.New(functiontool.Config{
 		Name:        "list_resources",
-		Description: "List Kubernetes resources (nodes, pods, deployments, services, or any kind) in the active context. Cluster-scoped kinds ignore namespace.",
+		Description: "List Kubernetes resources (nodes, pods, deployments, services, events, or any kind) in the active context with optional labelSelector and fieldSelector. Cluster-scoped kinds ignore namespace.",
 	}, func(ctx agent.Context, args listResourcesArgs) (map[string]any, error) {
 		d.sc.toolMu.Lock()
 		defer d.sc.toolMu.Unlock()
@@ -330,7 +370,11 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		if !args.AllNamespaces {
 			ns, _ = d.scopedNamespace(gvr, args.Namespace, false)
 		}
-		docs, err := reader.List(ctx, gvr, engine.ListOptions{Namespace: ns, LabelSelector: args.LabelSelector})
+		docs, err := reader.List(ctx, gvr, engine.ListOptions{
+			Namespace:     ns,
+			LabelSelector: args.LabelSelector,
+			FieldSelector: args.FieldSelector,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -345,7 +389,15 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 				return d.scrubber.ScrubText(val)
 			},
 		})
-		d.capture(view)
+		chipCmd := ":" + gvr.Resource
+		if !engine.IsClusterScopedGVR(gvr) {
+			if ns != "" {
+				chipCmd += " -n " + ns
+			} else if args.AllNamespaces {
+				chipCmd += " -A"
+			}
+		}
+		d.capture(view, false, &engine.ActionChip{Label: "View " + gvr.Resource, Command: chipCmd, Tier: engine.TierLocalFast})
 		cols := make([]string, 0, len(view.Columns))
 		for _, c := range view.Columns {
 			cols = append(cols, c.Name)
@@ -431,7 +483,11 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		if err != nil {
 			return nil, err
 		}
-		d.capture(engine.FormatLogAnomalyView(rep, engine.TierSystem2Deep, "", nil))
+		logsChipCmd := ":logs " + args.Pod
+		if ns != "" {
+			logsChipCmd += " -n " + ns
+		}
+		d.capture(engine.FormatLogAnomalyView(rep, engine.TierSystem2Deep, "", nil), false, &engine.ActionChip{Label: "Logs", Command: logsChipCmd, Tier: engine.TierLocalFast})
 		clusters := make([]any, 0, maxSummaryItems)
 		for i, c := range rep.Clusters {
 			if i >= maxSummaryItems {
@@ -439,9 +495,14 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 			}
 			clusters = append(clusters, map[string]any{"signature": c.Signature, "count": c.Count, "sample": c.SampleLine})
 		}
+		recentLines := make([]string, len(rep.RecentLines))
+		for i, l := range rep.RecentLines {
+			recentLines[i] = scrubTextFull(l, d.effectiveScrubber())
+		}
 		return map[string]any{
 			"target": rep.Target.FQN(), "tailLines": tail, "totalLines": rep.TotalLines, "errorLines": rep.ErrorLines,
-			"errorRatePerMin": rep.ErrorRatePerMin, "p50Ms": rep.P50Ms, "p95Ms": rep.P95Ms, "p99Ms": rep.P99Ms, "clusters": clusters,
+			"errorRatePerMin": rep.ErrorRatePerMin, "p50Ms": rep.P50Ms, "p95Ms": rep.P95Ms, "p99Ms": rep.P99Ms,
+			"clusters": clusters, "recentLines": recentLines,
 		}, nil
 	})); err != nil {
 		return nil, fmt.Errorf("build get_pod_logs tool: %w", err)
@@ -449,7 +510,7 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 
 	if err := add(functiontool.New(functiontool.Config{
 		Name:        "get_workload_perf",
-		Description: "Extract K8s-native deep performance signals for a workload (CFS throttling, OOM velocity, HPA/PDB headroom, probes, scrubbed log 5xx/p95).",
+		Description: "Extract K8s-native deep performance signals for a workload (CFS throttling, memory headroom, OOM/restart velocity, exit codes, HPA/PDB headroom, probes, endpoints, ingress backends, scrubbed log 5xx/latency, and DPv2 network signals).",
 	}, func(ctx agent.Context, args perfToolArgs) (map[string]any, error) {
 		d.sc.toolMu.Lock()
 		defer d.sc.toolMu.Unlock()
@@ -462,31 +523,108 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		if err != nil {
 			return nil, err
 		}
-		d.capture(engine.FormatPerfView(rep, engine.TierSystem2Deep, "", nil))
-		return map[string]any{
-			"target": rep.Target.FQN(), "summary": rep.Summary, "cfsThrottlePct": rep.CFSThrottlePct,
-			"oomCount24h": rep.OOMCount24h, "hpaSaturation": rep.HPASaturationPct,
-			"logErrPerMin": rep.LogErrorRatePerMin, "latencyP95Ms": rep.LatencyP95Ms,
-		}, nil
+		scrubPerformanceReportInPlace(rep, d.effectiveScrubber())
+		perfCmd := ":perf " + args.Workload
+		if ns != "" {
+			perfCmd += " -n " + ns
+		}
+		d.capture(engine.FormatPerfView(rep, engine.TierSystem2Deep, "", nil), false, &engine.ActionChip{Label: "Perf", Command: perfCmd, Tier: engine.TierLocalFast})
+		exitCodes := make(map[string]int, len(rep.ExitCodes))
+		for code, count := range rep.ExitCodes {
+			exitCodes[fmt.Sprintf("%d", code)] = count
+		}
+		out := map[string]any{
+			"target":                 rep.Target.FQN(),
+			"summary":                rep.Summary,
+			"cfsThrottlePct":         rep.CFSThrottlePct,
+			"memoryHeadroomPct":      rep.MemoryHeadroomPct,
+			"oomCount24h":            rep.OOMCount24h,
+			"restartVelocityPerHr":   rep.RestartVelocityPerHr,
+			"exitCodes":              exitCodes,
+			"hpaCurrentReplicas":     rep.HPACurrentReplicas,
+			"hpaMaxReplicas":         rep.HPAMaxReplicas,
+			"hpaSaturation":          rep.HPASaturationPct,
+			"hasPDB":                 rep.HasPDB,
+			"pdbDisruptionsAllowed":  rep.PDBDisruptionsAllowed,
+			"readinessFailures":      rep.ReadinessFailures,
+			"livenessFailures":       rep.LivenessFailures,
+			"readyEndpoints":         rep.ReadyEndpoints,
+			"totalEndpoints":         rep.TotalEndpoints,
+			"ingressBackendsHealthy": rep.IngressBackendsHealthy,
+			"logErrPerMin":           rep.LogErrorRatePerMin,
+			"latencyP50Ms":           rep.LatencyP50Ms,
+			"latencyP95Ms":           rep.LatencyP95Ms,
+			"latencyP99Ms":           rep.LatencyP99Ms,
+			"logSamples":             rep.LogSamples,
+			"degradedSources":        rep.DegradedSources,
+		}
+		if rep.NetworkSignals != nil {
+			out["networkSignals"] = rep.NetworkSignals
+		}
+		return out, nil
 	})); err != nil {
 		return nil, fmt.Errorf("build get_workload_perf tool: %w", err)
 	}
 
 	healthSummary := func(rep *engine.HealthReport, ns string) map[string]any {
-		top := make([]any, 0, maxSummaryItems)
+		scrubHealthReportInPlace(rep, d.effectiveScrubber())
+		analyzers := make([]any, 0, len(rep.Analyzers))
+		for _, a := range rep.Analyzers {
+			analyzers = append(analyzers, map[string]any{
+				"name":         a.Name,
+				"status":       string(a.Status),
+				"reason":       a.Reason,
+				"findingCount": a.FindingCount,
+			})
+		}
+		const maxTopFindings = 15
+		top := make([]any, 0, min(len(rep.Findings), maxTopFindings))
 		for i, f := range rep.Findings {
+			if i >= maxTopFindings {
+				break
+			}
+			top = append(top, map[string]any{
+				"severity":    string(f.Severity),
+				"analyzer":    f.Analyzer,
+				"resource":    f.Resource.FQN(),
+				"title":       f.Title,
+				"message":     f.Message,
+				"evidence":    f.Evidence,
+				"remediation": f.Remediation,
+			})
+		}
+		incidents := make([]any, 0, min(len(rep.Incidents), maxSummaryItems))
+		for i, inc := range rep.Incidents {
 			if i >= maxSummaryItems {
 				break
 			}
-			top = append(top, map[string]any{"severity": string(f.Severity), "analyzer": f.Analyzer, "resource": f.Resource.FQN(), "title": f.Title})
+			affected := make([]string, 0, len(inc.Affected))
+			for _, ref := range inc.Affected {
+				affected = append(affected, ref.FQN())
+			}
+			incidents = append(incidents, map[string]any{
+				"id":        inc.ID,
+				"rootCause": inc.RootCause.FQN(),
+				"severity":  string(inc.Severity),
+				"summary":   inc.Summary,
+				"affected":  affected,
+			})
 		}
-		return map[string]any{"score": rep.Score, "findings": len(rep.Findings), "incidents": len(rep.Incidents), "namespace": ns, "topFindings": top}
+		return map[string]any{
+			"score":         rep.Score,
+			"findings":      len(rep.Findings),
+			"incidentCount": len(rep.Incidents),
+			"incidents":     incidents,
+			"analyzers":     analyzers,
+			"namespace":     ns,
+			"topFindings":   top,
+		}
 	}
 
 	if err := add(functiontool.New(functiontool.Config{
 		Name:        "get_cluster_health",
-		Description: "Run the 17 deterministic RBAC/API-isolated Kubernetes health analyzers and return correlated findings.",
-	}, func(ctx agent.Context, args namespaceArgs) (map[string]any, error) {
+		Description: "Run the 17 deterministic RBAC/API-isolated Kubernetes health analyzers (or a targeted subset via analyzers=[...]) and return correlated findings and incidents. Heavy when unscoped: avoid cluster-wide scans on vague prompts; pass a namespace and specific analyzers whenever possible.",
+	}, func(ctx agent.Context, args healthToolArgs) (map[string]any, error) {
 		d.sc.toolMu.Lock()
 		defer d.sc.toolMu.Unlock()
 		ctxName, reader, err := d.sc.Current()
@@ -494,11 +632,35 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 			return nil, err
 		}
 		ns, _ := d.scopedNamespace(engine.GVRPods, args.Namespace, false)
-		rep, err := health.NewRunner(reader, ctxName).Run(ctx, ns)
+		runner := health.NewRunner(reader, ctxName)
+		canonical := runner.AnalyzerNames()
+		var rep *engine.HealthReport
+		if len(args.Analyzers) > 0 {
+			canonSet := make(map[string]string, len(canonical))
+			for _, c := range canonical {
+				canonSet[strings.ToLower(c)] = c
+			}
+			validated := make([]string, 0, len(args.Analyzers))
+			for _, raw := range args.Analyzers {
+				key := strings.ToLower(strings.TrimSpace(raw))
+				canon, ok := canonSet[key]
+				if key == "" || !ok {
+					return nil, fmt.Errorf("unknown health analyzer %q; valid analyzers (%d): %s", raw, len(canonical), strings.Join(canonical, ", "))
+				}
+				validated = append(validated, canon)
+			}
+			rep, err = runner.RunAnalyzers(ctx, ns, validated...)
+		} else {
+			rep, err = runner.Run(ctx, ns)
+		}
 		if err != nil {
 			return nil, err
 		}
-		d.capture(engine.FormatHealthView(rep, "Cluster Health Report", engine.TierSystem2Deep, "", nil))
+		healthCmd := ":health"
+		if ns != "" {
+			healthCmd += " -n " + ns
+		}
+		d.capture(engine.FormatHealthView(rep, "Cluster Health Report", engine.TierSystem2Deep, "", nil), false, &engine.ActionChip{Label: "Health Report", Command: healthCmd, Tier: engine.TierLocalFast})
 		return healthSummary(rep, ns), nil
 	})); err != nil {
 		return nil, fmt.Errorf("build get_cluster_health tool: %w", err)
@@ -528,8 +690,37 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		if strings.EqualFold(args.Direction, "bottom-up") {
 			bv = g.BottomUp(ref)
 		}
-		d.capture(engine.FormatGraphView(bv, engine.TierSystem2Deep, "", nil))
-		return map[string]any{"direction": bv.Direction, "root": bv.Root.FQN(), "nodes": len(bv.Nodes), "edges": len(bv.Edges), "affected": len(bv.Affected), "pdbBlockers": len(bv.PDBBlockers)}, nil
+		scrubBlastRadiusInPlace(bv, d.effectiveScrubber())
+		topoCmd := fmt.Sprintf(":topo %s/%s", gvr.Resource, args.Name)
+		if ns != "" {
+			topoCmd += " -n " + ns
+		}
+		d.capture(engine.FormatGraphView(bv, engine.TierSystem2Deep, "", nil), false, &engine.ActionChip{Label: "Blast Radius", Command: topoCmd, Tier: engine.TierLocalFast})
+		const maxAffectedNames = 25
+		affectedNames := make([]string, 0, min(len(bv.Affected), maxAffectedNames))
+		for i, a := range bv.Affected {
+			if i >= maxAffectedNames {
+				break
+			}
+			affectedNames = append(affectedNames, scrubTextFull(a.FQN(), d.effectiveScrubber()))
+		}
+		pdbNames := make([]string, 0, min(len(bv.PDBBlockers), maxSummaryItems))
+		for i, b := range bv.PDBBlockers {
+			if i >= maxSummaryItems {
+				break
+			}
+			pdbNames = append(pdbNames, scrubTextFull(b.FQN(), d.effectiveScrubber()))
+		}
+		return map[string]any{
+			"direction":         bv.Direction,
+			"root":              bv.Root.FQN(),
+			"nodes":             len(bv.Nodes),
+			"edges":             len(bv.Edges),
+			"affected":          len(bv.Affected),
+			"affectedResources": affectedNames,
+			"pdbBlockers":       len(bv.PDBBlockers),
+			"pdbBlockerNames":   pdbNames,
+		}, nil
 	})); err != nil {
 		return nil, fmt.Errorf("build get_blast_radius tool: %w", err)
 	}
@@ -549,7 +740,11 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		if err != nil {
 			return nil, err
 		}
-		d.capture(engine.FormatHealthView(rep, "Kubernetes Upgrade Readiness", engine.TierSystem2Deep, "", nil))
+		upgCmd := ":upgrade-check"
+		if ns != "" {
+			upgCmd += " -n " + ns
+		}
+		d.capture(engine.FormatHealthView(rep, "Kubernetes Upgrade Readiness", engine.TierSystem2Deep, "", nil), false, &engine.ActionChip{Label: "Upgrade Check", Command: upgCmd, Tier: engine.TierLocalFast})
 		return healthSummary(rep, ns), nil
 	})); err != nil {
 		return nil, fmt.Errorf("build run_upgrade_check tool: %w", err)
@@ -697,7 +892,11 @@ func (d toolDeps) runNetworkFlowsTool(ctx agent.Context, args networkFlowsArgs) 
 			Source:         "unavailable",
 			DegradedReason: "cluster reader does not implement NetworkFlowProvider (configure Hubble Relay or MCPPresetHubble)",
 		}
-		d.capture(engine.FormatFlowsView(snap, ns, targetLabel, engine.TierSystem2Deep, "", nil))
+		flowsChipCmd := ":flows"
+		if ns != "" {
+			flowsChipCmd += " -n " + ns
+		}
+		d.capture(engine.FormatFlowsView(snap, ns, targetLabel, engine.TierSystem2Deep, "", nil), false, &engine.ActionChip{Label: "Flows", Command: flowsChipCmd, Tier: engine.TierLocalFast})
 		return map[string]any{
 			"available":       false,
 			"source":          "unavailable",
@@ -725,7 +924,11 @@ func (d toolDeps) runNetworkFlowsTool(ctx agent.Context, args networkFlowsArgs) 
 		snap = &engine.FlowSnapshot{Available: false, Source: "unavailable"}
 	}
 	clean := cloneScrubbedFlowSnapshot(snap, d.effectiveScrubber())
-	d.capture(engine.FormatFlowsView(clean, ns, targetLabel, engine.TierSystem2Deep, "", nil))
+	flowsChipCmd := ":flows"
+	if ns != "" {
+		flowsChipCmd += " -n " + ns
+	}
+	d.capture(engine.FormatFlowsView(clean, ns, targetLabel, engine.TierSystem2Deep, "", nil), false, &engine.ActionChip{Label: "Flows", Command: flowsChipCmd, Tier: engine.TierLocalFast})
 
 	flowRows := make([]map[string]any, 0, min(len(clean.Flows), maxListRowsForModel))
 	for i, f := range clean.Flows {

@@ -569,36 +569,57 @@ func TestNaturalLanguageDecisionRouterErrorsAndMutationGate(t *testing.T) {
 		})
 	}
 	observe := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, nil)
+	sampleView := &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Pods (prod)", Tier: engine.TierLocalFast}
 
-	deep := &stubDeepAgent{}
+	// System 1 routing lives strictly in EnrichView; ErrDecisionUnavailable degrades deterministically to TierLocalFast.
 	unavailable := &stubDecisionRouter{err: fmt.Errorf("%w: offline", engine.ErrDecisionUnavailable)}
-	v, err := newOrch(unavailable, deep, observe).Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "why is checkout slow"}, nil)
-	if err != nil || deep.calls != 1 || v.Tier != engine.TierSystem2Deep {
-		t.Fatalf("ErrDecisionUnavailable must fall through to S2: view=%+v err=%v calls=%d", v, err, deep.calls)
+	enr, err := newOrch(unavailable, nil, observe).EnrichView(ctx, sampleView)
+	if err != nil || enr == nil || enr.SourceTier != engine.TierLocalFast {
+		t.Fatalf("EnrichView ErrDecisionUnavailable = (%+v, %v), want TierLocalFast fallback", enr, err)
 	}
 
-	deep2 := &stubDeepAgent{}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
 	canceled := &stubDecisionRouter{err: context.Canceled}
-	if _, err := newOrch(canceled, deep2, observe).Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "x"}, nil); !errors.Is(err, context.Canceled) || deep2.calls != 0 {
-		t.Fatalf("canceled S1 must abort: err=%v calls=%d", err, deep2.calls)
+	if _, err := newOrch(canceled, nil, observe).EnrichView(canceledCtx, sampleView); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled EnrichView must propagate context.Canceled: err=%v", err)
 	}
 
-	deep3 := &stubDeepAgent{}
 	broken := &stubDecisionRouter{err: errors.New("boom")}
-	if _, err := newOrch(broken, deep3, observe).Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "x"}, nil); err == nil || deep3.calls != 0 {
-		t.Fatalf("unexpected S1 errors must propagate: err=%v calls=%d", err, deep3.calls)
+	enrBroken, err := newOrch(broken, nil, observe).EnrichView(ctx, sampleView)
+	if err != nil || enrBroken == nil || enrBroken.SourceTier != engine.TierLocalFast {
+		t.Fatalf("EnrichView unexpected S1 error must degrade locally: enr=%+v err=%v", enrBroken, err)
 	}
 
-	deep4 := &stubDeepAgent{}
+	// Natural-language prompts route directly to System 2 without invoking System 1 DecisionRouter.Route,
+	// so advisory write-verb queries pass in observe mode while actual HITL confirmation fails closed.
+	deep := &stubDeepAgent{}
 	mutate := &stubDecisionRouter{result: &engine.DecisionResult{ViewKind: engine.ViewDiffConfirmation, MutationIntent: true, RouterMode: "gemini-decision"}}
-	_, err = newOrch(mutate, deep4, observe).Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "scale checkout-api to 10 replicas"}, nil)
-	var denied *policy.DeniedError
-	if !errors.As(err, &denied) || deep4.calls != 0 {
-		t.Fatalf("observe must block mutation intent before S2: err=%v calls=%d", err, deep4.calls)
+	v, err := newOrch(mutate, deep, observe).Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "how should I scale checkout-api to 10 replicas?"}, nil)
+	if err != nil || deep.calls != 1 || mutate.calls != 0 || v.Tier != engine.TierSystem2Deep {
+		t.Fatalf("NL must route directly to S2 without S1 gate: view=%+v err=%v s2=%d s1=%d", v, err, deep.calls, mutate.calls)
 	}
-	deep5 := &stubDeepAgent{}
-	if _, err := newOrch(mutate, deep5, nil).Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "scale it"}, nil); !errors.As(err, &denied) || deep5.calls != 0 {
-		t.Fatalf("nil PolicyGate must fail closed on mutation intent: err=%v calls=%d", err, deep5.calls)
+
+	confAgent := &stubConfirmAgentForSession{confirmRes: &engine.DeepAnalysisResult{ConfirmOutcome: "applied"}}
+	var denied *policy.DeniedError
+	_, err = newOrch(mutate, confAgent, observe).Dispatch(ctx, engine.Action{
+		Kind: engine.ActionConfirm,
+		Confirm: &engine.ConfirmationDecision{
+			ConfirmationID: "c-obs",
+			Approved:       true,
+		},
+	}, nil)
+	if !errors.As(err, &denied) {
+		t.Fatalf("observe must fail closed on approved mutation confirmation: err=%v", err)
+	}
+	if _, err := newOrch(mutate, confAgent, nil).Dispatch(ctx, engine.Action{
+		Kind: engine.ActionConfirm,
+		Confirm: &engine.ConfirmationDecision{
+			ConfirmationID: "c-nil",
+			Approved:       true,
+		},
+	}, nil); !errors.As(err, &denied) {
+		t.Fatalf("nil PolicyGate must fail closed on approved mutation confirmation: err=%v", err)
 	}
 }
 
@@ -610,14 +631,20 @@ func TestNaturalLanguageCapturedViewChipsAndContextSync(t *testing.T) {
 	mgr := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
 	gate, _ := devProdGate(t)
 	nodes := engine.FormatResourceTable("NODES (prod-gke)", engine.GVRNodes, prod.docs[engine.GVRNodes], engine.TierSystem2Deep)
+	nodes.Chips = []engine.ActionChip{
+		{Hotkey: "1", Label: "Health again", Command: "health", Tier: engine.TierLocalFast},
+		{Hotkey: "4", Label: "Upgrade", Command: "upgrade-check", Tier: engine.TierLocalFast},
+		{Hotkey: "5", Label: "Topo", Command: "topo", Tier: engine.TierLocalFast},
+	}
 	deep := &stubDeepAgent{
 		onAnalyze: func() { _, _ = mgr.SwitchContext("prod-gke") },
 		result: &engine.DeepAnalysisResult{
-			Narrative:       "prod-gke has 1 Ready node.",
-			Provider:        engine.ProviderGemini,
-			Model:           "gemini-4-neon",
-			OutboundPayload: `{"payload":"<REDACTED>"}`,
-			CapturedView:    nodes,
+			Narrative:        "prod-gke has 1 Ready node.",
+			Provider:         engine.ProviderGemini,
+			Model:            "gemini-4-neon",
+			OutboundPayload:  `{"payload":"<REDACTED>"}`,
+			CapturedView:     nodes,
+			AutoSwitchCanvas: true,
 			SuggestedChips: []engine.ActionChip{
 				{Hotkey: "1", Label: "Pods", Command: ":po", Tier: engine.TierLocalFast},
 				{Hotkey: "2", Label: "", Command: "broken", Tier: engine.TierLocalFast},
@@ -650,6 +677,9 @@ func TestNaturalLanguageCapturedViewChipsAndContextSync(t *testing.T) {
 	if err := v.Validate(); err != nil {
 		t.Fatalf("ViewSpec invalid: %v", err)
 	}
+	if router.calls != 0 {
+		t.Fatalf("NL must not call System 1 router, got %d calls", router.calls)
+	}
 	if v.Tier != engine.TierSystem2Deep || v.RouterMode != "gemini/gemini-4-neon" || v.Narrative != "prod-gke has 1 Ready node." {
 		t.Fatalf("unexpected S2 view header: %+v", v)
 	}
@@ -661,6 +691,11 @@ func TestNaturalLanguageCapturedViewChipsAndContextSync(t *testing.T) {
 	}
 	if len(v.Chips) != 4 || v.Chips[0].Command != ":po" || v.Chips[1].Command != "health" || v.Chips[2].Command != "upgrade-check" || v.Chips[3].Command != "topo" {
 		t.Fatalf("chip precedence/dedupe/validation wrong: %+v", v.Chips)
+	}
+	// Verify System 1 EnrichView merges/dedupes router chips cleanly.
+	enr, enrErr := orch.EnrichView(context.Background(), nodes)
+	if enrErr != nil || enr == nil || enr.SourceTier != engine.TierSystem1Fast || router.calls != 1 {
+		t.Fatalf("EnrichView S1 chip merge failed: enr=%+v err=%v calls=%d", enr, enrErr, router.calls)
 	}
 	if deep.lastReq.Workspace.SessionID != "sess-9" || deep.lastReq.Workspace.ClusterContext != "dev-gke" || deep.lastReq.Workspace.Namespace != "dev" {
 		t.Fatalf("unexpected S2 request workspace: %+v", deep.lastReq.Workspace)
@@ -996,12 +1031,12 @@ func TestOrchestratorTurnScopedPayloadCaptureAndContextSwitchIsolation(t *testin
 	dev := newTestFixtureReader("dev")
 	prod := newTestFixtureReader("prod")
 
-	// 1. S1 capture via outboundReader on HTTP 500 + Turn 2 clears Turn 1 payload before callback + post-turn Ctrl-V retains LastPayload.
+	// 1. S2 live payload retention + Turn 2 failure clears Turn 1 payload + S1 outbound payload captured via EnrichView.
 	mgr := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
 	gate, _ := devProdGate(t)
-	s1 := &stubOutboundRouter{payload: `{"s1":"<REDACTED>"}`, err: fmt.Errorf("%w: HTTP 500", engine.ErrDecisionUnavailable)}
+	s1 := &stubOutboundRouter{payload: `{"s1":"<REDACTED>"}`, res: &engine.DecisionResult{OutboundPayload: `{"s1":"<REDACTED>"}`, RouterMode: "gemini-decision"}}
 	s2 := &stubResettableDeepAgent{}
-	var midTurnS1 string
+	var midTurnPayload string
 	orch := orchestrator.New(orchestrator.Dependencies{
 		ContextManager: mgr, DecisionRouter: s1, DeepAgent: s2, PolicyGate: gate,
 		Scrubber: redact.DefaultScrubber(), Namespace: "prod",
@@ -1009,18 +1044,17 @@ func TestOrchestratorTurnScopedPayloadCaptureAndContextSwitchIsolation(t *testin
 	s2.onAnalyze = func(turn int) {
 		switch turn {
 		case 1:
-			midTurnS1 = orch.Workspace().LastPayload
+			midTurnPayload = orch.Workspace().LastPayload
 			s2.setLivePayload(`{"s2":"turn1"}`)
 		case 2:
-			// Before S2 captures, LastPayload should still hold Turn 2 S1 or empty — never Turn 1's `{"s2":"turn1"}`.
-			midTurnS1 = orch.Workspace().LastPayload
+			midTurnPayload = orch.Workspace().LastPayload
 		}
 	}
 	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "check pods"}, nil); err != nil {
 		t.Fatalf("Turn 1 NL: %v", err)
 	}
-	if midTurnS1 != `{"s1":"<REDACTED>"}` {
-		t.Fatalf("expected mid-turn S1 fallback payload, got %q", midTurnS1)
+	if midTurnPayload != "" {
+		t.Fatalf("expected empty mid-turn payload before S2 callback, got %q", midTurnPayload)
 	}
 	if orch.Workspace().LastPayload != `{"s2":"turn1"}` {
 		t.Fatalf("defer must retain Turn 1 LastPayload for post-turn Ctrl-V, got %q", orch.Workspace().LastPayload)
@@ -1035,17 +1069,10 @@ func TestOrchestratorTurnScopedPayloadCaptureAndContextSwitchIsolation(t *testin
 		t.Fatalf("Turn 2 failure before S2 callback must not retain Turn 1 payload, got %q", orch.Workspace().LastPayload)
 	}
 
-	// 2. S1 payload captured when PolicyGate.CheckMutation denies Turn.
-	s1Mut := &stubOutboundRouter{payload: `{"s1":"scale-req"}`, res: &engine.DecisionResult{MutationIntent: true, OutboundPayload: `{"s1":"scale-req"}`}}
-	orchMut := orchestrator.New(orchestrator.Dependencies{
-		Reader: dev, ContextManager: nil, ClusterContext: "prod-gke",
-		DecisionRouter: s1Mut, DeepAgent: &stubResettableDeepAgent{}, PolicyGate: gate, Scrubber: redact.DefaultScrubber(),
-	})
-	if _, err := orchMut.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "scale prod"}, nil); err == nil {
-		t.Fatalf("expected PolicyGate denial in prod-gke")
-	}
-	if ws := orchMut.Workspace(); ws.LastPayload != `{"s1":"scale-req"}` {
-		t.Fatalf("PolicyGate denial must retain S1 payload (and work when ContextManager==nil), got %+v", ws)
+	// 2. S1 EnrichView captures redacted OutboundPayload independently of NL turns.
+	enr, enrErr := orch.EnrichView(ctx, &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Pods (prod)", Tier: engine.TierLocalFast})
+	if enrErr != nil || enr == nil || enr.OutboundPayload != `{"s1":"<REDACTED>"}` {
+		t.Fatalf("EnrichView must surface S1 OutboundPayload, got enr=%+v err=%v", enr, enrErr)
 	}
 
 	// 3. Ctrl-C cancel -> immediate :ctx prod-gke drops unwinding Turn 1 payload (zero cross-cluster bleed).
@@ -1123,9 +1150,10 @@ func TestOrchestratorNarrativeOnlySkipsPushViewAndAll5ViewKindSync(t *testing.T)
 
 	// ActionChipClick Deep=true routes to S2, Deep=false routes Tier-0
 	s2.result = &engine.DeepAnalysisResult{
-		Narrative: "perf ok",
-		Provider:  engine.ProviderGemini,
-		Model:     "gemini-4-neon",
+		Narrative:        "perf ok",
+		Provider:         engine.ProviderGemini,
+		Model:            "gemini-4-neon",
+		AutoSwitchCanvas: true,
 		CapturedView: engine.FormatPerfView(&engine.AppPerformanceReport{
 			Target: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-api-1"},
 		}, engine.TierSystem2Deep, "", nil),
@@ -1157,7 +1185,7 @@ func TestOrchestratorNarrativeOnlySkipsPushViewAndAll5ViewKindSync(t *testing.T)
 	}
 	wantNames := []string{"g-root", "l-target", "d-target", "checkout-api-1", ""}
 	for i, cv := range views {
-		s2.result = &engine.DeepAnalysisResult{Narrative: "done", CapturedView: cv}
+		s2.result = &engine.DeepAnalysisResult{Narrative: "done", CapturedView: cv, AutoSwitchCanvas: true}
 		if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: fmt.Sprintf("view %d", i)}, nil); err != nil {
 			t.Fatalf("dispatch %d: %v", i, err)
 		}
@@ -1171,10 +1199,10 @@ func TestOrchestratorNarrativeOnlySkipsPushViewAndAll5ViewKindSync(t *testing.T)
 		}
 	}
 
-	// Context-list from S2 list_kube_contexts also clears ActiveResource.
+	// Context-list from S2 list_kube_contexts also clears ActiveResource when AutoSwitchCanvas is true.
 	orch.SetActiveResource(&engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "stale"})
 	ctxList := engine.FormatContextsView("Kube Contexts", "", []engine.ContextInfo{{Name: "dev-gke", Active: true}}, nil, engine.TierSystem2Deep, "gemini/gemini-4-neon")
-	s2.result = &engine.DeepAnalysisResult{Narrative: "listed contexts", CapturedView: ctxList}
+	s2.result = &engine.DeepAnalysisResult{Narrative: "listed contexts", CapturedView: ctxList, AutoSwitchCanvas: true}
 	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "list contexts"}, nil); err != nil {
 		t.Fatalf("S2 context list: %v", err)
 	}
@@ -2044,26 +2072,29 @@ func TestOrchestratorHITLDispatchDiagnosePromotionAndSelectiveInvalidation(t *te
 		t.Fatalf("A->B->A epoch drift must invalidate pending confirmation: hasPending=%v inv=%d", s2.hasPending, s2.invalidatedCount)
 	}
 
-	// 5. System-1 MutationIntent early denial invalidates prior pending BEFORE Analyze runs.
+	// 5. New natural-language turn invalidates any prior pending confirmation via beginAITurn BEFORE Analyze runs,
+	// without S1 MutationIntent blocking advisory prompts in observe mode.
+	_, _ = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":ctx prod-gke"}, nil) // switch to observe
 	s2.mu.Lock()
 	s2.hasPending = true
 	s2.pendingCtx = "prod-gke"
 	s2.pendingEpoch = mgr.ContextEpoch()
-	s2.mu.Unlock()
-	_, _ = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":ctx prod-gke"}, nil) // switch to observe
-	s2.mu.Lock()
-	s2.hasPending = true // re-arm to isolate S1 MutationIntent invalidation specifically
-	s2.pendingCtx = "prod-gke"
-	s2.pendingEpoch = mgr.ContextEpoch()
 	invBefore := s2.invalidatedCount
+	var pendingAtAnalyzeStart bool
+	s2.analyzeFn = func(engine.DeepAnalysisRequest) (*engine.DeepAnalysisResult, error) {
+		s2.mu.Lock()
+		pendingAtAnalyzeStart = s2.hasPending
+		s2.mu.Unlock()
+		return &engine.DeepAnalysisResult{Narrative: "Advisory scaling guidance only.", Provider: "gemini", Model: "gemini-3.8-flash"}, nil
+	}
 	s2.mu.Unlock()
 	s1.result = &engine.DecisionResult{MutationIntent: true}
 	var denied *policy.DeniedError
-	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "scale prod"}, nil); !errors.As(err, &denied) {
-		t.Fatalf("expected S1 MutationIntent DeniedError on observe context, got %v", err)
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "how do I scale prod safely?"}, nil); err != nil {
+		t.Fatalf("advisory NL prompt in observe context must pass to System 2, got %v", err)
 	}
-	if s2.hasPending || s2.invalidatedCount <= invBefore {
-		t.Fatalf("S1 MutationIntent early denial must invalidate pending confirmation")
+	if pendingAtAnalyzeStart || s2.hasPending || s2.invalidatedCount <= invBefore {
+		t.Fatalf("new NL turn must invalidate prior pending confirmation BEFORE Analyze runs (pendingAtStart=%v hasPending=%v inv=%d/%d)", pendingAtAnalyzeStart, s2.hasPending, s2.invalidatedCount, invBefore)
 	}
 
 	// 6. Direct ActionConfirm(Approved=true) on observe context fails closed via PolicyGate.CheckMutation.
@@ -2803,9 +2834,9 @@ func TestOrchestratorDashNetDPv2SignalsHubbleProbeAndSystem2ToolNames(t *testing
 		t.Errorf("expected degraded chip 4 fallback :svc, got %+v", degView.Chips)
 	}
 
-	// 3. System 2 tool advertisement includes get_dataplane_signals and get_network_flows.
-	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "why is checkout dropping traffic"}, nil); err != nil {
-		t.Fatalf("NL dispatch failed: %v", err)
+	// 3. System 2 tool advertisement in System 1 EnrichView includes get_dataplane_signals and get_network_flows.
+	if _, err := orch.EnrichView(ctx, degView); err != nil {
+		t.Fatalf("EnrichView failed: %v", err)
 	}
 	router.mu.Lock()
 	toolsJoined := strings.Join(router.tools, ",")
@@ -2929,5 +2960,361 @@ func TestNSAllNamespacesSwitch(t *testing.T) {
 	}
 	if allLong.TableMeta == nil || allLong.TableMeta.GVR != engine.GVRPods || len(allLong.Rows) != 2 {
 		t.Fatalf(":ns --all-namespaces view mismatch: meta=%+v rows=%d", allLong.TableMeta, len(allLong.Rows))
+	}
+}
+
+type stubSkillCatalog struct {
+	skills []engine.SkillInfo
+}
+
+func (s *stubSkillCatalog) ListSkills() []engine.SkillInfo {
+	return append([]engine.SkillInfo(nil), s.skills...)
+}
+
+type stubSessionCatalog struct {
+	sessions  []engine.SessionInfo
+	history   map[string][]engine.SessionMessage
+	lastActID string
+}
+
+func (s *stubSessionCatalog) ListSessions(_ context.Context, activeSessionID string) ([]engine.SessionInfo, error) {
+	s.lastActID = activeSessionID
+	out := make([]engine.SessionInfo, len(s.sessions))
+	for i, item := range s.sessions {
+		item.Active = activeSessionID != "" && item.ID == activeSessionID
+		out[i] = item
+	}
+	return out, nil
+}
+
+func (s *stubSessionCatalog) LoadSessionHistory(_ context.Context, sessionID string, maxMessages int) ([]engine.SessionMessage, error) {
+	if err := engine.ValidateSessionID(sessionID); err != nil {
+		return nil, err
+	}
+	msgs := s.history[sessionID]
+	if maxMessages > 0 && len(msgs) > maxMessages {
+		msgs = msgs[len(msgs)-maxMessages:]
+	}
+	return append([]engine.SessionMessage(nil), msgs...), nil
+}
+
+type stubConfirmAgentForSession struct {
+	stubDeepAgent
+	confirmRes      *engine.DeepAnalysisResult
+	invalidatedWith string
+}
+
+func (a *stubConfirmAgentForSession) ConfirmPending(_ context.Context, _ string, _ engine.ConfirmationDecision, _ func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
+	return a.confirmRes, nil
+}
+
+func (a *stubConfirmAgentForSession) InvalidatePending(reason string) bool {
+	a.invalidatedWith = reason
+	return true
+}
+
+func (a *stubConfirmAgentForSession) InvalidatePendingIfStale(string, uint64, string) bool {
+	return false
+}
+
+// TestNaturalLanguageContextSwitchLatchesAutoSwitchAndPreservesNilActiveResource covers Carry-Over I-1.
+func TestNaturalLanguageContextSwitchLatchesAutoSwitchAndPreservesNilActiveResource(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dev := newTestFixtureReader("dev")
+	prod := newTestFixtureReader("prod")
+	mgr := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": dev, "prod-gke": prod})
+	gate, _ := devProdGate(t)
+
+	// Start with an active resource in dev-gke.
+	nodes := engine.FormatResourceTable("NODES (prod-gke)", engine.GVRNodes, prod.docs[engine.GVRNodes], engine.TierSystem2Deep)
+	deep := &stubDeepAgent{
+		onAnalyze: func() { _, _ = mgr.SwitchContext("prod-gke") },
+		result: &engine.DeepAnalysisResult{
+			Narrative:        "Switched to prod-gke and listed nodes.",
+			Provider:         engine.ProviderGemini,
+			Model:            "gemini-3.8-flash",
+			CapturedView:     nodes,
+			AutoSwitchCanvas: true,
+			ActiveContext:    "prod-gke",
+			ActivePolicy:     engine.PolicyObserve,
+		},
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: mgr,
+		DeepAgent:      deep,
+		PolicyGate:     gate,
+		Scrubber:       redact.DefaultScrubber(),
+		Namespace:      "dev",
+	})
+	orch.SetActiveResource(&engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "dev", Name: "old-pod"})
+
+	view, err := orch.Dispatch(ctx, engine.Action{
+		Kind:      engine.ActionNaturalLanguage,
+		Input:     "switch to prod-gke and show nodes",
+		SessionID: "sess-i1",
+		Target:    &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "dev", Name: "old-pod"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Dispatch: %v", err)
+	}
+	if !view.AutoSwitchCanvas {
+		t.Fatalf("view.AutoSwitchCanvas = false, want true when switch_kube_context latched auto-switch")
+	}
+	if view.SessionID != "sess-i1" {
+		t.Fatalf("view.SessionID = %q, want sess-i1", view.SessionID)
+	}
+	ws := orch.Workspace()
+	if ws.ClusterContext != "prod-gke" || ws.ActiveResource != nil {
+		t.Fatalf("context switch must clear ActiveResource even when AutoSwitchCanvas=true: ws=%+v", ws)
+	}
+	if ws.ActiveView != engine.ViewDynamicTable {
+		t.Fatalf("ws.ActiveView = %q, want ViewDynamicTable", ws.ActiveView)
+	}
+}
+
+// TestOrchestratorDiagnoseDeepAndConfirmPopulateViewSpecSessionID covers Carry-Over I-11.
+func TestOrchestratorDiagnoseDeepAndConfirmPopulateViewSpecSessionID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	r := newTestFixtureReader("prod")
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, nil)
+	confirmAgent := &stubConfirmAgentForSession{
+		stubDeepAgent: stubDeepAgent{
+			result: &engine.DeepAnalysisResult{
+				Narrative: "Deep diagnose complete.",
+				Provider:  engine.ProviderGemini,
+				Model:     "gemini-3.8-flash",
+			},
+		},
+		confirmRes: &engine.DeepAnalysisResult{
+			Narrative:      "Patch applied cleanly.",
+			Provider:       engine.ProviderGemini,
+			Model:          "gemini-3.8-flash",
+			ConfirmOutcome: "applied",
+			AuditID:        "aud-11",
+		},
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         r,
+		DeepAgent:      confirmAgent,
+		PolicyGate:     gate,
+		Scrubber:       redact.DefaultScrubber(),
+		ClusterContext: "prod-gke",
+		Namespace:      "prod",
+	})
+
+	diagView, err := orch.Dispatch(ctx, engine.Action{
+		Kind:      engine.ActionCLI,
+		Input:     "diagnose deployment/checkout-api -n prod",
+		Deep:      true,
+		SessionID: "sess-diag-11",
+	}, nil)
+	if err != nil {
+		t.Fatalf("diagnose --deep failed: %v", err)
+	}
+	if diagView.SessionID != "sess-diag-11" {
+		t.Fatalf("diagnose --deep ViewSpec.SessionID = %q, want sess-diag-11", diagView.SessionID)
+	}
+
+	confView, err := orch.Dispatch(ctx, engine.Action{
+		Kind:      engine.ActionConfirm,
+		SessionID: "sess-conf-11",
+		Confirm: &engine.ConfirmationDecision{
+			ConfirmationID: "c-11",
+			Approved:       true,
+			Reason:         "approved",
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("confirm failed: %v", err)
+	}
+	if confView.SessionID != "sess-conf-11" {
+		t.Fatalf("confirm ViewSpec.SessionID = %q, want sess-conf-11", confView.SessionID)
+	}
+	if !confView.AutoSwitchCanvas {
+		t.Fatalf("confirm ViewSpec.AutoSwitchCanvas = false, want true")
+	}
+
+	orch.InvalidatePending("session-reset")
+	if confirmAgent.invalidatedWith != "session-reset" {
+		t.Fatalf("InvalidatePending propagated %q, want session-reset", confirmAgent.invalidatedWith)
+	}
+}
+
+func TestOrchestratorObserveAdvisoryPassThroughPassiveCanvasPreservationAndOfflineSkillsSessions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Offline :skills and :sessions work with nil Reader / nil ContextManager.
+	now := time.Now().UTC().Add(-2 * time.Minute)
+	skillCat := &stubSkillCatalog{skills: []engine.SkillInfo{
+		{Name: "oomkill-triage", Source: "user (overrides builtin)", Description: "Custom OOM triage", Overrides: true},
+	}}
+	sessCat := &stubSessionCatalog{
+		sessions: []engine.SessionInfo{
+			{ID: "sess-alpha", UpdatedAt: now, EventCount: 4, Preview: "why did api-0 OOM?"},
+		},
+		history: map[string][]engine.SessionMessage{
+			"sess-alpha": {
+				{Role: "user", Content: "why did api-0 OOM?"},
+				{Role: "assistant", Content: "Container exceeded 512Mi memory limit."},
+			},
+		},
+	}
+	offlineOrch := orchestrator.New(orchestrator.Dependencies{
+		SkillCatalog:   skillCat,
+		SessionCatalog: sessCat,
+		Scrubber:       redact.DefaultScrubber(),
+	})
+
+	skillsView, err := offlineOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":skills"}, nil)
+	if err != nil {
+		t.Fatalf("offline :skills failed: %v", err)
+	}
+	if len(skillsView.Columns) != 3 || skillsView.Columns[0].Name != "SKILL" || len(skillsView.Rows) != 1 || skillsView.Rows[0].Ref != nil {
+		t.Fatalf("unexpected :skills view: %+v", skillsView)
+	}
+
+	sessionsView, err := offlineOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":sessions", SessionID: "sess-alpha"}, nil)
+	if err != nil {
+		t.Fatalf("offline :sessions failed: %v", err)
+	}
+	if sessCat.lastActID != "sess-alpha" || len(sessionsView.Columns) != 5 || sessionsView.Columns[1].Name != "SESSION" || len(sessionsView.Rows) != 1 || sessionsView.Rows[0].Cells[0] != "*" || sessionsView.Rows[0].Ref != nil {
+		t.Fatalf("unexpected :sessions view: active=%q view=%+v", sessCat.lastActID, sessionsView)
+	}
+	hist, err := offlineOrch.LoadSessionHistory(ctx, "sess-alpha", 50)
+	if err != nil || len(hist) != 2 || hist[0].Role != "user" {
+		t.Fatalf("LoadSessionHistory = (%+v, %v), want 2 messages", hist, err)
+	}
+	if _, err := offlineOrch.LoadSessionHistory(ctx, "../escape", 50); err == nil {
+		t.Fatalf("LoadSessionHistory must reject traversal session ID")
+	}
+	for _, badCmd := range []string{":skills --bad", ":skills extra", ":sessions --bad", ":sessions extra"} {
+		if _, err := offlineOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: badCmd}, nil); err == nil {
+			t.Fatalf("%q expected argument/flag error, got nil", badCmd)
+		}
+	}
+	// Fallback resolution via DeepAgent and nil-catalog empty degradation.
+	emptyOrch := orchestrator.New(orchestrator.Dependencies{Scrubber: redact.DefaultScrubber()})
+	if sv, err := emptyOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":skills"}, nil); err != nil || len(sv.Rows) != 0 {
+		t.Fatalf("nil-catalog :skills = (%+v, %v), want 0 rows", sv, err)
+	}
+	if lv, err := emptyOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":sessions"}, nil); err != nil || len(lv.Rows) != 0 {
+		t.Fatalf("nil-catalog :sessions = (%+v, %v), want 0 rows", lv, err)
+	}
+	if histNil, err := emptyOrch.LoadSessionHistory(ctx, "valid-empty", 10); err != nil || len(histNil) != 0 {
+		t.Fatalf("nil-catalog LoadSessionHistory = (%+v, %v), want nil, nil", histNil, err)
+	}
+	type catalogDeepAgent struct {
+		stubDeepAgent
+		*stubSkillCatalog
+		*stubSessionCatalog
+	}
+	daOrch := orchestrator.New(orchestrator.Dependencies{
+		DeepAgent: &catalogDeepAgent{stubSkillCatalog: skillCat, stubSessionCatalog: sessCat},
+		Scrubber:  redact.DefaultScrubber(),
+	})
+	if sv, err := daOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":skills"}, nil); err != nil || len(sv.Rows) != 1 {
+		t.Fatalf("DeepAgent fallback :skills = (%+v, %v), want 1 row", sv, err)
+	}
+	if lv, err := daOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":sessions"}, nil); err != nil || len(lv.Rows) != 1 {
+		t.Fatalf("DeepAgent fallback :sessions = (%+v, %v), want 1 row", lv, err)
+	}
+
+	// 2. Observe-mode advisory write-verb prompt passes straight to System 2 without S1 DecisionRouter.Route.
+	r := newTestFixtureReader("prod")
+	observe := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, nil)
+	s1Spy := &stubDecisionRouter{result: &engine.DecisionResult{MutationIntent: true, RouterMode: "gemini-decision"}}
+	passivePerf := engine.FormatPerfView(&engine.AppPerformanceReport{
+		Target: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+	}, engine.TierSystem2Deep, "", nil)
+	s2 := &stubDeepAgent{
+		result: &engine.DeepAnalysisResult{
+			Narrative:        "Here is an advisory kubectl rollout restart command (no cluster mutation performed).",
+			Provider:         engine.ProviderGemini,
+			Model:            "gemini-3.8-flash",
+			CapturedView:     passivePerf,
+			AutoSwitchCanvas: false,
+			SuggestedChips: []engine.ActionChip{
+				{Hotkey: "1", Label: "Open Perf", Command: ":perf deployment/checkout-api -n prod", Tier: engine.TierLocalFast},
+			},
+		},
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         r,
+		DecisionRouter: s1Spy,
+		DeepAgent:      s2,
+		PolicyGate:     observe,
+		Scrubber:       redact.DefaultScrubber(),
+		ClusterContext: "prod-gke",
+		Namespace:      "prod",
+	})
+	// Load :po first so ActiveView=ViewDynamicTable and ActiveResource=checkout-api-1.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":po"}, nil); err != nil {
+		t.Fatalf(":po: %v", err)
+	}
+	beforeWS := orch.Workspace()
+
+	resView, err := orch.Dispatch(ctx, engine.Action{
+		Kind:      engine.ActionNaturalLanguage,
+		Input:     "how do I restart or scale checkout-api safely?",
+		SessionID: "sess-adv-1",
+	}, nil)
+	if err != nil {
+		t.Fatalf("advisory write-verb NL prompt must pass through in observe mode: %v", err)
+	}
+	if s1Spy.calls != 0 {
+		t.Fatalf("handleNaturalLanguage must NOT call DecisionRouter.Route, got %d calls", s1Spy.calls)
+	}
+	if s2.calls != 1 {
+		t.Fatalf("expected 1 System 2 Analyze call, got %d", s2.calls)
+	}
+	// CapturedView preserved on returned ViewSpec (CLI ask parity), AutoSwitchCanvas=false, SessionID set.
+	if resView.Kind != engine.ViewPerformanceCanvas || resView.AutoSwitchCanvas || resView.SessionID != "sess-adv-1" {
+		t.Fatalf("passive read returned ViewSpec mismatch: kind=%s auto=%v sid=%q", resView.Kind, resView.AutoSwitchCanvas, resView.SessionID)
+	}
+	// Workspace ActiveView and ActiveResource remain UNDISTURBED!
+	afterWS := orch.Workspace()
+	if afterWS.ActiveView != beforeWS.ActiveView {
+		t.Fatalf("passive AI read hijacked Workspace.ActiveView: got %q, want %q", afterWS.ActiveView, beforeWS.ActiveView)
+	}
+	if beforeWS.ActiveResource == nil || afterWS.ActiveResource == nil || afterWS.ActiveResource.FQN() != beforeWS.ActiveResource.FQN() {
+		t.Fatalf("passive AI read mutated Workspace.ActiveResource: got %+v, want %+v", afterWS.ActiveResource, beforeWS.ActiveResource)
+	}
+
+	// 3. System 1 EnrichView explicitly handles ErrDecisionUnavailable by degrading to TierLocalFast.
+	s1Unavailable := &stubDecisionRouter{err: fmt.Errorf("%w: offline", engine.ErrDecisionUnavailable)}
+	orchEnrich := orchestrator.New(orchestrator.Dependencies{
+		Reader:         r,
+		DecisionRouter: s1Unavailable,
+		Scrubber:       redact.DefaultScrubber(),
+		ClusterContext: "prod-gke",
+		Namespace:      "prod",
+	})
+	enr, err := orchEnrich.EnrichView(ctx, passivePerf)
+	if err != nil || enr == nil || enr.SourceTier != engine.TierLocalFast {
+		t.Fatalf("EnrichView ErrDecisionUnavailable = (%+v, %v), want TierLocalFast fallback", enr, err)
+	}
+
+	// 4. Orchestrator.Dispatch rejects invalid non-empty SessionID BEFORE cluster I/O or Workspace.SessionID mutation.
+	callsBefore := r.calls()
+	wsSessBefore := orch.Workspace().SessionID
+	for _, badAct := range []engine.Action{
+		{Kind: engine.ActionNaturalLanguage, Input: "check pods", SessionID: "../escape"},
+		{Kind: engine.ActionCLI, Input: "diagnose deployment/checkout-api -n prod", Deep: true, SessionID: "../escape"},
+		{Kind: engine.ActionConfirm, SessionID: "../escape", Confirm: &engine.ConfirmationDecision{ConfirmationID: "c1", Approved: false}},
+	} {
+		if _, err := orch.Dispatch(ctx, badAct, nil); err == nil || !strings.Contains(err.Error(), "invalid session ID") {
+			t.Fatalf("Dispatch(%s, ../escape) = %v, want invalid session ID error", badAct.Kind, err)
+		}
+	}
+	if r.calls() != callsBefore {
+		t.Fatalf("invalid SessionID triggered cluster I/O: calls=%d, want %d", r.calls(), callsBefore)
+	}
+	if gotSess := orch.Workspace().SessionID; gotSess != wsSessBefore {
+		t.Fatalf("invalid SessionID mutated Workspace.SessionID to %q, want %q", gotSess, wsSessBefore)
 	}
 }

@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/cc4i/kais/kaiscore/pkg/agent"
 	"github.com/cc4i/kais/kaiscore/pkg/config"
@@ -68,9 +71,11 @@ type buildOptions struct {
 	// allowInClusterFallback permits falling back to readerFactory when local kubeconfig has
 	// zero contexts and no --kubeconfig/--context flag was given (never for `ctx`).
 	allowInClusterFallback bool
-	// allowNoCluster allows local audit inspection (`audit`, `undo --list`) to run without
+	// allowNoCluster allows local audit/session inspection (`audit`, `undo --list`, `sessions`) to run without
 	// any reachable cluster or kubeconfig.
 	allowNoCluster bool
+	// needSessionStore initializes the shared lazy JSONLSessionService without requiring System 2 or a cluster.
+	needSessionStore bool
 }
 
 func newRootCmd(deps cliDeps) *cobra.Command {
@@ -170,6 +175,20 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			s1 = agent.NewDecisionRouter(agent.DecisionConfig{Profile: p, Airgapped: cfg.Airgapped, Scrubber: scrubber})
 		}
 
+		var sessSvc *agent.JSONLSessionService
+		if opts.needDeep || opts.needSessionStore {
+			sessDir := deps.sessionDir
+			if sessDir == "" {
+				sessDir = agent.DefaultSessionDir()
+			}
+			svc, sErr := agent.NewJSONLSessionService(sessDir, scrubber)
+			if sErr != nil {
+				cleanup()
+				return nil, nil, fmt.Errorf("initialize session store: %w", sErr)
+			}
+			sessSvc = svc
+		}
+
 		var s2 engine.DeepAgent
 		s2Profile := cfg.AI.System2Profile
 		if s2Profile == "" {
@@ -181,8 +200,8 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 				sessDir = agent.DefaultSessionDir()
 			}
 			userSkills := ""
-			if cfg.SourceFile != "" {
-				userSkills = filepath.Join(filepath.Dir(cfg.SourceFile), "skills")
+			if cfg.ConfigDir != "" {
+				userSkills = filepath.Join(cfg.ConfigDir, "skills")
 			}
 			rt, rErr := agent.NewRuntime(ctx, agent.RuntimeConfig{
 				AIConfig:            cfg.AI,
@@ -194,6 +213,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 				Scrubber:            scrubber,
 				ClusterContext:      ctxName,
 				SessionDir:          sessDir,
+				SessionService:      sessSvc,
 				UserSkillsDir:       userSkills,
 				RolloutWatchTimeout: deps.rolloutWatchTimeout,
 				RolloutPollInterval: deps.rolloutPollInterval,
@@ -227,6 +247,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			Reader:         reader,
 			DecisionRouter: s1,
 			DeepAgent:      s2,
+			SessionCatalog: sessSvc,
 			PolicyGate:     gate,
 			Scrubber:       scrubber,
 			ClusterContext: ctxName,
@@ -248,7 +269,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		act.Format = flags.format
 		return orch.Dispatch(cmd.Context(), act, nil)
 	}
-	dispatchWithHITL := func(cmd *cobra.Command, opts buildOptions, act engine.Action, hf hitlFlags) error {
+	dispatchWithHITL := func(cmd *cobra.Command, opts buildOptions, act engine.Action, hf hitlFlags, wantLast bool) error {
 		orch, cleanup, err := buildOrch(cmd.Context(), opts)
 		if err != nil {
 			return err
@@ -260,6 +281,26 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		act.Format = flags.format
 
 		isJSON := strings.EqualFold(strings.TrimSpace(flags.format), "json")
+		if opts.needDeep {
+			if wantLast {
+				sessions, lErr := orch.ListSessions(cmd.Context(), "")
+				if lErr != nil {
+					return lErr
+				}
+				if len(sessions) > 0 {
+					act.SessionID = sessions[0].ID
+				} else {
+					act.SessionID = ""
+					if !isJSON && deps.stderr != nil {
+						_, _ = fmt.Fprintln(deps.stderr, "No previous Kopilot sessions found; starting a new session")
+					}
+				}
+			}
+			if strings.TrimSpace(act.SessionID) == "" {
+				act.SessionID = newCLISessionID(startCtx)
+			}
+		}
+
 		var onDelta func(engine.StreamDelta)
 		if !isJSON && deps.stderr != nil {
 			onDelta = func(d engine.StreamDelta) {
@@ -273,11 +314,25 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		if err != nil {
 			return err
 		}
+		var runErr error
 		if view == nil || view.PendingConfirmation == nil {
-			return renderViewSpec(deps.stdout, view, flags.format)
+			runErr = renderViewSpec(deps.stdout, view, flags.format)
+		} else {
+			runErr = handleCLIPendingConfirmation(cmd.Context(), orch, deps, flags, startCtx, view, hf, isJSON, onDelta)
 		}
-
-		return handleCLIPendingConfirmation(cmd.Context(), orch, deps, flags, startCtx, view, hf, isJSON, onDelta)
+		if runErr != nil {
+			return runErr
+		}
+		if opts.needDeep && !isJSON && deps.stderr != nil {
+			sid := strings.TrimSpace(act.SessionID)
+			if sid == "" && view != nil {
+				sid = strings.TrimSpace(view.SessionID)
+			}
+			if sid != "" {
+				printCLISessionResumeHints(deps.stderr, flags, startCtx, orch.Workspace().ClusterContext, sid)
+			}
+		}
+		return nil
 	}
 	tier0 := buildOptions{allowInClusterFallback: true}
 
@@ -328,23 +383,33 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 
 	// 4. diagnose
 	var deepFlag bool
+	var diagSessionID string
 	var diagHITL hitlFlags
 	diagnoseCmd := &cobra.Command{
 		Use:   "diagnose <kind/name>",
 		Short: "Correlate health, deep perf signals, blast-radius graph, and optional System 2 RCA",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			sessID, wantLast, err := validateCLISessionFlag(diagSessionID)
+			if err != nil {
+				return err
+			}
+			if !deepFlag && sessID != "" {
+				return errors.New("--session on diagnose requires --deep")
+			}
 			if err := validateHITLFlags(diagHITL, flags.readOnly, deepFlag, true); err != nil {
 				return err
 			}
 			return dispatchWithHITL(cmd, buildOptions{needDeep: deepFlag, allowInClusterFallback: true},
-				engine.Action{Kind: engine.ActionCLI, Input: "diagnose " + args[0], Deep: deepFlag}, diagHITL)
+				engine.Action{Kind: engine.ActionCLI, Input: "diagnose " + args[0], Deep: deepFlag, SessionID: sessID}, diagHITL, wantLast)
 		},
 	}
 	diagnoseCmd.Flags().BoolVar(&deepFlag, "deep", false, "escalate to System 2 ADK-Go v2 deep reasoning")
+	diagnoseCmd.Flags().StringVarP(&diagSessionID, "session", "s", "", "optional Kopilot JSONL session ID to continue (requires --deep; or \"last\")")
 	diagnoseCmd.Flags().BoolVar(&diagHITL.yes, "yes", false, "approve a pending remediation patch proposed by --deep")
 	diagnoseCmd.Flags().BoolVar(&diagHITL.no, "no", false, "reject any pending remediation patch proposed by --deep")
 	diagnoseCmd.Flags().BoolVar(&diagHITL.force, "force", false, "override PDB blockers when combined with --yes")
+	normalizeSessionFlags(diagnoseCmd.Flags())
 
 	// 5. ask (natural language -> LLM only)
 	var sessionID string
@@ -354,20 +419,25 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		Short: "Answer a natural-language request with the configured System 2 model and structured cluster tools",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			sessID, wantLast, err := validateCLISessionFlag(sessionID)
+			if err != nil {
+				return err
+			}
 			if err := validateHITLFlags(askHITL, flags.readOnly, true, false); err != nil {
 				return err
 			}
 			return dispatchWithHITL(cmd, buildOptions{needDeep: true, allowInClusterFallback: true}, engine.Action{
 				Kind:      engine.ActionNaturalLanguage,
 				Input:     strings.Join(args, " "),
-				SessionID: sessionID,
-			}, askHITL)
+				SessionID: sessID,
+			}, askHITL, wantLast)
 		},
 	}
-	askCmd.Flags().StringVar(&sessionID, "session", "", "optional JSONL session ID to continue")
+	askCmd.Flags().StringVarP(&sessionID, "session", "s", "", "optional JSONL session ID to continue (or \"last\" for most recent)")
 	askCmd.Flags().BoolVar(&askHITL.yes, "yes", false, "approve a pending remediation patch")
 	askCmd.Flags().BoolVar(&askHITL.no, "no", false, "reject any pending remediation patch")
 	askCmd.Flags().BoolVar(&askHITL.force, "force", false, "override PDB blockers when combined with --yes")
+	normalizeSessionFlags(askCmd.Flags())
 
 	// 6. ctx (local kubeconfig contexts only)
 	ctxCmd := &cobra.Command{
@@ -550,7 +620,24 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	flowsCmd.Flags().IntVar(&flowsLimit, "limit", 0, "maximum flow records to retrieve (<= 200)")
 	flowsCmd.Flags().StringVar(&flowsSort, "sort", "", "sort flows by column[:asc|:desc]")
 
-	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, auditCmd, undoCmd, dashCmd, flowsCmd)
+	// 12. sessions (offline persisted JSONL session listing)
+	sessionsCmd := &cobra.Command{
+		Use:   "sessions",
+		Short: "List persisted Kopilot JSONL sessions (works offline without cluster or API key)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			view, err := dispatch(cmd, buildOptions{allowNoCluster: true, needSessionStore: true}, engine.Action{
+				Kind:  engine.ActionCLI,
+				Input: ":sessions",
+			})
+			if err != nil {
+				return err
+			}
+			return renderViewSpec(deps.stdout, view, flags.format)
+		},
+	}
+
+	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, auditCmd, undoCmd, dashCmd, flowsCmd, sessionsCmd)
 
 	registerResourceCLI := func(kind string, aliases []string, short string) {
 		var wide bool
@@ -638,6 +725,84 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	root.AddCommand(getCmd)
 
 	return root
+}
+
+func normalizeSessionFlags(fs *pflag.FlagSet) {
+	if fs == nil {
+		return
+	}
+	fs.SetNormalizeFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
+		switch name {
+		case "session-id", "session_id":
+			return pflag.NormalizedName("session")
+		default:
+			return pflag.NormalizedName(name)
+		}
+	})
+}
+
+func validateCLISessionFlag(raw string) (trimmed string, wantLast bool, err error) {
+	trimmed = strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false, nil
+	}
+	if strings.EqualFold(trimmed, "last") || strings.EqualFold(trimmed, "latest") {
+		return trimmed, true, nil
+	}
+	if err := engine.ValidateSessionID(trimmed); err != nil {
+		return "", false, fmt.Errorf("invalid --session %q: %w", trimmed, err)
+	}
+	return trimmed, false, nil
+}
+
+func newCLISessionID(ctxName string) string {
+	seg := engine.SanitizeSessionIDSegment(ctxName, 64)
+	var rnd [3]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return fmt.Sprintf("cli-%s-%x", seg, time.Now().UnixNano()&0xffffff)
+	}
+	return fmt.Sprintf("cli-%s-%s", seg, hex.EncodeToString(rnd[:]))
+}
+
+func printCLISessionResumeHints(w io.Writer, flags globalFlags, startCtx, activeCtx, sid string) {
+	if w == nil || strings.TrimSpace(sid) == "" {
+		return
+	}
+	ctxArg := strings.TrimSpace(flags.context)
+	active := strings.TrimSpace(activeCtx)
+	switch {
+	case ctxArg != "" && active != "":
+		ctxArg = active
+	case ctxArg == "" && active != "" && active != strings.TrimSpace(startCtx):
+		ctxArg = active
+	}
+	baseOpts := engine.ResumeCommandOptions{
+		SessionID:     sid,
+		Context:       ctxArg,
+		Namespace:     strings.TrimSpace(flags.namespace),
+		AllNamespaces: flags.allNamespaces,
+		Kubeconfig:    strings.TrimSpace(flags.kubeconfig),
+		ConfigDir:     strings.TrimSpace(flags.configDir),
+		ReadOnly:      flags.readOnly,
+		Airgapped:     flags.airgapped,
+	}
+	cliOpts := baseOpts
+	cliOpts.Binary = "kais-cli"
+	cliOpts.Subcommand = "ask"
+	cliOpts.QueryHint = "<follow-up>"
+
+	tuiOpts := baseOpts
+	tuiOpts.Binary = "kais"
+	if tuiOpts.AllNamespaces {
+		tuiOpts.AllNamespaces = false
+		tuiOpts.Namespace = "all"
+	}
+
+	cliCmd := engine.FormatSessionResumeCommand(cliOpts)
+	tuiCmd := engine.FormatSessionResumeCommand(tuiOpts)
+	if cliCmd != "" && tuiCmd != "" {
+		_, _ = fmt.Fprintf(w, "\nResume Kopilot session: %s\nOpen in TUI:            %s\n", cliCmd, tuiCmd)
+	}
 }
 
 func effectiveCLINamespace(flags globalFlags) string {

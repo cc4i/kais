@@ -769,7 +769,12 @@ ai:
 			stderr:     io.Discard,
 			auditPath:  filepath.Join(tmp, "audit.jsonl"),
 			sessionDir: filepath.Join(tmp, "sessions"),
-			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			contextManagerFactory: func(_ string, ctxOverride string) (engine.ContextManager, error) {
+				if ctxOverride != "" {
+					if _, err := mgr.SwitchContext(ctxOverride); err != nil {
+						return nil, err
+					}
+				}
 				return mgr, nil
 			},
 			runProgram: func(tea.Model) error {
@@ -1516,7 +1521,12 @@ func TestTUIRootVersionFlagAndOverlayPropagation(t *testing.T) {
 			stderr:     io.Discard,
 			auditPath:  filepath.Join(tmp, "audit.jsonl"),
 			sessionDir: filepath.Join(tmp, "sessions"),
-			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			contextManagerFactory: func(_ string, ctxOverride string) (engine.ContextManager, error) {
+				if ctxOverride != "" {
+					if _, err := mgr.SwitchContext(ctxOverride); err != nil {
+						return nil, err
+					}
+				}
 				return mgr, nil
 			},
 			runProgram: func(model tea.Model) error {
@@ -1559,7 +1569,12 @@ func TestTUIRootVersionFlagAndOverlayPropagation(t *testing.T) {
 			stderr:     io.Discard,
 			auditPath:  filepath.Join(tmp, "audit.jsonl"),
 			sessionDir: filepath.Join(tmp, "sessions"),
-			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			contextManagerFactory: func(_ string, ctxOverride string) (engine.ContextManager, error) {
+				if ctxOverride != "" {
+					if _, err := mgr.SwitchContext(ctxOverride); err != nil {
+						return nil, err
+					}
+				}
 				return mgr, nil
 			},
 			runProgram: func(model tea.Model) error {
@@ -1730,6 +1745,236 @@ users:
 		}
 		if !capturing.airgappedCalled || !capturing.airgappedValue {
 			t.Fatalf("expected fallback reader SetAirgapped(true), got called=%v val=%v", capturing.airgappedCalled, capturing.airgappedValue)
+		}
+	})
+}
+
+func seedTUITestSessionJSONL(t *testing.T, sessDir, sessionID string, ts time.Time, userText, thoughtText, assistantText string) {
+	t.Helper()
+	if err := os.MkdirAll(sessDir, 0o700); err != nil {
+		t.Fatalf("mkdir sessions: %v", err)
+	}
+	meta := map[string]string{"appName": "kais", "userId": "sre", "sessionId": sessionID}
+	lines := []map[string]any{
+		{
+			"meta": meta,
+			"event": map[string]any{
+				"id":           "ev-u1",
+				"timestamp":    ts.UTC().Format(time.RFC3339Nano),
+				"invocationId": "inv-1",
+				"author":       "user",
+				"content": map[string]any{
+					"role":  "user",
+					"parts": []map[string]any{{"text": userText}},
+				},
+			},
+		},
+		{
+			"meta": meta,
+			"event": map[string]any{
+				"id":           "ev-m1",
+				"timestamp":    ts.Add(time.Second).UTC().Format(time.RFC3339Nano),
+				"invocationId": "inv-1",
+				"author":       "kais_kopilot",
+				"content": map[string]any{
+					"role": "model",
+					"parts": []map[string]any{
+						{"text": thoughtText, "thought": true},
+						{"text": assistantText},
+					},
+				},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	for _, line := range lines {
+		b, err := json.Marshal(line)
+		if err != nil {
+			t.Fatalf("marshal jsonl: %v", err)
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	path := filepath.Join(sessDir, "kais__sre__"+sessionID+".jsonl")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write jsonl %s: %v", path, err)
+	}
+}
+
+func TestTUIRootConfigDirSkillsWithoutYAMLAndDegradedSkillWarnings(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg-no-yaml")
+	// Write a valid custom skill and a malformed skill without creating kais.yaml.
+	writeTestFile(t, filepath.Join(cfgDir, "skills", "custom-dns", "SKILL.md"), "---\nname: custom-dns\ndescription: Custom DNS triage\n---\nCheck CoreDNS.\n")
+	writeTestFile(t, filepath.Join(cfgDir, "skills", "bad-skill", "SKILL.md"), "---\nname: [broken\n---\n")
+
+	rd := newFakeTUIReader()
+	mgr := k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd})
+	var plain string
+	cmd := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return mgr, nil
+		},
+		runProgram: func(model tea.Model) error {
+			m := model.(*tui.Model)
+			m, _ = driveModel(t, m, 120, 36,
+				tea.KeyPressMsg{Code: ':', Text: ":"},
+				tea.KeyPressMsg{Code: 's', Text: "s"},
+				tea.KeyPressMsg{Code: 'k', Text: "k"},
+				tea.KeyPressMsg{Code: 'i', Text: "i"},
+				tea.KeyPressMsg{Code: 'l', Text: "l"},
+				tea.KeyPressMsg{Code: 'l', Text: "l"},
+				tea.KeyPressMsg{Code: 's', Text: "s"},
+				tea.KeyPressMsg{Code: tea.KeyEnter},
+			)
+			plain = tui.SanitizeMultiline(m.View().Content)
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgDir, "--readonly"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if !strings.Contains(plain, "custom-dns") {
+		t.Fatalf("expected cfg.ConfigDir/skills custom-dns visible in :skills without kais.yaml:\n%s", plain)
+	}
+	if !strings.Contains(plain, "bad-skill") {
+		t.Fatalf("expected broken skill startup warning surfaced in TUI banner:\n%s", plain)
+	}
+}
+
+// TestSessionResumeCLIAndTUIScrubbedHydrationTraversalRejectionAndFullExitCmd covers TUI side of Carry-Over I-10.
+func TestSessionResumeCLIAndTUIScrubbedHydrationTraversalRejectionAndFullExitCmd(t *testing.T) {
+	isolateTUIEnv(t)
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessDir := filepath.Join(tmp, "sessions")
+	now := time.Now().UTC()
+	seedTUITestSessionJSONL(t, sessDir, "sess-older", now.Add(-10*time.Minute), "older query", "hidden older thought", "older reply")
+	seedTUITestSessionJSONL(t, sessDir, "sess-latest", now.Add(-1*time.Minute), "check checkout token=super_secret_token_999", "internal secret chain of thought", "Checkout pod had 2 restarts.")
+
+	// 1. Early traversal rejection BEFORE cluster resolution or opening TUI.
+	for _, flagName := range []string{"--session", "-s", "--session-id", "--session_id"} {
+		t.Run("reject_traversal_"+flagName, func(t *testing.T) {
+			clusterCalled := false
+			runCalled := false
+			cmd := newRootCmd(tuiDeps{
+				stdout:     io.Discard,
+				stderr:     io.Discard,
+				auditPath:  filepath.Join(tmp, "audit.jsonl"),
+				sessionDir: sessDir,
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					clusterCalled = true
+					return nil, errors.New("should not be called")
+				},
+				runProgram: func(tea.Model) error {
+					runCalled = true
+					return nil
+				},
+			})
+			cmd.SetArgs([]string{"--config", cfgDir, flagName, "../etc/passwd"})
+			if err := cmd.Execute(); err == nil || !strings.Contains(strings.ToLower(err.Error()), "invalid --session") {
+				t.Fatalf("expected invalid --session traversal rejection for %s, got %v", flagName, err)
+			}
+			if clusterCalled || runCalled {
+				t.Fatalf("traversal must fail fast before cluster/TUI init (cluster=%v run=%v)", clusterCalled, runCalled)
+			}
+		})
+	}
+
+	// 2. --session_id last hydrates latest session with scrubbed content (zero thought leak),
+	//    and exiting prints full copy-pasteable resume command preserving flags and switched --context.
+	t.Run("resume_last_hydrated_and_exit_cmd_with_switched_context", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		rd := newFakeTUIReader()
+		mgr := k8s.NewStaticContextManager(
+			"dev-gke",
+			k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd},
+			k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: rd},
+		)
+		var rendered string
+		var gotSID string
+		cmd := newRootCmd(tuiDeps{
+			stdout:     io.Discard,
+			stderr:     &errBuf,
+			auditPath:  filepath.Join(tmp, "audit.jsonl"),
+			sessionDir: sessDir,
+			contextManagerFactory: func(_ string, ctxOverride string) (engine.ContextManager, error) {
+				if ctxOverride != "" {
+					if _, err := mgr.SwitchContext(ctxOverride); err != nil {
+						return nil, err
+					}
+				}
+				return mgr, nil
+			},
+			runProgram: func(model tea.Model) error {
+				m := model.(*tui.Model)
+				m, _ = driveModel(t, m, 120, 36)
+				rendered = tui.SanitizeMultiline(m.View().Content)
+				gotSID = m.SessionID()
+				// Switch context inside the run via :ctx prod-gke? Note :ctx rotates sessionID, so test explicit --context flag below
+				// and verify resume command preserves flags.
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"--config", cfgDir, "--context", "prod-gke", "-n", "payments", "--readonly", "--session_id", "last"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute --session_id last failed: %v", err)
+		}
+		if gotSID != "sess-latest" {
+			t.Fatalf("resolved session = %q, want sess-latest", gotSID)
+		}
+		if !strings.Contains(rendered, "Checkout pod had 2 restarts.") || !strings.Contains(rendered, "Resumed Kopilot session (sess-latest)") {
+			t.Fatalf("drawer missing hydrated session content:\n%s", rendered)
+		}
+		if strings.Contains(rendered, "super_secret_token_999") || strings.Contains(rendered, "internal secret chain of thought") {
+			t.Fatalf("drawer leaked raw secret or model thought:\n%s", rendered)
+		}
+		stderrStr := errBuf.String()
+		for _, want := range []string{"Resume Kopilot session: kais ", "--context prod-gke", "-n payments", "--readonly", "--session sess-latest"} {
+			if !strings.Contains(stderrStr, want) {
+				t.Errorf("exit stderr missing %q:\n%s", want, stderrStr)
+			}
+		}
+	})
+
+	// 3. Pure Tier-0 TUI run without --session and without Kopilot turns prints ZERO resume command on exit.
+	t.Run("pure_tier0_exit_is_silent", func(t *testing.T) {
+		var errBuf bytes.Buffer
+		rd := newFakeTUIReader()
+		mgr := k8s.NewStaticContextManager("dev-gke", k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: rd})
+		cmd := newRootCmd(tuiDeps{
+			stdout:     io.Discard,
+			stderr:     &errBuf,
+			auditPath:  filepath.Join(tmp, "audit.jsonl"),
+			sessionDir: sessDir,
+			contextManagerFactory: func(_ string, ctxOverride string) (engine.ContextManager, error) {
+				if ctxOverride != "" {
+					if _, err := mgr.SwitchContext(ctxOverride); err != nil {
+						return nil, err
+					}
+				}
+				return mgr, nil
+			},
+			runProgram: func(model tea.Model) error {
+				_, _ = driveModel(t, model.(*tui.Model), 120, 36)
+				return nil
+			},
+		})
+		cmd.SetArgs([]string{"--config", cfgDir, "--readonly"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute Tier-0 failed: %v", err)
+		}
+		if strings.Contains(errBuf.String(), "Resume Kopilot session") {
+			t.Fatalf("pure Tier-0 exit must not print resume command, got:\n%s", errBuf.String())
 		}
 	})
 }

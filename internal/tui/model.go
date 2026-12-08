@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
@@ -48,21 +49,30 @@ type ViewHistoryEntry struct {
 
 // Options configures the Bubble Tea v2 root TUI Model.
 type Options struct {
-	Dispatcher          Dispatcher
-	InitialView         string
-	RedactionMode       engine.RedactionMode
-	S1Label             string
-	S2Label             string
-	Version             string
-	K9sSkinsDir         string
-	ViewsDir            string
-	StartupNotice       string
-	Tier0Timeout        time.Duration
-	AsyncEnrichment     bool
-	EnrichTimeout       time.Duration
-	AutoRefreshInterval time.Duration
-	BaseCtx             context.Context
-	MouseEnabled        bool
+	Dispatcher            Dispatcher
+	InitialView           string
+	RedactionMode         engine.RedactionMode
+	S1Label               string
+	S2Label               string
+	Version               string
+	K9sSkinsDir           string
+	ViewsDir              string
+	StartupNotice         string
+	Tier0Timeout          time.Duration
+	AsyncEnrichment       bool
+	EnrichTimeout         time.Duration
+	AutoRefreshInterval   time.Duration
+	BaseCtx               context.Context
+	MouseEnabled          bool
+	InitialSessionID      string
+	InitialSessionHistory []engine.SessionMessage
+	InitialSessionResumed bool
+	Clipboard             ClipboardWriter
+	Now                   func() time.Time
+}
+
+type pendingInvalidator interface {
+	InvalidatePending(reason string)
 }
 
 // HeaderRect describes a clickable zero-based terminal coordinate span on a single header row.
@@ -120,9 +130,11 @@ type Model struct {
 	enrichTimeout       time.Duration
 	autoRefreshInterval time.Duration
 
-	theme   Theme
-	keyMap  KeyMap
-	mdCache *MarkdownCache
+	theme     Theme
+	keyMap    KeyMap
+	mdCache   *MarkdownCache
+	clipboard ClipboardWriter
+	nowFunc   func() time.Time
 
 	width             int
 	height            int
@@ -132,6 +144,17 @@ type Model struct {
 	wrapLines         bool
 	splitPct          int
 	draggingDivider   bool
+
+	selection     selectionState
+	lastClickAt   time.Time
+	lastClickX    int
+	lastClickY    int
+	lastClickPane SelectionPane
+	clickStreak   int
+
+	copyReqID         uint64
+	copyCancel        context.CancelFunc
+	copyPendingStatus string
 
 	focus         FocusMode
 	overlay       OverlayKind
@@ -171,9 +194,12 @@ type Model struct {
 	streamTools       []string
 	streamToolSteps   []toolTraceStep
 
-	runID      string
-	sessionSeq uint64
-	sessionID  string
+	runID              string
+	sessionSeq         uint64
+	sessionID          string
+	hasSessionActivity bool
+	sessionLoadReqID   uint64
+	sessionLoadCancel  context.CancelFunc
 
 	tier0ReqID   uint64
 	tier0Loading bool
@@ -293,6 +319,15 @@ func NewModel(opts Options) *Model {
 		}
 	}
 
+	clip := opts.Clipboard
+	if clip == nil {
+		clip = NewSystemClipboard()
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
 	m := &Model{
 		disp:                opts.Dispatcher,
 		baseCtx:             baseCtx,
@@ -313,6 +348,8 @@ func NewModel(opts Options) *Model {
 		theme:               LoadTheme(opts.K9sSkinsDir),
 		keyMap:              DefaultKeyMap(),
 		mdCache:             NewMarkdownCache(),
+		clipboard:           clip,
+		nowFunc:             nowFn,
 		focus:               FocusCanvas,
 		priorFocus:          FocusCanvas,
 		cmdInput:            cmdIn,
@@ -326,6 +363,13 @@ func NewModel(opts Options) *Model {
 		prevKopilotModel:    initKM,
 		hasPolicyBaseline:   hasPol,
 		hasKopilotBaseline:  hasKop,
+	}
+	if initSID := strings.TrimSpace(opts.InitialSessionID); initSID != "" {
+		m.sessionID = initSID
+		m.hydrateSessionEntries(initSID, opts.InitialSessionHistory, opts.InitialSessionResumed)
+		if opts.InitialSessionResumed || len(opts.InitialSessionHistory) > 0 {
+			m.hasSessionActivity = true
+		}
 	}
 	return m
 }
@@ -345,18 +389,161 @@ func formatSessionID(disp Dispatcher, runID string, seq uint64) string {
 	ctxName := "default"
 	if disp != nil {
 		if c := strings.TrimSpace(disp.Workspace().ClusterContext); c != "" {
-			ctxName = SanitizeInline(c)
+			ctxName = engine.SanitizeSessionIDSegment(SanitizeInline(c), 64)
 		}
 	}
 	if runID == "" {
 		return fmt.Sprintf("tui-%s-%d", ctxName, seq)
 	}
-	return fmt.Sprintf("tui-%s-%s-%d", ctxName, runID, seq)
+	return fmt.Sprintf("tui-%s-%s-%d", ctxName, engine.SanitizeSessionIDSegment(runID, 32), seq)
 }
 
 func (m *Model) rotateSessionID() {
 	m.sessionSeq++
 	m.sessionID = formatSessionID(m.disp, m.runID, m.sessionSeq)
+	m.hasSessionActivity = false
+	if len(m.chatEntries) > 0 {
+		m.appendChatEntry(chatEntry{
+			id:      fmt.Sprintf("divider-%d", m.sessionSeq),
+			role:    "divider",
+			content: fmt.Sprintf("── New Kopilot session (%s) ──", SanitizeInline(m.sessionID)),
+		})
+	}
+}
+
+// ResumableSessionID returns the active Kopilot session ID when at least one Kopilot turn
+// executed or an existing persisted session was resumed during this TUI run; otherwise "".
+func (m *Model) ResumableSessionID() string {
+	if !m.hasSessionActivity {
+		return ""
+	}
+	return strings.TrimSpace(m.sessionID)
+}
+
+func (m *Model) hydrateSessionEntries(sessionID string, history []engine.SessionMessage, resumed bool) {
+	for i, hm := range history {
+		role := "assistant"
+		switch strings.ToLower(strings.TrimSpace(hm.Role)) {
+		case "user":
+			role = "user"
+		case "summary":
+			role = "summary"
+		}
+		var tools []string
+		var steps []toolTraceStep
+		for _, tn := range hm.Tools {
+			if clean := SanitizeInline(tn); clean != "" {
+				tools = append(tools, clean)
+				steps = append(steps, toolTraceStep{name: clean, done: true})
+			}
+		}
+		m.appendChatEntry(chatEntry{
+			id:        fmt.Sprintf("hist-%s-%d", SanitizeInline(sessionID), i),
+			role:      role,
+			content:   hm.Content,
+			tools:     tools,
+			toolSteps: steps,
+		})
+	}
+	label := fmt.Sprintf("── Started Kopilot session (%s) ──", SanitizeInline(sessionID))
+	if resumed || len(history) > 0 {
+		label = fmt.Sprintf("── Resumed Kopilot session (%s) ──", SanitizeInline(sessionID))
+	}
+	m.sessionSeq++
+	m.appendChatEntry(chatEntry{
+		id:      fmt.Sprintf("divider-%d", m.sessionSeq),
+		role:    "divider",
+		content: label,
+	})
+}
+
+func (m *Model) invalidatePendingConfirmations(reason string) {
+	m.scrubPendingConfirmations()
+	if inv, ok := m.disp.(pendingInvalidator); ok && inv != nil {
+		inv.InvalidatePending(reason)
+	}
+}
+
+func (m *Model) cancelSessionLoad() {
+	if m.sessionLoadCancel != nil {
+		m.sessionLoadCancel()
+		m.sessionLoadCancel = nil
+	}
+	m.sessionLoadReqID++
+}
+
+func (m *Model) switchToSession(rawID string) (tea.Model, tea.Cmd) {
+	if m.aiStreaming {
+		m.statusMsg = "AI stream active — press Ctrl-C to cancel first"
+		return m, nil
+	}
+	sid := strings.TrimSpace(rawID)
+	if err := engine.ValidateSessionID(sid); err != nil {
+		m.statusMsg = "Invalid session ID: " + SanitizeInline(err.Error())
+		return m, nil
+	}
+	m.cancelSessionLoad()
+	m.invalidatePendingConfirmations("session-switched")
+	m.sessionID = sid
+
+	if cat, ok := m.disp.(engine.SessionCatalogProvider); ok && cat != nil {
+		reqID := m.sessionLoadReqID
+		reqCtx, cancel := context.WithTimeout(m.baseCtx, m.tier0Timeout)
+		m.sessionLoadCancel = cancel
+		m.statusMsg = fmt.Sprintf("Loading Kopilot session %s...", SanitizeInline(sid))
+		return m, loadSessionHistoryCmd(reqCtx, cancel, reqID, cat, sid)
+	}
+	m.applyLoadedSessionHistory(sid, nil, false)
+	return m, nil
+}
+
+func (m *Model) handleSessionHistoryLoaded(msg sessionHistoryLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.reqID != m.sessionLoadReqID {
+		return m, nil
+	}
+	m.sessionLoadCancel = nil
+	if m.aiStreaming {
+		return m, nil
+	}
+	if msg.err != nil {
+		m.statusMsg = "Session load error: " + SanitizeInline(msg.err.Error())
+		return m, nil
+	}
+	m.applyLoadedSessionHistory(msg.sessionID, msg.messages, msg.existed)
+	return m, nil
+}
+
+func (m *Model) applyLoadedSessionHistory(sessionID string, history []engine.SessionMessage, existed bool) {
+	m.clearSelection()
+	m.resetClickStreak()
+	m.sessionID = sessionID
+	m.chatEntries = nil
+	m.chatScrollBack = 0
+	m.hydrateSessionEntries(sessionID, history, existed)
+	m.hasSessionActivity = existed || len(history) > 0
+	if existed || len(history) > 0 {
+		m.statusMsg = fmt.Sprintf("Resumed Kopilot session %s", SanitizeInline(sessionID))
+	} else {
+		m.statusMsg = fmt.Sprintf("Started Kopilot session %s", SanitizeInline(sessionID))
+	}
+	if m.currentView != nil && ClassifyDynamicTable(m.currentView) == TableSubModeSessionList {
+		cloned := *m.currentView
+		rows := make([]engine.TableRow, len(m.currentView.Rows))
+		for i, r := range m.currentView.Rows {
+			rc := r
+			rc.Cells = slices.Clone(r.Cells)
+			if len(rc.Cells) > 0 {
+				if rc.ID == sessionID {
+					rc.Cells[0] = "*"
+				} else {
+					rc.Cells[0] = ""
+				}
+			}
+			rows[i] = rc
+		}
+		cloned.Rows = rows
+		m.currentView = &cloned
+	}
 }
 
 // Focus returns the current FocusMode.
@@ -415,6 +602,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		if msg.Width != m.width || msg.Height != m.height {
 			m.draggingDivider = false
+			m.clearSelection()
+			m.resetClickStreak()
 		}
 		m.width = msg.Width
 		m.height = msg.Height
@@ -427,6 +616,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.BlurMsg:
 		m.draggingDivider = false
+		if m.selection.dragging {
+			m.selection.dragging = false
+			if !m.selection.hasRange {
+				m.clearSelection()
+			}
+		}
 		return m, nil
 
 	case tea.MouseWheelMsg:
@@ -439,8 +634,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleMouseMotion(msg)
 
 	case tea.MouseReleaseMsg:
-		m.draggingDivider = false
-		return m, nil
+		return m.handleMouseRelease(msg)
+
+	case clipboardDoneMsg:
+		return m.handleClipboardDone(msg)
 
 	case tier0DoneMsg:
 		return m.handleTier0Done(msg)
@@ -459,6 +656,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case liveTickMsg:
 		return m.handleLiveTick(msg)
+
+	case sessionHistoryLoadedMsg:
+		return m.handleSessionHistoryLoaded(msg)
 
 	case tea.PasteMsg:
 		return m.handlePaste(msg)
@@ -481,6 +681,14 @@ func (m *Model) handleTier0Done(msg tier0DoneMsg) (tea.Model, tea.Cmd) {
 	if clusterChanged {
 		m.onClusterSwitched()
 		msg.pushHistory = false
+	}
+
+	if msg.isLiveRefresh && !clusterChanged && m.selection.active() && m.selection.pane == SelectionPaneCanvas {
+		if m.autoRefreshInterval > 0 && !m.livePaused && m.isLiveDashView() {
+			m.liveTickSeq++
+			return m, scheduleLiveTickCmd(m.liveTickSeq, m.autoRefreshInterval)
+		}
+		return m, nil
 	}
 
 	if msg.err != nil {
@@ -578,7 +786,9 @@ func (m *Model) handleEnrichDone(msg enrichDoneMsg) (tea.Model, tea.Cmd) {
 		m.enrichMode = rm
 	}
 	if len(msg.result.Chips) > 0 {
-		m.currentView.Chips = mergeEnrichedChips(m.currentView.Chips, msg.result.Chips)
+		cloned := *m.currentView
+		cloned.Chips = mergeEnrichedChips(m.currentView.Chips, msg.result.Chips)
+		m.currentView = &cloned
 	}
 	return m, nil
 }
@@ -656,17 +866,20 @@ func (m *Model) handleLiveTick(msg liveTickMsg) (tea.Model, tea.Cmd) {
 	if msg.seq != m.liveTickSeq || m.livePaused || !m.isLiveDashView() || m.autoRefreshInterval <= 0 {
 		return m, nil
 	}
-	if m.aiStreaming || m.tier0Loading || m.focus == FocusCommand || m.focus == FocusFilter || m.overlay != OverlayNone {
+	if m.aiStreaming || m.tier0Loading || m.focus == FocusCommand || m.focus == FocusFilter || m.overlay != OverlayNone ||
+		(m.selection.active() && m.selection.pane == SelectionPaneCanvas) {
 		m.liveTickSeq++
 		return m, scheduleLiveTickCmd(m.liveTickSeq, m.autoRefreshInterval)
 	}
-	return m.handleRefresh()
+	return m.handleRefreshWithLive(true)
 }
 
 func (m *Model) handleAIDelta(msg aiDeltaMsg) (tea.Model, tea.Cmd) {
 	if msg.reqID != m.aiReqID {
 		return m, nil
 	}
+	pin := m.beginKopilotPin()
+	defer m.endKopilotPin(pin)
 	if msg.delta.Thought != "" {
 		m.streamingThoughts += msg.delta.Thought
 	}
@@ -725,6 +938,8 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 	if msg.reqID != m.aiReqID {
 		return m, nil
 	}
+	pin := m.beginKopilotPin()
+	defer m.endKopilotPin(pin)
 	wasConfirm := m.confirmInFlight
 	m.confirmInFlight = false
 	m.confirmCancelRequested = false
@@ -828,9 +1043,17 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 		})
 	}
 
-	if msg.view == nil || isNarrativeOnlyAIView(msg.view) {
+	shouldApply := msg.view != nil &&
+		!isNarrativeOnlyAIView(msg.view) &&
+		(msg.view.AutoSwitchCanvas || msg.view.Kind == engine.ViewDiffConfirmation || msg.view.PendingConfirmation != nil)
+	if !shouldApply {
 		if clusterChanged {
 			m.clearStaleCanvas()
+		}
+		if len(chips) > 0 && m.currentView != nil {
+			cloned := *m.currentView
+			cloned.Chips = mergeEnrichedChips(m.currentView.Chips, chips)
+			m.currentView = &cloned
 		}
 		if warnNotice != "" {
 			m.statusMsg = warnNotice
@@ -864,6 +1087,8 @@ func (m *Model) handleAIClosed(msg aiClosedMsg) (tea.Model, tea.Cmd) {
 	if msg.reqID != m.aiReqID {
 		return m, nil
 	}
+	pin := m.beginKopilotPin()
+	defer m.endKopilotPin(pin)
 	wasConfirm := m.confirmInFlight
 	m.confirmInFlight = false
 	m.confirmCancelRequested = false
@@ -898,10 +1123,14 @@ func (m *Model) appendChatEntry(e chatEntry) {
 	if len(m.chatEntries) > maxViewHistory {
 		m.chatEntries = append([]chatEntry(nil), m.chatEntries[len(m.chatEntries)-maxViewHistory:]...)
 	}
-	m.chatScrollBack = 0
+	if !m.selection.active() || m.selection.pane != SelectionPaneKopilot {
+		m.chatScrollBack = 0
+	}
 }
 
 func (m *Model) onClusterSwitched() {
+	m.clearSelection()
+	m.resetClickStreak()
 	m.scrubPendingConfirmations()
 	m.viewHistory = nil
 	m.seenNamespaces = nil
@@ -1044,6 +1273,7 @@ func (m *Model) applyView(view *engine.ViewSpec, pushHistory bool, originCmd str
 	}
 
 	if nonInPlace {
+		m.clearSelection()
 		m.clearFilterState()
 		m.clearEnrichState()
 		m.liveTickSeq++
@@ -1053,6 +1283,9 @@ func (m *Model) applyView(view *engine.ViewSpec, pushHistory bool, originCmd str
 		m.cursor = 0
 		m.scrollOffset = 0
 	} else {
+		if m.selection.pane == SelectionPaneCanvas {
+			m.clearSelection()
+		}
 		m.cursor = m.clampCursorForView(view, m.cursor)
 		if prevRowID != "" && view != nil && view.Kind == engine.ViewDynamicTable {
 			nextFiltered := FilterTableRows(view.Rows, m.activeFilter)
@@ -1256,7 +1489,7 @@ func (m *Model) syncActiveResourceForView(view *engine.ViewSpec) {
 	switch view.Kind {
 	case engine.ViewDynamicTable:
 		switch ClassifyDynamicTable(view) {
-		case TableSubModeContextList, TableSubModeModelList, TableSubModePolicyList:
+		case TableSubModeContextList, TableSubModeModelList, TableSubModePolicyList, TableSubModeSkillList, TableSubModeSessionList:
 			m.disp.SetActiveResource(nil)
 		case TableSubModeResourceList:
 			filtered := FilterTableRows(view.Rows, m.activeFilter)
@@ -1303,6 +1536,8 @@ func (m *Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	if m.overlay != OverlayNone {
 		return m, nil
 	}
+	m.clearSelection()
+	m.resetClickStreak()
 
 	switch m.focus {
 	case FocusCanvas:
@@ -1363,6 +1598,8 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch action {
 	case ActionCtrlC:
+		m.clearSelection()
+		m.resetClickStreak()
 		return m.handleCtrlC()
 	case ActionOverlayPayload:
 		m.openOverlay(OverlayPayload)
@@ -1384,6 +1621,23 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.scrollOverlay(action)
 		return m, nil
+	}
+
+	if m.focus == FocusCanvas && action == ActionCanvasEsc && m.selection.hasSelection() {
+		m.clearSelection()
+		m.resetClickStreak()
+		m.statusMsg = "Selection cleared"
+		return m, nil
+	}
+	if m.focus == FocusChat && action == ActionBlurToCanvas && m.selection.hasSelection() {
+		m.clearSelection()
+		m.resetClickStreak()
+		m.statusMsg = "Selection cleared"
+		return m, nil
+	}
+	if action != ActionCopy {
+		m.clearSelection()
+		m.resetClickStreak()
 	}
 
 	if m.focus == FocusCanvas {
@@ -1508,6 +1762,8 @@ func (m *Model) cancelBothLanes(appendChatCancel bool) {
 	m.cancelAI(appendChatCancel)
 	m.cancelTier0()
 	m.cancelEnrich()
+	m.cancelSessionLoad()
+	m.cancelCopy()
 }
 
 func (m *Model) cancelAI(appendChatNote bool) {
@@ -1563,6 +1819,8 @@ func (m *Model) cancelTier0() {
 
 func (m *Model) openOverlay(kind OverlayKind) {
 	m.draggingDivider = false
+	m.clearSelection()
+	m.resetClickStreak()
 	if m.overlay == OverlayNone {
 		m.priorFocus = m.focus
 	}
@@ -1617,7 +1875,7 @@ func (m *Model) kopilotMaxScrollBack() int {
 		return 0
 	}
 	_, transH, _, _, _ := kopilotLayoutMetrics(innerW, innerH)
-	totalTrans := len(m.renderTranscriptLines(innerW))
+	totalTrans := len(m.renderTranscriptSelectableLines(innerW))
 	return max(totalTrans-transH, 0)
 }
 
@@ -1817,8 +2075,8 @@ func (m *Model) handleCommandKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mod
 
 func (m *Model) dispatchColonCommand(raw string, kind engine.ActionKind) (tea.Model, tea.Cmd) {
 	norm := ":" + strings.TrimPrefix(strings.TrimSpace(raw), ":")
-	if handled, next := m.handleLocalWorkspaceCommand(norm); handled {
-		return next, nil
+	if handled, next, cmd := m.handleLocalWorkspaceCommand(norm); handled {
+		return next, cmd
 	}
 	if fields := strings.Fields(strings.TrimPrefix(norm, ":")); len(fields) > 0 {
 		switch strings.ToLower(fields[0]) {
@@ -1838,7 +2096,7 @@ func (m *Model) dispatchColonCommand(raw string, kind engine.ActionKind) (tea.Mo
 					originCmd = norm
 				}
 				return m.dispatchTier0(
-					engine.Action{Kind: kind, Input: input},
+					engine.Action{Kind: kind, Input: input, SessionID: m.sessionID},
 					originCmd,
 					m.originTarget,
 					false,
@@ -1848,7 +2106,7 @@ func (m *Model) dispatchColonCommand(raw string, kind engine.ActionKind) (tea.Mo
 	}
 	originCmd := pickerOriginCommand(norm)
 	return m.dispatchTier0(
-		engine.Action{Kind: kind, Input: norm},
+		engine.Action{Kind: kind, Input: norm, SessionID: m.sessionID},
 		originCmd,
 		nil,
 		true,
@@ -1865,69 +2123,119 @@ func pickerOriginCommand(norm string) string {
 		return ":models"
 	case "policy", "mode":
 		return ":policy"
+	case "session", "sessions":
+		return ":sessions"
 	default:
 		return norm
 	}
 }
 
-func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model) {
+func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model, tea.Cmd) {
 	fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(norm), ":"))
 	if len(fields) == 0 {
-		return false, m
+		return false, m, nil
 	}
 	switch strings.ToLower(fields[0]) {
+	case "new", "clear":
+		verb := strings.ToLower(fields[0])
+		if len(fields) > 1 {
+			m.statusMsg = fmt.Sprintf("Usage: :%s (takes no arguments)", verb)
+			return true, m, nil
+		}
+		if m.aiStreaming {
+			m.statusMsg = "AI stream active — press Ctrl-C to cancel first"
+			return true, m, nil
+		}
+		m.cancelSessionLoad()
+		reason := "session-reset"
+		if verb == "clear" {
+			reason = "session-cleared"
+			m.clearSelection()
+			m.resetClickStreak()
+			m.chatEntries = nil
+			m.chatScrollBack = 0
+		}
+		m.invalidatePendingConfirmations(reason)
+		m.sessionSeq++
+		m.sessionID = formatSessionID(m.disp, m.runID, m.sessionSeq)
+		m.hasSessionActivity = false
+		m.appendChatEntry(chatEntry{
+			id:      fmt.Sprintf("divider-%d", m.sessionSeq),
+			role:    "divider",
+			content: fmt.Sprintf("── New Kopilot session (%s) ──", SanitizeInline(m.sessionID)),
+		})
+		if verb == "clear" {
+			m.statusMsg = fmt.Sprintf("Cleared drawer & started Kopilot session %s", SanitizeInline(m.sessionID))
+		} else {
+			m.statusMsg = fmt.Sprintf("Started new Kopilot session %s", SanitizeInline(m.sessionID))
+		}
+		return true, m, nil
+
+	case "session", "sessions":
+		if len(fields) == 2 && !strings.HasPrefix(fields[1], "-") {
+			next, cmd := m.switchToSession(fields[1])
+			return true, next, cmd
+		}
+		return false, m, nil
+
 	case "split":
 		for _, f := range fields[1:] {
 			if strings.HasPrefix(f, "-") {
 				m.statusMsg = fmt.Sprintf("Unknown split flag %q (usage: :split <25..80|reset>)", SanitizeInline(f))
-				return true, m
+				return true, m, nil
 			}
 		}
 		if len(fields) == 1 {
 			m.statusMsg = fmt.Sprintf("Split: %d%% / %d%% (usage: :split <25..80|reset>)", m.splitPct, 100-m.splitPct)
-			return true, m
+			return true, m, nil
 		}
 		if len(fields) > 2 {
 			m.statusMsg = "Usage: :split <25..80|reset>"
-			return true, m
+			return true, m, nil
 		}
 		arg := strings.ToLower(strings.TrimSpace(fields[1]))
 		if arg == "reset" {
 			m.splitPct = defaultSplitPct
+			m.clearSelection()
+			m.resetClickStreak()
 			m.syncChatInputDimensions()
 			m.clampAllScrollOffsets()
 			m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
-			return true, m
+			return true, m, nil
 		}
 		pct, err := strconv.Atoi(arg)
 		if err != nil || pct < minSplitPct || pct > maxSplitPct {
 			m.statusMsg = fmt.Sprintf("Invalid split ratio %q: expected 25..80 or reset", SanitizeInline(fields[1]))
-			return true, m
+			return true, m, nil
 		}
 		m.splitPct = pct
+		m.clearSelection()
+		m.resetClickStreak()
 		m.syncChatInputDimensions()
 		m.clampAllScrollOffsets()
 		m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
-		return true, m
+		return true, m, nil
 
 	case "mouse":
 		for _, f := range fields[1:] {
 			if strings.HasPrefix(f, "-") {
 				m.statusMsg = fmt.Sprintf("Unknown mouse flag %q (usage: :mouse [on|off])", SanitizeInline(f))
-				return true, m
+				return true, m, nil
 			}
 		}
 		if len(fields) == 1 {
 			m.mouseEnabled = !m.mouseEnabled
 			if !m.mouseEnabled {
 				m.draggingDivider = false
+				m.clearSelection()
+				m.resetClickStreak()
 			}
 			m.statusMsg = fmt.Sprintf("Mouse mode: %s", onOffLabel(m.mouseEnabled))
-			return true, m
+			return true, m, nil
 		}
 		if len(fields) > 2 {
 			m.statusMsg = "Usage: :mouse [on|off]"
-			return true, m
+			return true, m, nil
 		}
 		switch strings.ToLower(strings.TrimSpace(fields[1])) {
 		case "on":
@@ -1936,14 +2244,20 @@ func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model) {
 		case "off":
 			m.mouseEnabled = false
 			m.draggingDivider = false
+			m.clearSelection()
+			m.resetClickStreak()
 			m.statusMsg = "Mouse mode: off"
 		default:
 			m.statusMsg = fmt.Sprintf("Invalid mouse mode %q: expected on or off", SanitizeInline(fields[1]))
 		}
-		return true, m
+		return true, m, nil
+
+	case "copy":
+		next, cmd := m.handleCopyCommand(fields[1:])
+		return true, next, cmd
 
 	default:
-		return false, m
+		return false, m, nil
 	}
 }
 
@@ -1985,10 +2299,14 @@ func (m *Model) handleChatKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model,
 	case ActionToggleDrawer:
 		m.drawerOpen = false
 		m.draggingDivider = false
+		m.clearSelection()
+		m.resetClickStreak()
 		m.userToggledDrawer = true
 		m.setFocus(FocusCanvas)
 		m.clampAllScrollOffsets()
 		return m, nil
+	case ActionCopy:
+		return m.handleCopyAction()
 	case ActionBlurToCanvas:
 		m.setFocus(FocusCanvas)
 		return m, nil
@@ -2059,6 +2377,8 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case ActionToggleDrawer:
 		m.userToggledDrawer = true
+		m.clearSelection()
+		m.resetClickStreak()
 		if m.width < drawerOpenMinWidth {
 			m.drawerOpen = true
 			m.setFocus(FocusChat)
@@ -2071,6 +2391,8 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 		m.syncChatInputDimensions()
 		m.clampAllScrollOffsets()
 		return m, nil
+	case ActionCopy:
+		return m.handleCopyAction()
 	case ActionSwitchFocus, ActionFocusChat:
 		m.drawerOpen = true
 		m.userToggledDrawer = true
@@ -2279,6 +2601,36 @@ func (m *Model) handleCanvasEnter() (tea.Model, tea.Cmd) {
 			nil,
 			false,
 		)
+	case TableSubModeSessionList:
+		sid := strings.TrimSpace(row.ID)
+		if sid == "" && len(row.Cells) >= 2 {
+			sid = strings.TrimSpace(row.Cells[1])
+		}
+		if sid == "" {
+			return m, nil
+		}
+		return m.switchToSession(sid)
+	case TableSubModeSkillList:
+		name := strings.TrimSpace(row.ID)
+		var src, desc string
+		if len(row.Cells) >= 1 && name == "" {
+			name = strings.TrimSpace(row.Cells[0])
+		}
+		if len(row.Cells) >= 2 {
+			src = strings.TrimSpace(row.Cells[1])
+		}
+		if len(row.Cells) >= 3 {
+			desc = strings.TrimSpace(row.Cells[2])
+		}
+		summary := fmt.Sprintf("Skill %s", name)
+		if src != "" {
+			summary += fmt.Sprintf(" (%s)", src)
+		}
+		if desc != "" {
+			summary += ": " + desc
+		}
+		m.statusMsg = SanitizeInline(summary)
+		return m, nil
 	case TableSubModeDetailYAML:
 		return m, nil
 	default:
@@ -2394,7 +2746,7 @@ func (m *Model) handleAllNamespaces() (tea.Model, tea.Cmd) {
 	case "ns", "namespace", "namespaces", "describe", "yaml", "logs", "diagnose", "perf", "topo", "graph":
 		switchToNSAll = true
 		pushHistory = true
-	case "ctx", "context", "contexts", "models", "model", "policy", "mode", "undo":
+	case "ctx", "context", "contexts", "models", "model", "policy", "mode", "undo", "skills", "sessions", "session":
 		switchToNSAll = true
 	}
 
@@ -2468,6 +2820,10 @@ func (m *Model) handleToggleTopo() (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleRefresh() (tea.Model, tea.Cmd) {
+	return m.handleRefreshWithLive(false)
+}
+
+func (m *Model) handleRefreshWithLive(isLiveRefresh bool) (tea.Model, tea.Cmd) {
 	if m.currentView == nil {
 		m.statusMsg = "Nothing to refresh"
 		return m, nil
@@ -2485,19 +2841,37 @@ func (m *Model) handleRefresh() (tea.Model, tea.Cmd) {
 	if target == nil {
 		target = m.snapshotActiveResource()
 	}
-	return m.dispatchTier0(
-		engine.Action{Kind: kind, Input: m.originCmd, Target: target, Deep: false},
+	return m.dispatchTier0Internal(
+		engine.Action{Kind: kind, Input: m.originCmd, Target: target, Deep: false, SessionID: m.sessionID},
 		m.originCmd,
 		target,
 		false,
+		isLiveRefresh,
 	)
 }
 
+func (m *Model) activeChips() []engine.ActionChip {
+	if m.currentView != nil {
+		return m.currentView.Chips
+	}
+	for i := len(m.chatEntries) - 1; i >= 0; i-- {
+		e := m.chatEntries[i]
+		if e.role == "divider" {
+			break
+		}
+		if e.role == "assistant" && len(e.chips) > 0 {
+			return e.chips
+		}
+	}
+	return nil
+}
+
 func (m *Model) handleChip(idx int) (tea.Model, tea.Cmd) {
-	if m.currentView == nil || idx < 0 || idx >= len(m.currentView.Chips) {
+	chips := m.activeChips()
+	if idx < 0 || idx >= len(chips) {
 		return m, nil
 	}
-	chip := m.currentView.Chips[idx]
+	chip := chips[idx]
 	target := m.snapshotActiveResource()
 	if chip.Tier == engine.TierLocalFast {
 		return m.dispatchTier0(
@@ -2535,12 +2909,19 @@ func (m *Model) handleChip(idx int) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) dispatchTier0(act engine.Action, originCmd string, originTarget *engine.ResourceRef, pushHistory bool) (tea.Model, tea.Cmd) {
+	return m.dispatchTier0Internal(act, originCmd, originTarget, pushHistory, false)
+}
+
+func (m *Model) dispatchTier0Internal(act engine.Action, originCmd string, originTarget *engine.ResourceRef, pushHistory bool, isLiveRefresh bool) (tea.Model, tea.Cmd) {
 	if m.disp == nil {
 		return m, nil
 	}
 	if m.aiStreaming {
 		m.statusMsg = "AI stream active — press Ctrl-C to cancel first"
 		return m, nil
+	}
+	if act.SessionID == "" {
+		act.SessionID = m.sessionID
 	}
 	m.cancelTier0()
 	m.tier0ReqID++
@@ -2551,7 +2932,7 @@ func (m *Model) dispatchTier0(act engine.Action, originCmd string, originTarget 
 	prevCluster := m.disp.Workspace().ClusterContext
 	m.statusMsg = "Running " + SanitizeInline(originCmd) + "..."
 
-	return m, runTier0Cmd(reqCtx, cancel, reqID, m.disp, act, originCmd, originTarget, pushHistory, prevCluster)
+	return m, runTier0Cmd(reqCtx, cancel, reqID, m.disp, act, originCmd, originTarget, pushHistory, prevCluster, isLiveRefresh)
 }
 
 func (m *Model) dispatchAI(act engine.Action) (tea.Model, tea.Cmd) {
@@ -2568,6 +2949,7 @@ func (m *Model) dispatchAI(act engine.Action) (tea.Model, tea.Cmd) {
 	m.aiReqID++
 	reqID := m.aiReqID
 	m.aiStreaming = true
+	m.hasSessionActivity = true
 	m.streamingThoughts = ""
 	m.streamingText = ""
 	m.streamTools = nil
@@ -2648,8 +3030,8 @@ func (m *Model) View() tea.View {
 	}
 
 	var bottomLines []string
-	if m.currentView != nil && len(m.currentView.Chips) > 0 && m.height >= 8 {
-		bottomLines = append(bottomLines, m.renderChipsBar(m.currentView.Chips))
+	if chips := m.activeChips(); len(chips) > 0 && m.height >= 8 {
+		bottomLines = append(bottomLines, m.renderChipsBar(chips))
 	}
 	bottomLines = append(bottomLines, m.renderFooterBar())
 
@@ -2747,6 +3129,8 @@ func (m *Model) handleResizeAction(action KeyAction) (tea.Model, tea.Cmd) {
 		}
 	}
 	m.splitPct = cur
+	m.clearSelection()
+	m.resetClickStreak()
 	m.syncChatInputDimensions()
 	m.clampAllScrollOffsets()
 	m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
@@ -2798,10 +3182,192 @@ func (m *Model) bodyRowBounds(ws engine.WorkspaceState) (startY, endY int) {
 		topCount++
 	}
 	bottomCount := 1
-	if m.currentView != nil && len(m.currentView.Chips) > 0 && m.height >= 8 {
+	if len(m.activeChips()) > 0 && m.height >= 8 {
 		bottomCount++
 	}
 	return topCount, max(m.height-bottomCount, topCount)
+}
+
+func (m *Model) now() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc()
+	}
+	return time.Now()
+}
+
+func (m *Model) clearSelection() {
+	m.selection.clear()
+}
+
+func (m *Model) resetClickStreak() {
+	m.lastClickAt = time.Time{}
+	m.lastClickX = 0
+	m.lastClickY = 0
+	m.lastClickPane = SelectionPaneNone
+	m.clickStreak = 0
+}
+
+func (m *Model) cancelCopy() {
+	if m.copyCancel != nil {
+		m.copyCancel()
+		m.copyCancel = nil
+	}
+	m.copyReqID++
+	m.copyPendingStatus = ""
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+type kopilotPinState struct {
+	active bool
+	innerW int
+	transH int
+	oldOff int
+}
+
+func (m *Model) beginKopilotPin() kopilotPinState {
+	if !m.selection.active() || m.selection.pane != SelectionPaneKopilot {
+		return kopilotPinState{}
+	}
+	innerW, innerH := m.kopilotInnerDims()
+	if innerW <= 0 || innerH <= 0 {
+		return kopilotPinState{}
+	}
+	_, transH, _, _, _ := kopilotLayoutMetrics(innerW, innerH)
+	if transH <= 0 {
+		return kopilotPinState{}
+	}
+	oldTotal := len(m.renderTranscriptSelectableLines(innerW))
+	maxOldBack := max(oldTotal-transH, 0)
+	oldBack := min(max(m.chatScrollBack, 0), maxOldBack)
+	oldOff := max(oldTotal-transH-oldBack, 0)
+	return kopilotPinState{
+		active: true,
+		innerW: innerW,
+		transH: transH,
+		oldOff: oldOff,
+	}
+}
+
+func (m *Model) endKopilotPin(pin kopilotPinState) {
+	if !pin.active || !m.selection.active() || m.selection.pane != SelectionPaneKopilot {
+		return
+	}
+	newTotal := len(m.renderTranscriptSelectableLines(pin.innerW))
+	maxNewBack := max(newTotal-pin.transH, 0)
+	m.chatScrollBack = min(max(newTotal-pin.transH-pin.oldOff, 0), maxNewBack)
+}
+
+func (m *Model) paneSelectableGeometry(ws engine.WorkspaceState) (leftGeom, rightGeom PaneGeometry, hasLeft, hasRight bool) {
+	if m.width <= 0 || m.height <= 0 {
+		return PaneGeometry{}, PaneGeometry{}, false, false
+	}
+	bodyStart, bodyEnd := m.bodyRowBounds(ws)
+	bodyH := max(bodyEnd-bodyStart, 0)
+	if bodyH <= 0 {
+		return PaneGeometry{}, PaneGeometry{}, false, false
+	}
+
+	buildLeft := func(paneW int, excludeRightDividerCol bool) (PaneGeometry, bool) {
+		if paneW <= 0 {
+			return PaneGeometry{}, false
+		}
+		if paneW >= 12 && bodyH >= 5 {
+			r := PaneRect{X: 1, Y: bodyStart + 1, W: paneW - 2, H: bodyH - 2}
+			g := PaneGeometry{Hit: r, ContentX: r.X, ContentY: r.Y, ContentW: r.W, ContentH: r.H}
+			return g, !r.empty()
+		}
+		w := paneW
+		if excludeRightDividerCol {
+			w = max(paneW-1, 0)
+		}
+		r := PaneRect{X: 0, Y: bodyStart, W: w, H: bodyH}
+		g := PaneGeometry{Hit: r, ContentX: 0, ContentY: bodyStart, ContentW: w, ContentH: bodyH}
+		return g, !r.empty()
+	}
+
+	buildKopilot := func(originX, paneW int, excludeLeftDividerCol bool) (PaneGeometry, bool) {
+		if paneW <= 0 {
+			return PaneGeometry{}, false
+		}
+		if paneW >= 12 && bodyH >= 5 {
+			innerW := paneW - 2
+			innerH := bodyH - 2
+			sessHeaderH, transH, _, _, _ := kopilotLayoutMetrics(innerW, innerH)
+			transY := bodyStart + 1 + sessHeaderH
+			visH := min(transH, max((bodyEnd-1)-transY, 0))
+			r := PaneRect{X: originX + 1, Y: transY, W: innerW, H: visH}
+			g := PaneGeometry{Hit: r, ContentX: r.X, ContentY: r.Y, ContentW: r.W, ContentH: r.H}
+			return g, !r.empty()
+		}
+		innerW := paneW
+		innerH := bodyH
+		sessHeaderH, transH, _, _, _ := kopilotLayoutMetrics(innerW, innerH)
+		transY := bodyStart + 1 + sessHeaderH
+		visH := min(transH, max(bodyEnd-transY, 0))
+		hitX := originX
+		hitW := paneW
+		if excludeLeftDividerCol {
+			hitX = originX + 1
+			hitW = max(paneW-1, 0)
+		}
+		r := PaneRect{X: hitX, Y: transY, W: hitW, H: visH}
+		g := PaneGeometry{Hit: r, ContentX: originX, ContentY: transY, ContentW: paneW, ContentH: visH}
+		return g, !r.empty() && g.ContentW > 0 && g.ContentH > 0
+	}
+
+	if !m.drawerOpen {
+		leftGeom, hasLeft = buildLeft(m.width, false)
+		return leftGeom, PaneGeometry{}, hasLeft, false
+	}
+
+	if m.width < splitMinWidth {
+		if m.focus == FocusChat {
+			rightGeom, hasRight = buildKopilot(0, m.width, false)
+			return PaneGeometry{}, rightGeom, false, hasRight
+		}
+		leftGeom, hasLeft = buildLeft(m.width, false)
+		return leftGeom, PaneGeometry{}, hasLeft, false
+	}
+
+	leftW, divX, rightW := m.computeSplitWidths()
+	leftGeom, hasLeft = buildLeft(leftW, true)
+	rightGeom, hasRight = buildKopilot(divX+1, rightW, true)
+	return leftGeom, rightGeom, hasLeft, hasRight
+}
+
+func (m *Model) captureCanvasSnapshot(ws engine.WorkspaceState) []SelectableLine {
+	iw, ih, framed := m.canvasPaneLayout()
+	if iw <= 0 || ih <= 0 {
+		return nil
+	}
+	lines, _ := renderCanvasSelectableLines(m.currentView, CanvasState{
+		Cursor:       m.cursor,
+		ScrollOffset: m.scrollOffset,
+		Filter:       m.activeFilter,
+		PolicyMode:   ws.PolicyMode,
+		Framed:       framed,
+		NoWrap:       !m.wrapLines,
+	}, m.theme, iw, ih)
+	return lines
+}
+
+func (m *Model) captureKopilotSnapshot(geom PaneGeometry) []SelectableLine {
+	innerW, innerH := m.kopilotInnerDims()
+	if innerW <= 0 || innerH <= 0 || geom.ContentH <= 0 {
+		return nil
+	}
+	_, transH, _, _, _ := kopilotLayoutMetrics(innerW, innerH)
+	visible, _ := m.visibleTranscriptSelectableLines(innerW, transH)
+	if len(visible) > geom.ContentH {
+		visible = visible[:geom.ContentH]
+	}
+	return visible
 }
 
 func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
@@ -2809,10 +3375,12 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	ws := m.effectiveHeaderWorkspace()
+	bodyStart, bodyEnd := m.bodyRowBounds(ws)
 	if m.drawerOpen && m.width >= splitMinWidth {
 		_, divX, _ := m.computeSplitWidths()
-		bodyStart, bodyEnd := m.bodyRowBounds(ws)
 		if msg.Y >= bodyStart && msg.Y < bodyEnd && msg.X >= divX-1 && msg.X <= divX+1 {
+			m.clearSelection()
+			m.resetClickStreak()
 			m.draggingDivider = true
 			return m, nil
 		}
@@ -2828,37 +3396,164 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	case (hl.HasKopilot && hl.Kopilot.contains(msg.X, msg.Y)) || (hl.HasRouter && hl.Router.contains(msg.X, msg.Y)):
 		targetCmd = ":models"
 	}
-	if targetCmd == "" {
+	if targetCmd != "" {
+		m.clearSelection()
+		m.resetClickStreak()
+		if m.dismissCommandOrFilter() {
+			m.setFocus(FocusCanvas)
+		}
+		if m.aiStreaming {
+			m.statusMsg = "AI stream active — press Ctrl-C to cancel first"
+			return m, nil
+		}
+		return m.dispatchTier0(
+			engine.Action{Kind: engine.ActionCLI, Input: targetCmd},
+			targetCmd,
+			nil,
+			true,
+		)
+	}
+
+	if msg.Y < bodyStart || msg.Y >= bodyEnd || msg.X < 0 || msg.X >= m.width {
+		m.clearSelection()
+		m.resetClickStreak()
+		return m, nil
+	}
+
+	// Carry-Over I-2 & P1-I5: clicking body while FocusCommand or FocusFilter is active
+	// dismisses input, clears selection, resets streak, sets focus, and suppresses drag/multi-click
+	// across all 3 layout modes (Split, Drawer Closed, Narrow Drawer).
+	if m.focus == FocusCommand || m.focus == FocusFilter {
+		m.clearSelection()
+		m.resetClickStreak()
+		m.dismissCommandOrFilter()
 		if m.drawerOpen && m.width >= splitMinWidth {
 			_, divX, _ := m.computeSplitWidths()
-			bodyStart, bodyEnd := m.bodyRowBounds(ws)
-			if msg.Y >= bodyStart && msg.Y < bodyEnd {
-				switch {
-				case msg.X >= 0 && msg.X < divX-1:
-					m.dismissCommandOrFilter()
-					m.setFocus(FocusCanvas)
-				case msg.X > divX+1 && msg.X < m.width:
-					m.dismissCommandOrFilter()
-					m.setFocus(FocusChat)
-				}
+			if msg.X > divX+1 && msg.X < m.width {
+				m.setFocus(FocusChat)
+			} else {
+				m.setFocus(FocusCanvas)
+			}
+		} else {
+			m.setFocus(FocusCanvas)
+		}
+		return m, nil
+	}
+
+	leftGeom, rightGeom, hasLeft, hasRight := m.paneSelectableGeometry(ws)
+	var (
+		pane     SelectionPane
+		geom     PaneGeometry
+		snapshot []SelectableLine
+	)
+	switch {
+	case hasLeft && leftGeom.contains(msg.X, msg.Y):
+		if m.focus != FocusCanvas {
+			m.setFocus(FocusCanvas)
+		}
+		pane = SelectionPaneCanvas
+		geom = leftGeom
+		snapshot = m.captureCanvasSnapshot(ws)
+	case hasRight && rightGeom.contains(msg.X, msg.Y):
+		if m.focus != FocusChat {
+			m.setFocus(FocusChat)
+		}
+		pane = SelectionPaneKopilot
+		geom = rightGeom
+		snapshot = m.captureKopilotSnapshot(rightGeom)
+	default:
+		// Body click outside selectable viewport (pane border, Session: header, Ask Kopilot composer, Dispatch bar).
+		m.clearSelection()
+		m.resetClickStreak()
+		if m.drawerOpen && m.width >= splitMinWidth {
+			_, divX, _ := m.computeSplitWidths()
+			switch {
+			case msg.X >= 0 && msg.X < divX-1:
+				m.setFocus(FocusCanvas)
+			case msg.X > divX+1 && msg.X < m.width:
+				m.setFocus(FocusChat)
 			}
 		}
 		return m, nil
 	}
 
-	if m.dismissCommandOrFilter() {
-		m.setFocus(FocusCanvas)
+	now := m.now()
+	sameSpot := m.lastClickPane == pane &&
+		!m.lastClickAt.IsZero() &&
+		now.Sub(m.lastClickAt) >= 0 &&
+		now.Sub(m.lastClickAt) <= MultiClickThreshold &&
+		absInt(msg.X-m.lastClickX) <= 1 &&
+		msg.Y == m.lastClickY
+
+	streak := 1
+	if sameSpot {
+		streak = (m.clickStreak % 3) + 1
 	}
-	if m.aiStreaming {
-		m.statusMsg = "AI stream active — press Ctrl-C to cancel first"
+	m.lastClickAt = now
+	m.lastClickX = msg.X
+	m.lastClickY = msg.Y
+	m.lastClickPane = pane
+	m.clickStreak = streak
+
+	row, col := geom.screenToContent(msg.X, msg.Y)
+	switch streak {
+	case 2:
+		r0, c0, r1, c1, ok := doubleClickTokenRange(snapshot, row, col)
+		if !ok {
+			m.clearSelection()
+			return m, nil
+		}
+		m.selection = selectionState{
+			pane:      pane,
+			geom:      geom,
+			anchorRow: r0,
+			anchorCol: c0,
+			headRow:   r1,
+			headCol:   c1,
+			hasRange:  true,
+			dragging:  false,
+			dragMoved: false,
+			snapshot:  snapshot,
+		}
+		text := extractSelection(snapshot, r0, c0, r1, c1)
+		return m.triggerCopy(text, "Nothing to copy")
+
+	case 3:
+		r0, c0, r1, c1, ok := tripleClickLineRange(snapshot, row)
+		if !ok {
+			m.clearSelection()
+			return m, nil
+		}
+		m.selection = selectionState{
+			pane:      pane,
+			geom:      geom,
+			anchorRow: r0,
+			anchorCol: c0,
+			headRow:   r1,
+			headCol:   c1,
+			hasRange:  true,
+			dragging:  false,
+			dragMoved: false,
+			snapshot:  snapshot,
+		}
+		text := extractSelection(snapshot, r0, c0, r1, c1)
+		return m.triggerCopy(text, "Nothing to copy")
+
+	default:
+		m.selection = selectionState{
+			pane:      pane,
+			geom:      geom,
+			anchorRow: row,
+			anchorCol: col,
+			headRow:   row,
+			headCol:   col,
+			hasRange:  false,
+			dragging:  true,
+			dragMoved: false,
+			snapshot:  snapshot,
+		}
 		return m, nil
 	}
-	return m.dispatchTier0(
-		engine.Action{Kind: engine.ActionCLI, Input: targetCmd},
-		targetCmd,
-		nil,
-		true,
-	)
 }
 
 func (m *Model) dismissCommandOrFilter() bool {
@@ -2905,6 +3600,10 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	_, divX, _ := m.computeSplitWidths()
 	inKopilot := m.drawerOpen && ((m.width >= splitMinWidth && msg.X > divX) || (m.width < splitMinWidth && m.focus == FocusChat))
 	if inKopilot {
+		if m.selection.pane == SelectionPaneKopilot {
+			m.clearSelection()
+		}
+		m.resetClickStreak()
 		if up {
 			m.adjustChatScrollBack(mouseWheelStep)
 		} else {
@@ -2915,6 +3614,10 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	if m.drawerOpen && m.width >= splitMinWidth && msg.X == divX {
 		return m, nil
 	}
+	if m.selection.pane == SelectionPaneCanvas {
+		m.clearSelection()
+	}
+	m.resetClickStreak()
 	delta := mouseWheelStep
 	if up {
 		delta = -mouseWheelStep
@@ -2923,20 +3626,272 @@ func (m *Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleMouseMotion(msg tea.MouseMotionMsg) (tea.Model, tea.Cmd) {
-	if !m.mouseEnabled || !m.draggingDivider {
-		return m, nil
-	}
-	if m.overlay != OverlayNone || !m.drawerOpen || m.width < splitMinWidth || msg.Button != tea.MouseLeft {
+	if !m.mouseEnabled {
 		m.draggingDivider = false
+		if m.selection.dragging {
+			m.clearSelection()
+		}
 		return m, nil
 	}
-	avail := max(m.width, 1)
-	pct := (msg.X*100 + avail/2) / avail
-	minBoundPct, maxBoundPct := m.splitPctBounds()
-	m.splitPct = min(max(pct, minBoundPct), maxBoundPct)
-	m.syncChatInputDimensions()
-	m.clampAllScrollOffsets()
-	m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
+	if m.draggingDivider {
+		if m.overlay != OverlayNone || !m.drawerOpen || m.width < splitMinWidth || msg.Button != tea.MouseLeft {
+			m.draggingDivider = false
+			return m, nil
+		}
+		avail := max(m.width, 1)
+		pct := (msg.X*100 + avail/2) / avail
+		minBoundPct, maxBoundPct := m.splitPctBounds()
+		m.splitPct = min(max(pct, minBoundPct), maxBoundPct)
+		m.syncChatInputDimensions()
+		m.clampAllScrollOffsets()
+		m.statusMsg = fmt.Sprintf("Split: %d%% / %d%%", m.splitPct, 100-m.splitPct)
+		return m, nil
+	}
+	if !m.selection.dragging {
+		return m, nil
+	}
+	if m.overlay != OverlayNone || msg.Button != tea.MouseLeft {
+		m.clearSelection()
+		return m, nil
+	}
+	row, col := m.selection.geom.screenToContent(msg.X, msg.Y)
+	if !m.selection.dragMoved && row == m.selection.anchorRow && col == m.selection.anchorCol {
+		return m, nil
+	}
+	if !m.selection.dragMoved {
+		m.resetClickStreak()
+	}
+	m.selection.headRow = row
+	m.selection.headCol = col
+	m.selection.dragMoved = true
+	m.selection.hasRange = true
+	return m, nil
+}
+
+func (m *Model) handleMouseRelease(_ tea.MouseReleaseMsg) (tea.Model, tea.Cmd) {
+	m.draggingDivider = false
+	if !m.selection.dragging {
+		return m, nil
+	}
+	if !m.mouseEnabled || m.overlay != OverlayNone {
+		m.clearSelection()
+		return m, nil
+	}
+	m.selection.dragging = false
+	if !m.selection.dragMoved || !m.selection.hasRange {
+		m.clearSelection()
+		return m, nil
+	}
+	r0, c0, r1, c1 := m.selection.normalized()
+	text := extractSelection(m.selection.snapshot, r0, c0, r1, c1)
+	if SanitizeMultiline(text) == "" {
+		m.clearSelection()
+		m.statusMsg = "Nothing to copy"
+		return m, nil
+	}
+	return m.triggerCopy(text, "Nothing to copy")
+}
+
+func (m *Model) handleCopyAction() (tea.Model, tea.Cmd) {
+	if m.selection.hasSelection() {
+		r0, c0, r1, c1 := m.selection.normalized()
+		text := extractSelection(m.selection.snapshot, r0, c0, r1, c1)
+		return m.triggerCopy(text, "Nothing to copy")
+	}
+	if m.focus == FocusChat {
+		return m.copyKopilotLast()
+	}
+	text, emptyMsg := extractCanvasDefaultCopy(m.currentView, m.cursor, m.activeFilter)
+	return m.triggerCopy(text, nonEmpty(emptyMsg, "Nothing to copy"))
+}
+
+func (m *Model) handleCopyCommand(args []string) (tea.Model, tea.Cmd) {
+	if len(args) == 0 {
+		if m.focus == FocusChat {
+			return m.copyKopilotLast()
+		}
+		text, emptyMsg := extractCanvasDefaultCopy(m.currentView, m.cursor, m.activeFilter)
+		return m.triggerCopy(text, nonEmpty(emptyMsg, "Nothing to copy"))
+	}
+	if len(args) > 1 || strings.HasPrefix(args[0], "-") {
+		m.statusMsg = "Usage: :copy [code|last|all|view]"
+		return m, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "code":
+		return m.copyKopilotCode()
+	case "last":
+		return m.copyKopilotLast()
+	case "all":
+		return m.copyKopilotAll()
+	case "view":
+		text, emptyMsg := extractCanvasViewCopy(m.currentView, m.activeFilter)
+		return m.triggerCopy(text, nonEmpty(emptyMsg, "No active view to copy"))
+	default:
+		m.statusMsg = "Usage: :copy [code|last|all|view]"
+		return m, nil
+	}
+}
+
+func (m *Model) copyKopilotLast() (tea.Model, tea.Cmd) {
+	if m.aiStreaming && strings.TrimSpace(SanitizeMultiline(m.streamingText)) != "" {
+		return m.triggerCopy(m.streamingText, "No Kopilot reply to copy")
+	}
+	for i := len(m.chatEntries) - 1; i >= 0; i-- {
+		e := m.chatEntries[i]
+		if e.role != "assistant" {
+			continue
+		}
+		if strings.TrimSpace(SanitizeMultiline(e.content)) == "" {
+			continue
+		}
+		return m.triggerCopy(e.content, "No Kopilot reply to copy")
+	}
+	m.statusMsg = "No Kopilot reply to copy"
+	return m, nil
+}
+
+func (m *Model) copyKopilotCode() (tea.Model, tea.Cmd) {
+	if m.aiStreaming && strings.TrimSpace(m.streamingText) != "" {
+		if code, ok := ExtractLastFencedCodeBlock(m.streamingText, false); ok && SanitizeMultiline(code) != "" {
+			return m.triggerCopy(code, "No fenced code block found in Kopilot transcript")
+		}
+	}
+	for i := len(m.chatEntries) - 1; i >= 0; i-- {
+		e := m.chatEntries[i]
+		if e.role != "assistant" || strings.TrimSpace(e.content) == "" {
+			continue
+		}
+		if code, ok := ExtractLastFencedCodeBlock(e.content, true); ok && SanitizeMultiline(code) != "" {
+			return m.triggerCopy(code, "No fenced code block found in Kopilot transcript")
+		}
+	}
+	m.statusMsg = "No fenced code block found in Kopilot transcript"
+	return m, nil
+}
+
+func (m *Model) copyKopilotAll() (tea.Model, tea.Cmd) {
+	var sections []string
+	for _, e := range m.chatEntries {
+		if e.role == "divider" {
+			continue
+		}
+		header := "Kopilot:"
+		switch e.role {
+		case "user":
+			header = "You:"
+		case "system":
+			header = "System:"
+		case "summary":
+			header = "Summary:"
+		}
+		body := strings.TrimRight(SanitizeMultiline(e.content), "\n")
+		if strings.TrimSpace(body) == "" {
+			continue
+		}
+		sections = append(sections, header+"\n"+body)
+	}
+	if m.aiStreaming {
+		if body := strings.TrimRight(SanitizeMultiline(m.streamingText), "\n"); strings.TrimSpace(body) != "" {
+			sections = append(sections, "Kopilot:\n"+body)
+		}
+	}
+	if len(sections) == 0 {
+		m.statusMsg = "Kopilot transcript is empty"
+		return m, nil
+	}
+	return m.triggerCopy(strings.Join(sections, "\n\n"), "Kopilot transcript is empty")
+}
+
+func (m *Model) triggerCopy(raw, emptyMsg string) (tea.Model, tea.Cmd) {
+	text, truncated256 := sanitizeAndCapClipboard(raw, MaxClipboardBytes)
+	if text == "" {
+		m.statusMsg = nonEmpty(emptyMsg, "Nothing to copy")
+		return m, nil
+	}
+
+	m.cancelCopy()
+	reqID := m.copyReqID
+	writer := m.clipboard
+	if writer == nil {
+		writer = NewSystemClipboard()
+	}
+
+	if writer.IsRemote() {
+		oscText := TruncateUTF8Bytes(text, MaxOSC52Bytes, "")
+		truncated := truncated256 || len(oscText) < len(text)
+		n := utf8.RuneCountInString(oscText)
+		if truncated {
+			m.statusMsg = fmt.Sprintf("Copied %d chars (OSC 52, truncated)", n)
+		} else {
+			m.statusMsg = fmt.Sprintf("Copied %d chars (OSC 52)", n)
+		}
+		return m, writer.EmitOSC52(oscText)
+	}
+
+	n := utf8.RuneCountInString(text)
+	status := fmt.Sprintf("Copied %d chars", n)
+	if truncated256 {
+		status = fmt.Sprintf("Copied %d chars (truncated)", n)
+	}
+	m.statusMsg = status
+	m.copyPendingStatus = status
+
+	reqCtx, cancel := context.WithTimeout(m.baseCtx, DefaultClipboardTimeout)
+	m.copyCancel = cancel
+
+	if len(text) <= MaxOSC52Bytes {
+		localCmd := runLocalClipboardCmd(reqCtx, cancel, reqID, writer, text, truncated256, false)
+		oscCmd := writer.EmitOSC52(text)
+		if oscCmd == nil {
+			return m, localCmd
+		}
+		return m, tea.Batch(oscCmd, localCmd)
+	}
+
+	// Local payload > 72 KiB: execute local OS clipboard first so a 72 KiB OSC 52
+	// sequence does not race and overwrite the full local clipboard (Scenario 3.1).
+	return m, runLocalClipboardCmd(reqCtx, cancel, reqID, writer, text, truncated256, true)
+}
+
+func (m *Model) handleClipboardDone(msg clipboardDoneMsg) (tea.Model, tea.Cmd) {
+	if msg.reqID != m.copyReqID {
+		return m, nil
+	}
+	m.copyCancel = nil
+	pendingStatus := m.copyPendingStatus
+	m.copyPendingStatus = ""
+
+	if msg.err == nil {
+		return m, nil
+	}
+
+	canUpdateStatus := pendingStatus != "" && m.statusMsg == pendingStatus
+
+	if msg.fallbackOSC52 {
+		writer := m.clipboard
+		if writer == nil {
+			writer = NewSystemClipboard()
+		}
+		oscText := TruncateUTF8Bytes(msg.text, MaxOSC52Bytes, "")
+		if canUpdateStatus {
+			m.statusMsg = fmt.Sprintf("Copied %d chars (OSC 52 fallback, truncated)", utf8.RuneCountInString(oscText))
+		}
+		return m, writer.EmitOSC52(oscText)
+	}
+
+	if canUpdateStatus {
+		n := utf8.RuneCountInString(msg.text)
+		truncNote := ""
+		if msg.truncated {
+			truncNote = ", truncated"
+		}
+		if errors.Is(msg.err, ErrClipboardUnavailable) {
+			m.statusMsg = fmt.Sprintf("Copied %d chars (OSC 52%s)", n, truncNote)
+		} else {
+			m.statusMsg = fmt.Sprintf("Copied %d chars (OSC 52%s; local clipboard failed)", n, truncNote)
+		}
+	}
 	return m, nil
 }
 
@@ -3355,8 +4310,22 @@ func (m *Model) renderWorkspaceBody(ws engine.WorkspaceState, bodyH int) []strin
 			iw = w - 2
 			ih = h - 2
 		}
-		res := RenderCanvas(m.currentView, paneState, m.theme, iw, ih)
-		inner := strings.Split(res.Content, "\n")
+		selLines, _ := renderCanvasSelectableLines(m.currentView, paneState, m.theme, iw, ih)
+		applyHL := m.selection.hasSelection() && m.selection.pane == SelectionPaneCanvas
+		spanW := iw
+		if applyHL && m.selection.geom.ContentW > 0 {
+			spanW = min(iw, m.selection.geom.ContentW)
+		}
+		inner := make([]string, len(selLines))
+		for i, sl := range selLines {
+			if applyHL {
+				if startCol, endCol, ok := m.selection.rowSpan(i, spanW); ok {
+					inner[i] = HighlightStyledLine(sl.Styled, startCol, endCol, iw, m.theme)
+					continue
+				}
+			}
+			inner[i] = sl.Styled
+		}
 		if !useFrame {
 			return padLineSlice(inner, w, h)
 		}
@@ -3543,12 +4512,22 @@ func (m *Model) renderKopilotInner(innerW, innerH int, pal Palette) []string {
 
 	sessHeaderH, transH, taW, taH, framedComposer := kopilotLayoutMetrics(innerW, innerH)
 
-	transLines := m.renderTranscriptLines(innerW)
-	totalTrans := len(transLines)
-	maxBack := max(totalTrans-transH, 0)
-	back := min(max(m.chatScrollBack, 0), maxBack)
-	off := max(totalTrans-transH-back, 0)
-	visibleTrans, _ := viewportSlice(transLines, off, transH)
+	visibleSel, back := m.visibleTranscriptSelectableLines(innerW, transH)
+	applyHL := m.selection.hasSelection() && m.selection.pane == SelectionPaneKopilot
+	spanW := innerW
+	if applyHL && m.selection.geom.ContentW > 0 {
+		spanW = min(innerW, m.selection.geom.ContentW)
+	}
+	visibleTrans := make([]string, len(visibleSel))
+	for i, sl := range visibleSel {
+		if applyHL {
+			if startCol, endCol, ok := m.selection.rowSpan(i, spanW); ok {
+				visibleTrans[i] = HighlightStyledLine(sl.Styled, startCol, endCol, innerW, m.theme)
+				continue
+			}
+		}
+		visibleTrans[i] = sl.Styled
+	}
 
 	out := make([]string, 0, innerH)
 	if sessHeaderH > 0 {
@@ -3608,12 +4587,30 @@ func (m *Model) renderKopilotInner(innerW, innerH int, pal Palette) []string {
 	return padLineSlice(out, innerW, innerH)
 }
 
-func (m *Model) renderTranscriptLines(width int) []string {
+func (m *Model) visibleTranscriptSelectableLines(innerW, transH int) ([]SelectableLine, int) {
+	transLines := m.renderTranscriptSelectableLines(innerW)
+	totalTrans := len(transLines)
+	maxBack := max(totalTrans-transH, 0)
+	back := min(max(m.chatScrollBack, 0), maxBack)
+	off := max(totalTrans-transH-back, 0)
+	sliced, _ := viewportSliceSelectable(transLines, off, transH)
+	out := make([]SelectableLine, len(sliced))
+	for i, line := range sliced {
+		line.Styled = clipToWidth(line.Styled, innerW)
+		if i == 0 {
+			line.WrapJoin = WrapJoinNewline
+		}
+		out[i] = line
+	}
+	return out, back
+}
+
+func (m *Model) renderTranscriptSelectableLines(width int) []SelectableLine {
 	pal := m.theme.Palette()
 	if len(m.chatEntries) == 0 && !m.aiStreaming && m.streamingText == "" && m.streamingThoughts == "" && len(m.streamTools) == 0 && len(m.streamToolSteps) == 0 {
-		return []string{
-			lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("Kopilot ready. Press 'i' to ask a cluster question,", width)),
-			lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("':' for Tier-0 commands, or 'Ctrl-V' to inspect egress.", width)),
+		return []SelectableLine{
+			{Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("Kopilot ready. Press 'i' to ask a cluster question,", width)), WrapJoin: WrapJoinNewline},
+			{Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fitPlainCell("':' for Tier-0 commands, or 'Ctrl-V' to inspect egress.", width)), WrapJoin: WrapJoinNewline},
 		}
 	}
 
@@ -3623,25 +4620,36 @@ func (m *Model) renderTranscriptLines(width int) []string {
 	toolActiveStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Bold(true)
 	toolDoneStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd))
 
-	renderThoughtBlock := func(raw string, label string) []string {
+	renderThoughtBlock := func(raw string, label string) []SelectableLine {
 		clean := strings.TrimSpace(SanitizeMultiline(raw))
 		if clean == "" {
 			return nil
 		}
-		block := []string{thoughtStyle.Render("  " + label)}
-		wrapped := wrapPlainLines(clean, max(wrapW-2, 8))
+		block := []SelectableLine{{
+			Styled:   thoughtStyle.Render("  " + label),
+			WrapJoin: WrapJoinNewline,
+		}}
+		wrapped := wrapPlainLinesWithMeta(clean, max(wrapW-2, 8))
 		const maxThoughtLines = 6
 		if len(wrapped) > maxThoughtLines {
-			wrapped = append([]string{"… (earlier reasoning omitted) …"}, wrapped[len(wrapped)-maxThoughtLines+1:]...)
+			tail := slices.Clone(wrapped[len(wrapped)-maxThoughtLines+1:])
+			if len(tail) > 0 {
+				tail[0].WrapJoin = WrapJoinNewline
+			}
+			wrapped = append([]SelectableLine{{Styled: "… (earlier reasoning omitted) …", WrapJoin: WrapJoinNewline}}, tail...)
 		}
 		for _, wl := range wrapped {
-			block = append(block, thoughtBodyStyle.Render("  ┆ "+wl))
+			block = append(block, SelectableLine{
+				Styled:         thoughtBodyStyle.Render("  ┆ " + wl.Styled),
+				WrapJoin:       wl.WrapJoin,
+				ContPrefixCols: 4 + wl.ContPrefixCols,
+			})
 		}
 		return block
 	}
 
-	renderToolStepLines := func(steps []toolTraceStep, fallbackTools []string, allDone bool) []string {
-		var out []string
+	renderToolStepLines := func(steps []toolTraceStep, fallbackTools []string, allDone bool) []SelectableLine {
+		var out []SelectableLine
 		if len(steps) > 0 {
 			for _, st := range steps {
 				mark := "▸"
@@ -3654,7 +4662,10 @@ func (m *Model) renderTranscriptLines(width int) []string {
 				if st.args != "" {
 					label += "(" + st.args + ")"
 				}
-				out = append(out, style.Render(clipToWidth("  "+mark+" "+label, width)))
+				out = append(out, SelectableLine{
+					Styled:   style.Render(clipToWidth("  "+mark+" "+label, width)),
+					WrapJoin: WrapJoinNewline,
+				})
 			}
 			return out
 		}
@@ -3665,36 +4676,68 @@ func (m *Model) renderTranscriptLines(width int) []string {
 				mark = "✓"
 				style = toolDoneStyle
 			}
-			out = append(out, style.Render(clipToWidth("  "+mark+" "+strings.Join(fallbackTools, ", "), width)))
+			out = append(out, SelectableLine{
+				Styled:   style.Render(clipToWidth("  "+mark+" "+strings.Join(fallbackTools, ", "), width)),
+				WrapJoin: WrapJoinNewline,
+			})
 		}
 		return out
 	}
 
-	lines := make([]string, 0, len(m.chatEntries)*5)
+	lines := make([]SelectableLine, 0, len(m.chatEntries)*5)
 	for _, entry := range m.chatEntries {
 		switch entry.role {
+		case "divider":
+			divStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg))
+			for _, wl := range wrapPlainLinesWithMeta(SanitizeInline(entry.content), wrapW) {
+				lines = append(lines, SelectableLine{
+					Styled:         divStyle.Render(clipToWidth("  "+wl.Styled, width)),
+					WrapJoin:       wl.WrapJoin,
+					ContPrefixCols: 2 + wl.ContPrefixCols,
+				})
+			}
+		case "summary":
+			sumHead := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render("▌ Earlier Summary")
+			sumBody := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg))
+			lines = append(lines, SelectableLine{Styled: sumHead, WrapJoin: WrapJoinNewline})
+			for _, wl := range wrapPlainLinesWithMeta(SanitizeMultiline(entry.content), wrapW) {
+				lines = append(lines, SelectableLine{
+					Styled:         sumBody.Render("  " + wl.Styled),
+					WrapJoin:       wl.WrapJoin,
+					ContPrefixCols: 2 + wl.ContPrefixCols,
+				})
+			}
 		case "user", "system":
 			label, color := "▌ You", m.theme.BorderFocus
 			if entry.role == "system" {
 				label, color = "▌ System", m.theme.StatusError
 			}
-			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Bold(true).Render(label))
+			lines = append(lines, SelectableLine{
+				Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Bold(true).Render(label),
+				WrapJoin: WrapJoinNewline,
+			})
 			lines = append(lines, renderThoughtBlock(entry.thoughts, "Thinking")...)
 			lines = append(lines, renderToolStepLines(entry.toolSteps, entry.tools, true)...)
-			for _, wl := range wrapPlainLines(SanitizeMultiline(entry.content), wrapW) {
+			for _, wl := range wrapPlainLinesWithMeta(SanitizeMultiline(entry.content), wrapW) {
+				styled := "  " + wl.Styled
 				if entry.role == "system" {
-					lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusError)).Render("  "+wl))
-				} else {
-					lines = append(lines, "  "+wl)
+					styled = lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusError)).Render(styled)
 				}
+				lines = append(lines, SelectableLine{
+					Styled:         styled,
+					WrapJoin:       wl.WrapJoin,
+					ContPrefixCols: 2 + wl.ContPrefixCols,
+				})
 			}
 		default:
-			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Bold(true).Render("▌ Kopilot"))
+			lines = append(lines, SelectableLine{
+				Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusAdd)).Bold(true).Render("▌ Kopilot"),
+				WrapJoin: WrapJoinNewline,
+			})
 			lines = append(lines, renderThoughtBlock(entry.thoughts, "Thinking")...)
 			lines = append(lines, renderToolStepLines(entry.toolSteps, entry.tools, true)...)
 			if strings.TrimSpace(entry.content) != "" {
-				rendered := m.mdCache.Render(entry.id, entry.content, max(width-1, 20))
-				lines = append(lines, strings.Split(strings.TrimRight(rendered, "\n "), "\n")...)
+				lines = append(lines, m.mdCache.RenderSelectable(entry.id, entry.content, max(width-1, 20))...)
 			}
 			if len(entry.chips) > 0 {
 				var chipLabels []string
@@ -3704,19 +4747,26 @@ func (m *Model) renderTranscriptLines(width int) []string {
 					}
 					chipLabels = append(chipLabels, fmt.Sprintf("[%d] %s", i+1, SanitizeInline(c.Label)))
 				}
-				lines = append(lines, wrapPlainLines("  next: "+strings.Join(chipLabels, "  "), wrapW)...)
+				lines = append(lines, wrapPlainLinesWithMeta("  next: "+strings.Join(chipLabels, "  "), wrapW)...)
 			}
 		}
-		lines = append(lines, "")
+		lines = append(lines, SelectableLine{Styled: "", WrapJoin: WrapJoinNewline})
 	}
 
 	if m.aiStreaming {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Bold(true).Render("▌ Kopilot · streaming"))
+		lines = append(lines, SelectableLine{
+			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(m.theme.StatusHighlight)).Bold(true).Render("▌ Kopilot · streaming"),
+			WrapJoin: WrapJoinNewline,
+		})
 		lines = append(lines, renderThoughtBlock(m.streamingThoughts, "Thinking...")...)
 		lines = append(lines, renderToolStepLines(m.streamToolSteps, m.streamTools, false)...)
 		if m.streamingText != "" {
-			for _, wl := range wrapPlainLines(SanitizeMultiline(m.streamingText), wrapW) {
-				lines = append(lines, "  "+wl)
+			for _, wl := range wrapPlainLinesWithMeta(SanitizeMultiline(m.streamingText), wrapW) {
+				lines = append(lines, SelectableLine{
+					Styled:         "  " + wl.Styled,
+					WrapJoin:       wl.WrapJoin,
+					ContPrefixCols: 2 + wl.ContPrefixCols,
+				})
 			}
 		}
 	}
@@ -3789,31 +4839,72 @@ func renderFramedPanel(title, rightBadge string, bodyLines []string, focused boo
 	return out
 }
 
-func wrapPlainLines(text string, width int) []string {
+func wrapPlainLinesWithMeta(text string, width int) []SelectableLine {
 	if width <= 0 {
 		return nil
 	}
-	var out []string
+	var out []SelectableLine
 	for _, raw := range strings.Split(text, "\n") {
 		if lipgloss.Width(raw) <= width {
-			out = append(out, raw)
+			out = append(out, SelectableLine{Styled: raw, WrapJoin: WrapJoinNewline})
 			continue
 		}
 		words := strings.Fields(raw)
 		if len(words) == 0 {
-			out = append(out, "")
+			out = append(out, SelectableLine{Styled: "", WrapJoin: WrapJoinNewline})
 			continue
 		}
-		cur := words[0]
-		for _, w := range words[1:] {
-			if lipgloss.Width(cur)+1+lipgloss.Width(w) <= width {
-				cur += " " + w
-			} else {
-				out = append(out, clipToWidth(cur, width))
+		cur := ""
+		curW := 0
+		curJoin := WrapJoinNewline
+		hasWord := false
+		for _, w := range words {
+			ww := lipgloss.Width(w)
+			if hasWord {
+				if curW+1+ww <= width {
+					cur += " " + w
+					curW += 1 + ww
+					continue
+				}
+				out = append(out, SelectableLine{Styled: cur, WrapJoin: curJoin})
+				cur = ""
+				curW = 0
+				curJoin = WrapJoinSpace
+				hasWord = false
+			}
+			if ww <= width {
 				cur = w
+				curW = ww
+				hasWord = true
+				continue
+			}
+			rem := w
+			for rem != "" {
+				head, rest, headW := takeWidthPrefix(rem, width)
+				if head == "" {
+					for _, r := range rem {
+						head = string(r)
+						rest = rem[len(head):]
+						headW = lipgloss.Width(head)
+						break
+					}
+				}
+				cur = head
+				curW = headW
+				hasWord = true
+				rem = rest
+				if rem != "" {
+					out = append(out, SelectableLine{Styled: cur, WrapJoin: curJoin})
+					cur = ""
+					curW = 0
+					curJoin = WrapJoinHard
+					hasWord = false
+				}
 			}
 		}
-		out = append(out, clipToWidth(cur, width))
+		if hasWord {
+			out = append(out, SelectableLine{Styled: cur, WrapJoin: curJoin})
+		}
 	}
 	return out
 }

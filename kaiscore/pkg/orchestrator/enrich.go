@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -63,6 +64,9 @@ func (o *Orchestrator) EnrichView(ctx context.Context, view *engine.ViewSpec) (*
 				SourceTier:          engine.TierSystem1Fast,
 				OutboundPayload:     dec.OutboundPayload,
 			}, nil
+		}
+		if errors.Is(err, engine.ErrDecisionUnavailable) {
+			return buildLocalEnrichment(ws, view, candidates, crit, warn, o.deps.Scrubber), nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

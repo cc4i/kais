@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -351,6 +352,7 @@ type LogAnomalyReport struct {
 	P95Ms           float64             `json:"p95Ms"`
 	P99Ms           float64             `json:"p99Ms"`
 	Clusters        []LogAnomalyCluster `json:"clusters,omitempty"`
+	RecentLines     []string            `json:"recentLines,omitempty"`
 }
 
 // AppPerformanceReport captures K8s-native deep application performance beyond CPU/Mem.
@@ -591,6 +593,8 @@ type ViewSpec struct {
 	ConfirmOutcome      string                `json:"confirmOutcome,omitempty"`
 	Warnings            []string              `json:"warnings,omitempty"`
 	TableMeta           *TableMetadata        `json:"tableMeta,omitempty"`
+	AutoSwitchCanvas    bool                  `json:"autoSwitchCanvas,omitempty"`
+	SessionID           string                `json:"sessionId,omitempty"`
 }
 
 // Validate checks ViewSpec invariants, including bounded [1..4] ActionChips and Cockpit KPIs.
@@ -757,11 +761,13 @@ type DeepAnalysisResult struct {
 	Provider            string               `json:"provider"`
 	Model               string               `json:"model"`
 	UsedSkills          []string             `json:"usedSkills,omitempty"`
+	LoadedSkills        []string             `json:"loadedSkills,omitempty"`
 	ToolCalls           []string             `json:"toolCalls,omitempty"`
 	SuggestedChips      []ActionChip         `json:"suggestedChips,omitempty"`
 	OutboundPayload     string               `json:"outboundPayload,omitempty"`
 	AuditID             string               `json:"auditId,omitempty"`
 	CapturedView        *ViewSpec            `json:"capturedView,omitempty"`
+	AutoSwitchCanvas    bool                 `json:"autoSwitchCanvas,omitempty"`
 	ActiveContext       string               `json:"activeContext,omitempty"`
 	ActivePolicy        PolicyMode           `json:"activePolicy,omitempty"`
 	Warnings            []string             `json:"warnings,omitempty"`
@@ -927,4 +933,180 @@ type HubbleProbeProvider interface {
 // AirgapConfigurable optionally propagates --airgapped runtime policy to ClusterReader and ContextManager.
 type AirgapConfigurable interface {
 	SetAirgapped(airgapped bool)
+}
+
+// SkillInfo describes a loaded Kopilot SKILL.md runbook for offline inspection.
+type SkillInfo struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Source      string `json:"source"` // "builtin", "devknowledge", "user", "user (overrides builtin)"
+	Overrides   bool   `json:"overrides,omitempty"`
+}
+
+// SessionInfo summarizes a persisted Kopilot JSONL session without loading full event payloads.
+type SessionInfo struct {
+	ID         string    `json:"id"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+	EventCount int       `json:"eventCount"`
+	Preview    string    `json:"preview,omitempty"`
+	Active     bool      `json:"active,omitempty"`
+}
+
+// SessionMessage carries one scrubbed display message hydrated from a persisted Kopilot session.
+type SessionMessage struct {
+	Role      string    `json:"role"` // "user", "assistant", or "summary"
+	Content   string    `json:"content"`
+	Tools     []string  `json:"tools,omitempty"`
+	Timestamp time.Time `json:"timestamp,omitempty"`
+}
+
+// SkillCatalogProvider optionally supplies loaded Kopilot skills without importing pkg/agent.
+type SkillCatalogProvider interface {
+	ListSkills() []SkillInfo
+}
+
+// SessionCatalogProvider optionally supplies persisted Kopilot session listings and scrubbed history
+// without importing pkg/agent.
+type SessionCatalogProvider interface {
+	ListSessions(ctx context.Context, activeSessionID string) ([]SessionInfo, error)
+	LoadSessionHistory(ctx context.Context, sessionID string, maxMessages int) ([]SessionMessage, error)
+}
+
+var (
+	reValidSessionID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`)
+	reSafeShellArg   = regexp.MustCompile(`^[A-Za-z0-9._/:@=-]+$`)
+)
+
+// ValidateSessionID enforces a strict allowlist (^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$)
+// and forbids ".." to prevent path traversal, control-character injection, and invalid filenames.
+func ValidateSessionID(id string) error {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return errors.New("session ID must not be empty")
+	}
+	if trimmed != id {
+		return fmt.Errorf("session ID %q must not contain leading or trailing whitespace", id)
+	}
+	if strings.Contains(id, "..") {
+		return fmt.Errorf("session ID %q must not contain \"..\"", id)
+	}
+	if !reValidSessionID.MatchString(id) {
+		return fmt.Errorf("invalid session ID %q: must start with an alphanumeric character, use only [A-Za-z0-9._:@-], and be at most 128 characters", id)
+	}
+	return nil
+}
+
+// SanitizeSessionIDSegment converts an arbitrary cluster/context name into a ValidateSessionID-safe
+// segment bounded to maxLen bytes (default 64 when <= 0).
+func SanitizeSessionIDSegment(raw string, maxLen int) string {
+	if maxLen <= 0 {
+		maxLen = 64
+	}
+	var b strings.Builder
+	b.Grow(min(len(raw), maxLen))
+	prevDot := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		valid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == ':' || c == '@' || c == '-'
+		if !valid {
+			c = '-'
+		}
+		if c == '.' && prevDot {
+			c = '-'
+		}
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if b.Len() == 0 && !isAlnum {
+			continue
+		}
+		if b.Len() >= maxLen {
+			break
+		}
+		b.WriteByte(c)
+		prevDot = c == '.'
+	}
+	out := strings.TrimRight(b.String(), ".-_")
+	if out == "" {
+		return "default"
+	}
+	return out
+}
+
+// ResumeCommandOptions describes non-default CLI/TUI flags preserved in a copy-pasteable resume command.
+type ResumeCommandOptions struct {
+	Binary        string // "kais" or "kais-cli"
+	Subcommand    string // "" for kais; "ask" for kais-cli
+	SessionID     string
+	Context       string
+	Namespace     string
+	AllNamespaces bool
+	Kubeconfig    string
+	ConfigDir     string
+	ReadOnly      bool
+	Airgapped     bool
+	QueryHint     string // optional trailing double-quoted hint (e.g. "<follow-up>") for kais-cli ask
+}
+
+// FormatSessionResumeCommand builds a safely shell-quoted, single-line copy-pasteable resume command
+// preserving only non-default invocation flags and stripping control/newline characters.
+func FormatSessionResumeCommand(opts ResumeCommandOptions) string {
+	bin := stripControlChars(strings.TrimSpace(opts.Binary))
+	if bin == "" {
+		bin = "kais"
+	}
+	sid := stripControlChars(strings.TrimSpace(opts.SessionID))
+	if sid == "" {
+		return ""
+	}
+
+	parts := []string{bin}
+	if v := stripControlChars(strings.TrimSpace(opts.Kubeconfig)); v != "" {
+		parts = append(parts, "--kubeconfig", shellQuoteArg(v))
+	}
+	if v := stripControlChars(strings.TrimSpace(opts.Context)); v != "" {
+		parts = append(parts, "--context", shellQuoteArg(v))
+	}
+	if opts.AllNamespaces {
+		parts = append(parts, "-A")
+	} else if v := stripControlChars(strings.TrimSpace(opts.Namespace)); v != "" {
+		parts = append(parts, "-n", shellQuoteArg(v))
+	}
+	if v := stripControlChars(strings.TrimSpace(opts.ConfigDir)); v != "" {
+		parts = append(parts, "--config", shellQuoteArg(v))
+	}
+	if opts.ReadOnly {
+		parts = append(parts, "--readonly")
+	}
+	if opts.Airgapped {
+		parts = append(parts, "--airgapped")
+	}
+	if sub := stripControlChars(strings.TrimSpace(opts.Subcommand)); sub != "" {
+		parts = append(parts, sub)
+	}
+	parts = append(parts, "--session", shellQuoteArg(sid))
+	if hint := stripControlChars(strings.TrimSpace(opts.QueryHint)); hint != "" {
+		escaped := strings.ReplaceAll(hint, `\`, `\\`)
+		escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+		parts = append(parts, `"`+escaped+`"`)
+	}
+	return strings.Join(parts, " ")
+}
+
+func stripControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func shellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	if reSafeShellArg.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

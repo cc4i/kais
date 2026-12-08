@@ -39,6 +39,14 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-06-gke-dataplane-v2-ebpf-observability-design.md](specs/2026-12-06-gke-dataplane-v2-ebpf-observability-design.md) | spec | approved | - |
 | [2026-12-06-gke-dataplane-v2-ebpf-observability-plan.md](plans/2026-12-06-gke-dataplane-v2-ebpf-observability-plan.md) | plan | shipped | 72e3cb0 |
 
+## kopilot-conversation-skills-tools-overhaul
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-07-kopilot-conversation-skills-tools-overhaul-intent.md](intent/2026-12-07-kopilot-conversation-skills-tools-overhaul-intent.md) | intent | accepted | - |
+| [2026-12-07-kopilot-conversation-skills-tools-overhaul-design.md](specs/2026-12-07-kopilot-conversation-skills-tools-overhaul-design.md) | spec | approved | - |
+| [2026-12-07-kopilot-conversation-skills-tools-overhaul-plan.md](plans/2026-12-07-kopilot-conversation-skills-tools-overhaul-plan.md) | plan | shipped | 16b9ac9 |
+
 ## kopilot-live-voice-steering
 
 | Artifact | Kind | Status | Shipped |
@@ -144,6 +152,14 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-04-tui-log-wrap-mouse-resize-chat-scroll-intent.md](intent/2026-12-04-tui-log-wrap-mouse-resize-chat-scroll-intent.md) | intent | accepted | - |
 | [2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-design.md](specs/2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-design.md) | spec | approved | - |
 | [2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-plan.md](plans/2026-12-05-tui-log-wrap-mouse-resize-chat-scroll-plan.md) | plan | shipped | 5b37fd4 |
+
+## tui-pane-selection-clipboard-copy
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-07-tui-pane-selection-clipboard-copy-intent.md](intent/2026-12-07-tui-pane-selection-clipboard-copy-intent.md) | intent | accepted | - |
+| [2026-12-07-tui-pane-selection-clipboard-copy-design.md](specs/2026-12-07-tui-pane-selection-clipboard-copy-design.md) | spec | approved | - |
+| [2026-12-07-tui-pane-selection-clipboard-copy-plan.md](plans/2026-12-07-tui-pane-selection-clipboard-copy-plan.md) | plan | shipped | 16b9ac9 |
 
 ## tui-ux-resize-header-models-palette
 

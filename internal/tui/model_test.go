@@ -2,6 +2,7 @@ package tui_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -741,11 +742,12 @@ func TestModelCopilotStreamingChipsAndContextSwitch(t *testing.T) {
 				onDelta(engine.StreamDelta{Text: "final chunk", Done: true})
 			}
 			return &engine.ViewSpec{
-				Kind:        engine.ViewPerformanceCanvas,
-				Title:       "Perf: payments/pay",
-				Tier:        engine.TierSystem2Deep,
-				Performance: &engine.AppPerformanceReport{Target: depRef},
-				Narrative:   "# Copilot Report\nUse chip `[1]` or `[2]`.",
+				Kind:             engine.ViewPerformanceCanvas,
+				Title:            "Perf: payments/pay",
+				Tier:             engine.TierSystem2Deep,
+				AutoSwitchCanvas: true,
+				Performance:      &engine.AppPerformanceReport{Target: depRef},
+				Narrative:        "# Kopilot Report\nUse chip `[1]` or `[2]`.",
 				Chips: []engine.ActionChip{
 					{Hotkey: "1", Label: "Tier0 Health", Command: "health", Tier: engine.TierLocalFast},
 					{Hotkey: "2", Label: "Deep RCA", Command: "why is pay slow?", Tier: engine.TierSystem2Deep},
@@ -878,8 +880,8 @@ func TestModelCopilotStreamingChipsAndContextSwitch(t *testing.T) {
 		t.Errorf("canvas swap failed to sync ActiveResource to Performance.Target: %+v", ws.ActiveResource)
 	}
 	rendered := tui.SanitizeMultiline(m.View().Content)
-	if !strings.Contains(rendered, "get_workload_perf") || !strings.Contains(rendered, "Copilot Report") {
-		t.Errorf("missing tool badge or final Copilot Report:\n%s", rendered)
+	if !strings.Contains(rendered, "get_workload_perf") || !strings.Contains(rendered, "Kopilot Report") {
+		t.Errorf("missing tool badge or final Kopilot Report:\n%s", rendered)
 	}
 
 	// Transcript PgUp/PgDn scroll vs Up/Down composer lines + Ctrl-T close drawer from FocusChat at 120x36.
@@ -3790,4 +3792,2551 @@ func TestNamespacesPickerAllRowAndZeroHotkey(t *testing.T) {
 	}
 	sendAndDrain(t, m, keyMsg("ctrl+c"))
 	<-aiDone
+}
+
+func TestFormatSessionIDSanitizesEKSOpenShiftAndLongContexts(t *testing.T) {
+	t.Parallel()
+
+	contexts := []string{
+		"arn:aws:eks:us-east-1:123456789012:cluster/prod",
+		"default/api-prod:6443/admin",
+		"../weird context..name",
+		strings.Repeat("very-long-gke-cluster-context-", 8),
+	}
+	for _, ctxName := range contexts {
+		disp := newFakeDispatcher(ctxName, "default")
+		m := tui.NewModel(tui.Options{Dispatcher: disp})
+		sid := m.SessionID()
+		if err := engine.ValidateSessionID(sid); err != nil {
+			t.Errorf("SessionID(%q) = %q failed ValidateSessionID: %v", ctxName, sid, err)
+		}
+	}
+}
+
+type sessionCatalogFakeDispatcher struct {
+	*fakeDispatcher
+	invalidated []string
+	sessions    []engine.SessionInfo
+	history     map[string][]engine.SessionMessage
+}
+
+func (d *sessionCatalogFakeDispatcher) InvalidatePending(reason string) {
+	d.mu.Lock()
+	d.invalidated = append(d.invalidated, reason)
+	d.mu.Unlock()
+}
+
+func (d *sessionCatalogFakeDispatcher) ListSessions(_ context.Context, activeSessionID string) ([]engine.SessionInfo, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]engine.SessionInfo, len(d.sessions))
+	for i, s := range d.sessions {
+		s.Active = activeSessionID != "" && s.ID == activeSessionID
+		out[i] = s
+	}
+	return out, nil
+}
+
+func (d *sessionCatalogFakeDispatcher) LoadSessionHistory(_ context.Context, sessionID string, maxMessages int) ([]engine.SessionMessage, error) {
+	if err := engine.ValidateSessionID(sessionID); err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	msgs := d.history[sessionID]
+	if maxMessages > 0 && len(msgs) > maxMessages {
+		msgs = msgs[len(msgs)-maxMessages:]
+	}
+	return append([]engine.SessionMessage(nil), msgs...), nil
+}
+
+// TestTUIActiveChipsStopAtSessionDividerAndSessionsRefreshForwardsSessionID covers Carry-Over I-2.
+func TestTUIActiveChipsStopAtSessionDividerAndSessionsRefreshForwardsSessionID(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "payments")
+	podRef := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "pay-0"}
+	podsView := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "Pods (payments)",
+		Tier:    engine.TierLocalFast,
+		Columns: []engine.TableColumn{{Name: "NAME"}, {Name: "STATUS"}},
+		Rows: []engine.TableRow{
+			{ID: "pay-0", Cells: []string{"pay-0", "Running"}, Ref: &podRef},
+		},
+	}
+	auditView := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "Audit Log",
+		Tier:    engine.TierLocalFast,
+		Columns: []engine.TableColumn{{Name: "ID"}, {Name: "ACTION"}},
+		Rows:    []engine.TableRow{{ID: "aud-1", Cells: []string{"aud-1", "patch"}}},
+		Chips: []engine.ActionChip{
+			{Hotkey: "1", Label: "Undo aud-1", Command: ":undo aud-1 --dry-run", Tier: engine.TierLocalFast},
+		},
+	}
+	perfView := &engine.ViewSpec{
+		Kind:        engine.ViewPerformanceCanvas,
+		Title:       "Perf: payments/pay-0",
+		Tier:        engine.TierSystem2Deep,
+		Performance: &engine.AppPerformanceReport{Target: podRef},
+		Narrative:   "Passive read found healthy memory headroom.",
+		Chips: []engine.ActionChip{
+			{Hotkey: "1", Label: "Open Perf", Command: ":perf deployment/pay -n payments", Tier: engine.TierLocalFast},
+		},
+	}
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch {
+		case strings.Contains(act.Input, "po"):
+			cp := *podsView
+			return &cp, nil
+		case strings.Contains(act.Input, "audit"):
+			cp := *auditView
+			return &cp, nil
+		case strings.Contains(act.Input, "sessions"):
+			return engine.FormatSessionsView([]engine.SessionInfo{
+				{ID: act.SessionID, UpdatedAt: time.Now().UTC(), EventCount: 2, Preview: "check pay", Active: true},
+			}, act.SessionID, "tier0-local"), nil
+		case act.Kind == engine.ActionNaturalLanguage:
+			cp := *perfView
+			return &cp, nil
+		default:
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: act.Input, Tier: engine.TierLocalFast}, nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 120, 36)
+	if m.ResumableSessionID() != "" {
+		t.Fatalf("pure Tier-0 session must have empty ResumableSessionID, got %q", m.ResumableSessionID())
+	}
+
+	// 1. Passive AI read (AutoSwitchCanvas == false) keeps left Pods table intact and exposes [1] Kopilot chip on cloned view.
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "check pay memory")
+	if m.ActiveView() == nil || m.ActiveView().Title != "Pods (payments)" {
+		t.Fatalf("passive AI read hijacked left canvas: got %+v", m.ActiveView())
+	}
+	if len(m.ActiveView().Chips) == 0 || m.ActiveView().Chips[0].Command != ":perf deployment/pay -n payments" {
+		t.Fatalf("expected Kopilot [1] chip merged onto undisturbed canvas, got %+v", m.ActiveView().Chips)
+	}
+	if len(podsView.Chips) != 0 {
+		t.Fatalf("merged chips must clone currentView without mutating original snapshot")
+	}
+	if m.ResumableSessionID() != m.SessionID() {
+		t.Fatalf("ResumableSessionID after Kopilot turn = %q, want %q", m.ResumableSessionID(), m.SessionID())
+	}
+
+	// 2. Audit view keeps :undo chip first when passive AI chip merges.
+	sendAndDrain(t, m, keyMsg("esc"))
+	typeCommand(t, m, "audit")
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "check pay again")
+	if m.ActiveView() == nil || len(m.ActiveView().Chips) < 2 || !strings.HasPrefix(m.ActiveView().Chips[0].Command, ":undo ") {
+		t.Fatalf(":audit :undo chip must remain first ahead of Kopilot chips, got %+v", m.ActiveView().Chips)
+	}
+
+	// 3. :sessions and Ctrl-R refresh forward active SessionID on engine.Action.
+	sendAndDrain(t, m, keyMsg("esc"))
+	typeCommand(t, m, "sessions")
+	disps := disp.snapshotDispatches()
+	lastSessDisp := disps[len(disps)-1]
+	if lastSessDisp.act.SessionID != m.SessionID() {
+		t.Fatalf(":sessions dispatched SessionID=%q, want %q", lastSessDisp.act.SessionID, m.SessionID())
+	}
+	sendAndDrain(t, m, keyMsg("ctrl+r"))
+	disps = disp.snapshotDispatches()
+	lastRefDisp := disps[len(disps)-1]
+	if lastRefDisp.act.SessionID != m.SessionID() {
+		t.Fatalf("Ctrl-R refresh on :sessions dispatched SessionID=%q, want %q", lastRefDisp.act.SessionID, m.SessionID())
+	}
+
+	// 4. Nil-canvas Kopilot chips bind to latest assistant entry AND stop at role == "divider" after :new.
+	nilDisp := newFakeDispatcher("dev-gke", "payments")
+	nilDisp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind == engine.ActionNaturalLanguage {
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "kais AI Response",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "Run health check.",
+				Chips:     []engine.ActionChip{{Hotkey: "1", Label: "Health", Command: ":health", Tier: engine.TierLocalFast}},
+			}, nil
+		}
+		if strings.Contains(act.Input, "health") {
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Cluster Health", Tier: engine.TierLocalFast}, nil
+		}
+		return nil, errors.New("initial view unavailable")
+	}
+	mNil := tui.NewModel(tui.Options{Dispatcher: nilDisp, InitialView: ":po"})
+	initAndResize(t, mNil, 120, 36)
+	if mNil.ActiveView() != nil {
+		t.Fatalf("expected nil currentView when initial load fails")
+	}
+	sendAndDrain(t, mNil, keyMsg("i"))
+	typeChatAndSubmit(t, mNil, "should I check health?")
+	if !strings.Contains(tui.SanitizeMultiline(mNil.View().Content), "[1] Health") {
+		t.Fatalf("expected nil-canvas chip bar to surface Kopilot [1] Health chip")
+	}
+	// Rotate session via :new -> muted divider stops activeChips() scan, so pressing '1' is a no-op!
+	typeChatAndSubmit(t, mNil, ":new")
+	sendAndDrain(t, mNil, keyMsg("esc"))
+	if strings.Contains(tui.SanitizeMultiline(mNil.View().Content), "Chips: [1] Health") {
+		t.Fatalf("stale pre-:new chip bar remained visible across divider")
+	}
+	beforeChip := len(nilDisp.snapshotDispatches())
+	sendAndDrain(t, mNil, keyMsg("1"))
+	if len(nilDisp.snapshotDispatches()) != beforeChip {
+		t.Fatalf("pressing '1' after :new fired stale pre-divider chip!")
+	}
+}
+
+// TestTUISessionSwitchAndClearInvalidateBackendPendingConfirmation covers Carry-Over I-3.
+func TestTUISessionSwitchAndClearInvalidateBackendPendingConfirmation(t *testing.T) {
+	t.Parallel()
+
+	base := newFakeDispatcher("dev-gke", "payments")
+	disp := &sessionCatalogFakeDispatcher{
+		fakeDispatcher: base,
+		sessions: []engine.SessionInfo{
+			{ID: "sess-old-1", UpdatedAt: time.Now().UTC().Add(-5 * time.Minute), EventCount: 4, Preview: "api-0 OOMKill"},
+		},
+		history: map[string][]engine.SessionMessage{
+			"sess-old-1": {
+				{Role: "summary", Content: "Earlier: investigated payments namespace."},
+				{Role: "user", Content: "why did api-0 OOMKill?"},
+				{Role: "assistant", Content: "Memory limit 256Mi exceeded.", Tools: []string{"get_workload_perf"}},
+			},
+		},
+	}
+	pendingView := func() *engine.ViewSpec {
+		return &engine.ViewSpec{
+			Kind:             engine.ViewDiffConfirmation,
+			Title:            "Confirm Patch: payments/api",
+			Tier:             engine.TierSystem2Deep,
+			AutoSwitchCanvas: true,
+			PendingConfirmation: &engine.PendingConfirmation{
+				ID:      "conf-1",
+				Context: "dev-gke",
+				Target:  engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "payments", Name: "api"},
+			},
+		}
+	}
+	base.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch {
+		case strings.Contains(act.Input, "sessions"):
+			list, _ := disp.ListSessions(context.Background(), act.SessionID)
+			return engine.FormatSessionsView(list, act.SessionID, "tier0-local"), nil
+		case act.Kind == engine.ActionNaturalLanguage:
+			return pendingView(), nil
+		default:
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: act.Input, Tier: engine.TierLocalFast}, nil
+		}
+	}
+
+	// Verify startup resume hydration populates transcript + ResumableSessionID.
+	mInit := tui.NewModel(tui.Options{
+		Dispatcher:            disp,
+		InitialView:           ":po",
+		InitialSessionID:      "sess-old-1",
+		InitialSessionHistory: disp.history["sess-old-1"],
+		InitialSessionResumed: true,
+	})
+	initAndResize(t, mInit, 120, 36)
+	if mInit.SessionID() != "sess-old-1" || mInit.ResumableSessionID() != "sess-old-1" {
+		t.Fatalf("startup resume SessionID=%q Resumable=%q, want sess-old-1", mInit.SessionID(), mInit.ResumableSessionID())
+	}
+	initPlain := tui.SanitizeMultiline(mInit.View().Content)
+	for _, want := range []string{"Earlier Summary", "why did api-0 OOMKill?", "Memory limit 256Mi exceeded", "Resumed Kopilot session (sess-old-1)"} {
+		if !strings.Contains(initPlain, want) {
+			t.Errorf("hydrated startup drawer missing %q:\n%s", want, initPlain)
+		}
+	}
+
+	// Arm pending confirmation, then :new invalidates backend & TUI pending confirmation.
+	sendAndDrain(t, mInit, keyMsg("i"))
+	typeChatAndSubmit(t, mInit, "bump memory")
+	if mInit.ActiveView() == nil || mInit.ActiveView().PendingConfirmation == nil {
+		t.Fatalf("expected active PendingConfirmation before :new")
+	}
+	prevSess := mInit.SessionID()
+	typeChatAndSubmit(t, mInit, ":new")
+	if mInit.SessionID() == prevSess {
+		t.Fatalf(":new did not rotate SessionID")
+	}
+	if mInit.ActiveView().PendingConfirmation != nil {
+		t.Fatalf(":new did not scrub TUI PendingConfirmation")
+	}
+	disp.mu.Lock()
+	invCount := len(disp.invalidated)
+	disp.mu.Unlock()
+	if invCount == 0 {
+		t.Fatalf(":new did not call backend InvalidatePending")
+	}
+
+	// Arm pending again, then :clear clears drawer & invalidates backend pending.
+	typeChatAndSubmit(t, mInit, "bump memory 2")
+	typeChatAndSubmit(t, mInit, ":clear")
+	if strings.Contains(tui.SanitizeMultiline(mInit.View().Content), "bump memory 2") {
+		t.Fatalf(":clear did not clear prior transcript entries")
+	}
+	disp.mu.Lock()
+	invAfterClear := len(disp.invalidated)
+	disp.mu.Unlock()
+	if invAfterClear <= invCount {
+		t.Fatalf(":clear did not call backend InvalidatePending")
+	}
+
+	// Arm pending again, open :sessions, press Enter -> switches session, invalidates pending, hydrates history, ZERO describe calls!
+	typeChatAndSubmit(t, mInit, "bump memory 3")
+	sendAndDrain(t, mInit, keyMsg("esc"))
+	typeCommand(t, mInit, "sessions")
+	beforeEnter := len(base.snapshotDispatches())
+	sendAndDrain(t, mInit, keyMsg("enter"))
+	if mInit.SessionID() != "sess-old-1" {
+		t.Fatalf(":sessions Enter SessionID = %q, want sess-old-1", mInit.SessionID())
+	}
+	for _, d := range base.snapshotDispatches()[beforeEnter:] {
+		if strings.Contains(d.act.Input, "describe") {
+			t.Fatalf(":sessions Enter must never invoke K8s describe, saw %+v", d.act)
+		}
+	}
+	disp.mu.Lock()
+	invAfterSwitch := len(disp.invalidated)
+	disp.mu.Unlock()
+	if invAfterSwitch <= invAfterClear {
+		t.Fatalf(":sessions Enter did not call backend InvalidatePending")
+	}
+	if !strings.Contains(tui.SanitizeMultiline(mInit.View().Content), "Resumed Kopilot session (sess-old-1)") {
+		t.Fatalf(":sessions Enter did not hydrate sess-old-1 transcript")
+	}
+
+	// Direct :session <id> with traversal ID fails safely without mutating SessionID.
+	typeCommand(t, mInit, "session ../bad")
+	if mInit.SessionID() != "sess-old-1" || !strings.Contains(strings.ToLower(mInit.StatusMessage()), "invalid") {
+		t.Fatalf(":session ../bad must reject traversal safely: sid=%q status=%q", mInit.SessionID(), mInit.StatusMessage())
+	}
+}
+
+// TestTUISkillsAndSessionsSubModesClearActiveResource covers Carry-Over I-15.
+func TestTUISkillsAndSessionsSubModesClearActiveResource(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("dev-gke", "payments")
+	podRef := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "pay-0"}
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch {
+		case strings.Contains(act.Input, "skills"):
+			return engine.FormatSkillsView([]engine.SkillInfo{
+				{Name: "oomkill-triage", Source: "builtin", Description: "Diagnose OOMKilled pods"},
+			}, "tier0-local"), nil
+		case strings.Contains(act.Input, "sessions"):
+			return engine.FormatSessionsView([]engine.SessionInfo{
+				{ID: "sess-1", UpdatedAt: time.Now().UTC(), EventCount: 2, Preview: "check pods"},
+			}, act.SessionID, "tier0-local"), nil
+		case strings.Contains(act.Input, "ns all"):
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Pods (all)", Tier: engine.TierLocalFast}, nil
+		default:
+			return &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Title:   "Pods (payments)",
+				Tier:    engine.TierLocalFast,
+				Columns: []engine.TableColumn{{Name: "NAME"}},
+				Rows:    []engine.TableRow{{ID: "pay-0", Cells: []string{"pay-0"}, Ref: &podRef}},
+			}, nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 120, 36)
+	if disp.Workspace().ActiveResource == nil || disp.Workspace().ActiveResource.Name != "pay-0" {
+		t.Fatalf("setup expected ActiveResource=pay-0, got %+v", disp.Workspace().ActiveResource)
+	}
+
+	// :skills clears ActiveResource and Enter displays status summary with zero K8s describe calls.
+	typeCommand(t, m, "skills")
+	if disp.Workspace().ActiveResource != nil {
+		t.Fatalf(":skills must clear ActiveResource, got %+v", disp.Workspace().ActiveResource)
+	}
+	beforeEnter := len(disp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg("enter"))
+	if len(disp.snapshotDispatches()) != beforeEnter {
+		t.Fatalf(":skills Enter must not issue K8s dispatches")
+	}
+	if !strings.Contains(m.StatusMessage(), "oomkill-triage") {
+		t.Fatalf(":skills Enter status = %q, want oomkill-triage summary", m.StatusMessage())
+	}
+
+	// Pressing '0' on :skills switches cleanly to :ns all.
+	sendAndDrain(t, m, keyMsg("0"))
+	last := disp.snapshotDispatches()[len(disp.snapshotDispatches())-1]
+	if last.act.Input != ":ns all" {
+		t.Fatalf("'0' on :skills dispatched %q, want ':ns all'", last.act.Input)
+	}
+
+	// :po -> :sessions also clears ActiveResource.
+	typeCommand(t, m, "po")
+	if disp.Workspace().ActiveResource == nil {
+		t.Fatalf("expected ActiveResource restored on :po")
+	}
+	typeCommand(t, m, "sessions")
+	if disp.Workspace().ActiveResource != nil {
+		t.Fatalf(":sessions must clear ActiveResource, got %+v", disp.Workspace().ActiveResource)
+	}
+}
+
+type fakeClipboard struct {
+	mu          sync.Mutex
+	remote      bool
+	writeErr    error
+	writeFn     func(ctx context.Context, text string) error
+	localWrites []string
+	osc52Writes []string
+}
+
+func (f *fakeClipboard) WriteLocal(ctx context.Context, text string) error {
+	f.mu.Lock()
+	fn := f.writeFn
+	err := f.writeErr
+	f.mu.Unlock()
+	if fn != nil {
+		err = fn(ctx, text)
+	}
+	f.mu.Lock()
+	f.localWrites = append(f.localWrites, text)
+	f.mu.Unlock()
+	return err
+}
+
+func (f *fakeClipboard) EmitOSC52(text string) tea.Cmd {
+	return func() tea.Msg {
+		f.mu.Lock()
+		f.osc52Writes = append(f.osc52Writes, text)
+		f.mu.Unlock()
+		return nil
+	}
+}
+
+func (f *fakeClipboard) IsRemote() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.remote
+}
+
+func (f *fakeClipboard) snapshotLocal() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.localWrites)
+}
+
+func (f *fakeClipboard) snapshotOSC52() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.osc52Writes)
+}
+
+func (f *fakeClipboard) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.localWrites = nil
+	f.osc52Writes = nil
+}
+
+type fakeClock struct {
+	mu  sync.Mutex
+	cur time.Time
+}
+
+func newFakeClock() *fakeClock {
+	return &fakeClock{cur: time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)}
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cur
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cur = c.cur.Add(d)
+}
+
+// findTextOnScreen locates needle in the plain-rendered terminal view within display columns [minX, maxX).
+func findTextOnScreen(t *testing.T, viewContent, needle string, minX, maxX int) (int, int) {
+	t.Helper()
+	plain := tui.SanitizeMultiline(viewContent)
+	lines := strings.Split(plain, "\n")
+	for y, line := range lines {
+		searchFrom := 0
+		for searchFrom <= len(line) {
+			idx := strings.Index(line[searchFrom:], needle)
+			if idx < 0 {
+				break
+			}
+			bytePos := searchFrom + idx
+			col := lipgloss.Width(line[:bytePos])
+			if col >= minX && col < maxX {
+				return col, y
+			}
+			searchFrom = bytePos + 1
+		}
+	}
+	t.Fatalf("could not locate %q in column range [%d,%d) of view:\n%s", needle, minX, maxX, plain)
+	return -1, -1
+}
+
+// dragMouse performs a left-button press, motion, and release through sendAndDrain.
+func dragMouse(t *testing.T, m *tui.Model, x0, y0, x1, y1 int) {
+	t.Helper()
+	sendAndDrain(t, m, tea.MouseClickMsg{X: x0, Y: y0, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: x1, Y: y1, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: x1, Y: y1, Button: tea.MouseLeft})
+}
+
+// viewHasHighlightDiff reports whether rawView changed relative to baselineView (indicating SGR highlight).
+func viewHasHighlightDiff(baselineView, currentView string) bool {
+	return baselineView != currentView
+}
+
+// TestModelSplitUnframedKopilotColumnAlignment verifies Carry-Over I-1:
+// split unframed Kopilot uses Hit.X=divX+2, Hit.W=max(rightW-1,0) while ContentX=divX+1, ContentW=rightW
+// so dragging/double-clicking Kopilot characters aligns column-for-column with zero 1-col shift.
+func TestModelSplitUnframedKopilotColumnAlignment(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	disp := newFakeDispatcher("dev-gke", "payments")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind == engine.ActionNaturalLanguage {
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Kopilot",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "alpha-pod-123",
+			}, nil
+		}
+		return samplePodsTable(engine.TableRow{
+			ID:    "payments/api-0",
+			Cells: []string{"payments", "api-0", "Running"},
+			Ref:   &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "api-0"},
+		}), nil
+	}
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":po",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	// 120x6 -> header=1, footer=1, bodyH=4 (< 5 -> unframed split! drawerOpen=true because width>=100).
+	initAndResize(t, m, 120, 6)
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "check alpha-pod-123")
+
+	divX := (120 * 62) / 100
+	view := m.View().Content
+	tok := "alpha-pod-123"
+	x, y := findTextOnScreen(t, view, tok, divX+2, 120)
+
+	// Drag exact visual bounds of tok in split-unframed Kopilot pane -> zero 1-column shift.
+	dragMouse(t, m, x, y, x+len(tok)-1, y)
+	local := clip.snapshotLocal()
+	if len(local) != 1 || local[0] != tok {
+		t.Fatalf("split-unframed Kopilot drag copied %q, want %q\nview:\n%s", local, tok, tui.SanitizeMultiline(view))
+	}
+
+	// Double-click exact screen column of tok copies full token without shifting left/right.
+	clip.reset()
+	clk.Advance(time.Second)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: x + 3, Y: y, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: x + 3, Y: y, Button: tea.MouseLeft})
+	clk.Advance(100 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: x + 3, Y: y, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: x + 3, Y: y, Button: tea.MouseLeft})
+	local = clip.snapshotLocal()
+	if len(local) != 1 || local[0] != tok {
+		t.Fatalf("split-unframed Kopilot double-click copied %q, want %q", local, tok)
+	}
+
+	// Clicking divX+1 (divider hitbox) starts divider drag rather than selection.
+	clip.reset()
+	clk.Advance(time.Second)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: divX + 1, Y: y, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: divX + 5, Y: y, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: divX + 5, Y: y, Button: tea.MouseLeft})
+	if len(clip.snapshotLocal()) != 0 {
+		t.Errorf("clicking divX+1 must drag divider, not copy: %q", clip.snapshotLocal())
+	}
+	if !strings.HasPrefix(m.StatusMessage(), "Split:") {
+		t.Errorf("clicking divX+1 status = %q, want Split: ...", m.StatusMessage())
+	}
+}
+
+// TestModelClickDismissesCommandOrFilterWithoutSelectingOccludedRows verifies Carry-Over I-2:
+// body click while FocusCommand or FocusFilter is active in split mode dismisses input,
+// clears selection, resets click streak, switches focus, and starts neither drag nor multi-click.
+func TestModelClickDismissesCommandOrFilterWithoutSelectingOccludedRows(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	disp := newFakeDispatcher("dev-gke", "payments")
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return samplePodsTable(
+			engine.TableRow{ID: "p1", Cells: []string{"payments", "payments-api-0", "Running"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "payments-api-0"}},
+			engine.TableRow{ID: "p2", Cells: []string{"payments", "billing-api-1", "Running"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "billing-api-1"}},
+		), nil
+	}
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":po",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	initAndResize(t, m, 120, 30)
+
+	divX := (120 * 62) / 100
+	x, y := findTextOnScreen(t, m.View().Content, "payments-api-0", 1, divX-1)
+
+	// Open FocusCommand (palette popup occludes top rows), then click+drag over occluded row.
+	sendAndDrain(t, m, keyMsg(":"))
+	if m.Focus() != tui.FocusCommand {
+		t.Fatalf("expected FocusCommand, got %v", m.Focus())
+	}
+	dragMouse(t, m, x, y, x+10, y)
+	if m.Focus() != tui.FocusCanvas {
+		t.Fatalf("clicking left body in FocusCommand gave focus %v, want FocusCanvas", m.Focus())
+	}
+	if len(clip.snapshotLocal()) != 0 || len(clip.snapshotOSC52()) != 0 {
+		t.Fatalf("click-dismiss of FocusCommand must not copy occluded rows: local=%q osc=%q", clip.snapshotLocal(), clip.snapshotOSC52())
+	}
+
+	// Rapid follow-up click within 100ms must NOT double-click because dismiss reset click streak.
+	clk.Advance(100 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: x, Y: y, Button: tea.MouseLeft})
+	if len(clip.snapshotLocal()) != 0 {
+		t.Fatalf("first click after FocusCommand dismiss unexpectedly double-clicked: %q", clip.snapshotLocal())
+	}
+
+	// Open FocusFilter and click+drag right Kopilot pane -> dismisses filter, focuses FocusChat, no drag.
+	sendAndDrain(t, m, keyMsg("/"))
+	if m.Focus() != tui.FocusFilter {
+		t.Fatalf("expected FocusFilter, got %v", m.Focus())
+	}
+	dragMouse(t, m, divX+5, y, divX+15, y)
+	if m.Focus() != tui.FocusChat {
+		t.Fatalf("clicking right body in FocusFilter gave focus %v, want FocusChat", m.Focus())
+	}
+	if len(clip.snapshotLocal()) != 0 || len(clip.snapshotOSC52()) != 0 {
+		t.Fatalf("click-dismiss of FocusFilter must not copy: local=%q osc=%q", clip.snapshotLocal(), clip.snapshotOSC52())
+	}
+}
+
+// TestModelClickDismissesCommandOrFilterDrawerClosedAndNarrow verifies Carry-Over P1-I5:
+// FocusCommand and FocusFilter body-click dismiss suppresses drag/multi-click in drawer-closed AND narrow layouts.
+func TestModelClickDismissesCommandOrFilterDrawerClosedAndNarrow(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		w, h  int
+		close bool
+	}{
+		{name: "drawer_closed_120x30", w: 120, h: 30, close: true},
+		{name: "narrow_drawer_54x24", w: 54, h: 24, close: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clip := &fakeClipboard{}
+			clk := newFakeClock()
+			disp := newFakeDispatcher("dev-gke", "payments")
+			disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+				return samplePodsTable(
+					engine.TableRow{ID: "p1", Cells: []string{"payments", "checkout-0", "Running"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "checkout-0"}},
+				), nil
+			}
+			m := tui.NewModel(tui.Options{
+				Dispatcher:   disp,
+				InitialView:  ":po",
+				MouseEnabled: true,
+				Clipboard:    clip,
+				Now:          clk.Now,
+			})
+			initAndResize(t, m, tc.w, tc.h)
+			if tc.close && m.DrawerOpen() {
+				sendAndDrain(t, m, keyMsg("ctrl+t"))
+			}
+			if !tc.close && !m.DrawerOpen() {
+				// Open drawer in narrow mode, then blur back to canvas so ':'/'/' can be opened.
+				sendAndDrain(t, m, keyMsg("ctrl+t"))
+				sendAndDrain(t, m, keyMsg("esc"))
+			}
+
+			x, y := findTextOnScreen(t, m.View().Content, "checkout-0", 1, tc.w-1)
+
+			// FocusCommand dismiss -> FocusCanvas, zero copy, streak reset.
+			sendAndDrain(t, m, keyMsg(":"))
+			if m.Focus() != tui.FocusCommand {
+				t.Fatalf("expected FocusCommand, got %v", m.Focus())
+			}
+			dragMouse(t, m, x, y, x+8, y)
+			if m.Focus() != tui.FocusCanvas {
+				t.Fatalf("expected FocusCanvas after command dismiss, got %v", m.Focus())
+			}
+			if len(clip.snapshotLocal()) != 0 {
+				t.Fatalf("command dismiss copied text: %q", clip.snapshotLocal())
+			}
+
+			// FocusFilter dismiss -> FocusCanvas, zero copy, streak reset.
+			sendAndDrain(t, m, keyMsg("/"))
+			if m.Focus() != tui.FocusFilter {
+				t.Fatalf("expected FocusFilter, got %v", m.Focus())
+			}
+			dragMouse(t, m, x, y, x+8, y)
+			if m.Focus() != tui.FocusCanvas {
+				t.Fatalf("expected FocusCanvas after filter dismiss, got %v", m.Focus())
+			}
+			if len(clip.snapshotLocal()) != 0 {
+				t.Fatalf("filter dismiss copied text: %q", clip.snapshotLocal())
+			}
+		})
+	}
+}
+
+// TestModelSelectionStableWhenInFlightLiveDashRefreshLands verifies Carry-Over I-3 & Scenario 1.5:
+// liveTickMsg defers while left-canvas selection is active, AND an already in-flight live :dash
+// refresh landing while left-canvas selection is active skips overwriting currentView and reschedules liveTickCmd.
+func TestModelSelectionStableWhenInFlightLiveDashRefreshLands(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	disp := newFakeDispatcher("dev-gke", "payments")
+
+	makeDashView := func(podName string) *engine.ViewSpec {
+		return &engine.ViewSpec{
+			Kind:    engine.ViewDynamicTable,
+			Title:   "SRE Cockpit",
+			Tier:    engine.TierLocalFast,
+			Cockpit: &engine.CockpitSummary{Kind: "sre"},
+			Columns: []engine.TableColumn{{Name: "NAMESPACE"}, {Name: "NAME"}, {Name: "STATUS"}},
+			Rows: []engine.TableRow{
+				{ID: "r1", Cells: []string{"payments", podName, "Running"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: podName}},
+			},
+		}
+	}
+
+	var calls int
+	var mu sync.Mutex
+	inFlightStarted := make(chan struct{}, 1)
+	releaseInFlight := make(chan struct{})
+
+	disp.dispatchFunc = func(ctx context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		mu.Lock()
+		calls++
+		c := calls
+		mu.Unlock()
+		switch c {
+		case 1:
+			return makeDashView("initial-pod-v1"), nil
+		case 2:
+			inFlightStarted <- struct{}{}
+			select {
+			case <-releaseInFlight:
+				return makeDashView("refreshed-pod-v2"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		default:
+			return makeDashView("manual-refresh-v3"), nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:          disp,
+		InitialView:         ":dash sre",
+		AutoRefreshInterval: 50 * time.Millisecond,
+		MouseEnabled:        true,
+		Clipboard:           clip,
+		Now:                 clk.Now,
+	})
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
+
+	// Run Init() manually so we capture the scheduled liveTickMsg without looping.
+	initCmd := m.Init()
+	var tickCmd tea.Cmd
+	for _, msg := range execCmd(t, initCmd) {
+		_, cmd := m.Update(msg)
+		tickCmd = cmd
+	}
+	if m.ActiveView() == nil || !strings.Contains(tui.SanitizeMultiline(m.View().Content), "initial-pod-v1") {
+		t.Fatalf("expected initial-pod-v1 in :dash view")
+	}
+
+	// Fire the first live tick so a live refresh is IN FLIGHT (blocked in dispatchFunc).
+	if tickCmd == nil {
+		t.Fatalf("expected liveTickCmd after initial :dash load")
+	}
+	tickMsgs := execCmd(t, tickCmd)
+	var liveTick tea.Msg
+	for _, tm := range tickMsgs {
+		if strings.HasSuffix(fmt.Sprintf("%T", tm), "liveTickMsg") {
+			liveTick = tm
+			break
+		}
+	}
+	if liveTick == nil {
+		t.Fatalf("expected liveTickMsg from scheduled tick")
+	}
+	_, refreshCmd := m.Update(liveTick)
+	if refreshCmd == nil {
+		t.Fatalf("expected live refresh Tier-0 cmd")
+	}
+
+	refreshDone := make(chan tea.Msg, 1)
+	go func() {
+		refreshDone <- refreshCmd()
+	}()
+	select {
+	case <-inFlightStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for in-flight live refresh")
+	}
+
+	// While live refresh is in flight, drag-select "initial-pod-v1" in the left canvas.
+	divX := (120 * 62) / 100
+	x, y := findTextOnScreen(t, m.View().Content, "initial-pod-v1", 1, divX-1)
+	dragMouse(t, m, x, y, x+len("initial-pod-v1")-1, y)
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "initial-pod-v1" {
+		t.Fatalf("drag copy during in-flight refresh = %q, want initial-pod-v1", got)
+	}
+
+	// Now let the in-flight live refresh land while left-canvas highlight is still active.
+	close(releaseInFlight)
+	var doneMsg tea.Msg
+	select {
+	case doneMsg = <-refreshDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for refreshDone")
+	}
+	_, nextTickCmd := m.Update(doneMsg)
+	if nextTickCmd == nil {
+		t.Fatalf("expected liveTickCmd to be rescheduled when in-flight live refresh was skipped")
+	}
+	plainAfter := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(plainAfter, "initial-pod-v1") || strings.Contains(plainAfter, "refreshed-pod-v2") {
+		t.Fatalf("in-flight live refresh overwrote selected left canvas:\n%s", plainAfter)
+	}
+
+	// Subsequent liveTickMsg while left-canvas selection is active must also defer without dispatching.
+	mu.Lock()
+	callsBeforeDeferredTick := calls
+	mu.Unlock()
+	deferredMsgs := execCmd(t, nextTickCmd)
+	for _, dm := range deferredMsgs {
+		_, rescheduled := m.Update(dm)
+		if rescheduled == nil {
+			t.Errorf("deferred liveTickMsg must reschedule liveTickCmd")
+		}
+	}
+	mu.Lock()
+	callsAfterDeferredTick := calls
+	mu.Unlock()
+	if callsAfterDeferredTick != callsBeforeDeferredTick {
+		t.Fatalf("handleLiveTick dispatched refresh while left selection active (%d -> %d)", callsBeforeDeferredTick, callsAfterDeferredTick)
+	}
+
+	// Clear selection via Esc, then explicit 'r' refresh updates view cleanly.
+	sendAndDrain(t, m, keyMsg("esc"))
+	_, manCmd := m.Update(keyMsg("r"))
+	for _, mm := range execCmd(t, manCmd) {
+		m.Update(mm)
+	}
+	if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "manual-refresh-v3") {
+		t.Fatalf("explicit 'r' refresh did not update view after Esc cleared selection")
+	}
+}
+
+// TestModelCopyAllEmptyAfterClearAndResumedSessionLastAndCode verifies Carry-Over I-4a:
+// 1) Divider-only transcript (empty --session or after :clear) reports "Kopilot transcript is empty" on :copy all.
+// 2) Resumed --session history (followed by trailing divider + empty tool-only assistant entry) works for :copy last & :copy code.
+func TestModelCopyAllEmptyAfterClearAndResumedSessionLastAndCode(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	disp := newFakeDispatcher("dev-gke", "payments")
+
+	// Empty --session creates a divider-only transcript -> :copy all / last / code must write nothing.
+	mEmpty := tui.NewModel(tui.Options{
+		Dispatcher:       disp,
+		InitialView:      ":po",
+		Clipboard:        clip,
+		InitialSessionID: "sess-brand-new",
+	})
+	initAndResize(t, mEmpty, 120, 30)
+
+	typeCommand(t, mEmpty, "copy all")
+	if mEmpty.StatusMessage() != "Kopilot transcript is empty" {
+		t.Errorf(":copy all on divider-only empty session = %q, want %q", mEmpty.StatusMessage(), "Kopilot transcript is empty")
+	}
+	typeCommand(t, mEmpty, "copy last")
+	if mEmpty.StatusMessage() != "No Kopilot reply to copy" {
+		t.Errorf(":copy last on empty session = %q", mEmpty.StatusMessage())
+	}
+	typeCommand(t, mEmpty, "copy code")
+	if mEmpty.StatusMessage() != "No fenced code block found in Kopilot transcript" {
+		t.Errorf(":copy code on empty session = %q", mEmpty.StatusMessage())
+	}
+	if len(clip.snapshotLocal()) != 0 || len(clip.snapshotOSC52()) != 0 {
+		t.Fatalf("empty session copy must not write clipboard: local=%q osc=%q", clip.snapshotLocal(), clip.snapshotOSC52())
+	}
+
+	// Resumed --session with summary, user, assistant (with fenced code), and an empty tool-only assistant entry,
+	// all sitting BEFORE the trailing "── Resumed Kopilot session ──" divider.
+	mResumed := tui.NewModel(tui.Options{
+		Dispatcher:       disp,
+		InitialView:      ":po",
+		Clipboard:        clip,
+		InitialSessionID: "sess-resumed-1",
+		InitialSessionHistory: []engine.SessionMessage{
+			{Role: "summary", Content: "Checked OOMKill in payments."},
+			{Role: "user", Content: "give me the rollout command"},
+			{Role: "assistant", Content: "Run this command:\n```bash\nkubectl rollout restart deploy/checkout -n payments\n```"},
+			{Role: "assistant", Content: "   ", Tools: []string{"get_pods"}},
+		},
+		InitialSessionResumed: true,
+	})
+	initAndResize(t, mResumed, 120, 30)
+
+	// :copy last scans across trailing divider and skips empty tool-only assistant entry.
+	typeCommand(t, mResumed, "copy last")
+	gotLast := clip.snapshotLocal()
+	wantReply := "Run this command:\n```bash\nkubectl rollout restart deploy/checkout -n payments\n```"
+	if len(gotLast) != 1 || gotLast[0] != wantReply {
+		t.Fatalf(":copy last on resumed session = %q, want %q", gotLast, wantReply)
+	}
+
+	// :copy code scans across trailing divider and extracts fenced block cleanly without delimiters.
+	clip.reset()
+	typeCommand(t, mResumed, "copy code")
+	gotCode := clip.snapshotLocal()
+	if len(gotCode) != 1 || gotCode[0] != "kubectl rollout restart deploy/checkout -n payments" {
+		t.Fatalf(":copy code on resumed session = %q, want kubectl command", gotCode)
+	}
+
+	// :copy all formats role headers without divider chrome.
+	clip.reset()
+	typeCommand(t, mResumed, "copy all")
+	gotAll := clip.snapshotLocal()
+	if len(gotAll) != 1 {
+		t.Fatalf(":copy all local writes = %d, want 1", len(gotAll))
+	}
+	for _, want := range []string{"Summary:", "You:", "Kopilot:", "Checked OOMKill in payments."} {
+		if !strings.Contains(gotAll[0], want) {
+			t.Errorf(":copy all missing %q in:\n%s", want, gotAll[0])
+		}
+	}
+	if strings.Contains(gotAll[0], "Resumed Kopilot session") || strings.Contains(gotAll[0], "│") {
+		t.Errorf(":copy all leaked divider or border chrome:\n%s", gotAll[0])
+	}
+
+	// After :clear, transcript has only a divider -> :copy all reports "Kopilot transcript is empty".
+	clip.reset()
+	typeCommand(t, mResumed, "clear")
+	typeCommand(t, mResumed, "copy all")
+	if mResumed.StatusMessage() != "Kopilot transcript is empty" {
+		t.Errorf(":copy all after :clear = %q, want %q", mResumed.StatusMessage(), "Kopilot transcript is empty")
+	}
+	if len(clip.snapshotLocal()) != 0 {
+		t.Fatalf(":copy all after :clear must not write clipboard: %q", clip.snapshotLocal())
+	}
+}
+
+// TestModelCopyCodeIgnoresUnclosedStreamingFenceFallsBackToPriorReply verifies Carry-Over I-4b:
+// while streaming, :copy code ignores an unclosed trailing fence in streamingText and falls back
+// to the latest finalized assistant code block; once closed, it copies the newly closed streaming block.
+func TestModelCopyCodeIgnoresUnclosedStreamingFenceFallsBackToPriorReply(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	disp := newFakeDispatcher("dev-gke", "payments")
+	allowFinish := make(chan struct{})
+	sendClosedFence := make(chan struct{})
+	turnCount := 0
+
+	disp.dispatchFunc = func(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind != engine.ActionNaturalLanguage {
+			return samplePodsTable(), nil
+		}
+		turnCount++
+		if turnCount == 1 {
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Kopilot",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "Prior fix:\n```bash\nkubectl get po -n payments\n```",
+			}, nil
+		}
+		onDelta(engine.StreamDelta{Text: "Drafting YAML:\n```yaml\napiVersion: v1\nkind: Pod"})
+		select {
+		case <-sendClosedFence:
+			onDelta(engine.StreamDelta{Text: "\n```\nDone."})
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		select {
+		case <-allowFinish:
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Kopilot",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "Drafting YAML:\n```yaml\napiVersion: v1\nkind: Pod\n```\nDone.",
+			}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:  disp,
+		InitialView: ":po",
+		Clipboard:   clip,
+	})
+	initAndResize(t, m, 120, 30)
+
+	// Finalize turn 1 with a bash fenced code block.
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "first turn")
+
+	// Launch streaming turn 2 manually so it stays mid-stream.
+	for _, r := range "second turn" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, streamCmd := m.Update(keyMsg("enter"))
+	if !m.AIStreaming() || streamCmd == nil {
+		t.Fatalf("expected active AI stream for turn 2")
+	}
+	// Receive first delta containing the unclosed yaml fence.
+	deltaMsg := execCmd(t, streamCmd)
+	var nextWait tea.Cmd
+	for _, dm := range deltaMsg {
+		_, nextWait = m.Update(dm)
+	}
+
+	// While streaming with an unclosed fence, :copy code falls back to turn 1's finalized bash block.
+	clip.reset()
+	_, copyCmd := m.Update(keyMsg("esc"))
+	_ = copyCmd
+	// Invoke :copy code via FocusCommand without blocking on stream.
+	m.Update(keyMsg(":"))
+	for _, r := range "copy code" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, runCopyCmd := m.Update(keyMsg("enter"))
+	for _, cm := range execCmd(t, runCopyCmd) {
+		m.Update(cm)
+	}
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "kubectl get po -n payments" {
+		t.Fatalf(":copy code during unclosed streaming fence = %q, want fallback prior reply bash block", got)
+	}
+
+	// Now stream the closing fence and verify :copy code picks up the newly closed streaming block.
+	close(sendClosedFence)
+	for _, dm := range execCmd(t, nextWait) {
+		_, nextWait = m.Update(dm)
+	}
+	clip.reset()
+	m.Update(keyMsg(":"))
+	for _, r := range "copy code" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, runCopyCmd2 := m.Update(keyMsg("enter"))
+	for _, cm := range execCmd(t, runCopyCmd2) {
+		m.Update(cm)
+	}
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "apiVersion: v1\nkind: Pod" {
+		t.Fatalf(":copy code after streaming fence closed = %q, want yaml block", got)
+	}
+
+	close(allowFinish)
+	for nextWait != nil {
+		msgs := execCmd(t, nextWait)
+		nextWait = nil
+		for _, msg := range msgs {
+			_, cmd := m.Update(msg)
+			if cmd != nil {
+				nextWait = cmd
+			}
+		}
+	}
+}
+
+// TestModelKopilotSelectionPinningUnderflowToOverflowAndAIDone verifies Carry-Over I-5 & Scenario 1.5:
+// starting a Kopilot drag when transcript is in underflow (< transH), receiving aiDeltaMsg chunks
+// pushing it into overflow (> transH), and finalizing with aiDoneMsg (Glamour reflow) pins the
+// visible top rows so highlighted lines never shift and MouseReleaseMsg copies exact dragged text.
+func TestModelKopilotSelectionPinningUnderflowToOverflowAndAIDone(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	disp := newFakeDispatcher("dev-gke", "payments")
+
+	deltaStep2 := make(chan struct{})
+	finishStream := make(chan struct{})
+
+	var longStream strings.Builder
+	for i := range 25 {
+		fmt.Fprintf(&longStream, "stream-overflow-line-%02d\n", i)
+	}
+	finalNarrative := "Header summary\n\n" + longStream.String() + "\n```bash\nkubectl get pods\n```"
+
+	disp.dispatchFunc = func(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind != engine.ActionNaturalLanguage {
+			return samplePodsTable(), nil
+		}
+		onDelta(engine.StreamDelta{Text: "pin-target-alpha\npin-target-beta\n"})
+		select {
+		case <-deltaStep2:
+			onDelta(engine.StreamDelta{Text: longStream.String()})
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		select {
+		case <-finishStream:
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Kopilot",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: finalNarrative,
+			}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":po",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	initAndResize(t, m, 120, 22)
+
+	// Start streaming from an empty transcript (underflow: totalTrans < transH).
+	sendAndDrain(t, m, keyMsg("i"))
+	for _, r := range "anchor-prompt-01" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, streamCmd := m.Update(keyMsg("enter"))
+	var nextWait tea.Cmd
+	for _, dm := range execCmd(t, streamCmd) {
+		_, nextWait = m.Update(dm)
+	}
+
+	divX := (120 * 62) / 100
+	viewBefore := m.View().Content
+	px, py := findTextOnScreen(t, viewBefore, "anchor-prompt-01", divX+2, 119)
+	_, by := findTextOnScreen(t, viewBefore, "pin-target-alpha", divX+2, 119)
+
+	// Start dragging across the user prompt row while transcript is still in underflow.
+	m.Update(tea.MouseClickMsg{X: px, Y: py, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: px + len("anchor-prompt-01") - 1, Y: py, Button: tea.MouseLeft})
+
+	// Deliver overflow aiDeltaMsg chunks pushing totalTrans >> transH.
+	close(deltaStep2)
+	for _, dm := range execCmd(t, nextWait) {
+		_, nextWait = m.Update(dm)
+	}
+
+	// Verify anchor-prompt-01 AND pin-target-alpha stayed pinned at their EXACT screen Y rows!
+	viewAfterDelta := m.View().Content
+	_, pyAfterDelta := findTextOnScreen(t, viewAfterDelta, "anchor-prompt-01", divX+2, 119)
+	_, byAfterDelta := findTextOnScreen(t, viewAfterDelta, "pin-target-alpha", divX+2, 119)
+	if pyAfterDelta != py || byAfterDelta != by {
+		t.Fatalf("underflow->overflow delta shifted pinned Kopilot rows: prompt Y %d->%d, alpha Y %d->%d", py, pyAfterDelta, by, byAfterDelta)
+	}
+
+	// Finalize stream with aiDoneMsg (Glamour Markdown reflow!).
+	close(finishStream)
+	for nextWait != nil {
+		msgs := execCmd(t, nextWait)
+		nextWait = nil
+		for _, msg := range msgs {
+			_, cmd := m.Update(msg)
+			if cmd != nil {
+				nextWait = cmd
+			}
+		}
+	}
+
+	// Prompt row MUST remain pinned at exact screen Y even after aiDoneMsg & appendChatEntry!
+	viewAfterDone := m.View().Content
+	_, pyAfterDone := findTextOnScreen(t, viewAfterDone, "anchor-prompt-01", divX+2, 119)
+	if pyAfterDone != py {
+		t.Fatalf("aiDoneMsg shifted pinned Kopilot prompt row: Y %d -> %d\n%s", py, pyAfterDone, tui.SanitizeMultiline(viewAfterDone))
+	}
+
+	// Release mouse -> copies exact dragged snapshot text without corruption.
+	_, relCmd := m.Update(tea.MouseReleaseMsg{X: px + len("anchor-prompt-01") - 1, Y: py, Button: tea.MouseLeft})
+	for _, rm := range execCmd(t, relCmd) {
+		m.Update(rm)
+	}
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "anchor-prompt-01" {
+		t.Fatalf("pinned drag release copied %q, want %q", got, "anchor-prompt-01")
+	}
+}
+
+// TestSystemClipboardTimeoutWaitDelayAndCancelCopyTeardown verifies Carry-Over I-6b & Scenario 3.4:
+// 1) cancelCopy() inside cancelBothLanes cancels in-flight WriteLocal ctx on 'q' and Ctrl-C.
+// 2) Async clipboardDoneMsg failure never clobbers an unrelated newer statusMsg (copyPendingStatus guard).
+// 3) Stale clipboardDoneMsg completions from superseded copyReqID are dropped.
+func TestSystemClipboardTimeoutWaitDelayAndCancelCopyTeardown(t *testing.T) {
+	t.Parallel()
+
+	// Part 1: 'q' and Ctrl-C cancel in-flight WriteLocal context via cancelCopy() in cancelBothLanes.
+	for _, quitKey := range []string{"q", "ctrl+c"} {
+		t.Run("cancel_on_"+quitKey, func(t *testing.T) {
+			t.Parallel()
+			started := make(chan struct{}, 1)
+			ctxCanceled := make(chan error, 1)
+			clip := &fakeClipboard{
+				writeFn: func(ctx context.Context, _ string) error {
+					started <- struct{}{}
+					<-ctx.Done()
+					ctxCanceled <- ctx.Err()
+					return ctx.Err()
+				},
+			}
+			disp := newFakeDispatcher("dev-gke", "payments")
+			disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+				return samplePodsTable(engine.TableRow{
+					ID:    "p1",
+					Cells: []string{"payments", "api-0", "Running"},
+					Ref:   &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "api-0"},
+				}), nil
+			}
+			m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", Clipboard: clip})
+			initAndResize(t, m, 120, 30)
+
+			// Trigger Ctrl+Y (non-blocking Update returns immediately with async cmd).
+			_, copyCmd := m.Update(keyMsg("ctrl+y"))
+			if copyCmd == nil {
+				t.Fatalf("expected non-nil async copy cmd")
+			}
+			doneCh := make(chan []tea.Msg, 1)
+			go func() {
+				doneCh <- execCmd(t, copyCmd)
+			}()
+			select {
+			case <-started:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("WriteLocal did not start")
+			}
+
+			// Quit via q or ctrl+c cancels in-flight copy ctx immediately.
+			_, qCmd := m.Update(keyMsg(quitKey))
+			if qCmd == nil {
+				t.Fatalf("expected tea.Quit cmd on %s", quitKey)
+			}
+			select {
+			case err := <-ctxCanceled:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("WriteLocal ctx err = %v, want context.Canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not cancel in-flight WriteLocal ctx via cancelCopy()", quitKey)
+			}
+			// Draining the cancelled clipboardDoneMsg is safely ignored.
+			for _, msg := range <-doneCh {
+				m.Update(msg)
+			}
+		})
+	}
+
+	// Part 2: Non-clobbering copyPendingStatus + stale reqID drop.
+	t.Run("non_clobber_status_and_stale_reqID", func(t *testing.T) {
+		t.Parallel()
+		unblock1 := make(chan struct{})
+		unblock2 := make(chan struct{})
+		var callNum int
+		var mu sync.Mutex
+		clip := &fakeClipboard{
+			writeFn: func(_ context.Context, _ string) error {
+				mu.Lock()
+				callNum++
+				n := callNum
+				mu.Unlock()
+				if n == 1 {
+					<-unblock1
+					return errors.New("xclip boom")
+				}
+				<-unblock2
+				return errors.New("xclip boom 2")
+			},
+		}
+		disp := newFakeDispatcher("dev-gke", "payments")
+		disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			return samplePodsTable(engine.TableRow{
+				ID:    "p1",
+				Cells: []string{"payments", "api-0", "Running"},
+				Ref:   &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "api-0"},
+			}), nil
+		}
+		m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", Clipboard: clip})
+		initAndResize(t, m, 120, 30)
+
+		// Copy #1 starts, then user toggles wrap ('w' -> "Line wrap: off"), then Copy #1 fails.
+		_, cmd1 := m.Update(keyMsg("ctrl+y"))
+		res1Ch := make(chan []tea.Msg, 1)
+		go func() { res1Ch <- execCmd(t, cmd1) }()
+
+		sendAndDrain(t, m, keyMsg("w"))
+		if m.StatusMessage() != "Line wrap: off" {
+			t.Fatalf("precondition status = %q, want Line wrap: off", m.StatusMessage())
+		}
+		close(unblock1)
+		for _, msg := range <-res1Ch {
+			m.Update(msg)
+		}
+		if m.StatusMessage() != "Line wrap: off" {
+			t.Fatalf("late clipboardDoneMsg clobbered newer statusMsg: got %q, want Line wrap: off", m.StatusMessage())
+		}
+
+		// Stale reqID drop: Copy #2 starts, then Copy #3 supersedes it; Copy #2's late error is dropped.
+		_, cmd2 := m.Update(keyMsg("ctrl+y"))
+		res2Ch := make(chan []tea.Msg, 1)
+		go func() { res2Ch <- execCmd(t, cmd2) }()
+
+		clip.mu.Lock()
+		clip.writeFn = nil
+		clip.writeErr = nil
+		clip.mu.Unlock()
+		sendAndDrain(t, m, keyMsg("ctrl+y"))
+		statusAfter3 := m.StatusMessage()
+
+		close(unblock2)
+		for _, msg := range <-res2Ch {
+			m.Update(msg)
+		}
+		if m.StatusMessage() != statusAfter3 {
+			t.Fatalf("stale clipboardDoneMsg clobbered newer copy status: got %q, want %q", m.StatusMessage(), statusAfter3)
+		}
+	})
+}
+
+// TestModelCopyHealthRowWithEmptyResourceRefNameFallback verifies Carry-Over I-7a:
+// :health rows with non-nil Ref and empty Ref.Name fall back cleanly on Ctrl+Y and :copy.
+func TestModelCopyHealthRowWithEmptyResourceRefNameFallback(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	disp := newFakeDispatcher("dev-gke", "payments")
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return engine.FormatHealthView(&engine.HealthReport{
+			Score: 78,
+			Findings: []engine.Finding{
+				{ID: "finding-pod-crashloop", Severity: engine.SeverityCritical, Analyzer: "pod", Title: "CrashLoopBackOff", Message: "api-0 restarting"},
+			},
+		}, "Cluster Health Report", engine.TierLocalFast, "tier0-local", nil), nil
+	}
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":health", Clipboard: clip})
+	initAndResize(t, m, 120, 30)
+
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "finding-pod-crashloop" {
+		t.Fatalf("Ctrl+Y on :health row = %q (status=%q), want finding-pod-crashloop", got, m.StatusMessage())
+	}
+
+	clip.reset()
+	typeCommand(t, m, "copy")
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "finding-pod-crashloop" {
+		t.Fatalf(":copy on :health row = %q (status=%q), want finding-pod-crashloop", got, m.StatusMessage())
+	}
+}
+
+// TestModelMultiClickReleaseNoDuplicateCopyAndStreakReset verifies Carry-Over I-7b:
+// 1) MouseReleaseMsg after double-click or triple-click neither clears highlight nor copies twice.
+// 2) Whitespace double-click writes nothing while preserving streak=2 so 3rd click triple-clicks.
+// 3) 4th click wraps streak 1->2->3->1.
+// 4) Header / divider / composer clicks reset streak.
+// 5) Non-left MouseMotionMsg cancels active drag cleanly.
+func TestModelMultiClickReleaseNoDuplicateCopyAndStreakReset(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	disp := newFakeDispatcher("dev-gke", "payments")
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return &engine.ViewSpec{
+			Kind:      engine.ViewLogAnomaly,
+			Title:     "Logs: payments/api",
+			Tier:      engine.TierLocalFast,
+			Narrative: "Inspect pod payments/api-0 now\n   spaced line token-beta",
+			LogAnomalies: &engine.LogAnomalyReport{
+				Target: engine.ResourceRef{Namespace: "payments", Name: "api"},
+			},
+		}, nil
+	}
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":logs",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	initAndResize(t, m, 120, 30)
+
+	divX := (120 * 62) / 100
+	baseView := m.View().Content
+	px, py := findTextOnScreen(t, baseView, "payments/api-0", 1, divX-1)
+
+	// Click 1 + Release (zero-drag single click) -> no copy.
+	sendAndDrain(t, m, tea.MouseClickMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	if len(clip.snapshotLocal()) != 0 {
+		t.Fatalf("single click copied: %q", clip.snapshotLocal())
+	}
+
+	// Click 2 within 100ms -> double-click copies ONCE; subsequent MouseReleaseMsg does NOT copy again or clear highlight.
+	clk.Advance(100 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	viewAfterDbl := m.View().Content
+	if !viewHasHighlightDiff(baseView, viewAfterDbl) {
+		t.Fatalf("expected double-click highlight in View()")
+	}
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "payments/api-0" {
+		t.Fatalf("double-click + release local writes = %q, want single write payments/api-0", got)
+	}
+	if m.View().Content != viewAfterDbl {
+		t.Fatalf("MouseReleaseMsg after double-click unexpectedly cleared highlight")
+	}
+
+	// Click 3 within 100ms -> triple-click copies full logical line ONCE; release preserves highlight.
+	clip.reset()
+	clk.Advance(100 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	viewAfterTri := m.View().Content
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "Inspect pod payments/api-0 now" {
+		t.Fatalf("triple-click + release local writes = %q, want full line once", got)
+	}
+	if m.View().Content != viewAfterTri {
+		t.Fatalf("MouseReleaseMsg after triple-click cleared highlight")
+	}
+
+	// Click 4 within 100ms wraps streak 3->1 (single click, no copy, clears highlight on release).
+	clip.reset()
+	clk.Advance(100 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	if len(clip.snapshotLocal()) != 0 {
+		t.Fatalf("4th click must wrap to streak 1 (no copy), got %q", clip.snapshotLocal())
+	}
+
+	// Whitespace double-click writes nothing while preserving streak=2 so 3rd click triple-clicks the line!
+	clk.Advance(time.Second)
+	sx, sy := findTextOnScreen(t, m.View().Content, "spaced", 1, divX-1)
+	wsX := sx - 2 // leading space column on the same row
+	sendAndDrain(t, m, tea.MouseClickMsg{X: wsX, Y: sy, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: wsX, Y: sy, Button: tea.MouseLeft})
+	clk.Advance(100 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: wsX, Y: sy, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: wsX, Y: sy, Button: tea.MouseLeft})
+	if len(clip.snapshotLocal()) != 0 {
+		t.Fatalf("whitespace double-click must not write clipboard, got %q", clip.snapshotLocal())
+	}
+	clk.Advance(100 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: wsX, Y: sy, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: wsX, Y: sy, Button: tea.MouseLeft})
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "   spaced line token-beta" {
+		t.Fatalf("3rd click after whitespace double-click = %q, want full line", got)
+	}
+
+	// Divider click resets streak so rapid click back on canvas is streak=1, not double-click.
+	clip.reset()
+	clk.Advance(time.Second)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	clk.Advance(50 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: divX, Y: py, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: divX, Y: py, Button: tea.MouseLeft})
+	clk.Advance(50 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+	if len(clip.snapshotLocal()) != 0 {
+		t.Fatalf("divider click did not reset click streak: %q", clip.snapshotLocal())
+	}
+
+	// Non-left MouseMotionMsg cancels active drag cleanly so subsequent release copies nothing.
+	clip.reset()
+	clk.Advance(time.Second)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: px, Y: py, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: px + 8, Y: py, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: px + 10, Y: py, Button: tea.MouseNone})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 10, Y: py, Button: tea.MouseLeft})
+	if len(clip.snapshotLocal()) != 0 {
+		t.Fatalf("non-left motion must cancel active drag without copying: %q", clip.snapshotLocal())
+	}
+
+	// Fast drag+release followed within 400ms by a single click at drag origin clears highlight
+	// with zero extra clipboard copy (drag movement must reset multi-click streak).
+	t.Run("fast_drag_and_wheel_reset_click_streak", func(t *testing.T) {
+		clip.reset()
+		clk.Advance(time.Second)
+		dragMouse(t, m, px, py, px+7, py)
+		if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "payments" {
+			t.Fatalf("fast drag local writes = %q, want [payments]", got)
+		}
+		baseRowPy := strings.Split(baseView, "\n")[py]
+		rowPyWithHL := strings.Split(m.View().Content, "\n")[py]
+		if rowPyWithHL == baseRowPy {
+			t.Fatalf("expected highlight on row %d after fast drag", py)
+		}
+
+		// Click at exact drag origin within 100ms (< MultiClickThreshold): must clear highlight, NOT double-click copy.
+		clip.reset()
+		clk.Advance(100 * time.Millisecond)
+		sendAndDrain(t, m, tea.MouseClickMsg{X: px, Y: py, Button: tea.MouseLeft})
+		sendAndDrain(t, m, tea.MouseReleaseMsg{X: px, Y: py, Button: tea.MouseLeft})
+		if got := clip.snapshotLocal(); len(got) != 0 {
+			t.Fatalf("click at drag origin within 400ms must not double-click copy, got %q", got)
+		}
+		if gotRowPy := strings.Split(m.View().Content, "\n")[py]; gotRowPy != baseRowPy {
+			t.Fatalf("click at drag origin within 400ms did not clear drag highlight on row %d", py)
+		}
+
+		// Wheel scroll on selected pane followed within 100ms by a click at same spot must NOT double-click copy.
+		clip.reset()
+		clk.Advance(time.Second)
+		sendAndDrain(t, m, tea.MouseClickMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+		sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+		clk.Advance(50 * time.Millisecond)
+		sendAndDrain(t, m, tea.MouseWheelMsg{X: px + 2, Y: py, Button: tea.MouseWheelDown})
+		clk.Advance(50 * time.Millisecond)
+		sendAndDrain(t, m, tea.MouseClickMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+		sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 2, Y: py, Button: tea.MouseLeft})
+		if got := clip.snapshotLocal(); len(got) != 0 {
+			t.Fatalf("wheel scroll did not reset click streak before click within 400ms, got %q", got)
+		}
+	})
+}
+
+// TestModelSelectionClearOnWheelBlurResizeOverlaySessionAndViewChange verifies Carry-Over P1-I2:
+//   - Wheel scroll clears selection ONLY on the scrolled pane (preserving opposite pane selection!).
+//   - BlurMsg cancels active drag (preventing further drag expansion / copy on release).
+//   - WindowSizeMsg (dims changed), openOverlay ('?'), onClusterSwitched, applyLoadedSessionHistory,
+//     and applyView(nonInPlace=true) clear active selection.
+func TestModelSelectionClearOnWheelBlurResizeOverlaySessionAndViewChange(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	base := newFakeDispatcher("ctx-a", "payments")
+	var logSB strings.Builder
+	for i := range 40 {
+		fmt.Fprintf(&logSB, "2026-12-07 log-item-%02d payments/api-0\n", i)
+	}
+	logsView := &engine.ViewSpec{
+		Kind:         engine.ViewLogAnomaly,
+		Title:        "Logs: payments/api-0",
+		Tier:         engine.TierLocalFast,
+		Narrative:    logSB.String(),
+		LogAnomalies: &engine.LogAnomalyReport{Target: engine.ResourceRef{Namespace: "payments", Name: "api-0"}},
+	}
+	deployView := samplePodsTable(engine.TableRow{
+		ID:    "d1",
+		Cells: []string{"payments", "checkout-deploy", "Ready"},
+		Ref:   &engine.ResourceRef{Version: "v1", Resource: "deployments", Namespace: "payments", Name: "checkout-deploy"},
+	})
+	deployView.Title = "Deployments"
+
+	var kopLines strings.Builder
+	for i := range 35 {
+		fmt.Fprintf(&kopLines, "kopilot-line-%02d\n", i)
+	}
+
+	releaseTier0 := make(chan struct{})
+	var gateTier0 bool
+	var gateMu sync.Mutex
+
+	disp := &sessionCatalogFakeDispatcher{
+		fakeDispatcher: base,
+		sessions: []engine.SessionInfo{
+			{ID: "sess-alt-2", UpdatedAt: time.Now().UTC(), EventCount: 2, Preview: "alt session"},
+		},
+		history: map[string][]engine.SessionMessage{
+			"sess-alt-2": {
+				{Role: "user", Content: "alt history"},
+				{Role: "assistant", Content: "alt reply"},
+			},
+		},
+	}
+	base.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch {
+		case strings.Contains(act.Input, "ctx ctx-b"):
+			gateMu.Lock()
+			g, ch := gateTier0, releaseTier0
+			gateMu.Unlock()
+			if g {
+				<-ch
+			}
+			base.mu.Lock()
+			base.ws.ClusterContext = "ctx-b"
+			base.mu.Unlock()
+			return logsView, nil
+		case strings.Contains(act.Input, "deploy"):
+			gateMu.Lock()
+			g, ch := gateTier0, releaseTier0
+			gateMu.Unlock()
+			if g {
+				<-ch
+			}
+			return deployView, nil
+		case strings.Contains(act.Input, "sessions"):
+			return engine.FormatSessionsView(disp.sessions, act.SessionID, "tier0-local"), nil
+		case act.Kind == engine.ActionNaturalLanguage:
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Kopilot",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: kopLines.String(),
+			}, nil
+		default:
+			return logsView, nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":logs",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	initAndResize(t, m, 120, 30)
+
+	// Populate Kopilot so both panes are scrollable.
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "show kopilot lines")
+	sendAndDrain(t, m, keyMsg("esc"))
+
+	divX := (120 * 62) / 100
+	selectCanvasToken := func() string {
+		clk.Advance(time.Second)
+		clip.reset()
+		view := m.View().Content
+		x, y := findTextOnScreen(t, view, "log-item-", 1, divX-1)
+		dragMouse(t, m, x, y, x+10, y)
+		return m.View().Content
+	}
+
+	// 1. Wheel over Kopilot preserves Canvas selection; wheel over Canvas clears Canvas selection.
+	baseCanvas := m.View().Content
+	hlCanvas := selectCanvasToken()
+	if !viewHasHighlightDiff(baseCanvas, hlCanvas) {
+		t.Fatalf("expected canvas highlight")
+	}
+	// Wheel over Kopilot (opposite pane) MUST preserve Canvas selection (Ctrl+Y re-copies highlight, not whole log tail).
+	sendAndDrain(t, m, tea.MouseWheelMsg{X: divX + 5, Y: 10, Button: tea.MouseWheelUp})
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || !strings.HasPrefix(got[0], "log-item-") || strings.Contains(got[0], "\n") {
+		t.Fatalf("wheel on opposite pane unexpectedly cleared canvas selection; Ctrl+Y copied %q", got)
+	}
+	// Wheel over Canvas (selected pane) MUST clear Canvas selection (Ctrl+Y now copies full log view).
+	sendAndDrain(t, m, tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelDown})
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || !strings.Contains(got[0], "\n") {
+		t.Fatalf("wheel on selected canvas pane did not clear selection; Ctrl+Y copied %q", got)
+	}
+
+	// 2. BlurMsg cancels an active in-progress drag cleanly.
+	clk.Advance(time.Second)
+	clip.reset()
+	x, y := findTextOnScreen(t, m.View().Content, "log-item-", 1, divX-1)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseMotionMsg{X: x + 8, Y: y, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.BlurMsg{})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: x + 8, Y: y, Button: tea.MouseLeft})
+	if len(clip.snapshotLocal()) != 0 {
+		t.Fatalf("BlurMsg did not cancel active drag before release: %q", clip.snapshotLocal())
+	}
+
+	// 3. WindowSizeMsg (dims changed) clears selection.
+	selectCanvasToken()
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 118, Height: 30})
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || !strings.Contains(got[0], "\n") {
+		t.Fatalf("WindowSizeMsg did not clear selection; Ctrl+Y copied %q", got)
+	}
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
+
+	// 4. openOverlay ('?') clears selection.
+	selectCanvasToken()
+	sendAndDrain(t, m, keyMsg("?"))
+	sendAndDrain(t, m, keyMsg("esc"))
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || !strings.Contains(got[0], "\n") {
+		t.Fatalf("openOverlay did not clear selection; Ctrl+Y copied %q", got)
+	}
+
+	// 5. applyLoadedSessionHistory clears Kopilot selection when async sessionHistoryLoadedMsg lands.
+	sendAndDrain(t, m, keyMsg("i"))
+	for _, r := range ":session sess-alt-2" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, sessCmd := m.Update(keyMsg("enter"))
+	if sessCmd == nil {
+		t.Fatalf("expected async loadSessionHistoryCmd")
+	}
+	sessMsgs := execCmd(t, sessCmd)
+	// Select Kopilot text BEFORE delivering sessionHistoryLoadedMsg (no keypress between selection and load).
+	clk.Advance(time.Second)
+	kx, ky := findTextOnScreen(t, m.View().Content, "kopilot-line-", divX+2, 119)
+	dragMouse(t, m, kx, ky, kx+10, ky)
+	for _, sm := range sessMsgs {
+		m.Update(sm)
+	}
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "alt reply" {
+		t.Fatalf("applyLoadedSessionHistory did not clear Kopilot selection; Ctrl+Y copied %q", got)
+	}
+
+	// 6. onClusterSwitched clears selection when async tier0DoneMsg with cluster switch lands.
+	sendAndDrain(t, m, keyMsg("esc")) // blur to canvas
+	gateMu.Lock()
+	gateTier0 = true
+	gateMu.Unlock()
+	m.Update(keyMsg(":"))
+	for _, r := range "ctx ctx-b" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, ctxCmd := m.Update(keyMsg("enter"))
+	ctxDoneCh := make(chan []tea.Msg, 1)
+	go func() { ctxDoneCh <- execCmd(t, ctxCmd) }()
+	selectCanvasToken()
+	close(releaseTier0)
+	for _, cm := range <-ctxDoneCh {
+		m.Update(cm)
+	}
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || !strings.Contains(got[0], "\n") {
+		t.Fatalf("onClusterSwitched did not clear selection; Ctrl+Y copied %q", got)
+	}
+
+	// 7. applyView(nonInPlace=true) clears selection when async non-in-place tier0DoneMsg lands.
+	gateMu.Lock()
+	releaseTier0 = make(chan struct{})
+	gateMu.Unlock()
+	m.Update(keyMsg(":"))
+	for _, r := range "deploy" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, depCmd := m.Update(keyMsg("enter"))
+	depDoneCh := make(chan []tea.Msg, 1)
+	go func() { depDoneCh <- execCmd(t, depCmd) }()
+	selectCanvasToken()
+	close(releaseTier0)
+	for _, dm := range <-depDoneCh {
+		m.Update(dm)
+	}
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "payments/checkout-deploy" {
+		t.Fatalf("applyView(nonInPlace=true) did not clear selection; Ctrl+Y copied %q", got)
+	}
+}
+
+// TestModelKopilotWrapPlainLinesSoftWrapSelectionRejoin verifies Carry-Over P1-I3:
+// wrapped user prompt ("  "), system notice ("  "), thought block ("  ┆ "), and live streamingText ("  ")
+// rejoin cleanly on drag selection without synthetic continuation indents or stray newlines.
+func TestModelKopilotWrapPlainLinesSoftWrapSelectionRejoin(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	disp := newFakeDispatcher("dev-gke", "payments")
+
+	longUserPrompt := "please inspect crashlooping checkout-worker pod across payments namespace quickly"
+	longThought := "checking container restart counts and termination reason across nodes now"
+	longStreamText := "streaming diagnosis confirms memory saturation on payments-api container today"
+	longSysErr := "upstream gateway returned temporary timeout while fetching pod metrics now"
+
+	releaseStream := make(chan struct{})
+	turn := 0
+	disp.dispatchFunc = func(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind != engine.ActionNaturalLanguage {
+			return samplePodsTable(), nil
+		}
+		turn++
+		if turn == 1 {
+			return nil, errors.New(longSysErr)
+		}
+		onDelta(engine.StreamDelta{Thought: longThought, Text: longStreamText})
+		select {
+		case <-releaseStream:
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Kopilot", Tier: engine.TierSystem2Deep, Narrative: "done"}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":po",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	// Width 100, split 62/38 -> rightW=37, innerW=35, wrapW=32 -> guarantees multi-row wrapping!
+	initAndResize(t, m, 100, 34)
+	divX := (100 * 62) / 100
+
+	// Turn 1: wrapped user prompt + wrapped system error entry.
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, longUserPrompt)
+
+	view1 := m.View().Content
+	ux0, uy0 := findTextOnScreen(t, view1, "please", divX+2, 99)
+	ux1, uy1 := findTextOnScreen(t, view1, "quickly", divX+2, 99)
+	if uy1 <= uy0 {
+		t.Fatalf("expected user prompt to wrap across multiple rows: uy0=%d uy1=%d\n%s", uy0, uy1, tui.SanitizeMultiline(view1))
+	}
+	dragMouse(t, m, ux0, uy0, ux1+len("quickly")-1, uy1)
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != longUserPrompt {
+		t.Fatalf("wrapped user prompt drag = %q, want %q", got, longUserPrompt)
+	}
+
+	// Drag across wrapped system error entry.
+	clip.reset()
+	clk.Advance(time.Second)
+	ex0, ey0 := findTextOnScreen(t, view1, "upstream", divX+2, 99)
+	ex1, ey1 := findTextOnScreen(t, view1, "now", divX+2, 99)
+	if ey1 <= ey0 {
+		t.Fatalf("expected system error to wrap across multiple rows: ey0=%d ey1=%d", ey0, ey1)
+	}
+	dragMouse(t, m, ex0, ey0, ex1+len("now")-1, ey1)
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != longSysErr {
+		t.Fatalf("wrapped system notice drag = %q, want %q", got, longSysErr)
+	}
+
+	// Turn 2: live streaming thought block ("  ┆ ") + live streamingText ("  ").
+	for _, r := range "diagnose" {
+		m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	_, streamCmd := m.Update(keyMsg("enter"))
+	var nextWait tea.Cmd
+	for _, dm := range execCmd(t, streamCmd) {
+		_, nextWait = m.Update(dm)
+	}
+
+	view2 := m.View().Content
+	tx0, ty0 := findTextOnScreen(t, view2, "checking", divX+2, 99)
+	_, ty1 := findTextOnScreen(t, view2, "across nodes now", divX+2, 99)
+	if ty1 <= ty0 {
+		t.Fatalf("expected thought block to wrap across rows: ty0=%d ty1=%d\n%s", ty0, ty1, tui.SanitizeMultiline(view2))
+	}
+	clip.reset()
+	clk.Advance(time.Second)
+	dragMouse(t, m, tx0, ty0, 98, ty1)
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != longThought {
+		t.Fatalf("wrapped thought block drag = %q, want %q (zero '┆' gutter)", got, longThought)
+	}
+
+	// Drag across wrapped live streamingText.
+	sx0, sy0 := findTextOnScreen(t, view2, "streaming diagnosis", divX+2, 99)
+	sx1, sy1 := findTextOnScreen(t, view2, "today", divX+2, 99)
+	if sy1 <= sy0 {
+		t.Fatalf("expected streamingText to wrap across rows: sy0=%d sy1=%d\n%s", sy0, sy1, tui.SanitizeMultiline(view2))
+	}
+	clip.reset()
+	clk.Advance(time.Second)
+	dragMouse(t, m, sx0, sy0, sx1+len("today")-1, sy1)
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != longStreamText {
+		t.Fatalf("wrapped streamingText drag = %q, want %q", got, longStreamText)
+	}
+
+	close(releaseStream)
+	for nextWait != nil {
+		msgs := execCmd(t, nextWait)
+		nextWait = nil
+		for _, msg := range msgs {
+			_, cmd := m.Update(msg)
+			if cmd != nil {
+				nextWait = cmd
+			}
+		}
+	}
+}
+
+// TestModelMouseDragCrossDividerClampBorderExclusionAndSGRHighlight verifies Spec Scenario 1.1.
+func TestModelMouseDragCrossDividerClampBorderExclusionAndSGRHighlight(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	disp := newFakeDispatcher("dev-gke", "payments")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind == engine.ActionNaturalLanguage {
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Kopilot",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "RIGHT_PANE_SECRET_TEXT",
+			}, nil
+		}
+		return samplePodsTable(
+			engine.TableRow{ID: "p0", Cells: []string{"payments", "cursor-pod-0", "Running"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "cursor-pod-0"}},
+			engine.TableRow{ID: "p1", Cells: []string{"payments", "payments-api-7d9f8b6c4-x2k9p", "Running"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "payments-api-7d9f8b6c4-x2k9p"}},
+		), nil
+	}
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":po",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	initAndResize(t, m, 120, 30)
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "check")
+	sendAndDrain(t, m, keyMsg("esc"))
+
+	divX := (120 * 62) / 100
+	baseRaw := m.View().Content
+	px, py := findTextOnScreen(t, baseRaw, "payments-api-7d9f8b6c4-x2k9p", 1, divX-1)
+
+	// Drag from left pane well past the split divider into the right pane (X=110).
+	dragMouse(t, m, px, py, 110, py)
+
+	local := clip.snapshotLocal()
+	if len(local) != 1 {
+		t.Fatalf("expected 1 local write, got %d", len(local))
+	}
+	got := local[0]
+	if !strings.Contains(got, "payments-api-7d9f8b6c4-x2k9p") {
+		t.Errorf("copied text missing pod name: %q", got)
+	}
+	if strings.Contains(got, "RIGHT_PANE_SECRET_TEXT") || strings.ContainsAny(got, "╭│╰╯\x1b") {
+		t.Errorf("copied text leaked right pane, border glyphs, or ANSI escapes: %q", got)
+	}
+	if strings.HasSuffix(got, " ") {
+		t.Errorf("copied text did not trim trailing cell padding: %q", got)
+	}
+	wantStatus := fmt.Sprintf("Copied %d chars", utf8.RuneCountInString(got))
+	if m.StatusMessage() != wantStatus {
+		t.Errorf("StatusMessage() = %q, want %q", m.StatusMessage(), wantStatus)
+	}
+
+	// Highlight persists in View(), affects ONLY left pane inner row py, and leaves borders/divider/right-pane identical!
+	hlRaw := m.View().Content
+	if hlRaw == baseRaw {
+		t.Fatalf("expected persistent SGR highlight in View() after drag release")
+	}
+	baseLines := strings.Split(baseRaw, "\n")
+	hlLines := strings.Split(hlRaw, "\n")
+	if len(baseLines) != len(hlLines) {
+		t.Fatalf("line count changed: %d vs %d", len(baseLines), len(hlLines))
+	}
+	// Verify every non-selected body row is unchanged, and on selected row py:
+	// left border, right border, divider, and entire right Kopilot pane are byte-identical!
+	for i := range baseLines {
+		if i == py {
+			bLeftBorder, bRest, bOk1 := strings.Cut(baseLines[i], "│")
+			hLeftBorder, hRest, hOk1 := strings.Cut(hlLines[i], "│")
+			if !bOk1 || !hOk1 || bLeftBorder != hLeftBorder {
+				t.Errorf("left-pane selection altered left frame border on row %d", i)
+			}
+			_, bAfterRightBorder, bOk2 := strings.Cut(bRest, "│")
+			_, hAfterRightBorder, hOk2 := strings.Cut(hRest, "│")
+			if !bOk2 || !hOk2 || bAfterRightBorder != hAfterRightBorder {
+				t.Errorf("left-pane selection altered right border, divider, or Kopilot pane on row %d", i)
+			}
+			if lipgloss.Width(hlLines[i]) != 120 {
+				t.Errorf("highlighted row %d width = %d, want 120", i, lipgloss.Width(hlLines[i]))
+			}
+			if tui.StripNonSGR(hlLines[i]) != hlLines[i] {
+				t.Errorf("highlighted row %d contains non-SGR escape bytes", i)
+			}
+		} else if i < len(baseLines)-1 && baseLines[i] != hlLines[i] {
+			t.Errorf("non-selected row %d changed unexpectedly", i)
+		}
+	}
+}
+
+// TestModelMouseDragSoftWrapRejoinLogsAndGlamourProseVsCode verifies Spec Scenario 1.2.
+func TestModelMouseDragSoftWrapRejoinLogsAndGlamourProseVsCode(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	longLog := "2026-12-07T10:00:00Z ERROR payments-worker failed to connect to primary database shard-01-east after retry backoff limit reached"
+	kopMarkdown := "Investigate the crashing checkout deployment across the payments namespace before rolling back the release.\n\n```bash\nkubectl get pods -n payments\nkubectl logs deploy/checkout -n payments\n```"
+
+	disp := newFakeDispatcher("dev-gke", "payments")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind == engine.ActionNaturalLanguage {
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Kopilot",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: kopMarkdown,
+			}, nil
+		}
+		return &engine.ViewSpec{
+			Kind:         engine.ViewLogAnomaly,
+			Title:        "Logs: payments/worker",
+			Tier:         engine.TierLocalFast,
+			Narrative:    "  " + longLog,
+			LogAnomalies: &engine.LogAnomalyReport{Target: engine.ResourceRef{Namespace: "payments", Name: "worker"}},
+		}, nil
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":logs",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	initAndResize(t, m, 110, 32)
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "triage")
+	sendAndDrain(t, m, keyMsg("esc"))
+
+	divX := (110 * 62) / 100
+	view := m.View().Content
+
+	// 1. Left canvas wrapped log rejoins into single unwrapped line without synthetic continuation indent.
+	lx0, ly0 := findTextOnScreen(t, view, "2026-12-07T10:00:00Z", 1, divX-1)
+	lx1, ly1 := findTextOnScreen(t, view, "reached", 1, divX-1)
+	if ly1 <= ly0 {
+		t.Fatalf("expected log line to wrap across multiple rows: ly0=%d ly1=%d\n%s", ly0, ly1, tui.SanitizeMultiline(view))
+	}
+	dragMouse(t, m, lx0, ly0, lx1+len("reached")-1, ly1)
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != longLog {
+		t.Fatalf("wrapped log drag = %q, want %q", got, longLog)
+	}
+
+	// 2. Right Kopilot wrapped Glamour prose rejoins with spaces and strips Glamour left margin.
+	clip.reset()
+	clk.Advance(time.Second)
+	px0, py0 := findTextOnScreen(t, view, "Investigate", divX+2, 109)
+	px1, py1 := findTextOnScreen(t, view, "release.", divX+2, 109)
+	if py1 <= py0 {
+		t.Fatalf("expected Glamour prose to wrap across rows: py0=%d py1=%d\n%s", py0, py1, tui.SanitizeMultiline(view))
+	}
+	dragMouse(t, m, px0, py0, px1+len("release.")-1, py1)
+	wantProse := "Investigate the crashing checkout deployment across the payments namespace before rolling back the release."
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != wantProse {
+		t.Fatalf("wrapped Glamour prose drag = %q, want %q", got, wantProse)
+	}
+
+	// 3. Right Kopilot fenced code block preserves explicit newline between two bash lines.
+	clip.reset()
+	clk.Advance(time.Second)
+	cx0, cy0 := findTextOnScreen(t, view, "kubectl get pods", divX+2, 109)
+	cx1, cy1 := findTextOnScreen(t, view, "-n payments", divX+2, 109)
+	// Locate second command specifically.
+	_, cy2 := findTextOnScreen(t, view, "kubectl logs", divX+2, 109)
+	_ = cx1
+	_ = cy1
+	dragMouse(t, m, cx0, cy0, 108, cy2)
+	gotCode := clip.snapshotLocal()
+	if len(gotCode) != 1 || !strings.Contains(gotCode[0], "\n") ||
+		!strings.Contains(gotCode[0], "kubectl get pods -n payments") ||
+		!strings.Contains(gotCode[0], "kubectl logs deploy/checkout") {
+		t.Fatalf("fenced code drag must preserve explicit newline between code lines, got %q", gotCode)
+	}
+}
+
+// TestModelMouseDoubleClickTokenAndTripleClickLogicalLine verifies Spec Scenario 1.3.
+func TestModelMouseDoubleClickTokenAndTripleClickLogicalLine(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	disp := newFakeDispatcher("dev-gke", "payments")
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return &engine.ViewSpec{
+			Kind:         engine.ViewLogAnomaly,
+			Title:        "Logs: payments/api",
+			Tier:         engine.TierLocalFast,
+			Narrative:    "Inspect pod payments/payments-api-7d9f8b6c4-x2k9p using gcr.io/org/app:v1.4.2.\nWrapped logical line alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo",
+			LogAnomalies: &engine.LogAnomalyReport{Target: engine.ResourceRef{Namespace: "payments", Name: "api"}},
+		}, nil
+	}
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":logs",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	initAndResize(t, m, 110, 30)
+	divX := (110 * 62) / 100
+	view := m.View().Content
+
+	// 1. Double-click pod token preserves '/', '-', '.', '_', ':'.
+	px, py := findTextOnScreen(t, view, "payments/payments-api-7d9f8b6c4-x2k9p", 1, divX-1)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: px + 10, Y: py, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 10, Y: py, Button: tea.MouseLeft})
+	clk.Advance(150 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: px + 10, Y: py, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: px + 10, Y: py, Button: tea.MouseLeft})
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "payments/payments-api-7d9f8b6c4-x2k9p" {
+		t.Fatalf("double-click pod token = %q", got)
+	}
+
+	// 2. Double-click image token with trailing sentence period trims trailing '.'.
+	clip.reset()
+	clk.Advance(time.Second)
+	ix, iy := findTextOnScreen(t, view, "gcr.io/org/app:v1.4.2.", 1, divX-1)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: ix + 5, Y: iy, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: ix + 5, Y: iy, Button: tea.MouseLeft})
+	clk.Advance(150 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: ix + 5, Y: iy, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: ix + 5, Y: iy, Button: tea.MouseLeft})
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "gcr.io/org/app:v1.4.2" {
+		t.Fatalf("double-click image token = %q, want trailing '.' trimmed", got)
+	}
+
+	// 3. Two clicks > 400ms apart are independent single clicks (no copy).
+	clip.reset()
+	clk.Advance(time.Second)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: ix + 5, Y: iy, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: ix + 5, Y: iy, Button: tea.MouseLeft})
+	clk.Advance(tui.MultiClickThreshold + time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: ix + 5, Y: iy, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: ix + 5, Y: iy, Button: tea.MouseLeft})
+	if len(clip.snapshotLocal()) != 0 {
+		t.Fatalf("clicks > 400ms apart must not double-click, got %q", clip.snapshotLocal())
+	}
+
+	// 4. Triple-click on second wrapped row of a 2-row logical line copies full rejoined logical line.
+	clip.reset()
+	clk.Advance(time.Second)
+	kx, ky := findTextOnScreen(t, view, "kilo", 1, divX-1)
+	_, wy0 := findTextOnScreen(t, view, "Wrapped", 1, divX-1)
+	if ky <= wy0 {
+		t.Fatalf("expected logical line to wrap: wy0=%d ky=%d", wy0, ky)
+	}
+	sendAndDrain(t, m, tea.MouseClickMsg{X: kx, Y: ky, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: kx, Y: ky, Button: tea.MouseLeft})
+	clk.Advance(100 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: kx, Y: ky, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: kx, Y: ky, Button: tea.MouseLeft})
+	clip.reset()
+	clk.Advance(100 * time.Millisecond)
+	sendAndDrain(t, m, tea.MouseClickMsg{X: kx, Y: ky, Button: tea.MouseLeft})
+	sendAndDrain(t, m, tea.MouseReleaseMsg{X: kx, Y: ky, Button: tea.MouseLeft})
+	wantLine := "Wrapped logical line alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo"
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != wantLine {
+		t.Fatalf("triple-click wrapped row = %q, want %q", got, wantLine)
+	}
+}
+
+// TestModelMouseComposerExclusionEscPrecedenceAndDegenerateBounds verifies Spec Scenarios 1.4, 1.5 & 1.6.
+func TestModelMouseComposerExclusionEscPrecedenceAndDegenerateBounds(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	disp := newFakeDispatcher("dev-gke", "payments")
+	diffView := makePendingDiffView("conf-1", "sess-1", "dev-gke", false)
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return diffView, nil
+	}
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":po",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	initAndResize(t, m, 120, 30)
+
+	divX := (120 * 62) / 100
+	view := m.View().Content
+
+	// 1. Select left-pane diff text while PendingConfirmation != nil, then press Esc ->
+	// clears highlight FIRST without rejecting PendingConfirmation!
+	dx, dy := findTextOnScreen(t, view, "replicas: 4", 1, divX-1)
+	dragMouse(t, m, dx, dy, dx+10, dy)
+	if len(clip.snapshotLocal()) != 1 {
+		t.Fatalf("expected diff drag copy")
+	}
+	beforeDispatches := len(disp.snapshotDispatches())
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.ActiveView() == nil || m.ActiveView().PendingConfirmation == nil {
+		t.Fatalf("1st Esc must clear selection highlight BEFORE rejecting PendingConfirmation")
+	}
+	if len(disp.snapshotDispatches()) != beforeDispatches {
+		t.Fatalf("1st Esc unexpectedly dispatched confirmation rejection")
+	}
+
+	// 2. FocusChat Esc clears selection highlight FIRST without blurring to FocusCanvas; 2nd Esc blurs.
+	clip.reset()
+	clk.Advance(time.Second)
+	kx, ky := findTextOnScreen(t, m.View().Content, "Kopilot ready", divX+2, 119)
+	dragMouse(t, m, kx, ky, kx+10, ky)
+	if m.Focus() != tui.FocusChat {
+		t.Fatalf("expected FocusChat after dragging Kopilot")
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.Focus() != tui.FocusChat {
+		t.Fatalf("1st Esc in FocusChat with selection blurred to %v, want FocusChat", m.Focus())
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.Focus() != tui.FocusCanvas {
+		t.Fatalf("2nd Esc in FocusChat did not blur to FocusCanvas, got %v", m.Focus())
+	}
+
+	// 3. Clicking Session: header, Ask Kopilot composer, or Dispatch bar focuses FocusChat,
+	// clears prior left selection, and does NOT start a drag or copy!
+	clip.reset()
+	clk.Advance(time.Second)
+	dragMouse(t, m, dx, dy, dx+10, dy)
+	clip.reset()
+	for _, needle := range []string{"Session:", "Ask Kopilot", "Dispatch"} {
+		cx, cy := findTextOnScreen(t, m.View().Content, needle, divX+2, 119)
+		dragMouse(t, m, cx, cy, cx+6, cy)
+		if m.Focus() != tui.FocusChat {
+			t.Errorf("clicking %q gave focus %v, want FocusChat", needle, m.Focus())
+		}
+		if len(clip.snapshotLocal()) != 0 {
+			t.Errorf("dragging over %q must not copy, got %q", needle, clip.snapshotLocal())
+		}
+		sendAndDrain(t, m, keyMsg("esc"))
+	}
+
+	// 4. :mouse off sets MouseModeNone and ignores mouse drag.
+	typeCommand(t, m, "mouse off")
+	if m.View().MouseMode != tea.MouseModeNone {
+		t.Fatalf("MouseMode after :mouse off = %v, want MouseModeNone", m.View().MouseMode)
+	}
+	clip.reset()
+	dragMouse(t, m, dx, dy, dx+10, dy)
+	if len(clip.snapshotLocal()) != 0 {
+		t.Fatalf("drag after :mouse off must not copy: %q", clip.snapshotLocal())
+	}
+	typeCommand(t, m, "mouse on")
+
+	// 5. Degenerate viewports (0x0, 20x6, 59x20 narrow drawer) with out-of-range coords never panic.
+	for _, dims := range [][2]int{{0, 0}, {20, 6}, {59, 20}} {
+		sendAndDrain(t, m, tea.WindowSizeMsg{Width: dims[0], Height: dims[1]})
+		sendAndDrain(t, m, tea.MouseClickMsg{X: -5, Y: 999, Button: tea.MouseLeft})
+		sendAndDrain(t, m, tea.MouseMotionMsg{X: 999, Y: -10, Button: tea.MouseLeft})
+		sendAndDrain(t, m, tea.MouseReleaseMsg{X: 999, Y: 999, Button: tea.MouseLeft})
+		_ = m.View()
+	}
+	// Narrow drawer (59x20) FocusChat drag selects Kopilot transcript cleanly.
+	sendAndDrain(t, m, keyMsg("i"))
+	nx, ny := findTextOnScreen(t, m.View().Content, "Kopilot ready", 1, 58)
+	clip.reset()
+	clk.Advance(time.Second)
+	dragMouse(t, m, nx, ny, nx+len("Kopilot ready")-1, ny)
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "Kopilot ready" {
+		t.Fatalf("narrow drawer Kopilot drag = %q, want Kopilot ready", got)
+	}
+}
+
+// TestModelCtrlYAndCopyCommandSemanticTargetsAndValidation verifies Spec Scenarios 2.1–2.4.
+func TestModelCtrlYAndCopyCommandSemanticTargetsAndValidation(t *testing.T) {
+	t.Parallel()
+
+	clip := &fakeClipboard{}
+	clk := newFakeClock()
+	disp := newFakeDispatcher("dev-gke", "payments")
+
+	podsView := samplePodsTable(
+		engine.TableRow{ID: "p1", Cells: []string{"payments", "checkout-0", "Running"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "checkout-0"}},
+		engine.TableRow{ID: "p2", Cells: []string{"default", "web-0", "Running"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "default", Name: "web-0"}},
+	)
+	nodesView := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "Nodes",
+		Tier:    engine.TierLocalFast,
+		Columns: []engine.TableColumn{{Name: "NAME"}, {Name: "STATUS"}},
+		Rows: []engine.TableRow{
+			{ID: "n1", Cells: []string{"gke-pool-node-1", "Ready"}, Ref: &engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "gke-pool-node-1"}},
+		},
+	}
+	topoView := &engine.ViewSpec{
+		Kind:  engine.ViewTopologyGraph,
+		Title: "Topology",
+		Tier:  engine.TierLocalFast,
+		Graph: &engine.BlastRadiusView{
+			Root: engine.ResourceRef{Namespace: "payments", Name: "checkout"},
+			Nodes: []engine.GraphNode{
+				{ID: "svc-checkout", Ref: engine.ResourceRef{Namespace: "payments", Name: "checkout-svc"}},
+			},
+		},
+	}
+	perfView := &engine.ViewSpec{
+		Kind:  engine.ViewPerformanceCanvas,
+		Title: "Perf",
+		Tier:  engine.TierLocalFast,
+		Performance: &engine.AppPerformanceReport{
+			Target:  engine.ResourceRef{Namespace: "payments", Name: "checkout-0"},
+			Summary: "High CPU throttling detected",
+		},
+	}
+
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch {
+		case act.Kind == engine.ActionNaturalLanguage:
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				Title:     "Kopilot",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: "First YAML:\n```yaml\nkind: ConfigMap\n```\nThen bash:\n```bash\nkubectl get po -n payments\n```",
+			}, nil
+		case strings.Contains(act.Input, "no"):
+			return nodesView, nil
+		case strings.Contains(act.Input, "topo"):
+			return topoView, nil
+		case strings.Contains(act.Input, "perf"):
+			return perfView, nil
+		default:
+			return podsView, nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":po",
+		MouseEnabled: true,
+		Clipboard:    clip,
+		Now:          clk.Now,
+	})
+	initAndResize(t, m, 120, 30)
+
+	// 1. FocusCanvas Pods table default Ctrl+Y copies "payments/checkout-0".
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "payments/checkout-0" {
+		t.Fatalf("Ctrl+Y on Pods table = %q, want payments/checkout-0", got)
+	}
+
+	// 2. Active mouse selection takes priority on Ctrl+Y (re-copies selection instead of discarding it).
+	divX := (120 * 62) / 100
+	rx, ry := findTextOnScreen(t, m.View().Content, "Running", 1, divX-1)
+	dragMouse(t, m, rx, ry, rx+len("Running")-1, ry)
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "Running" {
+		t.Fatalf("Ctrl+Y with active selection = %q, want Running", got)
+	}
+	sendAndDrain(t, m, keyMsg("esc")) // clear highlight
+
+	// 3. :copy view respects activeFilter (only matching "pay" row).
+	sendAndDrain(t, m, keyMsg("/"))
+	for _, r := range "pay" {
+		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+	sendAndDrain(t, m, keyMsg("enter"))
+	clip.reset()
+	typeCommand(t, m, "copy view")
+	if got := clip.snapshotLocal(); len(got) != 1 || !strings.Contains(got[0], "checkout-0") || strings.Contains(got[0], "web-0") || strings.ContainsAny(got[0], "╭│╰╯\x1b") {
+		t.Fatalf(":copy view with activeFilter = %q", got)
+	}
+
+	// 4. Cluster-scoped Node, TopologyGraph, PerformanceCanvas default Ctrl+Y targets.
+	typeCommand(t, m, "no")
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "gke-pool-node-1" {
+		t.Fatalf("Ctrl+Y on Nodes = %q, want gke-pool-node-1", got)
+	}
+	typeCommand(t, m, "topo checkout")
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "payments/checkout-svc" {
+		t.Fatalf("Ctrl+Y on Topology = %q, want payments/checkout-svc", got)
+	}
+	typeCommand(t, m, "perf checkout")
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	if got := clip.snapshotLocal(); len(got) != 1 || !strings.Contains(got[0], "High CPU throttling detected") {
+		t.Fatalf("Ctrl+Y on Perf = %q", got)
+	}
+
+	// 5. FocusChat Ctrl+Y and ":copy" in composer copy latest assistant reply; ":copy code" gets last block (bash).
+	sendAndDrain(t, m, keyMsg("i"))
+	typeChatAndSubmit(t, m, "show commands")
+	clip.reset()
+	sendAndDrain(t, m, keyMsg("ctrl+y"))
+	wantReply := "First YAML:\n```yaml\nkind: ConfigMap\n```\nThen bash:\n```bash\nkubectl get po -n payments\n```"
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != wantReply {
+		t.Fatalf("FocusChat Ctrl+Y = %q, want %q", got, wantReply)
+	}
+	clip.reset()
+	typeChatAndSubmit(t, m, ":copy")
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != wantReply {
+		t.Fatalf("FocusChat :copy = %q, want %q", got, wantReply)
+	}
+	clip.reset()
+	typeChatAndSubmit(t, m, ":copy code")
+	if got := clip.snapshotLocal(); len(got) != 1 || got[0] != "kubectl get po -n payments" {
+		t.Fatalf(":copy code = %q, want bash block", got)
+	}
+
+	// 6. Invalid :copy arguments write nothing, dispatch zero Tier-0/LLM calls, and show usage.
+	for _, bad := range []string{"copy bogus", "copy --flag", "copy code extra"} {
+		clip.reset()
+		before := len(disp.snapshotDispatches())
+		typeCommand(t, m, bad)
+		if m.StatusMessage() != "Usage: :copy [code|last|all|view]" {
+			t.Errorf(":%s status = %q, want Usage: :copy [code|last|all|view]", bad, m.StatusMessage())
+		}
+		if len(clip.snapshotLocal()) != 0 || len(clip.snapshotOSC52()) != 0 {
+			t.Errorf(":%s wrote clipboard unexpectedly", bad)
+		}
+		if len(disp.snapshotDispatches()) != before {
+			t.Errorf(":%s dispatched Tier-0/LLM unexpectedly", bad)
+		}
+	}
+}
+
+// TestModelDualTransportClipboardSizingRemoteAndFallback verifies Spec Scenarios 3.1–3.4.
+func TestModelDualTransportClipboardSizingRemoteAndFallback(t *testing.T) {
+	t.Parallel()
+
+	newLogModel := func(clip *fakeClipboard, logBody string) *tui.Model {
+		disp := newFakeDispatcher("dev-gke", "payments")
+		disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			return &engine.ViewSpec{
+				Kind:         engine.ViewLogAnomaly,
+				Title:        "Logs",
+				Tier:         engine.TierLocalFast,
+				Narrative:    logBody,
+				LogAnomalies: &engine.LogAnomalyReport{Target: engine.ResourceRef{Namespace: "payments", Name: "api"}},
+			}, nil
+		}
+		m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":logs", Clipboard: clip})
+		initAndResize(t, m, 120, 30)
+		return m
+	}
+
+	// 1. Local <= 72 KiB: emits BOTH OSC 52 and WriteLocal with identical sanitized bytes.
+	t.Run("local_small_dual_transport", func(t *testing.T) {
+		t.Parallel()
+		clip := &fakeClipboard{}
+		payload := strings.Repeat("a", 4*1024)
+		m := newLogModel(clip, payload)
+		sendAndDrain(t, m, keyMsg("ctrl+y"))
+		loc, osc := clip.snapshotLocal(), clip.snapshotOSC52()
+		if len(loc) != 1 || len(osc) != 1 || loc[0] != payload || osc[0] != payload {
+			t.Fatalf("local <=72KiB: local=%d osc=%d exactMatch=%v", len(loc), len(osc), len(loc) == 1 && len(osc) == 1 && loc[0] == osc[0])
+		}
+		if m.StatusMessage() != "Copied 4096 chars" {
+			t.Errorf("status = %q, want Copied 4096 chars", m.StatusMessage())
+		}
+	})
+
+	// 2. Local <= 72 KiB unavailable/failure degrades cleanly to OSC 52 without raw stderr leak.
+	t.Run("local_small_degradation", func(t *testing.T) {
+		t.Parallel()
+		clipUnavail := &fakeClipboard{writeErr: tui.ErrClipboardUnavailable}
+		m1 := newLogModel(clipUnavail, "hello world")
+		sendAndDrain(t, m1, keyMsg("ctrl+y"))
+		if m1.StatusMessage() != "Copied 11 chars (OSC 52)" {
+			t.Errorf("unavailable status = %q, want Copied 11 chars (OSC 52)", m1.StatusMessage())
+		}
+		if len(clipUnavail.snapshotOSC52()) != 1 {
+			t.Errorf("expected OSC 52 emit alongside unavailable local helper")
+		}
+
+		clipErr := &fakeClipboard{writeErr: errors.New("raw stderr secret trace")}
+		m2 := newLogModel(clipErr, "hello world")
+		sendAndDrain(t, m2, keyMsg("ctrl+y"))
+		if m2.StatusMessage() != "Copied 11 chars (OSC 52; local clipboard failed)" {
+			t.Errorf("error status = %q, want sanitized failure message", m2.StatusMessage())
+		}
+		if strings.Contains(m2.StatusMessage(), "raw stderr") {
+			t.Errorf("status leaked raw stderr: %q", m2.StatusMessage())
+		}
+	})
+
+	// 3. Local 72..256 KiB: local-first only (no OSC 52 race on success); fallback 72 KiB OSC 52 on failure.
+	t.Run("local_large_no_clobber_and_fallback", func(t *testing.T) {
+		t.Parallel()
+		payload := strings.Repeat("b", 150*1024)
+		clipOK := &fakeClipboard{}
+		mOK := newLogModel(clipOK, payload)
+		sendAndDrain(t, mOK, keyMsg("ctrl+y"))
+		if len(clipOK.snapshotLocal()) != 1 || len(clipOK.snapshotLocal()[0]) != 150*1024 {
+			t.Fatalf("local large write len = %d", len(clipOK.snapshotLocal()))
+		}
+		if len(clipOK.snapshotOSC52()) != 0 {
+			t.Fatalf("local >72KiB must NOT emit OSC 52 when WriteLocal succeeds (clobber prevention)")
+		}
+
+		clipFail := &fakeClipboard{writeErr: tui.ErrClipboardUnavailable}
+		mFail := newLogModel(clipFail, payload)
+		sendAndDrain(t, mFail, keyMsg("ctrl+y"))
+		osc := clipFail.snapshotOSC52()
+		if len(osc) != 1 || len(osc[0]) != tui.MaxOSC52Bytes {
+			t.Fatalf("local >72KiB fallback OSC 52 len = %d (calls=%d), want %d", len(osc[0]), len(osc), tui.MaxOSC52Bytes)
+		}
+		if !strings.Contains(mFail.StatusMessage(), "OSC 52") || !strings.Contains(mFail.StatusMessage(), "truncated") {
+			t.Errorf("fallback status = %q, want OSC 52 truncated note", mFail.StatusMessage())
+		}
+	})
+
+	// 4. Remote SSH session (IsRemote() == true): skips WriteLocal completely, caps OSC 52 at 72 KiB UTF-8-safely.
+	t.Run("remote_ssh_osc52_only", func(t *testing.T) {
+		t.Parallel()
+		clip := &fakeClipboard{remote: true}
+		payload := strings.Repeat("語", 35*1024) // 105 KiB multi-byte UTF-8
+		m := newLogModel(clip, payload)
+		sendAndDrain(t, m, keyMsg("ctrl+y"))
+		if len(clip.snapshotLocal()) != 0 {
+			t.Fatalf("remote SSH must NEVER invoke WriteLocal, got %d calls", len(clip.snapshotLocal()))
+		}
+		osc := clip.snapshotOSC52()
+		if len(osc) != 1 || len(osc[0]) > tui.MaxOSC52Bytes || !utf8.ValidString(osc[0]) {
+			t.Fatalf("remote OSC 52 invalid: calls=%d bytes=%d validUTF8=%v", len(osc), len(osc[0]), utf8.ValidString(osc[0]))
+		}
+		wantStatus := fmt.Sprintf("Copied %d chars (OSC 52, truncated)", utf8.RuneCountInString(osc[0]))
+		if m.StatusMessage() != wantStatus {
+			t.Errorf("remote status = %q, want %q", m.StatusMessage(), wantStatus)
+		}
+	})
+
+	// 5. Escape-sequence sanitization + 256 KiB UTF-8 ceiling (Scenario 3.3).
+	t.Run("sanitize_hostile_escapes_and_256k_cap", func(t *testing.T) {
+		t.Parallel()
+		clip := &fakeClipboard{}
+		hostile := "\x1b]52;c;cHduZWQ=\x07\x1b[2J\x1b]8;;https://evil\x1b\\\x1bP1$r\x1b\\\u009b31mSAFE\r\n" + strings.Repeat("🔥", 75*1024) // > 300 KiB
+		m := newLogModel(clip, hostile)
+		sendAndDrain(t, m, keyMsg("ctrl+y"))
+		loc := clip.snapshotLocal()
+		if len(loc) != 1 {
+			t.Fatalf("expected 1 local write, got %d", len(loc))
+		}
+		got := loc[0]
+		if len(got) > tui.MaxClipboardBytes || !utf8.ValidString(got) {
+			t.Fatalf("256 KiB cap violated: bytes=%d validUTF8=%v", len(got), utf8.ValidString(got))
+		}
+		if strings.ContainsAny(got, "\x1b\x07\r") || strings.Contains(got, "cHduZWQ=") || strings.Contains(got, "https://evil") {
+			t.Fatalf("hostile escapes survived SanitizeMultiline: %q", got[:min(len(got), 120)])
+		}
+		if !strings.HasPrefix(got, "SAFE\n") {
+			t.Fatalf("expected sanitized prefix SAFE\\n, got %q", got[:min(len(got), 40)])
+		}
+	})
 }

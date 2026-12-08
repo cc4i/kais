@@ -79,6 +79,15 @@ func NewRunner(reader engine.ClusterReader, clusterContext string) *Runner {
 	}
 }
 
+// AnalyzerNames returns the canonical names of all registered deterministic analyzers in order.
+func (r *Runner) AnalyzerNames() []string {
+	names := make([]string, 0, len(r.analyzers))
+	for _, a := range r.analyzers {
+		names = append(names, a.Name())
+	}
+	return names
+}
+
 // Run executes all 17 analyzers concurrently (bounded pool), builds BlastRadiusGraph,
 // correlates incidents, and computes a 0-100 cluster health score.
 func (r *Runner) Run(ctx context.Context, ns string) (*engine.HealthReport, error) {
