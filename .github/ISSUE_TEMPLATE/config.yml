@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Explore the Roadmap
+    url: https://github.com/cc4i/kais/blob/main/docs/plans/00-ROADMAP.md
+    about: See shipped milestones and upcoming plans (remote transport, native exec/debug, voice steering).
+  - name: Contributor & Architecture Guide
+    url: https://github.com/cc4i/kais/blob/main/AGENTS.md
+    about: Review kais architectural firewalls, TDD workflow, and verification commands.

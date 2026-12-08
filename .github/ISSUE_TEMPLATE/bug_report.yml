@@ -1,0 +1,43 @@
+name: Bug Report
+description: Report a bug, terminal rendering edge case, or unexpected CLI/TUI behavior.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise summary of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `kais -n payments`
+        2. Press `:` and type `...`
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: kais / kais-cli version
+      placeholder: Output of `kais --version` (e.g., v0.6.0)
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: e.g., macOS 15 arm64, Ghostty 144x38, GKE v1.34.0, tmux 3.5
+    validations:
+      required: true
+  - type: checkboxes
+    id: redaction
+    attributes:
+      label: Privacy check
+      options:
+        - label: I removed any tokens, kubeconfig credentials, or private cluster secrets from logs/screenshots.
+          required: true
