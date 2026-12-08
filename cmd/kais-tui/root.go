@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/cc4i/kais/internal/tui"
 	"github.com/cc4i/kais/kaiscore/pkg/agent"
@@ -45,6 +46,7 @@ type tuiFlags struct {
 	airgapped  bool
 	mouse      bool
 	view       string
+	session    string
 }
 
 func newRootCmd(deps tuiDeps) *cobra.Command {
@@ -75,11 +77,28 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 	root.Flags().BoolVar(&flags.airgapped, "airgapped", false, "block non-local AI endpoints (local Ollama remains allowed)")
 	root.Flags().BoolVar(&flags.mouse, "mouse", true, "enable terminal mouse mode (overrides ui.mouse)")
 	root.Flags().StringVar(&flags.view, "view", ":po", "initial Tier-0 view command (overridden to :ctx if current-context is unset)")
+	root.Flags().StringVarP(&flags.session, "session", "s", "", "Kopilot JSONL session ID to resume (or \"last\" for most recent)")
+	root.Flags().SetNormalizeFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
+		switch name {
+		case "session-id", "session_id":
+			return pflag.NormalizedName("session")
+		default:
+			return pflag.NormalizedName(name)
+		}
+	})
 
 	return root
 }
 
 func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
+	reqSession := strings.TrimSpace(flags.session)
+	wantLast := strings.EqualFold(reqSession, "last") || strings.EqualFold(reqSession, "latest")
+	if reqSession != "" && !wantLast {
+		if err := engine.ValidateSessionID(reqSession); err != nil {
+			return fmt.Errorf("invalid --session %q: %w", reqSession, err)
+		}
+	}
+
 	cfg, err := config.Load(config.LoadOptions{
 		ConfigDir: flags.configDir,
 		Airgapped: flags.airgapped,
@@ -121,8 +140,8 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		sessDir = agent.DefaultSessionDir()
 	}
 	var userSkills string
-	if cfg.SourceFile != "" {
-		userSkills = filepath.Join(filepath.Dir(cfg.SourceFile), "skills")
+	if cfg.ConfigDir != "" {
+		userSkills = filepath.Join(cfg.ConfigDir, "skills")
 	}
 
 	s2Profile := cfg.AI.System2Profile
@@ -216,20 +235,64 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		mouseEnabled = flags.mouse
 	}
 
+	var (
+		initSessionID      string
+		initSessionHistory []engine.SessionMessage
+		initSessionResumed bool
+	)
+	if reqSession != "" && modelMgr != nil {
+		if wantLast {
+			sessions, lErr := modelMgr.ListSessions(cmd.Context(), "")
+			switch {
+			case lErr != nil:
+				appendNotice("Unable to list prior sessions: " + lErr.Error())
+			case len(sessions) == 0:
+				appendNotice("No previous Kopilot sessions found; starting a new session")
+			default:
+				initSessionID = sessions[0].ID
+				initSessionResumed = true
+			}
+		} else {
+			initSessionID = reqSession
+			if sessions, lErr := modelMgr.ListSessions(cmd.Context(), reqSession); lErr == nil {
+				for _, s := range sessions {
+					if s.ID == reqSession {
+						initSessionResumed = true
+						break
+					}
+				}
+			}
+		}
+		if initSessionID != "" {
+			hist, hErr := modelMgr.LoadSessionHistory(cmd.Context(), initSessionID, 50)
+			if hErr != nil {
+				appendNotice(fmt.Sprintf("Unable to load session %q history: %v", initSessionID, hErr))
+			} else {
+				initSessionHistory = hist
+				if len(hist) > 0 {
+					initSessionResumed = true
+				}
+			}
+		}
+	}
+
 	model := tui.NewModel(tui.Options{
-		Dispatcher:          orch,
-		InitialView:         initialView,
-		RedactionMode:       cfg.Redaction.Mode,
-		S1Label:             s1Label,
-		S2Label:             s2Label,
-		Version:             version,
-		K9sSkinsDir:         cfg.Fallback.SkinsDir,
-		ViewsDir:            cfg.ConfigDir,
-		StartupNotice:       startupNotice,
-		AsyncEnrichment:     cfg.AI.AsyncEnrichment,
-		AutoRefreshInterval: tui.DefaultLiveRefreshInterval,
-		BaseCtx:             cmd.Context(),
-		MouseEnabled:        mouseEnabled,
+		Dispatcher:            orch,
+		InitialView:           initialView,
+		RedactionMode:         cfg.Redaction.Mode,
+		S1Label:               s1Label,
+		S2Label:               s2Label,
+		Version:               version,
+		K9sSkinsDir:           cfg.Fallback.SkinsDir,
+		ViewsDir:              cfg.ConfigDir,
+		StartupNotice:         startupNotice,
+		AsyncEnrichment:       cfg.AI.AsyncEnrichment,
+		AutoRefreshInterval:   tui.DefaultLiveRefreshInterval,
+		BaseCtx:               cmd.Context(),
+		MouseEnabled:          mouseEnabled,
+		InitialSessionID:      initSessionID,
+		InitialSessionHistory: initSessionHistory,
+		InitialSessionResumed: initSessionResumed,
 	})
 
 	runFn := deps.runProgram
@@ -239,7 +302,33 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 			return err
 		}
 	}
-	return runFn(model)
+	if err := runFn(model); err != nil {
+		return err
+	}
+	if sid := model.ResumableSessionID(); sid != "" {
+		activeCtx := strings.TrimSpace(orch.Workspace().ClusterContext)
+		ctxArg := strings.TrimSpace(flags.context)
+		switch {
+		case ctxArg != "" && activeCtx != "":
+			ctxArg = activeCtx
+		case ctxArg == "" && activeCtx != "" && activeCtx != strings.TrimSpace(ctxName):
+			ctxArg = activeCtx
+		}
+		resumeCmd := engine.FormatSessionResumeCommand(engine.ResumeCommandOptions{
+			Binary:     "kais",
+			SessionID:  sid,
+			Context:    ctxArg,
+			Namespace:  strings.TrimSpace(flags.namespace),
+			Kubeconfig: strings.TrimSpace(flags.kubeconfig),
+			ConfigDir:  strings.TrimSpace(flags.configDir),
+			ReadOnly:   flags.readOnly,
+			Airgapped:  flags.airgapped,
+		})
+		if resumeCmd != "" {
+			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Resume Kopilot session: %s\n", resumeCmd)
+		}
+	}
+	return nil
 }
 
 func resolveTUICluster(deps tuiDeps, flags tuiFlags) (engine.ContextManager, engine.ClusterReader, string, func(), error) {

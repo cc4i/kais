@@ -2087,3 +2087,232 @@ func TestCLIDPv2ResourceSubcommandsAndFlowsCLI(t *testing.T) {
 		t.Errorf("flows FlowQuery = %+v", q)
 	}
 }
+
+func seedCLITestSessionJSONL(t *testing.T, sessDir, sessionID string, ts time.Time, userText, assistantText string) {
+	t.Helper()
+	if err := os.MkdirAll(sessDir, 0o700); err != nil {
+		t.Fatalf("mkdir sessions: %v", err)
+	}
+	meta := map[string]string{"appName": "kais", "userId": "sre", "sessionId": sessionID}
+	lines := []map[string]any{
+		{
+			"meta": meta,
+			"event": map[string]any{
+				"id":           "ev-u1",
+				"timestamp":    ts.UTC().Format(time.RFC3339Nano),
+				"invocationId": "inv-1",
+				"author":       "user",
+				"content": map[string]any{
+					"role":  "user",
+					"parts": []map[string]any{{"text": userText}},
+				},
+			},
+		},
+		{
+			"meta": meta,
+			"event": map[string]any{
+				"id":           "ev-m1",
+				"timestamp":    ts.Add(time.Second).UTC().Format(time.RFC3339Nano),
+				"invocationId": "inv-1",
+				"author":       "kais_kopilot",
+				"content": map[string]any{
+					"role":  "model",
+					"parts": []map[string]any{{"text": assistantText}},
+				},
+			},
+		},
+	}
+	var buf bytes.Buffer
+	for _, line := range lines {
+		b, err := json.Marshal(line)
+		if err != nil {
+			t.Fatalf("marshal jsonl: %v", err)
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	path := filepath.Join(sessDir, "kais__sre__"+sessionID+".jsonl")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write jsonl %s: %v", path, err)
+	}
+}
+
+// TestCLISessionsOfflineWithoutClusterOrAPIKeyAndAskSharesLazySessionService covers Carry-Over I-13.
+func TestCLISessionsOfflineWithoutClusterOrAPIKeyAndAskSharesLazySessionService(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	sessDir := filepath.Join(tmp, "sessions")
+	cfgDir := filepath.Join(tmp, "cfg-no-yaml")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	seedCLITestSessionJSONL(t, sessDir, "cli-offline-1", now.Add(-2*time.Minute), "why did billing-0 crash?", "CrashLoopBackOff from missing env var.")
+
+	// Offline `kais-cli sessions` works with failing cluster factories and ZERO API keys across table, json, and md.
+	runOffline := func(format string) (string, string, error) {
+		var outBuf, errBuf bytes.Buffer
+		cmd := newRootCmd(cliDeps{
+			stdout:     &outBuf,
+			stderr:     &errBuf,
+			auditPath:  filepath.Join(tmp, "audit.jsonl"),
+			sessionDir: sessDir,
+			contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+				return nil, errors.New("no kubeconfig available")
+			},
+			readerFactory: func(string, string) (engine.ClusterReader, string, error) {
+				return nil, "", errors.New("no in-cluster config")
+			},
+		})
+		cmd.SetOut(&outBuf)
+		cmd.SetErr(&errBuf)
+		cmd.SetArgs([]string{"--config", cfgDir, "--format", format, "sessions"})
+		err := cmd.Execute()
+		return outBuf.String(), errBuf.String(), err
+	}
+
+	outTbl, errTbl, err := runOffline("table")
+	if err != nil || !strings.Contains(outTbl, "cli-offline-1") || !strings.Contains(outTbl, "why did billing-0 crash?") {
+		t.Fatalf("offline sessions table failed: err=%v out=%s stderr=%s", err, outTbl, errTbl)
+	}
+	if strings.Contains(errTbl, "Resume Kopilot session") {
+		t.Fatalf("Tier-0 sessions must not emit resume command: %s", errTbl)
+	}
+
+	outJSON, errJSON, err := runOffline("json")
+	if err != nil {
+		t.Fatalf("offline sessions json failed: %v stderr=%s", err, errJSON)
+	}
+	var sessView engine.ViewSpec
+	if err := json.Unmarshal([]byte(outJSON), &sessView); err != nil || len(sessView.Rows) != 1 || sessView.Rows[0].ID != "cli-offline-1" {
+		t.Fatalf("offline sessions JSON invalid: err=%v view=%+v raw=%s", err, sessView, outJSON)
+	}
+
+	outMD, _, err := runOffline("md")
+	if err != nil || !strings.Contains(outMD, "cli-offline-1") {
+		t.Fatalf("offline sessions md failed: err=%v out=%s", err, outMD)
+	}
+}
+
+// TestSessionResumeCLIAndTUIScrubbedHydrationTraversalRejectionAndFullExitCmd covers CLI side of Carry-Over I-10.
+func TestSessionResumeCLIAndTUIScrubbedHydrationTraversalRejectionAndFullExitCmd(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	ollama := newMockOllama(t)
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cfg-resume"), `apiVersion: kais.io/v1alpha1
+policy:
+  defaultMode: observe
+ai:
+  system2Profile: local-s2
+  profiles:
+    local-s2:
+      provider: openai-compat
+      model: gemma-4-26b-a4b-it
+      baseURL: `+ollama.URL+`/v1
+`)
+	// Verify cfg.ConfigDir/skills warning propagation when broken skill exists alongside valid kais.yaml.
+	brokenSkillDir := filepath.Join(cfgDir, "skills", "broken-cli-skill")
+	if err := os.MkdirAll(brokenSkillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenSkillDir, "SKILL.md"), []byte("---\nname: [broken\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Traversal rejection fails fast BEFORE cluster/runtime initialization on all session aliases.
+	for _, flagName := range []string{"--session", "-s", "--session-id", "--session_id"} {
+		t.Run("ask_traversal_"+flagName, func(t *testing.T) {
+			clusterCalled := false
+			var outBuf, errBuf bytes.Buffer
+			cmd := newRootCmd(cliDeps{
+				stdout:     &outBuf,
+				stderr:     &errBuf,
+				auditPath:  h.auditPath,
+				sessionDir: filepath.Join(h.tmp, "sessions"),
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					clusterCalled = true
+					return nil, errors.New("must not be called")
+				},
+			})
+			cmd.SetArgs([]string{"--config", cfgDir, "ask", flagName, "../escape", "list all nodes"})
+			if err := cmd.Execute(); err == nil || !strings.Contains(strings.ToLower(err.Error()), "invalid --session") {
+				t.Fatalf("expected invalid --session traversal rejection for ask %s, got %v", flagName, err)
+			}
+			if clusterCalled {
+				t.Fatalf("ask %s traversal must reject before cluster init", flagName)
+			}
+		})
+	}
+
+	// 2. ask without --session generates concrete cli-<ctx>-<rand> ID, prints full kais-cli + kais exit commands on stderr for table/md.
+	stdoutTbl, stderrTbl, err := h.runSplit(cfgDir, "--context", "staging-gke", "-n", "prod", "--airgapped", "ask", "list all nodes")
+	if err != nil {
+		t.Fatalf("ask table failed: %v\nstdout=%s\nstderr=%s", err, stdoutTbl, stderrTbl)
+	}
+	for _, want := range []string{
+		"Resume Kopilot session: kais-cli ",
+		"ask --session cli-staging-gke-",
+		`"<follow-up>"`,
+		"Open in TUI:",
+		"kais ",
+		"--context staging-gke",
+		"-n prod",
+		"--airgapped",
+		"broken-cli-skill",
+	} {
+		if !strings.Contains(stderrTbl, want) {
+			t.Errorf("ask table stderr missing %q:\n%s", want, stderrTbl)
+		}
+	}
+
+	// 3. ask --format json keeps output 100% pure JSON with populated "sessionId" and zero stderr resume hints.
+	stdoutJSON, stderrJSON, err := h.runSplit(cfgDir, "--format", "json", "ask", "--session_id", "last", "list all nodes")
+	if err != nil {
+		t.Fatalf("ask json --session_id last failed: %v\nstdout=%s\nstderr=%s", err, stdoutJSON, stderrJSON)
+	}
+	var askView engine.ViewSpec
+	if err := json.Unmarshal([]byte(stdoutJSON), &askView); err != nil {
+		t.Fatalf("ask --format json invalid JSON: %v\n%s", err, stdoutJSON)
+	}
+	if !strings.HasPrefix(askView.SessionID, "cli-staging-gke-") {
+		t.Fatalf("ask --session_id last ViewSpec.SessionID = %q, want previously created cli-staging-gke-*", askView.SessionID)
+	}
+	if strings.Contains(stderrJSON, "Resume Kopilot session") || strings.Contains(stderrJSON, "Open in TUI") {
+		t.Fatalf("ask --format json must NOT print human resume hints to stderr:\n%s", stderrJSON)
+	}
+
+	// 4. diagnose --deep --session-id <id> persists session, populates JSON sessionId, and emits exit commands in md format.
+	stdoutDiag, stderrDiag, err := h.runSplit(cfgDir, "-n", "prod", "--format", "md", "diagnose", "deployment/checkout-api", "--deep", "--session-id", "diag-sess-42")
+	if err != nil {
+		t.Fatalf("diagnose --deep --session-id failed: %v\nstdout=%s\nstderr=%s", err, stdoutDiag, stderrDiag)
+	}
+	if !strings.Contains(stderrDiag, "Resume Kopilot session: kais-cli ") || !strings.Contains(stderrDiag, "--session diag-sess-42") || !strings.Contains(stderrDiag, "Open in TUI:") {
+		t.Fatalf("diagnose --deep md stderr missing resume commands:\n%s", stderrDiag)
+	}
+
+	// 5. Tier-0 diagnose (without --deep) and health print ZERO resume hints on stderr.
+	_, stderrHealth, err := h.runSplit(cfgDir, "health", "-n", "prod")
+	if err != nil {
+		t.Fatalf("health failed: %v", err)
+	}
+	if strings.Contains(stderrHealth, "Resume Kopilot session") {
+		t.Fatalf("Tier-0 health must not print resume command:\n%s", stderrHealth)
+	}
+
+	// 6. kais-cli -A ask emits -A for kais-cli resume and valid -n all (never unsupported -A) for Open in TUI.
+	_, stderrAllNS, err := h.runSplit(cfgDir, "-A", "ask", "--session", "sess-allns-1", "list all nodes")
+	if err != nil {
+		t.Fatalf("kais-cli -A ask failed: %v\nstderr=%s", err, stderrAllNS)
+	}
+	if !strings.Contains(stderrAllNS, "Resume Kopilot session: kais-cli ") || !strings.Contains(stderrAllNS, " -A ") {
+		t.Fatalf("kais-cli -A ask missing -A on CLI resume hint:\n%s", stderrAllNS)
+	}
+	if !strings.Contains(stderrAllNS, "Open in TUI:") || !strings.Contains(stderrAllNS, "-n all") {
+		t.Fatalf("kais-cli -A ask Open in TUI must translate -A to -n all:\n%s", stderrAllNS)
+	}
+	if strings.Contains(stderrAllNS, "kais -A") || strings.Contains(stderrAllNS, "kais --config "+cfgDir+" -A") {
+		t.Fatalf("Open in TUI must never emit unsupported -A flag for kais binary:\n%s", stderrAllNS)
+	}
+}

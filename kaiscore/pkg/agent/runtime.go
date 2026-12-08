@@ -18,6 +18,7 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
@@ -43,6 +44,7 @@ type RuntimeConfig struct {
 	Scrubber            *redact.Scrubber
 	ClusterContext      string
 	SessionDir          string
+	SessionService      *JSONLSessionService
 	UserSkillsDir       string
 	HTTPClient          *http.Client
 	RolloutWatchTimeout time.Duration
@@ -60,6 +62,8 @@ type Runtime struct {
 	session         *sessionContext
 	hitl            *hitlBridge
 	skillNames      []string
+	skillInfos      []engine.SkillInfo
+	baseInstruction string
 	mcpClosers      []mcpToolsetCloser
 	startupWarnings []string
 
@@ -88,16 +92,76 @@ func (r *Runtime) IsBusy() bool {
 
 const maxLLMCallsPerTurn = 8
 
-const baseAgentInstruction = `You are Kopilot, kais's AI Kubernetes SRE and Google Cloud assistant operating alongside the user's active cluster context.
-- For conceptual, general technical, or how-to questions, answer directly and naturally without inventing or forcing cluster calls.
-- For live cluster state, always call cluster tools; never invent cluster metrics or object names.
-  - To list objects (nodes, pods, deployments, services, or any kind) call list_resources. Use allNamespaces=true for "all"/cluster-wide requests.
-  - To inspect one object call get_resource. For logs call get_pod_logs. For performance call get_workload_perf.
-  - For overall health call get_cluster_health; for dependencies call get_blast_radius; for upgrades call run_upgrade_check.
-  - For Dataplane V2 eBPF kernel counters/drops call get_dataplane_signals; for live Hubble flow verdicts call get_network_flows.
-  - Context switching is limited to contexts already configured in the user's local kubeconfig: call list_kube_contexts, then switch_kube_context with an exact name. Never accept URLs, tokens, or unknown names.
-  - propose_resource_patch is a read-only dry-run preview and is refused in observe mode; report the refusal instead of retrying.
-  - apply_resource_patch previews a JSON merge patch with Server-Side DryRunAll and PDB checks, pauses for explicit human confirmation, applies with optimistic-concurrency resourceVersion pinning, and watches rollout readiness. It is blocked in observe mode and on v1/secrets. Never set metadata.resourceVersion or metadata.uid in patchJson.`
+const baseAgentInstruction = `You are Kopilot, kais's AI Kubernetes SRE, DevOps, and cloud technologies assistant operating alongside the user's active cluster context.
+- Stay focused on Kubernetes, SRE, DevOps, cloud infrastructure, and adjacent software engineering. Handle greetings and troubleshooting scoping warmly and naturally; if a request is unrelated to engineering, Kubernetes, or cloud topics, politely steer the conversation back toward SRE, Kubernetes, or cloud assistance without calling cluster tools.
+- Follow this 4-mode intent and tool-budget policy strictly:
+  1. Clarify before scanning: On open-ended or underspecified prompts (such as "can you help me do troubleshooting" or "something is wrong"), ask 1 to 3 concise scoping questions (referencing the live ActiveResource when highlighted) with zero speculative cluster-wide scans.
+  2. Targeted live inspection: When a specific workload, pod, namespace, or symptom is identified, start with the narrowest scoped read-only tool (get_resource, get_pod_logs, get_workload_perf, list_resources with fieldSelector/labelSelector, get_blast_radius, get_dataplane_signals, get_network_flows).
+  3. Cluster-wide audits only when explicit: Run get_cluster_health (unscoped) or run_upgrade_check only when the user explicitly requests a cluster audit/upgrade check or confirms after clarification; prefer passing specific analyzers=[...] and namespace whenever possible.
+  4. Conceptual and docs Q&A: For conceptual, architectural, CLI syntax, or best-practice questions, answer directly or via enabled documentation/search tools with zero cluster tool calls.
+- Never invent live cluster metrics or object names. Context switching is limited to contexts already configured in local kubeconfig (list_kube_contexts, then switch_kube_context with an exact name).
+- propose_resource_patch is a read-only dry-run preview and is refused in observe mode; report the refusal instead of retrying.
+- apply_resource_patch previews a JSON merge patch with Server-Side DryRunAll and PDB checks, pauses for explicit human confirmation, applies with optimistic-concurrency resourceVersion pinning, and watches rollout readiness. It is blocked in observe mode and on v1/secrets. Never set metadata.resourceVersion or metadata.uid in patchJson.`
+
+type workspaceCtxKey struct{}
+
+func buildDynamicWorkspaceBlock(ws engine.WorkspaceState, liveCtx string, livePolicy engine.PolicyMode, scrubber *redact.Scrubber) string {
+	ctxName := strings.TrimSpace(ws.ClusterContext)
+	if ctxName == "" {
+		ctxName = strings.TrimSpace(liveCtx)
+	}
+	ns := strings.TrimSpace(ws.Namespace)
+	if ns == "" {
+		ns = "all"
+	}
+	pol := ws.PolicyMode
+	if pol == "" {
+		pol = livePolicy
+	}
+	if pol == "" {
+		pol = engine.PolicyObserve
+	}
+
+	var b strings.Builder
+	b.WriteString("\n\nLive Workspace Context:")
+	if ctxName != "" {
+		fmt.Fprintf(&b, "\n- cluster: %s", scrubTextFull(ctxName, scrubber))
+	}
+	fmt.Fprintf(&b, "\n- namespace: %s", scrubTextFull(ns, scrubber))
+	fmt.Fprintf(&b, "\n- policy: %s", scrubTextFull(string(pol), scrubber))
+	if sv := strings.TrimSpace(ws.ServerVersion); sv != "" {
+		fmt.Fprintf(&b, "\n- serverVersion: %s", scrubTextFull(sv, scrubber))
+	}
+	if ws.ActiveView != "" {
+		fmt.Fprintf(&b, "\n- activeView: %s", scrubTextFull(string(ws.ActiveView), scrubber))
+	}
+	if ws.ActiveResource != nil && strings.TrimSpace(ws.ActiveResource.Name) != "" {
+		activeRef := ws.ActiveResource.FQN()
+		if res := strings.TrimSpace(ws.ActiveResource.Resource); res != "" {
+			activeRef = res + "/" + activeRef
+		}
+		fmt.Fprintf(&b, "\n- activeResource: %s", scrubTextFull(activeRef, scrubber))
+	}
+	return b.String()
+}
+
+func (r *Runtime) buildDynamicInstruction(ctx adkagent.ReadonlyContext) (string, error) {
+	var ws engine.WorkspaceState
+	if ctx != nil {
+		if v, ok := ctx.Value(workspaceCtxKey{}).(engine.WorkspaceState); ok {
+			ws = v
+		}
+	}
+	liveCtx := ""
+	if r.session != nil {
+		liveCtx = r.session.ClusterContext()
+	}
+	livePolicy := engine.PolicyObserve
+	if r.cfg.PolicyGate != nil {
+		livePolicy = r.cfg.PolicyGate.EffectiveMode(liveCtx)
+	}
+	return r.baseInstruction + buildDynamicWorkspaceBlock(ws, liveCtx, livePolicy, r.cfg.Scrubber), nil
+}
 
 func buildAgentInstruction(hasDevKnowledge bool, userHints []mcpServerHint, hasGoogleSearch bool) string {
 	var b strings.Builder
@@ -232,12 +296,17 @@ func newRuntime(
 		}
 	}()
 
-	skillTS, skillNames, err := NewSkillsToolsetWithOptions(ctx, SkillsOptions{
+	skillTS, skillInfos, skillWarns, err := NewSkillsToolsetWithReport(ctx, SkillsOptions{
 		UserSkillsDir:      cfg.UserSkillsDir,
 		EnableDevKnowledge: mcpBuilt.hasDevKnowledge,
+		Scrubber:           cfg.Scrubber,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize skilltoolset: %w", err)
+	}
+	skillNames := make([]string, 0, len(skillInfos))
+	for _, info := range skillInfos {
+		skillNames = append(skillNames, info.Name)
 	}
 
 	hasSearch := false
@@ -255,12 +324,15 @@ func newRuntime(
 		}
 	}
 
+	rt.session = sc
+	rt.baseInstruction = buildAgentInstruction(mcpBuilt.hasDevKnowledge, mcpBuilt.userHints, hasSearch)
+
 	ag, err := llmagent.New(llmagent.Config{
 		Name:                  "kais_sre_agent",
 		Description:           "Kopilot Kubernetes SRE & Cloud assistant backed by structured cluster tools, Google Search, Developer Knowledge MCP, and SKILL.md runbooks.",
 		Model:                 combinedLLM,
 		GenerateContentConfig: genCfg,
-		Instruction:           buildAgentInstruction(mcpBuilt.hasDevKnowledge, mcpBuilt.userHints, hasSearch),
+		InstructionProvider:   rt.buildDynamicInstruction,
 		Tools:                 tools,
 		Toolsets:              toolsets,
 		BeforeModelCallbacks: []llmagent.BeforeModelCallback{
@@ -277,9 +349,13 @@ func newRuntime(
 		return nil, fmt.Errorf("create ADK llmagent: %w", err)
 	}
 
-	sessSvc, err := NewJSONLSessionService(cfg.SessionDir, cfg.Scrubber)
-	if err != nil {
-		return nil, fmt.Errorf("create JSONLSessionService: %w", err)
+	sessSvc := cfg.SessionService
+	if sessSvc == nil {
+		var sErr error
+		sessSvc, sErr = NewJSONLSessionService(cfg.SessionDir, cfg.Scrubber)
+		if sErr != nil {
+			return nil, fmt.Errorf("create JSONLSessionService: %w", sErr)
+		}
 	}
 
 	r, err := runner.New(runner.Config{
@@ -287,19 +363,32 @@ func newRuntime(
 		Agent:             ag,
 		SessionService:    sessSvc,
 		AutoCreateSession: true,
+		Compaction: &compaction.Config{
+			TokenThreshold:     compactionTokenThreshold,
+			EventRetentionSize: compactionEventRetentionSize,
+			Summarizer:         newScrubbingSummarizer(combinedLLM, cfg.Scrubber),
+		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create ADK runner: %w", err)
 	}
 
+	var allStartupWarns []string
+	for _, w := range mcpBuilt.startupWarnings {
+		allStartupWarns = appendUniqueString(allStartupWarns, w)
+	}
+	for _, w := range skillWarns {
+		allStartupWarns = appendUniqueString(allStartupWarns, w)
+	}
+
 	rt.runner = r
 	rt.sessSvc = sessSvc
 	rt.guard = guard
-	rt.session = sc
 	rt.hitl = hitl
 	rt.skillNames = skillNames
+	rt.skillInfos = skillInfos
 	rt.mcpClosers = mcpBuilt.closers
-	rt.startupWarnings = mcpBuilt.startupWarnings
+	rt.startupWarnings = allStartupWarns
 	closeOnErr = false
 	return rt, nil
 }
@@ -325,21 +414,36 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 		sessionID = fmt.Sprintf("sess-%d", time.Now().UTC().UnixNano())
 	}
 
-	prompt := buildGroundedPrompt(req, r.session.ClusterContext(), r.cfg.Scrubber)
+	ws := req.Workspace
+	if ws.ClusterContext == "" {
+		ws.ClusterContext = startCtx
+	}
+	if ws.PolicyMode == "" && r.cfg.PolicyGate != nil {
+		ws.PolicyMode = r.cfg.PolicyGate.EffectiveMode(startCtx)
+	}
+	runCtx := context.WithValue(ctx, workspaceCtxKey{}, ws)
+
+	prompt := buildUserMessage(req, r.cfg.Scrubber)
 	msg := genai.NewContentFromText(prompt, genai.RoleUser)
 
 	var thoughts, narrative strings.Builder
 	var stepThoughtStreamed, stepTextStreamed strings.Builder
+	var turnWarnings []string
+	streamedAnyText := false
 	limitHit := false
 	runCfg := adkagent.RunConfig{
 		MaxLLMCalls:   maxLLMCallsPerTurn,
 		StreamingMode: adkagent.StreamingModeSSE,
 	}
-	for ev, err := range r.runner.Run(ctx, "sre", sessionID, msg, runCfg) {
+	for ev, err := range r.runner.Run(runCtx, "sre", sessionID, msg, runCfg) {
 		if err != nil {
 			if errors.Is(err, adkagent.ErrLLMCallsLimitExceeded) {
 				limitHit = true
 				break
+			}
+			if errors.Is(err, compaction.ErrCompaction) {
+				turnWarnings = appendUniqueString(turnWarnings, scrubTextFull("session compaction skipped: "+err.Error(), r.cfg.Scrubber))
+				continue
 			}
 			return nil, err
 		}
@@ -361,7 +465,11 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 				}
 				if ev.Author != "user" {
 					clean := r.cfg.Scrubber.ScrubText(part.Text)
+					if stepTextStreamed.Len() == 0 && streamedAnyText && onDelta != nil {
+						onDelta(engine.StreamDelta{Text: "\n\n"})
+					}
 					stepTextStreamed.WriteString(clean)
+					streamedAnyText = true
 					if onDelta != nil {
 						onDelta(engine.StreamDelta{Text: clean})
 					}
@@ -423,10 +531,17 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 			textStep = stepTextStreamed.String()
 		}
 		if textStep != "" {
+			if narrative.Len() > 0 && !strings.HasSuffix(narrative.String(), "\n\n") {
+				narrative.WriteString("\n\n")
+			}
 			narrative.WriteString(textStep)
 		}
 		if onDelta != nil && evText.Len() > 0 {
 			emitUnstreamedDelta(evText.String(), stepTextStreamed.String(), func(s string) {
+				if stepTextStreamed.Len() == 0 && streamedAnyText {
+					onDelta(engine.StreamDelta{Text: "\n\n"})
+				}
+				streamedAnyText = true
 				onDelta(engine.StreamDelta{Text: s})
 			})
 		}
@@ -436,7 +551,7 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 		onDelta(engine.StreamDelta{Done: true})
 	}
 
-	captured := r.session.takeCaptured()
+	captured, autoSwitch, suggestedChips := r.session.takeCaptured()
 	text := strings.TrimSpace(narrative.String())
 	if limitHit && text == "" && captured == nil {
 		text = fmt.Sprintf("Stopped after reaching the maximum of %d model calls for this turn without a final answer. Narrow the request or run a Tier-0 command (for example `:po` or `health`).", maxLLMCallsPerTurn)
@@ -451,6 +566,7 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 	confirmOutcome := ""
 	auditID := ""
 	if pending != nil {
+		autoSwitch = true
 		confirmOutcome = "pending"
 		auditID = pending.AuditPreviewID
 		if captured == nil || captured.Kind != engine.ViewDiffConfirmation ||
@@ -467,20 +583,31 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 			text = scrubTextFull(fmt.Sprintf("Dry-run preview ready for %s in %s (RV %s). Awaiting explicit human confirmation.", pending.Target.FQN(), pending.Context, pending.ResourceVersion), r.cfg.Scrubber)
 		}
 	}
+	if captured != nil && captured.Kind == engine.ViewDiffConfirmation {
+		autoSwitch = true
+	}
+
+	allWarnings := r.MCPWarnings()
+	for _, w := range turnWarnings {
+		allWarnings = appendUniqueString(allWarnings, w)
+	}
 
 	return &engine.DeepAnalysisResult{
 		Thoughts:            strings.TrimSpace(thoughts.String()),
 		Narrative:           text,
 		Provider:            r.activeProfile.Provider,
 		Model:               r.activeProfile.Model,
-		UsedSkills:          append([]string(nil), r.skillNames...),
+		UsedSkills:          r.guard.UsedSkills(),
+		LoadedSkills:        append([]string(nil), r.skillNames...),
 		ToolCalls:           r.guard.ToolCalls(),
+		SuggestedChips:      suggestedChips,
 		OutboundPayload:     r.guard.LastOutboundPayload(),
 		AuditID:             auditID,
 		CapturedView:        captured,
+		AutoSwitchCanvas:    autoSwitch,
 		ActiveContext:       activeCtx,
 		ActivePolicy:        activePolicy,
-		Warnings:            r.MCPWarnings(),
+		Warnings:            allWarnings,
 		PendingConfirmation: pending,
 		ConfirmOutcome:      confirmOutcome,
 	}, nil
@@ -517,8 +644,33 @@ func closeMCPToolsets(closers []mcpToolsetCloser) error {
 	return errors.Join(errs...)
 }
 
-// StartupWarnings returns scrubbed startup warnings for explicit user mcp.servers[] issues only
-// (never for default unconfigured DeveloperKnowledge).
+// ListSkills returns metadata for all loaded Kopilot skills (implementing engine.SkillCatalogProvider).
+func (r *Runtime) ListSkills() []engine.SkillInfo {
+	if r == nil || len(r.skillInfos) == 0 {
+		return nil
+	}
+	out := make([]engine.SkillInfo, len(r.skillInfos))
+	copy(out, r.skillInfos)
+	return out
+}
+
+// ListSessions implements engine.SessionCatalogProvider.
+func (r *Runtime) ListSessions(ctx context.Context, activeSessionID string) ([]engine.SessionInfo, error) {
+	if r == nil || r.sessSvc == nil {
+		return nil, nil
+	}
+	return r.sessSvc.ListSessions(ctx, activeSessionID)
+}
+
+// LoadSessionHistory implements engine.SessionCatalogProvider.
+func (r *Runtime) LoadSessionHistory(ctx context.Context, sessionID string, maxMessages int) ([]engine.SessionMessage, error) {
+	if r == nil || r.sessSvc == nil {
+		return nil, nil
+	}
+	return r.sessSvc.LoadSessionHistory(ctx, sessionID, maxMessages)
+}
+
+// StartupWarnings returns scrubbed startup warnings for explicit user mcp.servers[] and user skill issues.
 func (r *Runtime) StartupWarnings() []string {
 	if r == nil || len(r.startupWarnings) == 0 {
 		return nil
@@ -649,20 +801,16 @@ func CheckConfiguredModels(ctx context.Context, aiCfg config.AIConfig, airgapped
 	return results
 }
 
-func buildGroundedPrompt(req engine.DeepAnalysisRequest, activeContext string, scrubber *redact.Scrubber) string {
+func buildUserMessage(req engine.DeepAnalysisRequest, scrubber *redact.Scrubber) string {
 	if scrubber == nil {
 		scrubber = redact.DefaultScrubber()
 	}
+	query := scrubTextFull(strings.TrimSpace(req.Query), scrubber)
+	if req.Turn0Perf == nil && req.Turn0Health == nil && req.Turn0Graph == nil {
+		return query
+	}
 	var b strings.Builder
-	b.WriteString("User Query: ")
-	b.WriteString(scrubTextFull(req.Query, scrubber))
-	b.WriteString("\nWorkspace: context=")
-	b.WriteString(activeContext)
-	b.WriteString(" namespace=")
-	b.WriteString(req.Workspace.Namespace)
-	b.WriteString(" policy=")
-	b.WriteString(string(req.Workspace.PolicyMode))
-
+	b.WriteString(query)
 	if req.Turn0Perf != nil {
 		if raw, err := marshalNoEscapeJSON(cloneScrubbedPerf(req.Turn0Perf, scrubber)); err == nil {
 			b.WriteString("\nTurn-0 Performance Signals: ")

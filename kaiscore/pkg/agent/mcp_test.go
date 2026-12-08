@@ -961,15 +961,15 @@ func TestHTTPMCPPresetBuildersRedirectsErrorsDialerAndRuntimeHelpers(t *testing.
 	if len(checked) != 2 || !checked[1].Healthy || checked[0].Healthy {
 		t.Fatalf("CheckConfiguredModels unexpected: %+v", checked)
 	}
-	prompt := buildGroundedPrompt(engine.DeepAnalysisRequest{
+	prompt := buildUserMessage(engine.DeepAnalysisRequest{
 		Query:       "check",
 		Workspace:   engine.WorkspaceState{Namespace: "prod", PolicyMode: engine.PolicyObserve},
 		Turn0Perf:   &engine.AppPerformanceReport{Summary: "ok"},
 		Turn0Health: &engine.HealthReport{ClusterContext: "prod", Score: 90},
 		Turn0Graph:  &engine.BlastRadiusView{Direction: "top-down"},
-	}, "prod", redact.DefaultScrubber())
+	}, redact.DefaultScrubber())
 	if !strings.Contains(prompt, "Turn-0 Performance Signals") || !strings.Contains(prompt, "Turn-0 Health Report") || !strings.Contains(prompt, "Turn-0 Blast Radius Graph") {
-		t.Fatalf("buildGroundedPrompt missing Turn-0 sections: %s", prompt)
+		t.Fatalf("buildUserMessage missing Turn-0 sections: %s", prompt)
 	}
 
 	sessDir := filepath.Join(t.TempDir(), "jsonl")
@@ -1274,8 +1274,8 @@ func TestHTTPMCPPresetHubbleAuthDefaults(t *testing.T) {
 		t.Fatalf("Hubble MCP Authorization header = %q, want %q", auth, "Bearer hubble_tok_secret_12345")
 	}
 
-	// Verify buildGroundedPrompt scrubs Turn0Perf.NetworkSignals and Turn0Graph flow secrets even with nil scrubber.
-	prompt := buildGroundedPrompt(engine.DeepAnalysisRequest{
+	// Verify buildUserMessage scrubs Turn0Perf.NetworkSignals and Turn0Graph flow secrets even with nil scrubber.
+	prompt := buildUserMessage(engine.DeepAnalysisRequest{
 		Query:     "why are packets dropped --tls-key=query_secret_999",
 		Workspace: engine.WorkspaceState{Namespace: "prod", PolicyMode: engine.PolicyObserve},
 		Turn0Perf: &engine.AppPerformanceReport{
@@ -1290,7 +1290,7 @@ func TestHTTPMCPPresetHubbleAuthDefaults(t *testing.T) {
 			Nodes:     []engine.GraphNode{{ID: "fqdn/api.example.com", Status: "bearer=graph_status_secret_555"}},
 			Edges:     []engine.GraphEdge{{From: "pod/prod/api", To: "fqdn/api.example.com", Relation: "dropped-flow token=edge_secret_444"}},
 		},
-	}, "prod", nil)
+	}, nil)
 	for _, leak := range []string{"query_secret_999", "perf_degraded_secret_888", "net_sig_secret_777", "drop_secret_666", "graph_status_secret_555", "edge_secret_444"} {
 		if strings.Contains(prompt, leak) {
 			t.Fatalf("buildGroundedPrompt leaked secret %q: %s", leak, prompt)

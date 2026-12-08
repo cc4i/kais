@@ -115,12 +115,16 @@ var commandSpecs = []CommandSpec{
 	{Verb: "ctx", Aliases: []string{"context", "contexts"}, Category: CategoryAIAndPolicy, Usage: ":ctx [name]", Summary: "Switch kubeconfig context", TakesArgs: true, ArgKind: ArgCtx},
 	{Verb: "audit", Category: CategoryAIAndPolicy, Usage: ":audit", Summary: "Mutation & policy audit log"},
 	{Verb: "undo", Category: CategoryAIAndPolicy, Usage: ":undo [<id>|--list]", Summary: "Dry-run or apply rollback", TakesArgs: true, ArgKind: ArgUndo, StaticArgs: []string{"--list"}},
+	{Verb: "new", Aliases: []string{"clear"}, Category: CategoryAIAndPolicy, Usage: ":new | :clear", Summary: "Start fresh Kopilot session"},
+	{Verb: "skills", Category: CategoryAIAndPolicy, Usage: ":skills", Summary: "Loaded Kopilot skills"},
+	{Verb: "sessions", Aliases: []string{"session"}, Category: CategoryAIAndPolicy, Usage: ":sessions | :session <id>", Summary: "List or switch Kopilot session"},
 
 	// Workspace layout controls
 	{Verb: "split", Category: CategoryWorkspace, Usage: ":split <25..80|reset>", Summary: "Resize left/right split", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"reset", "50", "62", "70", "75"}},
 	{Verb: "mouse", Category: CategoryWorkspace, Usage: ":mouse [on|off]", Summary: "Toggle terminal mouse mode", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"on", "off"}},
 	{Verb: "cols", Category: CategoryWorkspace, Usage: ":cols [+col|-col|set|reset|save]", Summary: "Customize or save table columns", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"reset", "save"}},
 	{Verb: "sort", Category: CategoryWorkspace, Usage: ":sort <col> [asc|desc]", Summary: "Sort table by column", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"asc", "desc"}},
+	{Verb: "copy", Category: CategoryWorkspace, Usage: ":copy [code|last|all|view]", Summary: "Copy pane/reply/code", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"code", "last", "all", "view"}},
 }
 
 // CommandSpecs returns a defensive copy of the declarative ":" command registry.
@@ -695,8 +699,11 @@ func RenderHelpCommands(theme Theme, width, maxLines int) []string {
 	for _, sp := range commandSpecs {
 		if sp.Category == CategoryAIAndPolicy {
 			name := sp.Verb
-			if sp.Verb == "policy" {
+			switch sp.Verb {
+			case "policy":
 				name = "policy / mode"
+			case "new":
+				name = "new / clear"
 			}
 			appendEntry(name, sp.Summary)
 		}

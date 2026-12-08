@@ -28,6 +28,8 @@ func keyMsg(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}
 	case "ctrl+j":
 		return tea.KeyPressMsg{Code: 'j', Mod: tea.ModCtrl}
+	case "ctrl+y":
+		return tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl}
 	case "esc":
 		return tea.KeyPressMsg{Code: tea.KeyEscape}
 	case "enter":
@@ -106,11 +108,12 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 		km.Diagnose, km.ToggleTopo, km.ToggleLive, km.Refresh, km.Chip1, km.Chip2, km.Chip3,
 		km.Chip4, km.OpenCommand, km.OpenFilter, km.FocusChat, km.OverlayHelp, km.Quit,
 		km.ResizeLeft, km.ResizeRight, km.CanvasResizeLeft, km.CanvasResizeRight, km.ResizeReset,
+		km.Copy,
 	)
 	assertNoDuplicateKeys("FocusChat",
 		km.CtrlC, km.OverlayPayload, km.ToggleDrawer, km.ChatEsc,
 		km.Enter, km.InsertNewline, km.SwitchFocus, km.PageUp, km.PageDown,
-		km.ResizeLeft, km.ResizeRight,
+		km.ResizeLeft, km.ResizeRight, km.Copy,
 	)
 
 	type stateExpectation struct {
@@ -129,6 +132,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"ctrl+c":    tui.ActionCtrlC,
 				"ctrl+v":    tui.ActionOverlayClose,
 				"ctrl+t":    tui.ActionIgnore,
+				"ctrl+y":    tui.ActionIgnore,
 				"esc":       tui.ActionOverlayClose,
 				"enter":     tui.ActionIgnore,
 				"tab":       tui.ActionIgnore,
@@ -164,6 +168,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"ctrl+c":  tui.ActionCtrlC,
 				"ctrl+v":  tui.ActionIgnore,
 				"ctrl+t":  tui.ActionIgnore,
+				"ctrl+y":  tui.ActionIgnore,
 				"esc":     tui.ActionOverlayClose,
 				"enter":   tui.ActionIgnore,
 				"pgup":    tui.ActionPageUp,
@@ -190,6 +195,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"ctrl+c":      tui.ActionCtrlC,
 				"ctrl+v":      tui.ActionOverlayPayload,
 				"ctrl+t":      tui.ActionIgnore,
+				"ctrl+y":      tui.ActionIgnore,
 				"esc":         tui.ActionCancelInput,
 				"enter":       tui.ActionSubmit,
 				"shift+enter": tui.ActionIgnore,
@@ -222,6 +228,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"ctrl+c":    tui.ActionCtrlC,
 				"ctrl+v":    tui.ActionOverlayPayload,
 				"ctrl+t":    tui.ActionIgnore,
+				"ctrl+y":    tui.ActionIgnore,
 				"esc":       tui.ActionCancelInput,
 				"enter":     tui.ActionSubmit,
 				"tab":       tui.ActionIgnore,
@@ -248,6 +255,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"ctrl+c":      tui.ActionCtrlC,
 				"ctrl+v":      tui.ActionOverlayPayload,
 				"ctrl+t":      tui.ActionToggleDrawer,
+				"ctrl+y":      tui.ActionCopy,
 				"esc":         tui.ActionBlurToCanvas,
 				"enter":       tui.ActionSubmit,
 				"shift+enter": tui.ActionInsertNewline,
@@ -292,6 +300,7 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 				"ctrl+c":      tui.ActionCtrlC,
 				"ctrl+v":      tui.ActionOverlayPayload,
 				"ctrl+t":      tui.ActionToggleDrawer,
+				"ctrl+y":      tui.ActionCopy,
 				"esc":         tui.ActionCanvasEsc,
 				"enter":       tui.ActionCanvasEnter,
 				"shift+enter": tui.ActionIgnore,
@@ -719,4 +728,321 @@ func TestKeyMapColumnsWideSortAndOverlayMatrix(t *testing.T) {
 			t.Errorf("overlay %v key '0' = %v, want ActionIgnore", ov, got)
 		}
 	}
+}
+
+func TestKeyMapCtrlYAllSevenModesIncludingOverlayColumns(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+	if got := km.Copy.Help(); got.Key != "ctrl+y" || got.Desc != "copy reply / row / view" {
+		t.Errorf("Copy.Help() = %+v, want {Key:ctrl+y Desc:copy reply / row / view}", got)
+	}
+
+	modes := []struct {
+		name    string
+		overlay tui.OverlayKind
+		focus   tui.FocusMode
+		want    tui.KeyAction
+	}{
+		{name: "OverlayPayload", overlay: tui.OverlayPayload, focus: tui.FocusCanvas, want: tui.ActionIgnore},
+		{name: "OverlayHelp", overlay: tui.OverlayHelp, focus: tui.FocusCanvas, want: tui.ActionIgnore},
+		{name: "OverlayColumns", overlay: tui.OverlayColumns, focus: tui.FocusCanvas, want: tui.ActionIgnore},
+		{name: "FocusCommand", overlay: tui.OverlayNone, focus: tui.FocusCommand, want: tui.ActionIgnore},
+		{name: "FocusFilter", overlay: tui.OverlayNone, focus: tui.FocusFilter, want: tui.ActionIgnore},
+		{name: "FocusChat", overlay: tui.OverlayNone, focus: tui.FocusChat, want: tui.ActionCopy},
+		{name: "FocusCanvas", overlay: tui.OverlayNone, focus: tui.FocusCanvas, want: tui.ActionCopy},
+	}
+
+	for _, tc := range modes {
+		if got := tui.ResolveKey(tc.overlay, tc.focus, keyMsg("ctrl+y"), km); got != tc.want {
+			t.Errorf("%s: ResolveKey(%v, %v, ctrl+y) = %v, want %v", tc.name, tc.overlay, tc.focus, got, tc.want)
+		}
+		if got := tui.ResolveKey(tc.overlay, tc.focus, keyMsg("ctrl+c"), km); got != tui.ActionCtrlC {
+			t.Errorf("%s: ResolveKey(%v, %v, ctrl+c) = %v, want ActionCtrlC", tc.name, tc.overlay, tc.focus, got)
+		}
+	}
+
+	// Verify overlays ignore ctrl+y even if prior focus was FocusChat.
+	for _, ov := range []tui.OverlayKind{tui.OverlayPayload, tui.OverlayHelp, tui.OverlayColumns} {
+		if got := tui.ResolveKey(ov, tui.FocusChat, keyMsg("ctrl+y"), km); got != tui.ActionIgnore {
+			t.Errorf("ResolveKey(%v, FocusChat, ctrl+y) = %v, want ActionIgnore", ov, got)
+		}
+	}
+
+	// Existing canvas single-key bindings and ctrl+c remain untouched.
+	untouched := []struct {
+		key  string
+		want tui.KeyAction
+	}{
+		{key: "y", want: tui.ActionYAML},
+		{key: "c", want: tui.ActionOpenColumns},
+		{key: "w", want: tui.ActionToggleWrap},
+		{key: "W", want: tui.ActionToggleWide},
+		{key: "shift+w", want: tui.ActionToggleWide},
+		{key: "s", want: tui.ActionCycleSort},
+		{key: "ctrl+c", want: tui.ActionCtrlC},
+	}
+	for _, tc := range untouched {
+		if got := tui.ResolveKey(tui.OverlayNone, tui.FocusCanvas, keyMsg(tc.key), km); got != tc.want {
+			t.Errorf("FocusCanvas %q = %v, want %v", tc.key, got, tc.want)
+		}
+	}
+
+	// HelpSections stays at exact 40/40 lines with merged enter/shift+enter and ctrl+y in Kopilot.
+	sections := tui.HelpSections(km)
+	totalLines := 0
+	var foundMerged, foundCopy bool
+	for i, sec := range sections {
+		if i > 0 {
+			totalLines++
+		}
+		totalLines++ // section title
+		for _, b := range sec.Bindings {
+			totalLines++
+			h := b.Help()
+			if sec.Title == "Kopilot" {
+				if strings.Contains(h.Key, "shift+enter") && len(h.Key) <= 18 {
+					foundMerged = true
+				}
+				if h.Key == "ctrl+y" {
+					foundCopy = true
+				}
+			}
+		}
+	}
+	if totalLines != 40 {
+		t.Errorf("HelpSections total lines = %d, want exact 40", totalLines)
+	}
+	if !foundMerged {
+		t.Errorf("Kopilot HelpSection missing merged enter/shift+enter binding with key len <= 18")
+	}
+	if !foundCopy {
+		t.Errorf("Kopilot HelpSection missing ctrl+y Copy binding")
+	}
+}
+
+func TestMarkdownCacheRenderSelectableSoftWrapMetadata(t *testing.T) {
+	t.Parallel()
+
+	cache := tui.NewMarkdownCache()
+	md := strings.Join([]string{
+		"Inspect **payments-api** pod in namespace `payments` and check [docs](https://example.com) for rollout guidance across the cluster.",
+		"",
+		"```bash",
+		"kubectl get pods -n payments",
+		"kubectl describe pod checkout-0 -n payments",
+		"```",
+		"",
+		"- Check pod restart counts",
+		"- Inspect cluster warning events",
+	}, "\n")
+
+	// Render populates cache; RenderSelectable must reuse the exact same cache entry (zero extra Glamour renders).
+	rendered := cache.Render("entry-wrap-1", md, 40)
+	if cache.RenderCount() != 1 || cache.CacheHits() != 0 {
+		t.Fatalf("after Render: renders=%d hits=%d, want 1/0", cache.RenderCount(), cache.CacheHits())
+	}
+
+	lines := cache.RenderSelectable("entry-wrap-1", md, 40)
+	if len(lines) == 0 {
+		t.Fatalf("RenderSelectable returned 0 lines (rendered=%q)", rendered)
+	}
+	if cache.RenderCount() != 1 || cache.CacheHits() < 1 {
+		t.Errorf("RenderSelectable must hit cache: renders=%d hits=%d, want 1/>=1", cache.RenderCount(), cache.CacheHits())
+	}
+
+	// Verify defensive copy: mutating returned slice does not corrupt cached metadata.
+	origFirst := lines[0]
+	lines[0].Styled = "MUTATED"
+	lines[0].WrapJoin = tui.WrapJoinHard
+	lines2 := cache.RenderSelectable("entry-wrap-1", md, 40)
+	if len(lines2) != len(lines) || lines2[0] != origFirst {
+		t.Errorf("RenderSelectable did not return defensive copy: got %+v, want %+v", lines2[0], origFirst)
+	}
+	lines = lines2
+
+	var (
+		proseContCount int
+		codeLine1Idx   = -1
+		codeLine2Idx   = -1
+		bulletLineIdxs []int
+		blankLineCount int
+	)
+	for i, ln := range lines {
+		assertNoUnsafeTerminalBytes(t, ln.Styled, true, true)
+		if tui.StripNonSGR(ln.Styled) != ln.Styled {
+			t.Errorf("line %d contains non-SGR bytes: %q", i, ln.Styled)
+		}
+		plain := tui.SanitizeMultiline(ln.Styled)
+		trim := strings.TrimSpace(plain)
+
+		if trim == "" {
+			blankLineCount++
+			if ln.WrapJoin != tui.WrapJoinNewline {
+				t.Errorf("blank line %d WrapJoin = %v, want WrapJoinNewline", i, ln.WrapJoin)
+			}
+			continue
+		}
+
+		if strings.Contains(trim, "kubectl get pods -n payments") {
+			codeLine1Idx = i
+		}
+		if strings.Contains(trim, "kubectl describe pod") {
+			codeLine2Idx = i
+		}
+		if strings.HasPrefix(trim, "•") || strings.HasPrefix(trim, "-") {
+			bulletLineIdxs = append(bulletLineIdxs, i)
+			if ln.WrapJoin != tui.WrapJoinNewline {
+				t.Errorf("bullet line %d (%q) WrapJoin = %v, want WrapJoinNewline", i, trim, ln.WrapJoin)
+			}
+		}
+		if ln.WrapJoin == tui.WrapJoinSpace {
+			proseContCount++
+			leadSpaces := len(plain) - len(strings.TrimLeft(plain, " "))
+			if ln.ContPrefixCols != leadSpaces || ln.ContPrefixCols <= 0 {
+				t.Errorf("prose continuation line %d (%q) ContPrefixCols=%d, want Glamour left margin %d (>0)", i, plain, ln.ContPrefixCols, leadSpaces)
+			}
+		}
+	}
+
+	if proseContCount == 0 {
+		t.Errorf("expected wrapped prose paragraph continuation rows with WrapJoinSpace, got 0 across lines:\n%#v", lines)
+	}
+	// Verify every continuation row of the first prose paragraph rejoins cleanly into a single logical line.
+	var firstParaLogical []string
+	for i, ln := range lines {
+		plain := strings.TrimRight(tui.SanitizeMultiline(ln.Styled), " ")
+		if i == 0 || ln.WrapJoin == tui.WrapJoinNewline {
+			firstParaLogical = append(firstParaLogical, plain)
+			continue
+		}
+		body := plain
+		if ln.ContPrefixCols > 0 && ln.ContPrefixCols <= len(body) {
+			body = body[ln.ContPrefixCols:]
+		}
+		sep := ""
+		if ln.WrapJoin == tui.WrapJoinSpace {
+			sep = " "
+		}
+		firstParaLogical[len(firstParaLogical)-1] += sep + body
+	}
+	foundFullFirstPara := false
+	for _, line := range firstParaLogical {
+		if strings.Contains(line, "Inspect payments-api pod in namespace") &&
+			strings.Contains(line, "for rollout guidance across the cluster.") {
+			foundFullFirstPara = true
+			break
+		}
+	}
+	if !foundFullFirstPara {
+		t.Errorf("wrapped prose paragraph with bold/inline-code/link did not rejoin into one logical line:\n%q", firstParaLogical)
+	}
+	if codeLine1Idx < 0 || codeLine2Idx < 0 {
+		t.Fatalf("missing fenced bash commands in RenderSelectable output: codeLine1=%d codeLine2=%d", codeLine1Idx, codeLine2Idx)
+	}
+	if lines[codeLine2Idx].WrapJoin != tui.WrapJoinNewline {
+		t.Errorf("second bash code line %d WrapJoin = %v, want WrapJoinNewline", codeLine2Idx, lines[codeLine2Idx].WrapJoin)
+	}
+	if len(bulletLineIdxs) < 2 {
+		t.Errorf("expected at least 2 bullet lines, got %v", bulletLineIdxs)
+	}
+	if blankLineCount == 0 {
+		t.Errorf("expected blank lines preserved with WrapJoinNewline")
+	}
+
+	// Nil receiver fallback must return non-nil SGR-clean SelectableLine slice.
+	var nilCache *tui.MarkdownCache
+	nilLines := nilCache.RenderSelectable("nil-id", "alpha\x1b]8;;https://evil\x07\nbeta", 40)
+	if len(nilLines) != 2 {
+		t.Fatalf("nil RenderSelectable len = %d, want 2", len(nilLines))
+	}
+	for i, ln := range nilLines {
+		if ln.WrapJoin != tui.WrapJoinNewline {
+			t.Errorf("nil line %d WrapJoin = %v, want WrapJoinNewline", i, ln.WrapJoin)
+		}
+		assertNoUnsafeTerminalBytes(t, ln.Styled, true, true)
+	}
+
+	t.Run("rejoining prose, hyphenated K8s token, heading, blockquote, numbered list, and tilde fence", func(t *testing.T) {
+		t.Parallel()
+		c := tui.NewMarkdownCache()
+		doc := strings.Join([]string{
+			"# Incident Summary",
+			"",
+			"Inspect pod payments-checkout-processor-canary-7d9f8b6c4-x2k9p with *high* _burst_ ~~old~~ metric container_cpu_usage_seconds_total in namespace payments right away.",
+			"",
+			"---",
+			"",
+			"> Warning: high memory pressure on node gke-prod-pool-1",
+			"",
+			"1. Drain affected node",
+			"2. Verify pod rescheduling",
+			"",
+			"~~~sh",
+			"kubectl top pods -n payments",
+			"kubectl get events -n payments",
+			"~~~",
+			"",
+			"| Pod | Status |",
+			"| --- | --- |",
+			"| api-0 | Ready |",
+			"| web-1 | CrashLoopBackOff |",
+		}, "\n")
+
+		sl := c.RenderSelectable("entry-wrap-2", doc, 36)
+		if len(sl) == 0 {
+			t.Fatal("RenderSelectable returned empty slice")
+		}
+
+		// Reconstruct logical lines from SelectableLine metadata to verify exact round-trip fidelity.
+		var logical []string
+		for i, ln := range sl {
+			assertNoUnsafeTerminalBytes(t, ln.Styled, true, true)
+			plain := strings.TrimRight(tui.SanitizeMultiline(ln.Styled), " ")
+			if i == 0 || ln.WrapJoin == tui.WrapJoinNewline {
+				logical = append(logical, plain)
+				continue
+			}
+			body := plain
+			if ln.ContPrefixCols > 0 && ln.ContPrefixCols <= len(body) {
+				body = body[ln.ContPrefixCols:]
+			}
+			sep := ""
+			if ln.WrapJoin == tui.WrapJoinSpace {
+				sep = " "
+			}
+			logical[len(logical)-1] += sep + body
+		}
+
+		var foundProse, foundHeading, foundQuote, foundNum1, foundNum2, foundCmd1, foundCmd2, foundRow1, foundRow2 bool
+		for _, line := range logical {
+			trim := strings.TrimSpace(line)
+			switch {
+			case strings.Contains(trim, "Incident Summary"):
+				foundHeading = true
+			case strings.Contains(trim, "payments-checkout-processor-canary-7d9f8b6c4-x2k9p") &&
+				strings.Contains(trim, "container_cpu_usage_seconds_total") &&
+				strings.Contains(trim, "in namespace payments right away."):
+				foundProse = true
+			case strings.Contains(trim, "Warning: high memory pressure"):
+				foundQuote = true
+			case strings.Contains(trim, "Drain affected node"):
+				foundNum1 = true
+			case strings.Contains(trim, "Verify pod rescheduling"):
+				foundNum2 = true
+			case strings.Contains(trim, "kubectl top pods -n payments") && !strings.Contains(trim, "kubectl get events"):
+				foundCmd1 = true
+			case strings.Contains(trim, "kubectl get events -n payments") && !strings.Contains(trim, "kubectl top pods"):
+				foundCmd2 = true
+			case strings.Contains(trim, "api-0") && strings.Contains(trim, "Ready") && !strings.Contains(trim, "web-1"):
+				foundRow1 = true
+			case strings.Contains(trim, "web-1") && strings.Contains(trim, "CrashLoopBackOff") && !strings.Contains(trim, "api-0"):
+				foundRow2 = true
+			}
+		}
+		if !foundHeading || !foundProse || !foundQuote || !foundNum1 || !foundNum2 || !foundCmd1 || !foundCmd2 || !foundRow1 || !foundRow2 {
+			t.Errorf("rejoined logical lines mismatch (heading=%v prose=%v quote=%v num1=%v num2=%v cmd1=%v cmd2=%v row1=%v row2=%v):\n%q",
+				foundHeading, foundProse, foundQuote, foundNum1, foundNum2, foundCmd1, foundCmd2, foundRow1, foundRow2, logical)
+		}
+	})
 }

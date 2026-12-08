@@ -439,3 +439,151 @@ func TestResolveCommandSubmit(t *testing.T) {
 		})
 	}
 }
+
+func TestCommandPaletteAndHelpIncludeNewSkillsAndSessionsUnderCeiling(t *testing.T) {
+	t.Parallel()
+
+	specs := tui.CommandSpecs()
+	byVerb := make(map[string]tui.CommandSpec, len(specs))
+	for _, sp := range specs {
+		byVerb[sp.Verb] = sp
+	}
+	for _, want := range []struct {
+		verb  string
+		alias string
+	}{
+		{verb: "new", alias: "clear"},
+		{verb: "skills"},
+		{verb: "sessions", alias: "session"},
+	} {
+		sp, ok := byVerb[want.verb]
+		if !ok {
+			t.Fatalf("CommandSpecs missing %q", want.verb)
+		}
+		if sp.Category != tui.CategoryAIAndPolicy {
+			t.Errorf("CommandSpec(%q).Category = %q, want %q", want.verb, sp.Category, tui.CategoryAIAndPolicy)
+		}
+		if want.alias != "" && !slices.Contains(sp.Aliases, want.alias) {
+			t.Errorf("CommandSpec(%q).Aliases = %v, missing %q", want.verb, sp.Aliases, want.alias)
+		}
+		m := tui.MatchPalette(want.verb, 0, tui.PaletteCacheData{})
+		if len(m.Candidates) == 0 || m.Candidates[0].Text != want.verb {
+			t.Errorf("MatchPalette(%q) top candidate = %+v, want %q", want.verb, m.Candidates, want.verb)
+		}
+		if want.alias != "" {
+			ma := tui.MatchPalette(want.alias, 0, tui.PaletteCacheData{})
+			if len(ma.Candidates) == 0 {
+				t.Errorf("MatchPalette(%q) returned 0 candidates", want.alias)
+			}
+		}
+	}
+
+	theme := tui.DefaultTheme()
+	lines := tui.RenderHelpCommands(theme, 40, 34)
+	if len(lines) == 0 || len(lines) > 34 {
+		t.Fatalf("RenderHelpCommands(40, 34) len = %d, want 1..34", len(lines))
+	}
+	joined := tui.SanitizeMultiline(strings.Join(lines, "\n"))
+	for _, want := range []string{"new / clear", "skills", "sessions", "refgrant", "sneg"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("RenderHelpCommands(40, 34) missing %q in:\n%s", want, joined)
+		}
+	}
+}
+
+func TestCommandPaletteAndHelpIncludeCopyUnderCeiling(t *testing.T) {
+	t.Parallel()
+
+	specs := tui.CommandSpecs()
+	var copySpec tui.CommandSpec
+	copyIdx, colsIdx := -1, -1
+	for i, sp := range specs {
+		switch sp.Verb {
+		case "cols":
+			colsIdx = i
+		case "copy":
+			copyIdx = i
+			copySpec = sp
+		}
+	}
+	if copyIdx < 0 {
+		t.Fatalf("CommandSpecs missing \"copy\"")
+	}
+	if colsIdx < 0 || colsIdx >= copyIdx {
+		t.Errorf("expected \"cols\" (idx=%d) ahead of \"copy\" (idx=%d) in CommandSpecs", colsIdx, copyIdx)
+	}
+	if copySpec.Category != tui.CategoryWorkspace {
+		t.Errorf("CommandSpec(\"copy\").Category = %q, want %q", copySpec.Category, tui.CategoryWorkspace)
+	}
+	if !copySpec.TakesArgs || copySpec.ArgKind != tui.ArgStatic {
+		t.Errorf("CommandSpec(\"copy\") TakesArgs=%v ArgKind=%q, want true/%q", copySpec.TakesArgs, copySpec.ArgKind, tui.ArgStatic)
+	}
+	wantArgs := []string{"code", "last", "all", "view"}
+	if !slices.Equal(copySpec.StaticArgs, wantArgs) {
+		t.Errorf("CommandSpec(\"copy\").StaticArgs = %v, want %v", copySpec.StaticArgs, wantArgs)
+	}
+	if len(copySpec.Summary) > 21 {
+		t.Errorf("CommandSpec(\"copy\").Summary %q len=%d > 21", copySpec.Summary, len(copySpec.Summary))
+	}
+
+	cache := tui.PaletteCacheData{}
+
+	coMatch := tui.MatchPalette("co", 0, cache)
+	var coTexts []string
+	for _, c := range coMatch.Candidates {
+		coTexts = append(coTexts, c.Text)
+	}
+	if !slices.Contains(coTexts, "cols") || !slices.Contains(coTexts, "copy") {
+		t.Errorf("MatchPalette(\"co\") = %v, want both \"cols\" and \"copy\"", coTexts)
+	}
+	if slices.Index(coTexts, "cols") >= slices.Index(coTexts, "copy") {
+		t.Errorf("MatchPalette(\"co\") = %v, want \"cols\" ahead of \"copy\"", coTexts)
+	}
+
+	copyMatch := tui.MatchPalette("copy", 0, cache)
+	if len(copyMatch.Candidates) == 0 || copyMatch.Candidates[0].Text != "copy" {
+		t.Fatalf("MatchPalette(\"copy\") top candidate = %+v, want \"copy\"", copyMatch.Candidates)
+	}
+
+	copyArgsMatch := tui.MatchPalette("copy ", 0, cache)
+	var gotArgs []string
+	for _, c := range copyArgsMatch.Candidates {
+		gotArgs = append(gotArgs, c.Text)
+	}
+	if !slices.Equal(gotArgs, wantArgs) {
+		t.Errorf("MatchPalette(\"copy \") = %v, want %v", gotArgs, wantArgs)
+	}
+
+	submitCases := []struct {
+		input    string
+		wantCmd  string
+		wantOpen bool
+	}{
+		{input: ":copy", wantCmd: ":copy", wantOpen: false},
+		{input: ":copy ", wantCmd: ":copy", wantOpen: false},
+		{input: ":copy c", wantCmd: ":copy code", wantOpen: false},
+	}
+	for _, tc := range submitCases {
+		gotCmd, gotOpen := tui.ResolveCommandSubmit(tc.input, 0, false, cache)
+		if gotCmd != tc.wantCmd || gotOpen != tc.wantOpen {
+			t.Errorf("ResolveCommandSubmit(%q, 0, false) = (%q, %v), want (%q, %v)", tc.input, gotCmd, gotOpen, tc.wantCmd, tc.wantOpen)
+		}
+	}
+
+	theme := tui.DefaultTheme()
+	lines := tui.RenderHelpCommands(theme, 40, 34)
+	if len(lines) == 0 || len(lines) > 34 {
+		t.Fatalf("RenderHelpCommands(40, 34) len = %d, want 1..34", len(lines))
+	}
+	for i, line := range lines {
+		if w := lipgloss.Width(line); w > 40 {
+			t.Errorf("RenderHelpCommands(40, 34) line %d width = %d > 40: %q", i, w, line)
+		}
+	}
+	joined := tui.SanitizeMultiline(strings.Join(lines, "\n"))
+	for _, want := range []string{"copy", "Copy pane/reply/code", "new / clear", "skills", "sessions", "refgrant", "sneg"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("RenderHelpCommands(40, 34) missing %q in:\n%s", want, joined)
+		}
+	}
+}

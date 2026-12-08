@@ -14,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/genai"
+
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
@@ -783,5 +787,329 @@ func TestModelManagerSwitchCloseRaceBusyRefusalAndSameProfileNoOp(t *testing.T) 
 	}
 	if mgr.DeepAgent() != nil {
 		t.Errorf("DeepAgent() after Close() = %v, want nil", mgr.DeepAgent())
+	}
+}
+
+type stubCompactionSummarizer struct {
+	calls atomic.Int32
+	fn    func(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error)
+}
+
+func (s *stubCompactionSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	s.calls.Add(1)
+	return s.fn(ctx, events)
+}
+
+func TestScrubbingSummarizerPreEgressBlockErrorScrubAndZeroLossDecline(t *testing.T) {
+	t.Parallel()
+
+	scrubber := redact.DefaultScrubber()
+
+	// 1. Input events are deep-cloned & scrubbed before reaching inner summarizer (originals untouched).
+	var seenInput string
+	inner := &stubCompactionSummarizer{
+		fn: func(_ context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+			if len(events) > 0 && events[0].Content != nil && len(events[0].Content.Parts) > 0 {
+				seenInput = events[0].Content.Parts[0].Text
+			}
+			return compaction.SummarizeResult{
+				Content: genai.NewContentFromText("Compacted summary with --tls-key=out_secret_777", genai.RoleModel),
+			}, nil
+		},
+	}
+	ss := &scrubbingSummarizer{inner: inner, scrubber: scrubber}
+	rawEv := session.NewEvent(context.Background(), "inv-1")
+	rawEv.Author = "user"
+	rawEv.Content = genai.NewContentFromText("Check pod with Authorization: Bearer sk-live-insecret1234567890", genai.RoleUser)
+
+	res, err := ss.SummarizeEvents(context.Background(), []*session.Event{rawEv})
+	if err != nil {
+		t.Fatalf("SummarizeEvents valid scrubbable: %v", err)
+	}
+	if strings.Contains(seenInput, "sk-live-insecret1234567890") {
+		t.Fatalf("inner summarizer received unredacted input: %q", seenInput)
+	}
+	if !strings.Contains(rawEv.Content.Parts[0].Text, "sk-live-insecret1234567890") {
+		t.Fatalf("scrubbingSummarizer mutated caller input event in place")
+	}
+	if res.Content == nil || len(res.Content.Parts) == 0 || strings.Contains(res.Content.Parts[0].Text, "out_secret_777") {
+		t.Fatalf("compacted output not scrubbed: %+v", res.Content)
+	}
+
+	// 2. Inner summarizer error containing secrets is scrubbed before returning.
+	errInner := &stubCompactionSummarizer{
+		fn: func(_ context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
+			return compaction.SummarizeResult{}, errors.New("upstream failed Authorization: Bearer err_tok_secret_999888")
+		},
+	}
+	ssErr := &scrubbingSummarizer{inner: errInner, scrubber: scrubber}
+	if _, err := ssErr.SummarizeEvents(context.Background(), []*session.Event{rawEv}); err == nil || strings.Contains(err.Error(), "err_tok_secret_999888") {
+		t.Fatalf("expected scrubbed error, got: %v", err)
+	}
+
+	// 3. Pre-egress HasUnredactedSecret check hard-blocks with zero inner calls when an unredacted token survives.
+	unredactablePre := &stubCompactionSummarizer{
+		fn: func(_ context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
+			return compaction.SummarizeResult{}, nil
+		},
+	}
+	ssPreBlock := &scrubbingSummarizer{
+		inner:          unredactablePre,
+		scrubber:       scrubber,
+		hasSecretCheck: func(s string) bool { return strings.Contains(s, "UNSCRUBBABLE_PRE") },
+	}
+	evPre := session.NewEvent(context.Background(), "inv-pre")
+	evPre.Content = genai.NewContentFromText("payload UNSCRUBBABLE_PRE", genai.RoleUser)
+	if _, err := ssPreBlock.SummarizeEvents(context.Background(), []*session.Event{evPre}); err == nil {
+		t.Fatalf("expected pre-egress block error")
+	}
+	if unredactablePre.calls.Load() != 0 {
+		t.Fatalf("pre-egress block must prevent inner summarizer call, got %d", unredactablePre.calls.Load())
+	}
+
+	// 4. Post-scrub secret hit declines compaction via error so ADK preserves raw history (zero data loss).
+	postInner := &stubCompactionSummarizer{
+		fn: func(_ context.Context, _ []*session.Event) (compaction.SummarizeResult, error) {
+			return compaction.SummarizeResult{
+				Content: genai.NewContentFromText("summary UNSCRUBBABLE_POST", genai.RoleModel),
+			}, nil
+		},
+	}
+	ssPostDecline := &scrubbingSummarizer{
+		inner:          postInner,
+		scrubber:       scrubber,
+		hasSecretCheck: func(s string) bool { return strings.Contains(s, "UNSCRUBBABLE_POST") },
+	}
+	evClean := session.NewEvent(context.Background(), "inv-ok")
+	evClean.Content = genai.NewContentFromText("normal pod event", genai.RoleUser)
+	if resDecl, err := ssPostDecline.SummarizeEvents(context.Background(), []*session.Event{evClean}); err == nil || resDecl.Content != nil {
+		t.Fatalf("expected post-scrub decline error with nil content, got res=%+v err=%v", resDecl, err)
+	}
+
+	// 5. Runtime.Analyze tolerates compaction.ErrCompaction gracefully, preserving the turn narrative
+	//    and appending a scrubbed compaction warning without failing the turn.
+	sessDir := filepath.Join(t.TempDir(), "sessions")
+	sessSvc, err := NewJSONLSessionService(sessDir, scrubber)
+	if err != nil {
+		t.Fatalf("NewJSONLSessionService: %v", err)
+	}
+	created, err := sessSvc.Create(context.Background(), &session.CreateRequest{
+		AppName:   defaultSessionAppName,
+		UserID:    defaultSessionUserID,
+		SessionID: "sess-comp-warn",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	baseTS := time.Now().UTC().Add(-20 * time.Minute)
+	for i := range 14 {
+		ev := session.NewEvent(context.Background(), "inv-seed")
+		ev.Timestamp = baseTS.Add(time.Duration(i) * time.Minute)
+		if i%2 == 0 {
+			ev.Author = "user"
+			ev.Content = genai.NewContentFromText("seed user question", genai.RoleUser)
+		} else {
+			ev.Author = "kais_kopilot"
+			ev.Content = genai.NewContentFromText("seed assistant reply", genai.RoleModel)
+			if i == 13 {
+				ev.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount: 30000,
+					TotalTokenCount:  30100,
+				}
+			}
+		}
+		if err := sessSvc.AppendEvent(context.Background(), created.Session, ev); err != nil {
+			t.Fatalf("AppendEvent(%d): %v", i, err)
+		}
+	}
+	var callNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := callNum.Add(1)
+		if n == 1 {
+			// Tail-retention compaction summarizer runs before the model turn and fails with an inline secret.
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`upstream summarizer error Authorization: Bearer comp_fail_secret_998877`))
+			return
+		}
+		// User turn model call succeeds cleanly after compaction degrades.
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Turn answer succeeded despite compaction error."}}],"usage":{"prompt_tokens":30000,"completion_tokens":20,"total_tokens":30020}}`))
+	}))
+	defer srv.Close()
+
+	rt, err := NewRuntime(context.Background(), RuntimeConfig{
+		AIConfig: config.AIConfig{
+			System2Profile: "local-comp",
+			Profiles: map[string]engine.ModelProfile{
+				"local-comp": {Name: "local-comp", Provider: engine.ProviderOpenAICompat, Model: "gemma-4-26b-a4b-it", BaseURL: srv.URL + "/v1"},
+			},
+		},
+		ContextManager: k8s.NewStaticContextManager("dev-gke"),
+		Scrubber:       scrubber,
+		SessionService: sessSvc,
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime compaction test: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	analyzeRes, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "continue check",
+		Workspace: engine.WorkspaceState{ClusterContext: "dev-gke", SessionID: "sess-comp-warn"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Runtime.Analyze must tolerate compaction failure gracefully, got err: %v", err)
+	}
+	if !strings.Contains(analyzeRes.Narrative, "Turn answer succeeded despite compaction error.") {
+		t.Fatalf("Narrative lost on compaction failure: %q", analyzeRes.Narrative)
+	}
+	if callNum.Load() < 2 {
+		t.Fatalf("expected compaction summarizer + user turn calls, got %d HTTP call(s)", callNum.Load())
+	}
+	histAfter, err := sessSvc.LoadSessionHistory(context.Background(), "sess-comp-warn", 50)
+	if err != nil || len(histAfter) < 15 {
+		t.Fatalf("failed compaction must preserve raw history intact, got len=%d err=%v", len(histAfter), err)
+	}
+	if strings.Contains(strings.Join(analyzeRes.Warnings, "\n"), "comp_fail_secret_998877") {
+		t.Fatalf("compaction warnings leaked secret: %v", analyzeRes.Warnings)
+	}
+
+	// 6. Direct safeSkillSource.ListResources confinement: lists references/ and assets/, rejects scripts/ and symlinks,
+	//    and enforces intra-root skill-dir symlink check.
+	skillRoot := t.TempDir()
+	skDir := filepath.Join(skillRoot, "demo-skill")
+	if err := os.MkdirAll(filepath.Join(skDir, "references"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(skDir, "assets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(skDir, "scripts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skDir, "SKILL.md"), []byte("---\nname: demo-skill\ndescription: Demo skill\n---\nInstructions.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skDir, "references", "ok.md"), []byte("ok ref"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skDir, "assets", "note.txt"), []byte("ok asset"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skDir, "scripts", "run.sh"), []byte("echo no"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("OUTSIDE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(outside, filepath.Join(skDir, "references", "escape.md"))
+
+	src := newSafeSkillSource(SkillsOptions{UserSkillsDir: skillRoot, Scrubber: scrubber}, scrubber)
+	refs, err := src.ListResources(context.Background(), "demo-skill", "references")
+	if err != nil || len(refs) != 1 || refs[0] != "references/ok.md" {
+		t.Fatalf("ListResources(references) = (%v, %v), want [references/ok.md] without symlink", refs, err)
+	}
+	assets, err := src.ListResources(context.Background(), "demo-skill", "assets")
+	if err != nil || len(assets) != 1 || assets[0] != "assets/note.txt" {
+		t.Fatalf("ListResources(assets) = (%v, %v), want [assets/note.txt]", assets, err)
+	}
+	if _, err := src.ListResources(context.Background(), "demo-skill", "scripts"); err == nil {
+		t.Fatalf("ListResources(scripts) must be rejected")
+	}
+	if _, err := src.ListResources(context.Background(), "demo-skill", "../"); err == nil {
+		t.Fatalf("ListResources(../) must be rejected")
+	}
+}
+
+func TestModelManagerDegradedStartupSurfacesSkillsSessionsAndSkillWarnings(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	sessDir := filepath.Join(tmp, "sessions")
+	skillsDir := filepath.Join(tmp, "skills")
+
+	// Seed 1 persisted session on disk.
+	seedSvc, err := NewJSONLSessionService(sessDir, redact.DefaultScrubber())
+	if err != nil {
+		t.Fatalf("seed session svc: %v", err)
+	}
+	cr, err := seedSvc.Create(context.Background(), &session.CreateRequest{AppName: "kais", UserID: "sre", SessionID: "tui-degraded-1"})
+	if err != nil {
+		t.Fatalf("seed Create: %v", err)
+	}
+	ev := session.NewEvent(context.Background(), "inv-d1")
+	ev.Author = "user"
+	ev.Content = genai.NewContentFromText("persisted before key missing", genai.RoleUser)
+	if err := seedSvc.AppendEvent(context.Background(), cr.Session, ev); err != nil {
+		t.Fatalf("seed AppendEvent: %v", err)
+	}
+
+	// Seed 1 valid custom skill and 1 malformed skill.
+	if err := os.MkdirAll(filepath.Join(skillsDir, "my-runbook"), 0o700); err != nil {
+		t.Fatalf("mkdir valid skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillsDir, "my-runbook", "SKILL.md"), []byte("---\nname: my-runbook\ndescription: Valid team runbook.\n---\n# Runbook\n"), 0o600); err != nil {
+		t.Fatalf("write valid skill: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(skillsDir, "broken-skill"), 0o700); err != nil {
+		t.Fatalf("mkdir broken skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillsDir, "broken-skill", "SKILL.md"), []byte("---\nname: [broken\n---\n"), 0o600); err != nil {
+		t.Fatalf("write broken skill: %v", err)
+	}
+
+	// Non-local Anthropic profile with NO API key -> degraded ErrMissingAPIKey startup (env-safe under GEMINI_API_KEY).
+	mgr, err := NewModelManager(context.Background(), ModelManagerConfig{
+		AIConfig: config.AIConfig{
+			System2Profile: "claude-no-key",
+			Profiles: map[string]engine.ModelProfile{
+				"claude-no-key": {Name: "claude-no-key", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", APIKeyEnv: "UNSET_TEST_KEY_FOR_DEGRADED_MGR"}, //nolint:gosec // env var name only, not a credential
+				"local-1":       {Name: "local-1", Provider: engine.ProviderOpenAICompat, Model: "gemma-4-26b-a4b-it", BaseURL: "http://127.0.0.1:11434/v1"},
+				"local-2":       {Name: "local-2", Provider: engine.ProviderOpenAICompat, Model: "gemma-4-26b-a4b-it", BaseURL: "http://127.0.0.1:11434/v1"},
+			},
+		},
+		SessionDir:    sessDir,
+		UserSkillsDir: skillsDir,
+	})
+	if !errors.Is(err, ErrMissingAPIKey) || mgr == nil {
+		t.Fatalf("NewModelManager degraded = (%v, %v), want non-nil mgr + ErrMissingAPIKey", mgr, err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	// Degraded ModelManager must still surface ListSkills, ListSessions, LoadSessionHistory, and skill StartupWarnings.
+	skillInfos := mgr.ListSkills()
+	foundCustom := false
+	for _, s := range skillInfos {
+		if s.Name == "my-runbook" && s.Source == "user" {
+			foundCustom = true
+		}
+	}
+	if !foundCustom || len(skillInfos) < 6 {
+		t.Fatalf("degraded ListSkills = %+v, want >= 6 including my-runbook", skillInfos)
+	}
+	if warns := strings.Join(mgr.StartupWarnings(), "\n"); !strings.Contains(warns, "broken-skill") {
+		t.Fatalf("degraded StartupWarnings missing broken-skill: %q", warns)
+	}
+	sessInfos, sErr := mgr.ListSessions(context.Background(), "tui-degraded-1")
+	if sErr != nil || len(sessInfos) != 1 || !sessInfos[0].Active {
+		t.Fatalf("degraded ListSessions = (%+v, %v), want 1 active session", sessInfos, sErr)
+	}
+	hist, hErr := mgr.LoadSessionHistory(context.Background(), "tui-degraded-1", 50)
+	if hErr != nil || len(hist) != 1 || !strings.Contains(hist[0].Content, "persisted before key missing") {
+		t.Fatalf("degraded LoadSessionHistory = (%+v, %v)", hist, hErr)
+	}
+
+	// SwitchKopilot between local-1 and local-2 must reuse the same shared lazy JSONLSessionService pointer.
+	if err := mgr.SwitchKopilot(context.Background(), "local-1"); err != nil {
+		t.Fatalf("SwitchKopilot(local-1): %v", err)
+	}
+	svc1 := mgr.currentRT().sessSvc
+	if err := mgr.SwitchKopilot(context.Background(), "local-2"); err != nil {
+		t.Fatalf("SwitchKopilot(local-2): %v", err)
+	}
+	svc2 := mgr.currentRT().sessSvc
+	if svc1 == nil || svc1 != svc2 || svc1 != mgr.sharedSessSvc {
+		t.Fatalf("SwitchKopilot did not reuse shared JSONLSessionService: svc1=%p svc2=%p shared=%p", svc1, svc2, mgr.sharedSessSvc)
 	}
 }

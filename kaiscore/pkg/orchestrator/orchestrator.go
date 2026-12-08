@@ -1,6 +1,6 @@
 // Package orchestrator implements the centralized middle layer: a Tier-0 local fast-path
-// for explicit commands and shortcuts, and an LLM-only natural-language path (optional
-// System 1 prefill router + System 2 ADK agent) over a single shared WorkspaceState.
+// for explicit commands and shortcuts, background System-1 view enrichment, and a direct
+// System-2 ADK conversational path over a single shared WorkspaceState.
 package orchestrator
 
 import (
@@ -24,10 +24,6 @@ const tier0Mode = "tier0-local"
 
 type payloadResetter interface {
 	ResetOutboundPayload()
-}
-
-type outboundReader interface {
-	LastOutboundPayload() string
 }
 
 // system2ToolNames advertises the System 2 tool surface to the optional System 1 router.
@@ -59,6 +55,8 @@ type Dependencies struct {
 	ModelManager      engine.ModelManager
 	DecisionRouter    engine.DecisionRouter
 	DeepAgent         engine.DeepAgent
+	SkillCatalog      engine.SkillCatalogProvider
+	SessionCatalog    engine.SessionCatalogProvider
 	PolicyGate        *policy.Gate
 	Scrubber          *redact.Scrubber
 	ClusterContext    string
@@ -98,7 +96,10 @@ type Orchestrator struct {
 	hasLastTable   bool
 }
 
-var _ engine.PaletteCacheProvider = (*Orchestrator)(nil)
+var (
+	_ engine.PaletteCacheProvider   = (*Orchestrator)(nil)
+	_ engine.SessionCatalogProvider = (*Orchestrator)(nil)
+)
 
 // New constructs a centralized Orchestrator; the workspace policy mode follows PolicyGate.
 func New(deps Dependencies) *Orchestrator {
@@ -308,6 +309,58 @@ func (o *Orchestrator) decisionRouter() engine.DecisionRouter {
 	return o.deps.DecisionRouter
 }
 
+func (o *Orchestrator) skillCatalog() engine.SkillCatalogProvider {
+	if o.deps.SkillCatalog != nil {
+		return o.deps.SkillCatalog
+	}
+	if sc, ok := o.deps.ModelManager.(engine.SkillCatalogProvider); ok && sc != nil {
+		return sc
+	}
+	if sc, ok := o.deepAgent().(engine.SkillCatalogProvider); ok && sc != nil {
+		return sc
+	}
+	return nil
+}
+
+func (o *Orchestrator) sessionCatalog() engine.SessionCatalogProvider {
+	if o.deps.SessionCatalog != nil {
+		return o.deps.SessionCatalog
+	}
+	if sc, ok := o.deps.ModelManager.(engine.SessionCatalogProvider); ok && sc != nil {
+		return sc
+	}
+	if sc, ok := o.deepAgent().(engine.SessionCatalogProvider); ok && sc != nil {
+		return sc
+	}
+	return nil
+}
+
+// ListSessions returns persisted Kopilot sessions sorted by recency via the configured SessionCatalogProvider.
+func (o *Orchestrator) ListSessions(ctx context.Context, activeSessionID string) ([]engine.SessionInfo, error) {
+	sc := o.sessionCatalog()
+	if sc == nil {
+		return nil, nil
+	}
+	return sc.ListSessions(ctx, activeSessionID)
+}
+
+// LoadSessionHistory returns scrubbed trailing conversation turns for sessionID via the configured SessionCatalogProvider.
+func (o *Orchestrator) LoadSessionHistory(ctx context.Context, sessionID string, maxMessages int) ([]engine.SessionMessage, error) {
+	if err := engine.ValidateSessionID(sessionID); err != nil {
+		return nil, err
+	}
+	sc := o.sessionCatalog()
+	if sc == nil {
+		return nil, nil
+	}
+	return sc.LoadSessionHistory(ctx, sessionID, maxMessages)
+}
+
+// InvalidatePending invalidates any pending HITL confirmation on the active confirmation agent.
+func (o *Orchestrator) InvalidatePending(reason string) {
+	o.invalidatePending(reason)
+}
+
 func (o *Orchestrator) isModelSwapBusy() bool {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
@@ -429,6 +482,11 @@ func (o *Orchestrator) Dispatch(ctx context.Context, act engine.Action, onDelta 
 	if err := act.Validate(); err != nil {
 		return nil, err
 	}
+	if sid := strings.TrimSpace(act.SessionID); sid != "" {
+		if err := engine.ValidateSessionID(sid); err != nil {
+			return nil, fmt.Errorf("invalid session ID %q: %w", sid, err)
+		}
+	}
 	ns := normalizeNamespace(act.Namespace)
 	if ns == "" {
 		ns = o.Workspace().Namespace
@@ -513,6 +571,8 @@ func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onD
 	view.Kind = engine.ViewDiffConfirmation
 	view.Tier = engine.TierSystem2Deep
 	view.RouterMode = formatRouterMode(res.Provider, res.Model)
+	view.AutoSwitchCanvas = true
+	view.SessionID = sessID
 	if res.Narrative != "" {
 		view.Narrative = res.Narrative
 	}
@@ -608,6 +668,10 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 		return o.handleModelCommand(ctx, act.Input)
 	case "policy", "mode":
 		return o.handlePolicyCommand(act.Input)
+	case "skills":
+		return o.handleSkillsCommand(act.Input)
+	case "sessions", "session":
+		return o.handleSessionsCommand(ctx, act)
 	}
 
 	cmd := parseCommand(act.Input, ns)
@@ -938,6 +1002,46 @@ func (o *Orchestrator) handlePolicyCommand(input string) (*engine.ViewSpec, erro
 	return view, nil
 }
 
+func (o *Orchestrator) handleSkillsCommand(input string) (*engine.ViewSpec, error) {
+	fields := strings.Fields(strings.TrimSpace(input))
+	if len(fields) > 1 {
+		f := fields[1]
+		if strings.HasPrefix(f, "-") {
+			return nil, fmt.Errorf("unknown skills flag %q", f)
+		}
+		return nil, fmt.Errorf("skills accepts no arguments (unexpected %q)", f)
+	}
+	var skills []engine.SkillInfo
+	if sc := o.skillCatalog(); sc != nil {
+		skills = sc.ListSkills()
+	}
+	view := engine.FormatSkillsView(skills, tier0Mode)
+	o.syncWorkspaceView(view)
+	return view, nil
+}
+
+func (o *Orchestrator) handleSessionsCommand(ctx context.Context, act engine.Action) (*engine.ViewSpec, error) {
+	fields := strings.Fields(strings.TrimSpace(act.Input))
+	if len(fields) > 1 {
+		f := fields[1]
+		if strings.HasPrefix(f, "-") {
+			return nil, fmt.Errorf("unknown sessions flag %q", f)
+		}
+		return nil, fmt.Errorf("sessions accepts no arguments (unexpected %q; use :session <id> in TUI or --session <id> in CLI)", f)
+	}
+	activeID := strings.TrimSpace(act.SessionID)
+	if activeID == "" {
+		activeID = strings.TrimSpace(o.Workspace().SessionID)
+	}
+	sessions, err := o.ListSessions(ctx, activeID)
+	if err != nil {
+		return nil, err
+	}
+	view := engine.FormatSessionsView(sessions, activeID, tier0Mode)
+	o.syncWorkspaceView(view)
+	return view, nil
+}
+
 func tier0Title(verb string, gvr engine.GVR, ns, ctxName string) string {
 	label := strings.ToUpper(verb)
 	switch {
@@ -1012,9 +1116,15 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 	turnID, startedCtx := o.beginAITurn(act.SessionID)
 	defer o.endAITurn(turnID)
 
+	ws := o.Workspace()
+	sessID := strings.TrimSpace(act.SessionID)
+	if sessID == "" {
+		sessID = strings.TrimSpace(ws.SessionID)
+	}
+
 	deepRes, err := da.Analyze(ctx, engine.DeepAnalysisRequest{
 		Query:       fmt.Sprintf("Diagnose %s/%s in namespace %s", targetRef.Resource, targetRef.Name, targetRef.Namespace),
-		Workspace:   o.Workspace(),
+		Workspace:   ws,
 		Turn0Health: healthRep,
 		Turn0Perf:   perfRep,
 		Turn0Graph:  bv,
@@ -1048,6 +1158,7 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 	}
 	view.Tier = engine.TierSystem2Deep
 	view.RouterMode = formatRouterMode(deepRes.Provider, deepRes.Model)
+	view.SessionID = sessID
 	if deepRes.Narrative != "" {
 		view.Narrative = deepRes.Narrative
 	}
@@ -1082,33 +1193,9 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 	if ns != "" {
 		ws.Namespace = ns
 	}
-
-	var dec *engine.DecisionResult
-	if dr := o.decisionRouter(); dr != nil {
-		res, err := dr.Route(ctx, engine.DecisionRequest{
-			Query:             query,
-			Workspace:         ws,
-			AvailableTools:    system2ToolNames,
-			EscalateThreshold: o.deps.EscalateThreshold,
-		})
-		s1Payload := o.s1Outbound(res, dr)
-		o.persistTurnPayload(turnID, startedCtx, s1Payload)
-		switch {
-		case err == nil:
-			dec = res
-		case errors.Is(err, engine.ErrDecisionUnavailable):
-			// System 1 is optional: proceed directly to System 2.
-		default:
-			return nil, err
-		}
-	}
-	if dec != nil && dec.MutationIntent {
-		if o.deps.PolicyGate == nil {
-			return nil, &policy.DeniedError{Context: ws.ClusterContext, Mode: engine.PolicyObserve, Action: "natural-language-mutation", Reason: "no policy gate configured; mutations fail closed"}
-		}
-		if err := o.deps.PolicyGate.CheckMutation(ws.ClusterContext, "natural-language-mutation"); err != nil {
-			return nil, err
-		}
+	sessID := strings.TrimSpace(act.SessionID)
+	if sessID == "" {
+		sessID = strings.TrimSpace(ws.SessionID)
 	}
 
 	deepRes, err := da.Analyze(ctx, engine.DeepAnalysisRequest{Query: query, Workspace: ws}, onDelta)
@@ -1121,14 +1208,10 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 		return nil, err
 	}
 
-	var (
-		view       *engine.ViewSpec
-		updateView *engine.ViewSpec
-	)
+	var view *engine.ViewSpec
 	if deepRes.CapturedView != nil {
 		cp := *deepRes.CapturedView
 		view = &cp
-		updateView = view
 	} else {
 		view = &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "kais AI Response"}
 	}
@@ -1137,14 +1220,15 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 		if view.Title == "kais AI Response" {
 			view.Title = fmt.Sprintf("Confirm Patch: %s", deepRes.PendingConfirmation.Target.FQN())
 		}
-		updateView = view
 	}
-	var decChips []engine.ActionChip
-	if dec != nil {
-		decChips = dec.Chips
-	}
+	autoSwitch := deepRes.AutoSwitchCanvas ||
+		deepRes.PendingConfirmation != nil ||
+		(deepRes.CapturedView != nil && deepRes.CapturedView.Kind == engine.ViewDiffConfirmation)
+
 	view.Tier = engine.TierSystem2Deep
 	view.RouterMode = formatRouterMode(deepRes.Provider, deepRes.Model)
+	view.AutoSwitchCanvas = autoSwitch
+	view.SessionID = sessID
 	if deepRes.Narrative != "" {
 		view.Narrative = deepRes.Narrative
 	}
@@ -1160,29 +1244,17 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 	if deepRes.ConfirmOutcome != "" {
 		view.ConfirmOutcome = deepRes.ConfirmOutcome
 	}
-	view.Chips = mergeChips(deepRes.SuggestedChips, decChips, view.Chips)
+	view.Chips = mergeChips(deepRes.SuggestedChips, view.Chips)
 	view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, view.Warnings, deepRes.Warnings)
 
-	if updateView != nil && !changed {
-		o.syncWorkspaceView(updateView)
-	} else {
-		var active *engine.ResourceRef
+	if autoSwitch {
 		if !changed {
-			active = act.Target
+			o.syncWorkspaceView(view)
+		} else {
+			o.updateWorkspace(view, nil)
 		}
-		o.updateWorkspace(updateView, active)
 	}
 	return view, nil
-}
-
-func (o *Orchestrator) s1Outbound(res *engine.DecisionResult, dr engine.DecisionRouter) string {
-	if res != nil && res.OutboundPayload != "" {
-		return res.OutboundPayload
-	}
-	if or, ok := dr.(outboundReader); ok && or != nil {
-		return or.LastOutboundPayload()
-	}
-	return ""
 }
 
 func (o *Orchestrator) outbound(res *engine.DeepAnalysisResult, da engine.DeepAgent) string {

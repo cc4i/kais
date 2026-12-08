@@ -638,3 +638,158 @@ func TestWorkspaceStateAndModelProfileInfoJSONOmitempty(t *testing.T) {
 		t.Fatalf("PaletteCache round-trip mismatch: %+v", rtPC)
 	}
 }
+
+func TestValidateSessionIDAndSanitizeSessionIDSegment(t *testing.T) {
+	t.Parallel()
+
+	validIDs := []string{
+		"tui-prod-gke-a1b2c3-1",
+		"tui-gke_multi-gke-ops_asia-southeast1_cluster-1c41a4-1-1",
+		"inc-4821",
+		"eks:us-east-1:prod@v1.34",
+		"a",
+		strings.Repeat("a", 128),
+	}
+	for _, id := range validIDs {
+		if err := engine.ValidateSessionID(id); err != nil {
+			t.Errorf("ValidateSessionID(%q) unexpected error: %v", id, err)
+		}
+	}
+
+	invalidIDs := []string{
+		"",
+		"   ",
+		"../etc/passwd",
+		"foo/../bar",
+		"foo..bar",
+		"foo/bar",
+		`foo\bar`,
+		"sess with space",
+		"sess\nnewline",
+		"-leading-dash",
+		".leading-dot",
+		"sess;rm -rf /",
+		strings.Repeat("a", 129),
+	}
+	for _, id := range invalidIDs {
+		if err := engine.ValidateSessionID(id); err == nil {
+			t.Errorf("ValidateSessionID(%q) expected error, got nil", id)
+		}
+	}
+
+	rawContexts := []string{
+		"arn:aws:eks:us-east-1:123456789012:cluster/prod",
+		"default/api-prod:6443/admin",
+		"  ../weird context name!!  ",
+		"...",
+		strings.Repeat("long-gke-context-", 12),
+	}
+	for _, ctx := range rawContexts {
+		seg := engine.SanitizeSessionIDSegment(ctx, 64)
+		if len(seg) == 0 || len(seg) > 64 {
+			t.Fatalf("SanitizeSessionIDSegment(%q, 64) = %q (len %d), want 1..64", ctx, seg, len(seg))
+		}
+		composed := "tui-" + seg + "-a1b2c3-1"
+		if err := engine.ValidateSessionID(composed); err != nil {
+			t.Errorf("composed session ID %q from %q failed ValidateSessionID: %v", composed, ctx, err)
+		}
+	}
+}
+
+func TestFormatSessionResumeCommand(t *testing.T) {
+	t.Parallel()
+
+	simple := engine.FormatSessionResumeCommand(engine.ResumeCommandOptions{
+		Binary:    "kais",
+		SessionID: "tui-prod-abc123-1",
+	})
+	if simple != "kais --session tui-prod-abc123-1" {
+		t.Fatalf("simple command = %q, want %q", simple, "kais --session tui-prod-abc123-1")
+	}
+
+	fullTUI := engine.FormatSessionResumeCommand(engine.ResumeCommandOptions{
+		Binary:     "kais",
+		SessionID:  "inc-4821",
+		Kubeconfig: "/tmp/my kube/config's",
+		Context:    "prod cluster",
+		Namespace:  "payments",
+		ConfigDir:  "/tmp/kais cfg",
+		ReadOnly:   true,
+		Airgapped:  true,
+	})
+	for _, want := range []string{
+		"kais ",
+		"--kubeconfig '/tmp/my kube/config'\\''s'",
+		"--context 'prod cluster'",
+		"-n payments",
+		"--config '/tmp/kais cfg'",
+		"--readonly",
+		"--airgapped",
+		"--session inc-4821",
+	} {
+		if !strings.Contains(fullTUI, want) {
+			t.Errorf("fullTUI %q missing %q", fullTUI, want)
+		}
+	}
+
+	cliCmd := engine.FormatSessionResumeCommand(engine.ResumeCommandOptions{
+		Binary:        "kais-cli",
+		Subcommand:    "ask",
+		SessionID:     "cli-prod-123456",
+		Context:       "prod-gke",
+		AllNamespaces: true,
+		QueryHint:     "<follow-up>",
+	})
+	wantCLI := `kais-cli --context prod-gke -A ask --session cli-prod-123456 "<follow-up>"`
+	if cliCmd != wantCLI {
+		t.Fatalf("cliCmd = %q, want %q", cliCmd, wantCLI)
+	}
+
+	sanitized := engine.FormatSessionResumeCommand(engine.ResumeCommandOptions{
+		Binary:    "kais",
+		Context:   "prod\nrm -rf /",
+		SessionID: "sess-1",
+	})
+	if strings.ContainsAny(sanitized, "\r\n") {
+		t.Fatalf("resume command must strip newlines: %q", sanitized)
+	}
+}
+
+func TestFormatSkillsViewAndFormatSessionsView(t *testing.T) {
+	t.Parallel()
+
+	sv := engine.FormatSkillsView([]engine.SkillInfo{
+		{Name: "crashloop-backoff", Source: "user (overrides builtin)", Description: "Custom crashloop runbook", Overrides: true},
+		{Name: "oomkill-triage", Source: "builtin", Description: "Diagnose OOMKill"},
+	}, "local-fast")
+	if sv.Kind != engine.ViewDynamicTable || len(sv.Columns) != 3 {
+		t.Fatalf("unexpected skills view: %+v", sv)
+	}
+	if sv.Columns[0].Name != "SKILL" || sv.Columns[1].Name != "SOURCE" || sv.Columns[2].Name != "DESCRIPTION" {
+		t.Fatalf("unexpected skills columns: %+v", sv.Columns)
+	}
+	if len(sv.Rows) != 2 || sv.Rows[0].Ref != nil || sv.Rows[0].ID != "crashloop-backoff" {
+		t.Fatalf("unexpected skills rows: %+v", sv.Rows)
+	}
+
+	now := time.Now().UTC().Add(-5 * time.Minute)
+	sessView := engine.FormatSessionsView([]engine.SessionInfo{
+		{ID: "tui-prod-abc-1", UpdatedAt: now, EventCount: 8, Preview: "why is checkout crashing", Active: true},
+		{ID: "inc-4821", UpdatedAt: now.Add(-2 * time.Hour), EventCount: 2, Preview: "check pvc pending"},
+	}, "tui-prod-abc-1", "local-fast")
+	if sessView.Kind != engine.ViewDynamicTable || len(sessView.Columns) != 5 {
+		t.Fatalf("unexpected sessions view: %+v", sessView)
+	}
+	wantCols := []string{"ACTIVE", "SESSION", "EVENTS", "UPDATED", "PREVIEW"}
+	for i, c := range wantCols {
+		if sessView.Columns[i].Name != c {
+			t.Errorf("col[%d] = %q, want %q", i, sessView.Columns[i].Name, c)
+		}
+	}
+	if len(sessView.Rows) != 2 || sessView.Rows[0].Ref != nil || sessView.Rows[0].ID != "tui-prod-abc-1" || sessView.Rows[0].Cells[0] != "*" {
+		t.Fatalf("unexpected sessions rows: %+v", sessView.Rows)
+	}
+	if sessView.Rows[1].Cells[0] != "" {
+		t.Errorf("inactive row ACTIVE cell = %q, want empty", sessView.Rows[1].Cells[0])
+	}
+}

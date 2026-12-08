@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
@@ -786,5 +787,78 @@ func TestAnalyzeWorkloadNetworkSignalsDegradedSourcesAndScrubbing(t *testing.T) 
 	}
 	if len(nonDPv2Rep.DegradedSources) != 0 {
 		t.Fatalf("expected empty DegradedSources when DegradedReason is empty, got %v", nonDPv2Rep.DegradedSources)
+	}
+}
+
+func TestExtractLogMetricsRecentLinesScrubsInlineKVAndBounds(t *testing.T) {
+	t.Parallel()
+
+	var sb strings.Builder
+	for i := 1; i <= 55; i++ {
+		switch i {
+		case 50:
+			sb.WriteString("goroutine 1 [running]: runtime panic without error keyword --tls-key=supersecretkey9988\n")
+		case 54:
+			sb.WriteString("startup config Authorization: Bearer sk-live-secret999999999999\n")
+		default:
+			sb.WriteString("INFO startup line ")
+			sb.WriteString(strings.Repeat("x", 30))
+			sb.WriteByte('\n')
+		}
+	}
+
+	rep, _, err := signals.ExtractLogMetrics(
+		strings.NewReader(sb.String()),
+		redact.DefaultScrubber(),
+		engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-0"},
+		5,
+	)
+	if err != nil {
+		t.Fatalf("ExtractLogMetrics: %v", err)
+	}
+	if len(rep.RecentLines) == 0 || len(rep.RecentLines) > 40 {
+		t.Fatalf("len(RecentLines) = %d, want 1..40", len(rep.RecentLines))
+	}
+	joined := strings.Join(rep.RecentLines, "\n")
+	if len(joined) > 8*1024 {
+		t.Fatalf("RecentLines byte size = %d, want <= 8192", len(joined))
+	}
+	if !strings.Contains(joined, "goroutine 1 [running]") {
+		t.Errorf("RecentLines missing trailing non-ERROR panic line: %v", rep.RecentLines)
+	}
+	for _, secret := range []string{"supersecretkey9988", "sk-live-secret999999999999"} {
+		if strings.Contains(joined, secret) {
+			t.Fatalf("RecentLines leaked secret %q: %s", secret, joined)
+		}
+	}
+
+	// Verify 8 KiB byte ceiling when lines are long.
+	var big strings.Builder
+	for i := range 35 {
+		big.WriteString("INFO ")
+		big.WriteString(strings.Repeat(string(rune('a'+(i%26))), 600))
+		big.WriteByte('\n')
+	}
+	bigRep, _, err := signals.ExtractLogMetrics(strings.NewReader(big.String()), redact.DefaultScrubber(), engine.ResourceRef{Name: "big"}, 5)
+	if err != nil {
+		t.Fatalf("ExtractLogMetrics big: %v", err)
+	}
+	totalBytes := 0
+	for _, l := range bigRep.RecentLines {
+		totalBytes += len(l)
+	}
+	if len(bigRep.RecentLines) == 0 || totalBytes > 8*1024 {
+		t.Fatalf("big RecentLines count=%d bytes=%d, want >0 and <=8192", len(bigRep.RecentLines), totalBytes)
+	}
+
+	// Single >8 KiB line with multi-byte UTF-8 runes must truncate strictly on a UTF-8 rune boundary.
+	singleUTF8 := "INFO " + strings.Repeat("🔥", 2500) + "\n"
+	utf8Rep, _, err := signals.ExtractLogMetrics(strings.NewReader(singleUTF8), redact.DefaultScrubber(), engine.ResourceRef{Name: "utf8"}, 5)
+	if err != nil {
+		t.Fatalf("ExtractLogMetrics singleUTF8: %v", err)
+	}
+	if len(utf8Rep.RecentLines) != 1 || len(utf8Rep.RecentLines[0]) > 8*1024 || !utf8.ValidString(utf8Rep.RecentLines[0]) {
+		t.Fatalf("single >8 KiB UTF-8 line cut invalidly: len=%d bytes=%d valid=%v",
+			len(utf8Rep.RecentLines), len(utf8Rep.RecentLines[0]), utf8.ValidString(utf8Rep.RecentLines[0]))
 	}
 }

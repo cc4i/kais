@@ -320,7 +320,7 @@ func buildProposePatchTool(d toolDeps) (tool.Tool, error) {
 			Tier:        engine.TierSystem2Deep,
 			DiffPreview: preview,
 			AuditID:     rec.ID,
-		})
+		}, true, nil)
 		return map[string]any{
 			"auditId":       rec.ID,
 			"dryRunPassed":  preview.DryRunPassed,
@@ -437,7 +437,7 @@ func handleApplyPatchTurn1(ctx adkagent.Context, d toolDeps, args patchToolArgs)
 		return nil, errors.New("another patch confirmation is already pending")
 	}
 
-	d.sc.capture(buildPendingView(staged, d.scrubber))
+	d.sc.capture(buildPendingView(staged, d.scrubber), true, nil)
 
 	return map[string]any{
 		"status":         "awaiting_confirmation",
@@ -834,7 +834,7 @@ func (r *Runtime) ConfirmPending(
 	}
 
 	r.guard.ResetTurn()
-	r.session.takeCaptured()
+	_, _, _ = r.session.takeCaptured()
 	r.session.setPatchLatched(r.cfg.PolicyGate != nil && !r.cfg.PolicyGate.ReadOnly())
 	defer r.session.setPatchLatched(false)
 
@@ -931,19 +931,21 @@ func (r *Runtime) ConfirmPending(
 	}
 
 	res := &engine.DeepAnalysisResult{
-		Narrative:      exec.narrative,
-		Provider:       r.activeProfile.Provider,
-		Model:          r.activeProfile.Model,
-		UsedSkills:     append([]string(nil), r.skillNames...),
-		ToolCalls:      r.guard.ToolCalls(),
-		SuggestedChips: exec.suggestedChips,
-		AuditID:        exec.auditID,
-		CapturedView:   exec.capturedView,
-		ActiveContext:  r.session.ClusterContext(),
-		ActivePolicy:   activePolicy,
-		Rollout:        exec.rollout,
-		ConfirmOutcome: exec.outcome,
-		Warnings:       r.MCPWarnings(),
+		Narrative:        exec.narrative,
+		Provider:         r.activeProfile.Provider,
+		Model:            r.activeProfile.Model,
+		UsedSkills:       r.guard.UsedSkills(),
+		LoadedSkills:     append([]string(nil), r.skillNames...),
+		ToolCalls:        r.guard.ToolCalls(),
+		SuggestedChips:   exec.suggestedChips,
+		AuditID:          exec.auditID,
+		CapturedView:     exec.capturedView,
+		AutoSwitchCanvas: true,
+		ActiveContext:    r.session.ClusterContext(),
+		ActivePolicy:     activePolicy,
+		Rollout:          exec.rollout,
+		ConfirmOutcome:   exec.outcome,
+		Warnings:         r.MCPWarnings(),
 	}
 	if exec.conflictErr != nil {
 		return res, exec.conflictErr

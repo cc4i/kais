@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ type CallbackGuard struct {
 	mu                  sync.RWMutex
 	lastOutboundPayload string
 	toolCalls           []string
+	usedSkills          []string
 	turnGen             uint64
 	activeTurnGen       uint64
 }
@@ -57,20 +59,34 @@ func (g *CallbackGuard) ToolCalls() []string {
 	return out
 }
 
+// UsedSkills returns deduplicated skill names invoked via load_skill during the current turn in call order.
+func (g *CallbackGuard) UsedSkills() []string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if len(g.usedSkills) == 0 {
+		return nil
+	}
+	out := make([]string, len(g.usedSkills))
+	copy(out, g.usedSkills)
+	return out
+}
+
 // ResetToolCalls clears per-turn recorded tool call names.
 func (g *CallbackGuard) ResetToolCalls() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.toolCalls = nil
+	g.usedSkills = nil
 }
 
-// ResetTurn clears per-turn recorded tool calls and prior outbound payload and arms a new turn generation.
+// ResetTurn clears per-turn recorded tool calls, invoked skills, and prior outbound payload and arms a new turn generation.
 func (g *CallbackGuard) ResetTurn() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.turnGen++
 	g.activeTurnGen = g.turnGen
 	g.toolCalls = nil
+	g.usedSkills = nil
 	g.lastOutboundPayload = ""
 }
 
@@ -89,19 +105,32 @@ func (g *CallbackGuard) liveContext() string {
 	return g.session.ClusterContext()
 }
 
-func scrubAndInspectContents(contents []*genai.Content, scrubber *redact.Scrubber) (string, error) {
+const maxInspectorPayloadBytes = 128 * 1024
+
+func scrubAndInspectRequest(req *model.LLMRequest, scrubber *redact.Scrubber) (string, error) {
 	if scrubber == nil {
 		scrubber = redact.DefaultScrubber()
 	}
-	for _, content := range contents {
+	if req == nil {
+		return "", nil
+	}
+	var sysContent *genai.Content
+	if req.Config != nil && req.Config.SystemInstruction != nil {
+		sysContent = req.Config.SystemInstruction
+		scrubContentInPlace(sysContent, scrubber)
+	}
+	for _, content := range req.Contents {
 		scrubContentInPlace(content, scrubber)
 	}
-	serialized, err := serializeContentsForInspector(contents)
+	serialized, err := serializeRequestForInspector(req)
 	if err != nil {
 		return "", fmt.Errorf("serialize outbound LLM payload: %w", err)
 	}
 	var leaves []string
-	collectInspectableStrings(contents, &leaves)
+	if sysContent != nil {
+		collectInspectableStrings([]*genai.Content{sysContent}, &leaves)
+	}
+	collectInspectableStrings(req.Contents, &leaves)
 	for _, s := range leaves {
 		if scrubber.HasUnredactedSecret(s) {
 			return "", errors.New("before-model safety gate blocked outbound request containing unredacted secret")
@@ -118,14 +147,15 @@ func secretOnlyBeforeModelCallback(scrubber *redact.Scrubber) llmagent.BeforeMod
 		if req == nil {
 			return nil, nil
 		}
-		_, err := scrubAndInspectContents(req.Contents, scrubber)
+		_, err := scrubAndInspectRequest(req, scrubber)
 		return nil, err
 	}
 }
 
-// BeforeModelCallback scrubs every text, thought, function-call argument, and function response
-// in place, captures a clean sanitized payload (masking opaque ThoughtSignature bytes) for Ctrl-V,
-// and blocks egress if any inspectable field still contains an unredacted secret.
+// BeforeModelCallback scrubs SystemInstruction and every text, thought, function-call argument,
+// function response, and code/file part in place, captures a clean bounded JSON payload (masking
+// opaque ThoughtSignature bytes) for Ctrl-V, and blocks egress if any inspectable field still
+// contains an unredacted secret.
 func (g *CallbackGuard) BeforeModelCallback() llmagent.BeforeModelCallback {
 	return func(agentCtx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 		if agentCtx != nil && agentCtx.Err() != nil {
@@ -134,7 +164,7 @@ func (g *CallbackGuard) BeforeModelCallback() llmagent.BeforeModelCallback {
 		if req == nil {
 			return nil, nil
 		}
-		serialized, err := scrubAndInspectContents(req.Contents, g.scrubber)
+		serialized, err := scrubAndInspectRequest(req, g.scrubber)
 		if err != nil {
 			return nil, err
 		}
@@ -166,40 +196,139 @@ type inspectorContent struct {
 	Parts []inspectorPart `json:"parts,omitempty"`
 }
 
-func serializeContentsForInspector(contents []*genai.Content) (string, error) {
-	view := make([]inspectorContent, 0, len(contents))
-	for _, c := range contents {
-		if c == nil {
+type inspectorPayload struct {
+	SystemInstruction *inspectorContent  `json:"systemInstruction,omitempty"`
+	Tools             []string           `json:"tools"`
+	Contents          []inspectorContent `json:"contents"`
+}
+
+func buildInspectorContent(c *genai.Content) inspectorContent {
+	ic := inspectorContent{Role: c.Role, Parts: make([]inspectorPart, 0, len(c.Parts))}
+	for _, p := range c.Parts {
+		if p == nil {
 			continue
 		}
-		ic := inspectorContent{Role: c.Role, Parts: make([]inspectorPart, 0, len(c.Parts))}
-		for _, p := range c.Parts {
-			if p == nil {
+		ip := inspectorPart{
+			Text:                p.Text,
+			Thought:             p.Thought,
+			FunctionCall:        p.FunctionCall,
+			FunctionResponse:    p.FunctionResponse,
+			ExecutableCode:      p.ExecutableCode,
+			CodeExecutionResult: p.CodeExecutionResult,
+			FileData:            p.FileData,
+		}
+		if len(p.ThoughtSignature) > 0 {
+			ip.ThoughtSignature = fmt.Sprintf("<GEMINI_THOUGHT_SIGNATURE:%d bytes>", len(p.ThoughtSignature))
+		}
+		ic.Parts = append(ic.Parts, ip)
+	}
+	return ic
+}
+
+func collectDeclaredToolNames(req *model.LLMRequest) []string {
+	seen := make(map[string]bool)
+	for name := range req.Tools {
+		if t := strings.TrimSpace(name); t != "" {
+			seen[t] = true
+		}
+	}
+	if req.Config != nil {
+		for _, gt := range req.Config.Tools {
+			if gt == nil {
 				continue
 			}
-			ip := inspectorPart{
-				Text:                p.Text,
-				Thought:             p.Thought,
-				FunctionCall:        p.FunctionCall,
-				FunctionResponse:    p.FunctionResponse,
-				ExecutableCode:      p.ExecutableCode,
-				CodeExecutionResult: p.CodeExecutionResult,
-				FileData:            p.FileData,
+			for _, fd := range gt.FunctionDeclarations {
+				if fd != nil {
+					if n := strings.TrimSpace(fd.Name); n != "" {
+						seen[n] = true
+					}
+				}
 			}
-			if len(p.ThoughtSignature) > 0 {
-				ip.ThoughtSignature = fmt.Sprintf("<GEMINI_THOUGHT_SIGNATURE:%d bytes>", len(p.ThoughtSignature))
-			}
-			ic.Parts = append(ic.Parts, ip)
 		}
-		view = append(view, ic)
 	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func encodeInspectorPayload(p inspectorPayload) (string, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(view); err != nil {
+	if err := enc.Encode(p); err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(buf.String()), nil
+}
+
+func clampInspectorContentStrings(ic *inspectorContent, maxPartLen int) {
+	if ic == nil {
+		return
+	}
+	for i := range ic.Parts {
+		p := &ic.Parts[i]
+		if len(p.Text) > maxPartLen {
+			cut, _ := truncateUTF8(p.Text, maxPartLen)
+			p.Text = cut + "... [truncated for inspector]"
+		}
+		if p.FunctionCall != nil && maxPartLen <= 512 {
+			p.FunctionCall = &genai.FunctionCall{ID: p.FunctionCall.ID, Name: p.FunctionCall.Name}
+		}
+		if p.FunctionResponse != nil && maxPartLen <= 512 {
+			p.FunctionResponse = &genai.FunctionResponse{ID: p.FunctionResponse.ID, Name: p.FunctionResponse.Name}
+		}
+	}
+}
+
+func serializeRequestForInspector(req *model.LLMRequest) (string, error) {
+	p := inspectorPayload{
+		Tools:    collectDeclaredToolNames(req),
+		Contents: make([]inspectorContent, 0, len(req.Contents)),
+	}
+	if req.Config != nil && req.Config.SystemInstruction != nil {
+		ic := buildInspectorContent(req.Config.SystemInstruction)
+		p.SystemInstruction = &ic
+	}
+	for _, c := range req.Contents {
+		if c == nil {
+			continue
+		}
+		p.Contents = append(p.Contents, buildInspectorContent(c))
+	}
+
+	encoded, err := encodeInspectorPayload(p)
+	if err != nil || len(encoded) <= maxInspectorPayloadBytes {
+		return encoded, err
+	}
+
+	// Progressively truncate part payloads while keeping strict valid JSON <= 128 KiB.
+	for _, limit := range []int{8192, 2048, 512, 160} {
+		clampInspectorContentStrings(p.SystemInstruction, limit)
+		for i := range p.Contents {
+			clampInspectorContentStrings(&p.Contents[i], limit)
+		}
+		encoded, err = encodeInspectorPayload(p)
+		if err != nil || len(encoded) <= maxInspectorPayloadBytes {
+			return encoded, err
+		}
+	}
+
+	for len(p.Contents) > 1 {
+		p.Contents = p.Contents[len(p.Contents)/2:]
+		encoded, err = encodeInspectorPayload(p)
+		if err != nil || len(encoded) <= maxInspectorPayloadBytes {
+			return encoded, err
+		}
+	}
+	if len(encoded) > maxInspectorPayloadBytes {
+		p.SystemInstruction = nil
+		p.Contents = []inspectorContent{{Role: "system", Parts: []inspectorPart{{Text: "[payload truncated to fit 128 KiB inspector cap]"}}}}
+		return encodeInspectorPayload(p)
+	}
+	return encoded, nil
 }
 
 // collectInspectableStrings walks user/model text (including Thought text), function calls/responses,
@@ -337,13 +466,20 @@ func (g *CallbackGuard) BeforeToolCallback() llmagent.BeforeToolCallback {
 // Turn-2 confirmation executions enforce SkipSummarization=true while preserving tool-denied audits
 // for *policy.DeniedError and suppressing duplicate tool-read/tool-error noise.
 func (g *CallbackGuard) AfterToolCallback() llmagent.AfterToolCallback {
-	return func(toolCtx agent.Context, t tool.Tool, _ map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
+	return func(toolCtx agent.Context, t tool.Tool, args map[string]any, result map[string]any, toolErr error) (map[string]any, error) {
 		tName := "unknown"
 		if t != nil {
 			tName = t.Name()
 		}
 		g.mu.Lock()
 		g.toolCalls = append(g.toolCalls, tName)
+		if tName == "load_skill" && args != nil {
+			if rawName, ok := args["name"].(string); ok {
+				if clean := strings.TrimSpace(rawName); clean != "" {
+					g.usedSkills = appendUniqueString(g.usedSkills, clean)
+				}
+			}
+		}
 		g.mu.Unlock()
 
 		if result != nil {
@@ -432,6 +568,9 @@ func scrubViewSpec(v *engine.ViewSpec, s *redact.Scrubber) {
 		for i := range l.Clusters {
 			l.Clusters[i].Signature = scrubTextFull(l.Clusters[i].Signature, s)
 			l.Clusters[i].SampleLine = scrubTextFull(l.Clusters[i].SampleLine, s)
+		}
+		for i := range l.RecentLines {
+			l.RecentLines[i] = scrubTextFull(l.RecentLines[i], s)
 		}
 	}
 	if p := v.Performance; p != nil {
@@ -548,5 +687,8 @@ func scrubBlastRadiusInPlace(g *engine.BlastRadiusView, s *redact.Scrubber) {
 	}
 	for i := range g.Affected {
 		g.Affected[i].Name = scrubTextFull(g.Affected[i].Name, s)
+	}
+	for i := range g.PDBBlockers {
+		g.PDBBlockers[i].Name = scrubTextFull(g.PDBBlockers[i].Name, s)
 	}
 }

@@ -1702,8 +1702,10 @@ func TestRenderHelpOverlayExact40LineCeiling(t *testing.T) {
 		t.Fatalf("HelpOverlay TotalLines = %d, want exact 40/40", res96.TotalLines)
 	}
 	plain := tui.SanitizeMultiline(res96.Content)
-	if !strings.Contains(plain, "c/W/s") {
-		t.Errorf("HelpOverlay missing c/W/s binding:\n%s", plain)
+	for _, want := range []string{"c/W/s", "ctrl+y", "shift+enter"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("HelpOverlay missing %q binding:\n%s", want, plain)
+		}
 	}
 
 	res46 := tui.RenderHelpOverlay(km, 0, theme, 96, 46)
@@ -2168,5 +2170,624 @@ func TestFlowsCommandParsingSortAndPaneTitles(t *testing.T) {
 	}, tui.CanvasState{Cursor: 99}, theme, 50, 10).Content)
 	if strings.ReplaceAll(vFwd, "FORWARDED", "VERDICT__") == strings.ReplaceAll(vDrop, "DROPPED", "VERDICT__") {
 		t.Errorf("expected VERDICT FORWARDED vs DROPPED to emit distinct SGR styling regardless of row.Severity")
+	}
+}
+
+func TestWrapTextPreserveIndentWithMetaSoftAndHardWraps(t *testing.T) {
+	t.Parallel()
+
+	if got := tui.WrapTextPreserveIndentWithMetaForTest("abc", 0); got != nil {
+		t.Fatalf("width=0 got %v, want nil", got)
+	}
+
+	// Word wrap + hard mid-token wrap preserving continuation indent metadata.
+	src := "    ERROR payments-api failed-connection-to-primary-database-node-0.internal:5432 now"
+	lines := tui.WrapTextPreserveIndentWithMetaForTest(src, 30)
+	if len(lines) < 4 {
+		t.Fatalf("expected >= 4 wrapped lines, got %d (%+v)", len(lines), lines)
+	}
+	if lines[0].WrapJoin != tui.WrapJoinNewline || lines[0].ContPrefixCols != 0 {
+		t.Errorf("line 0 meta = (%v, %d), want (WrapJoinNewline, 0)", lines[0].WrapJoin, lines[0].ContPrefixCols)
+	}
+	hasSpace := false
+	hasHard := false
+	for i := 1; i < len(lines); i++ {
+		if lines[i].WrapJoin == tui.WrapJoinSpace {
+			hasSpace = true
+		}
+		if lines[i].WrapJoin == tui.WrapJoinHard {
+			hasHard = true
+		}
+		if lines[i].ContPrefixCols != 4 {
+			t.Errorf("line %d ContPrefixCols = %d, want 4 (%q)", i, lines[i].ContPrefixCols, lines[i].Styled)
+		}
+	}
+	if !hasSpace || !hasHard {
+		t.Errorf("expected both WrapJoinSpace (%v) and WrapJoinHard (%v) in %+v", hasSpace, hasHard, lines)
+	}
+	if rejoined := tui.ExtractSelectionForTest(lines, 0, 0, len(lines)-1, 100); rejoined != src {
+		t.Errorf("rejoined = %q, want exact %q", rejoined, src)
+	}
+
+	// Narrow CJK wrapping: line 0 drops indent via cur="" fallback (ContPrefixCols=0),
+	// continuation rows fit 1 CJK rune after 1-col contIndent (ContPrefixCols=1), and rejoining is lossless.
+	cjk := "  日本語テスト"
+	cjkLines := tui.WrapTextPreserveIndentWithMetaForTest(cjk, 3)
+	if len(cjkLines) < 3 {
+		t.Fatalf("expected >= 3 CJK wrapped lines, got %d", len(cjkLines))
+	}
+	if cjkLines[0].WrapJoin != tui.WrapJoinNewline || cjkLines[0].ContPrefixCols != 0 {
+		t.Errorf("cjk line 0 = (%v, %d), want (Newline, 0)", cjkLines[0].WrapJoin, cjkLines[0].ContPrefixCols)
+	}
+	for i := 1; i < len(cjkLines); i++ {
+		if cjkLines[i].WrapJoin != tui.WrapJoinHard || cjkLines[i].ContPrefixCols != 1 {
+			t.Errorf("cjk line %d = (%v, %d), want (WrapJoinHard, 1)", i, cjkLines[i].WrapJoin, cjkLines[i].ContPrefixCols)
+		}
+	}
+	if rejoined := tui.ExtractSelectionForTest(cjkLines, 0, 0, len(cjkLines)-1, 10); rejoined != "日本語テスト" {
+		t.Errorf("rejoined CJK = %q, want %q", rejoined, "日本語テスト")
+	}
+
+	// Width=1 single-wide-rune fallback keeps ContPrefixCols=0 and advances cleanly.
+	narrowCJK := tui.WrapTextPreserveIndentWithMetaForTest("日本語", 1)
+	if len(narrowCJK) != 3 {
+		t.Fatalf("width=1 CJK lines = %d, want 3", len(narrowCJK))
+	}
+	if rejoined := tui.ExtractSelectionForTest(narrowCJK, 0, 0, len(narrowCJK)-1, 10); rejoined != "日本語" {
+		t.Errorf("width=1 rejoined CJK = %q, want %q", rejoined, "日本語")
+	}
+
+	// Explicit newlines stay WrapJoinNewline.
+	multi := tui.WrapTextPreserveIndentWithMetaForTest("line1\n\nline2", 40)
+	if len(multi) != 3 {
+		t.Fatalf("multi len = %d, want 3", len(multi))
+	}
+	for i, l := range multi {
+		if l.WrapJoin != tui.WrapJoinNewline {
+			t.Errorf("multi[%d].WrapJoin = %v, want WrapJoinNewline", i, l.WrapJoin)
+		}
+	}
+}
+
+func TestRenderCanvasSelectableLinesParityAndBoxedBoundaries(t *testing.T) {
+	t.Parallel()
+
+	theme := tui.DefaultTheme()
+
+	assertParity := func(t *testing.T, name string, view *engine.ViewSpec, state tui.CanvasState, w, h int) []tui.SelectableLine {
+		t.Helper()
+		sel, res := tui.RenderCanvasSelectableLinesForTest(view, state, theme, w, h)
+		wantRes := tui.RenderCanvas(view, state, theme, w, h)
+		if res != wantRes {
+			t.Errorf("%s: RenderResult mismatch: got %+v, want %+v", name, res, wantRes)
+		}
+		joined := make([]string, len(sel))
+		for i, l := range sel {
+			joined[i] = l.Styled
+		}
+		if gotContent := strings.Join(joined, "\n"); gotContent != res.Content {
+			t.Errorf("%s: SelectableLine slice does not match RenderCanvas line-for-line", name)
+		}
+		return sel
+	}
+
+	// Nil view and unsupported ViewKind parity.
+	assertParity(t, "nil-view", nil, tui.CanvasState{}, 60, 10)
+	assertParity(t, "unknown-kind", &engine.ViewSpec{Kind: engine.ViewKind("custom"), Title: "Custom"}, tui.CanvasState{}, 60, 10)
+
+	// 1. ViewLogAnomaly: wrapped 140-char log line rejoins cleanly, while boxed ERROR CLUSTERS stays WrapJoinNewline.
+	longLog := "2026-12-07T10:00:00Z ERROR payments-api-7d9f8b6c4-x2k9p failed connecting to upstream-database-primary-0.payments.svc.cluster.local:5432 timeout=5000ms"
+	logView := &engine.ViewSpec{
+		Kind:      engine.ViewLogAnomaly,
+		Title:     "Logs: payments/payments-api-7d9f8b6c4-x2k9p",
+		Tier:      engine.TierLocalFast,
+		Narrative: longLog + "\nsecond explicit log line",
+		LogAnomalies: &engine.LogAnomalyReport{
+			Target:          engine.ResourceRef{Resource: "pods", Namespace: "payments", Name: "payments-api-7d9f8b6c4-x2k9p"},
+			TotalLines:      200,
+			ErrorLines:      25,
+			ErrorRatePerMin: 12.5,
+			P50Ms:           12,
+			P95Ms:           180,
+			P99Ms:           450,
+			Clusters: []engine.LogAnomalyCluster{
+				{Level: "ERROR", Count: 25, Signature: "upstream database connection timeout across primary and replica pools", SampleLine: "dial tcp 10.0.0.10:5432 i/o timeout"},
+			},
+		},
+	}
+	logLines := assertParity(t, "log-anomaly-wrap", logView, tui.CanvasState{Framed: true}, 54, 30)
+	// Every boxed line containing "│" must stay WrapJoinNewline so dragging never splices borders.
+	for i, l := range logLines {
+		plain := tui.SanitizeMultiline(l.Styled)
+		if strings.Contains(plain, "│") && l.WrapJoin != tui.WrapJoinNewline {
+			t.Errorf("log-anomaly boxed line %d (%q) must be WrapJoinNewline, got %v", i, plain, l.WrapJoin)
+		}
+	}
+	// Locate the wrapped 140-char log line rows and verify lossless rejoining.
+	logStart := -1
+	logEnd := -1
+	for i, l := range logLines {
+		plain := tui.SanitizeMultiline(l.Styled)
+		if strings.Contains(plain, "2026-12-07T10:00:00Z") {
+			logStart = i
+		}
+		if strings.Contains(plain, "timeout=5000ms") {
+			logEnd = i
+		}
+	}
+	if logStart < 0 || logEnd <= logStart {
+		t.Fatalf("expected longLog to wrap across multiple visual rows (start=%d end=%d)", logStart, logEnd)
+	}
+	if rejoined := tui.ExtractSelectionForTest(logLines, logStart, 0, logEnd, 100); rejoined != longLog {
+		t.Errorf("rejoined log line = %q, want %q", rejoined, longLog)
+	}
+	// Explicit newline before "second explicit log line" must remain WrapJoinNewline.
+	if logEnd+1 < len(logLines) && logLines[logEnd+1].WrapJoin != tui.WrapJoinNewline {
+		t.Errorf("second explicit log line WrapJoin = %v, want WrapJoinNewline", logLines[logEnd+1].WrapJoin)
+	}
+
+	// Scrolled canvas must reset first visible body line to WrapJoinNewline so header never joins into body.
+	scrolledLog := assertParity(t, "log-anomaly-scrolled", logView, tui.CanvasState{Framed: false, ScrollOffset: logStart}, 54, 15)
+	if len(scrolledLog) >= 2 && scrolledLog[1].WrapJoin != tui.WrapJoinNewline {
+		t.Errorf("first visible scrolled body line must reset to WrapJoinNewline, got %v", scrolledLog[1].WrapJoin)
+	}
+
+	// 2. TableSubModeDetailYAML: wrapped Summary & Projected Manifest rejoin cleanly; NoWrap keeps WrapJoinNewline.
+	longYAMLVal := "    image: us-central1-docker.pkg.dev/payments-prod-123456/services/payments-checkout-service:v2026.12.07-sha256abcdef"
+	yamlView := &engine.ViewSpec{
+		Kind:  engine.ViewDynamicTable,
+		Title: "Describe: pods/payments/api-0",
+		Tier:  engine.TierLocalFast,
+		Columns: []engine.TableColumn{
+			{Name: "FIELD", Key: "field"},
+			{Name: "VALUE", Key: "value"},
+		},
+		Rows: []engine.TableRow{
+			{ID: "r1", Cells: []string{"Image", "us-central1-docker.pkg.dev/payments-prod-123456/services/payments-checkout-service:v2"}},
+		},
+		Narrative: "spec:\n  containers:\n" + longYAMLVal,
+	}
+	yamlLines := assertParity(t, "detail-yaml-wrap", yamlView, tui.CanvasState{Framed: true}, 48, 25)
+	yStart, yEnd := -1, -1
+	for i, l := range yamlLines {
+		plain := tui.SanitizeMultiline(l.Styled)
+		if strings.Contains(plain, "    image:") {
+			yStart = i
+		}
+		if strings.Contains(plain, "sha256abcdef") {
+			yEnd = i
+		}
+	}
+	if yStart < 0 || yEnd <= yStart {
+		t.Fatalf("expected longYAMLVal to wrap across rows (start=%d end=%d)", yStart, yEnd)
+	}
+	if rejoined := tui.ExtractSelectionForTest(yamlLines, yStart, 0, yEnd, 100); rejoined != longYAMLVal {
+		t.Errorf("rejoined YAML line = %q, want %q", rejoined, longYAMLVal)
+	}
+	noWrapYAML := assertParity(t, "detail-yaml-nowrap", yamlView, tui.CanvasState{Framed: true, NoWrap: true}, 48, 25)
+	for i, l := range noWrapYAML {
+		if l.WrapJoin != tui.WrapJoinNewline {
+			t.Errorf("NoWrap YAML line %d had WrapJoin=%v, want WrapJoinNewline", i, l.WrapJoin)
+		}
+	}
+
+	// 3. ViewPerformanceCanvas: boxed KPI + DPv2 cards stay WrapJoinNewline while Summary, Log Samples, and Degraded banner preserve soft wraps.
+	longSummary := "High CPU CFS throttling detected across checkout pods under peak traffic bursts exceeding 500m request limits."
+	perfView := &engine.ViewSpec{
+		Kind:  engine.ViewPerformanceCanvas,
+		Title: "Performance: deployments/payments/checkout",
+		Tier:  engine.TierLocalFast,
+		Performance: &engine.AppPerformanceReport{
+			Target:            engine.ResourceRef{Resource: "deployments", Namespace: "payments", Name: "checkout"},
+			CFSThrottlePct:    62.5,
+			MemoryHeadroomPct: 81.0,
+			DegradedSources:   []string{"prometheus-metrics-collector-primary", "hubble-relay-secondary-collector"},
+			Summary:           longSummary,
+			LogSamples:        []string{"2026-12-07 WARN slow downstream call to billing-grpc-service.payments.svc:9090 duration=1420ms"},
+			NetworkSignals: &engine.NetworkSignals{
+				Available:         true,
+				DropRatePerS:      1.25,
+				TCPRSTRatePerS:    3.5,
+				ConntrackUsagePct: 78.2,
+				TopDropReasons:    []engine.DropReasonCount{{Reason: "POLICY_DENIED", Total: 12}},
+			},
+		},
+	}
+	perfLines := assertParity(t, "perf-canvas", perfView, tui.CanvasState{Framed: true}, 52, 45)
+	for i, l := range perfLines {
+		plain := tui.SanitizeMultiline(l.Styled)
+		if strings.Contains(plain, "│") && l.WrapJoin != tui.WrapJoinNewline {
+			t.Errorf("perf boxed line %d (%q) must stay WrapJoinNewline, got %v", i, plain, l.WrapJoin)
+		}
+	}
+	pStart, pEnd := -1, -1
+	for i, l := range perfLines {
+		plain := tui.SanitizeMultiline(l.Styled)
+		if strings.Contains(plain, "High CPU CFS") {
+			pStart = i
+		}
+		if strings.Contains(plain, "request limits.") {
+			pEnd = i
+		}
+	}
+	if pStart < 0 || pEnd <= pStart {
+		t.Fatalf("expected perf summary to wrap (start=%d end=%d)", pStart, pEnd)
+	}
+	if rejoined := tui.ExtractSelectionForTest(perfLines, pStart, 2, pEnd, 100); rejoined != longSummary {
+		t.Errorf("rejoined perf summary = %q, want %q", rejoined, longSummary)
+	}
+
+	// 4. ViewTopologyGraph & ViewDiffConfirmation parity + boxed boundary check.
+	topoView := &engine.ViewSpec{
+		Kind:  engine.ViewTopologyGraph,
+		Title: "Topology: services/payments/api",
+		Graph: &engine.BlastRadiusView{
+			Direction: "top-down",
+			Root:      engine.ResourceRef{Resource: "services", Namespace: "payments", Name: "api"},
+			Nodes: []engine.GraphNode{
+				{ID: "svc/payments/api", Ref: engine.ResourceRef{Resource: "services", Namespace: "payments", Name: "api"}, Status: "Healthy"},
+			},
+		},
+	}
+	assertParity(t, "topology", topoView, tui.CanvasState{Framed: true}, 70, 20)
+
+	diffView := &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		Title:          "Patch Preview",
+		ConfirmOutcome: "pending",
+		DiffPreview: &engine.PatchPreview{
+			Target:      engine.ResourceRef{Resource: "deployments", Namespace: "payments", Name: "api"},
+			UnifiedDiff: "--- a\n+++ b\n-replicas: 2\n+replicas: 4",
+		},
+	}
+	diffLines := assertParity(t, "diff-confirm", diffView, tui.CanvasState{Framed: true, PolicyMode: engine.PolicyPropose}, 76, 25)
+	for i, l := range diffLines {
+		if l.WrapJoin != tui.WrapJoinNewline {
+			t.Errorf("diff line %d must stay WrapJoinNewline, got %v", i, l.WrapJoin)
+		}
+	}
+}
+
+func TestExtractCanvasDefaultAndViewCopyAllKindsAndSubModes(t *testing.T) {
+	t.Parallel()
+
+	// Nil view.
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(nil, 0, ""); got != "" || msg != "No active view to copy" {
+		t.Errorf("nil default copy = (%q,%q), want empty / No active view to copy", got, msg)
+	}
+	if got, msg := tui.ExtractCanvasViewCopyForTest(nil, ""); got != "" || msg != "No active view to copy" {
+		t.Errorf("nil view copy = (%q,%q), want empty / No active view to copy", got, msg)
+	}
+
+	// 1. TableSubModeResourceList (namespaced, cluster-scoped, filtered :copy view, and I-7a empty Ref.Name fallback).
+	podsView := &engine.ViewSpec{
+		Kind:  engine.ViewDynamicTable,
+		Title: "Pods (all)",
+		Columns: []engine.TableColumn{
+			{Name: "NAMESPACE", Key: "namespace"},
+			{Name: "NAME", Key: "name"},
+			{Name: "STATUS", Key: "status"},
+		},
+		Rows: []engine.TableRow{
+			{ID: "r1", Cells: []string{"payments", "checkout-0", "Running"}, Ref: &engine.ResourceRef{Resource: "pods", Namespace: "payments", Name: "checkout-0"}},
+			{ID: "r2", Cells: []string{"kube-system", "coredns-0", "Running"}, Ref: &engine.ResourceRef{Resource: "pods", Namespace: "kube-system", Name: "coredns-0"}},
+		},
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(podsView, 0, ""); got != "payments/checkout-0" || msg != "" {
+		t.Errorf("namespaced pod copy = (%q,%q), want payments/checkout-0", got, msg)
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(podsView, 0, "nomatch"); got != "" || msg != "No table row selected to copy" {
+		t.Errorf("empty filter default copy = (%q,%q), want No table row selected to copy", got, msg)
+	}
+	viewFiltered, msg := tui.ExtractCanvasViewCopyForTest(podsView, "pay")
+	if msg != "" || !strings.Contains(viewFiltered, "NAMESPACE") || !strings.Contains(viewFiltered, "checkout-0") || strings.Contains(viewFiltered, "coredns-0") {
+		t.Errorf("filtered :copy view = (%q,%q)", viewFiltered, msg)
+	}
+	if strings.ContainsAny(viewFiltered, "\x1b╭│╰╯") {
+		t.Errorf(":copy view leaked ANSI or frame glyphs: %q", viewFiltered)
+	}
+
+	// Cluster-scoped node row.
+	nodesView := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "Nodes",
+		Columns: []engine.TableColumn{{Name: "NAME", Key: "name"}, {Name: "STATUS", Key: "status"}},
+		Rows:    []engine.TableRow{{ID: "n1", Cells: []string{"gke-node-1", "Ready"}, Ref: &engine.ResourceRef{Resource: "nodes", Name: "gke-node-1"}}},
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(nodesView, 0, ""); got != "gke-node-1" || msg != "" {
+		t.Errorf("cluster-scoped node copy = (%q,%q), want gke-node-1", got, msg)
+	}
+
+	// I-7a: FormatHealthView sets non-nil Ref with empty Name; must fall back cleanly instead of returning "".
+	healthView := engine.FormatHealthView(&engine.HealthReport{
+		Score: 82,
+		Findings: []engine.Finding{
+			{ID: "finding-node-pressure", Severity: engine.SeverityWarning, Analyzer: "node", Title: "Memory pressure", Message: "Node under pressure"},
+		},
+	}, "Cluster Health Report", engine.TierLocalFast, "tier0-local", nil)
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(healthView, 0, ""); got != "finding-node-pressure" || msg != "" {
+		t.Errorf("I-7a FormatHealthView empty Ref.Name copy = (%q,%q), want finding-node-pressure", got, msg)
+	}
+	// NAME column fallback when Ref.Name == "" and NAME column exists, and first-cell fallback when ID == "".
+	fallbackTable := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "Custom",
+		Columns: []engine.TableColumn{{Name: "COL1"}, {Name: "NAME"}},
+		Rows: []engine.TableRow{
+			{ID: "id-fallback", Cells: []string{"-", "my-name"}, Ref: &engine.ResourceRef{}},
+			{ID: "", Cells: []string{"-", "first-cell-val"}, Ref: &engine.ResourceRef{}},
+		},
+	}
+	if got, _ := tui.ExtractCanvasDefaultCopyForTest(fallbackTable, 0, ""); got != "my-name" {
+		t.Errorf("NAME cell fallback = %q, want my-name", got)
+	}
+	fallbackNoName := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "Custom",
+		Columns: []engine.TableColumn{{Name: "COL1"}, {Name: "COL2"}},
+		Rows:    []engine.TableRow{{ID: "", Cells: []string{"-", "first-cell-val"}, Ref: &engine.ResourceRef{}}},
+	}
+	if got, _ := tui.ExtractCanvasDefaultCopyForTest(fallbackNoName, 0, ""); got != "first-cell-val" {
+		t.Errorf("first non-empty non-dash cell fallback = %q, want first-cell-val", got)
+	}
+
+	// 2-6. Picker TableSubModes (Context, Model, Policy, Skill, Session).
+	pickerCases := []struct {
+		name string
+		view *engine.ViewSpec
+		want string
+	}{
+		{
+			name: "ContextList",
+			view: &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Columns: []engine.TableColumn{{Name: "ACTIVE"}, {Name: "CONTEXT"}, {Name: "CLUSTER"}, {Name: "POLICY"}},
+				Rows:    []engine.TableRow{{ID: "gke-prod", Cells: []string{"*", "gke-prod", "prod", "observe"}}},
+			},
+			want: "gke-prod",
+		},
+		{
+			name: "ModelList from Cells[1]",
+			view: &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Columns: []engine.TableColumn{{Name: "ACTIVE"}, {Name: "PROFILE"}, {Name: "ROLE"}, {Name: "PROVIDER"}, {Name: "MODEL"}, {Name: "STATUS"}},
+				Rows:    []engine.TableRow{{ID: "kopilot:gemini-pro", Cells: []string{"*", "gemini-pro", "kopilot", "vertex", "gemini", "ready"}}},
+			},
+			want: "gemini-pro",
+		},
+		{
+			name: "ModelList from role:profile ID fallback",
+			view: &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Columns: []engine.TableColumn{{Name: "ACTIVE"}, {Name: "PROFILE"}, {Name: "ROLE"}, {Name: "PROVIDER"}, {Name: "MODEL"}, {Name: "STATUS"}},
+				Rows:    []engine.TableRow{{ID: "router:fast-lite", Cells: []string{"", "-", "router", "vertex", "lite", "ready"}}},
+			},
+			want: "fast-lite",
+		},
+		{
+			name: "PolicyList",
+			view: &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Columns: []engine.TableColumn{{Name: "ACTIVE"}, {Name: "MODE"}, {Name: "ACCESS"}, {Name: "DESCRIPTION"}},
+				Rows:    []engine.TableRow{{ID: "propose", Cells: []string{"*", "propose", "DryRun", "Propose patches"}}},
+			},
+			want: "propose",
+		},
+		{
+			name: "SkillList",
+			view: &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Columns: []engine.TableColumn{{Name: "SKILL"}, {Name: "SOURCE"}, {Name: "DESCRIPTION"}},
+				Rows:    []engine.TableRow{{ID: "oom-triage", Cells: []string{"oom-triage", "builtin", "Investigate OOM"}}},
+			},
+			want: "oom-triage",
+		},
+		{
+			name: "SessionList",
+			view: &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				Columns: []engine.TableColumn{{Name: "ACTIVE"}, {Name: "SESSION"}, {Name: "EVENTS"}, {Name: "UPDATED"}, {Name: "PREVIEW"}},
+				Rows:    []engine.TableRow{{ID: "sess-20261207", Cells: []string{"*", "sess-20261207", "12", "1m", "why crashing"}}},
+			},
+			want: "sess-20261207",
+		},
+	}
+	for _, tc := range pickerCases {
+		if got, msg := tui.ExtractCanvasDefaultCopyForTest(tc.view, 0, ""); got != tc.want || msg != "" {
+			t.Errorf("%s default copy = (%q,%q), want %q", tc.name, got, msg, tc.want)
+		}
+	}
+
+	// 7. TableSubModeDetailYAML.
+	detailView := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		Tier:      engine.TierLocalFast,
+		Columns:   []engine.TableColumn{{Name: "FIELD"}, {Name: "VALUE"}},
+		Rows:      []engine.TableRow{{ID: "1", Cells: []string{"Status", "Running"}}},
+		Narrative: "apiVersion: v1\nkind: Pod\n  metadata:\n    name: api-0",
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(detailView, 0, ""); msg != "" || !strings.Contains(got, "Status: Running") || !strings.Contains(got, "  metadata:\n    name: api-0") {
+		t.Errorf("DetailYAML default copy = (%q,%q)", got, msg)
+	}
+	if got, msg := tui.ExtractCanvasViewCopyForTest(detailView, ""); msg != "" || !strings.Contains(got, "apiVersion: v1") {
+		t.Errorf("DetailYAML view copy = (%q,%q)", got, msg)
+	}
+
+	// 8. ViewLogAnomaly (with TierLocalFast narrative vs metrics/clusters fallback).
+	logWithTail := &engine.ViewSpec{
+		Kind:      engine.ViewLogAnomaly,
+		Tier:      engine.TierLocalFast,
+		Narrative: "line1\x1b]52;c;bad\x07\nline2",
+		LogAnomalies: &engine.LogAnomalyReport{
+			Target:          engine.ResourceRef{Resource: "pods", Namespace: "payments", Name: "api-0"},
+			TotalLines:      10,
+			ErrorLines:      2,
+			ErrorRatePerMin: 1.5,
+			Clusters:        []engine.LogAnomalyCluster{{Level: "ERROR", Count: 2, Signature: "db timeout", SampleLine: "timeout 5s"}},
+		},
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(logWithTail, 0, ""); got != "line1\nline2" || msg != "" {
+		t.Errorf("LogAnomaly default with tail = (%q,%q), want line1\\nline2", got, msg)
+	}
+	if got, msg := tui.ExtractCanvasViewCopyForTest(logWithTail, ""); msg != "" || !strings.Contains(got, "db timeout") || !strings.Contains(got, "line1\nline2") {
+		t.Errorf("LogAnomaly view copy = (%q,%q)", got, msg)
+	}
+	logMetricsOnly := &engine.ViewSpec{
+		Kind:         engine.ViewLogAnomaly,
+		Tier:         engine.TierSystem2Deep,
+		Narrative:    "System 2 prose stays in drawer",
+		LogAnomalies: logWithTail.LogAnomalies,
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(logMetricsOnly, 0, ""); msg != "" || !strings.Contains(got, "[ERROR x2] db timeout") || strings.Contains(got, "System 2 prose") {
+		t.Errorf("LogAnomaly metrics fallback = (%q,%q)", got, msg)
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(&engine.ViewSpec{Kind: engine.ViewLogAnomaly}, 0, ""); got != "" || msg != "Nothing to copy" {
+		t.Errorf("empty LogAnomaly = (%q,%q), want Nothing to copy", got, msg)
+	}
+
+	// 9. ViewPerformanceCanvas (available + unavailable DPv2, nil fallback).
+	perfFull := &engine.ViewSpec{
+		Kind: engine.ViewPerformanceCanvas,
+		Performance: &engine.AppPerformanceReport{
+			Target:                engine.ResourceRef{Resource: "deployments", Namespace: "payments", Name: "checkout"},
+			CFSThrottlePct:        42.5,
+			MemoryHeadroomPct:     78.0,
+			OOMCount24h:           2,
+			HPACurrentReplicas:    4,
+			HPAMaxReplicas:        10,
+			HPASaturationPct:      40.0,
+			HasPDB:                true,
+			PDBDisruptionsAllowed: 1,
+			ExitCodes:             map[int32]int{137: 2},
+			DegradedSources:       []string{"prom"},
+			Summary:               "CPU throttled during peak.",
+			LogSamples:            []string{"WARN timeout"},
+			NetworkSignals: &engine.NetworkSignals{
+				Available:        true,
+				DropRatePerS:     2.5,
+				DNSAvailable:     true,
+				DNSErrorRatePerS: 0.5,
+				HTTPL7Available:  true,
+				HTTP5xxRatePerS:  1.2,
+				HTTPP95Ms:        250,
+				TopDropReasons:   []engine.DropReasonCount{{Reason: "POLICY_DENIED", Total: 5}},
+			},
+		},
+	}
+	perfCopy, perfMsg := tui.ExtractCanvasDefaultCopyForTest(perfFull, 0, "")
+	if perfMsg != "" || strings.ContainsAny(perfCopy, "\x1b╭│╰╯") {
+		t.Errorf("perf default copy invalid (%q): %q", perfMsg, perfCopy)
+	}
+	for _, want := range []string{"CFS Throttling: 42.5%", "137=2", "HPA: 4/10", "PDB: disruptions allowed 1", "POLICY_DENIED", "DNS err: 0.50/s", "HTTP 5xx: 1.20/s", "CPU throttled during peak.", "WARN timeout"} {
+		if !strings.Contains(perfCopy, want) {
+			t.Errorf("perf copy missing %q:\n%s", want, perfCopy)
+		}
+	}
+	if viewCopy, _ := tui.ExtractCanvasViewCopyForTest(perfFull, ""); viewCopy != perfCopy {
+		t.Errorf("perf view copy diverged from default copy")
+	}
+	perfUnavail := &engine.ViewSpec{
+		Kind: engine.ViewPerformanceCanvas,
+		Performance: &engine.AppPerformanceReport{
+			NetworkSignals: &engine.NetworkSignals{Available: false, DegradedReason: "RBAC denied"},
+		},
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(perfUnavail, 0, ""); msg != "" || !strings.Contains(got, "RBAC denied") {
+		t.Errorf("perf unavailable DPv2 copy = (%q,%q)", got, msg)
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(&engine.ViewSpec{Kind: engine.ViewPerformanceCanvas}, 0, ""); got != "" || msg != "Nothing to copy" {
+		t.Errorf("nil perf copy = (%q,%q), want Nothing to copy", got, msg)
+	}
+
+	// 10. ViewTopologyGraph (selected node ns/name, cluster-scoped name, ID fallback, root FQN fallback, and :copy view).
+	topo := &engine.ViewSpec{
+		Kind: engine.ViewTopologyGraph,
+		Graph: &engine.BlastRadiusView{
+			Direction: "top-down",
+			Root:      engine.ResourceRef{Resource: "services", Namespace: "payments", Name: "api"},
+			Nodes: []engine.GraphNode{
+				{ID: "svc/payments/api", Ref: engine.ResourceRef{Resource: "services", Namespace: "payments", Name: "api"}, Status: "Healthy"},
+				{ID: "node/gke-1", Ref: engine.ResourceRef{Resource: "nodes", Name: "gke-1"}, Status: "Ready"},
+				{ID: "ep/missing-ep", Missing: true},
+			},
+			Edges:       []engine.GraphEdge{{From: "svc/payments/api", Relation: "routes-to", To: "ep/missing-ep", Broken: true}},
+			Affected:    []engine.ResourceRef{{Resource: "pods", Namespace: "payments", Name: "api-0"}},
+			PDBBlockers: []engine.ResourceRef{{Resource: "poddisruptionbudgets", Namespace: "payments", Name: "api-pdb"}},
+		},
+		Rows: []engine.TableRow{{ID: "f1", Severity: engine.SeverityCritical, Cells: []string{"api", "0 endpoints"}}},
+	}
+	if got, _ := tui.ExtractCanvasDefaultCopyForTest(topo, 0, ""); got != "payments/api" {
+		t.Errorf("topo node 0 copy = %q, want payments/api", got)
+	}
+	if got, _ := tui.ExtractCanvasDefaultCopyForTest(topo, 1, ""); got != "gke-1" {
+		t.Errorf("topo node 1 copy = %q, want gke-1", got)
+	}
+	if got, _ := tui.ExtractCanvasDefaultCopyForTest(topo, 2, ""); got != "ep/missing-ep" {
+		t.Errorf("topo node 2 ID fallback = %q, want ep/missing-ep", got)
+	}
+	topoRootOnly := &engine.ViewSpec{
+		Kind:  engine.ViewTopologyGraph,
+		Graph: &engine.BlastRadiusView{Root: engine.ResourceRef{Resource: "services", Namespace: "payments", Name: "api"}},
+	}
+	if got, _ := tui.ExtractCanvasDefaultCopyForTest(topoRootOnly, 0, ""); got != "payments/api" {
+		t.Errorf("topo root fallback = %q, want payments/api", got)
+	}
+	topoViewCopy, topoMsg := tui.ExtractCanvasViewCopyForTest(topo, "")
+	if topoMsg != "" {
+		t.Fatalf("topo view copy failed: %q", topoMsg)
+	}
+	for _, want := range []string{"Root: payments/api", "api-pdb", "ep/missing-ep", "[BROKEN]", "payments/api-0", "0 endpoints"} {
+		if !strings.Contains(topoViewCopy, want) {
+			t.Errorf("topo view copy missing %q:\n%s", want, topoViewCopy)
+		}
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(&engine.ViewSpec{Kind: engine.ViewTopologyGraph}, 0, ""); got != "" || msg != "Nothing to copy" {
+		t.Errorf("nil graph copy = (%q,%q), want Nothing to copy", got, msg)
+	}
+
+	// 11. ViewDiffConfirmation (UnifiedDiff default, metadata fallback, full view copy, empty).
+	diffFull := &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		ConfirmOutcome: "pending",
+		AuditID:        "aud-123",
+		DiffPreview: &engine.PatchPreview{
+			Target:          engine.ResourceRef{Resource: "deployments", Namespace: "payments", Name: "api"},
+			ResourceVersion: "42",
+			PatchType:       "strategic",
+			DryRunPassed:    true,
+			PDBWarnings:     []string{"api-pdb blocks eviction"},
+			UnifiedDiff:     "--- a\n+++ b\n-replicas: 1\n+replicas: 3",
+		},
+		Rollout: &engine.RolloutStatus{
+			State:           "ready",
+			DesiredReplicas: 3,
+			ReadyReplicas:   3,
+			Message:         "rollout complete",
+		},
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(diffFull, 0, ""); got != "--- a\n+++ b\n-replicas: 1\n+replicas: 3" || msg != "" {
+		t.Errorf("diff default copy = (%q,%q)", got, msg)
+	}
+	diffViewCopy, diffMsg := tui.ExtractCanvasViewCopyForTest(diffFull, "")
+	if diffMsg != "" {
+		t.Fatalf("diff view copy failed: %q", diffMsg)
+	}
+	for _, want := range []string{"Target: payments/api", "aud-123", "api-pdb blocks eviction", "+replicas: 3", "rollout complete"} {
+		if !strings.Contains(diffViewCopy, want) {
+			t.Errorf("diff view copy missing %q:\n%s", want, diffViewCopy)
+		}
+	}
+	diffFallback := &engine.ViewSpec{
+		Kind:           engine.ViewDiffConfirmation,
+		ConfirmOutcome: "applied",
+		AuditID:        "aud-999",
+		DiffPreview:    &engine.PatchPreview{Target: engine.ResourceRef{Resource: "deployments", Namespace: "payments", Name: "api"}},
+		Rollout:        &engine.RolloutStatus{State: "progressing", Message: "waiting on 1 pod"},
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(diffFallback, 0, ""); msg != "" || !strings.Contains(got, "Target: payments/api") || !strings.Contains(got, "waiting on 1 pod") {
+		t.Errorf("diff fallback copy = (%q,%q)", got, msg)
+	}
+	if got, msg := tui.ExtractCanvasDefaultCopyForTest(&engine.ViewSpec{Kind: engine.ViewDiffConfirmation}, 0, ""); got != "" || msg != "Nothing to copy" {
+		t.Errorf("empty diff copy = (%q,%q), want Nothing to copy", got, msg)
 	}
 }

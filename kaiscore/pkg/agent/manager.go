@@ -46,6 +46,10 @@ type ModelManager struct {
 	activeKopilotProfile string
 	kopilotKeyMissing    bool
 
+	sharedSessSvc       *JSONLSessionService
+	baseSkillInfos      []engine.SkillInfo
+	baseStartupWarnings []string
+
 	activeRouter        *DecisionRouter
 	activeRouterProfile string
 
@@ -55,7 +59,11 @@ type ModelManager struct {
 	postBuildHook func(*Runtime)
 }
 
-var _ engine.ModelManager = (*ModelManager)(nil)
+var (
+	_ engine.ModelManager           = (*ModelManager)(nil)
+	_ engine.SkillCatalogProvider   = (*ModelManager)(nil)
+	_ engine.SessionCatalogProvider = (*ModelManager)(nil)
+)
 
 // NewModelManager initializes the session ModelManager from configured kais.yaml AI profiles.
 // When the default Kopilot profile lacks a required API key for a non-local endpoint, it returns
@@ -63,7 +71,20 @@ var _ engine.ModelManager = (*ModelManager)(nil)
 // --airgapped violations fail fast with (nil, err).
 func NewModelManager(ctx context.Context, cfg ModelManagerConfig) (*ModelManager, error) {
 	cloned := cloneManagerConfig(cfg)
-	m := &ModelManager{cfg: cloned}
+	sessSvc, err := NewJSONLSessionService(cloned.SessionDir, cloned.Scrubber)
+	if err != nil {
+		return nil, fmt.Errorf("create JSONLSessionService: %w", err)
+	}
+	_, baseSkills, baseSkillWarns, _ := NewSkillsToolsetWithReport(ctx, SkillsOptions{
+		UserSkillsDir: cloned.UserSkillsDir,
+		Scrubber:      cloned.Scrubber,
+	})
+	m := &ModelManager{
+		cfg:                 cloned,
+		sharedSessSvc:       sessSvc,
+		baseSkillInfos:      baseSkills,
+		baseStartupWarnings: baseSkillWarns,
+	}
 
 	s1Profile := strings.TrimSpace(cloned.AIConfig.System1Profile)
 	if s1Profile != "" {
@@ -146,6 +167,7 @@ func (m *ModelManager) runtimeConfigForProfile(profileName string) RuntimeConfig
 		Scrubber:            m.cfg.Scrubber,
 		ClusterContext:      m.cfg.ClusterContext,
 		SessionDir:          m.cfg.SessionDir,
+		SessionService:      m.sharedSessSvc,
 		UserSkillsDir:       m.cfg.UserSkillsDir,
 		HTTPClient:          m.cfg.HTTPClient,
 		RolloutWatchTimeout: m.cfg.RolloutWatchTimeout,
@@ -153,14 +175,48 @@ func (m *ModelManager) runtimeConfigForProfile(profileName string) RuntimeConfig
 	}
 }
 
-// StartupWarnings returns scrubbed startup warnings for explicit user mcp.servers[] issues
-// on the active Kopilot runtime, or nil when no runtime is active.
+// StartupWarnings returns scrubbed startup warnings for explicit user mcp.servers[] and user skill issues,
+// including pre-loaded user skill warnings during degraded ErrMissingAPIKey startup.
 func (m *ModelManager) StartupWarnings() []string {
-	rt := m.currentRT()
-	if rt == nil {
+	var out []string
+	for _, w := range m.baseStartupWarnings {
+		out = appendUniqueString(out, w)
+	}
+	if rt := m.currentRT(); rt != nil {
+		for _, w := range rt.StartupWarnings() {
+			out = appendUniqueString(out, w)
+		}
+	}
+	return out
+}
+
+// ListSkills returns loaded Kopilot skills even when activeRT is nil (degraded ErrMissingAPIKey startup).
+func (m *ModelManager) ListSkills() []engine.SkillInfo {
+	if rt := m.currentRT(); rt != nil {
+		return rt.ListSkills()
+	}
+	if len(m.baseSkillInfos) == 0 {
 		return nil
 	}
-	return rt.StartupWarnings()
+	out := make([]engine.SkillInfo, len(m.baseSkillInfos))
+	copy(out, m.baseSkillInfos)
+	return out
+}
+
+// ListSessions implements engine.SessionCatalogProvider using the shared lazy JSONLSessionService.
+func (m *ModelManager) ListSessions(ctx context.Context, activeSessionID string) ([]engine.SessionInfo, error) {
+	if m == nil || m.sharedSessSvc == nil {
+		return nil, nil
+	}
+	return m.sharedSessSvc.ListSessions(ctx, activeSessionID)
+}
+
+// LoadSessionHistory implements engine.SessionCatalogProvider using the shared lazy JSONLSessionService.
+func (m *ModelManager) LoadSessionHistory(ctx context.Context, sessionID string, maxMessages int) ([]engine.SessionMessage, error) {
+	if m == nil || m.sharedSessSvc == nil {
+		return nil, nil
+	}
+	return m.sharedSessSvc.LoadSessionHistory(ctx, sessionID, maxMessages)
 }
 
 // ListModels returns deterministic metadata for all configured kais.yaml profiles plus synthetic "router / off".

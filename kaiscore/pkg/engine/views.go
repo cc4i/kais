@@ -652,3 +652,70 @@ func nonEmptyStr(val, fallback string) string {
 	}
 	return val
 }
+
+// FormatSkillsView renders loaded Kopilot SKILL.md runbooks as an offline Tier-0 table.
+func FormatSkillsView(skills []SkillInfo, routerMode string) *ViewSpec {
+	rows := make([]TableRow, 0, len(skills))
+	for _, s := range skills {
+		sev := SeverityInfo
+		if s.Overrides {
+			sev = SeverityWarning
+		}
+		rows = append(rows, TableRow{
+			ID:       s.Name,
+			Cells:    []string{s.Name, nonEmptyDash(s.Source), nonEmptyDash(s.Description)},
+			Severity: sev,
+		})
+	}
+	return &ViewSpec{
+		Kind:       ViewDynamicTable,
+		Title:      "Kopilot Skills",
+		Subtitle:   fmt.Sprintf("%d loaded skill(s) | Enter inspect | Esc back", len(rows)),
+		Tier:       TierLocalFast,
+		RouterMode: routerMode,
+		Columns:    tableColumns("SKILL", "SOURCE", "DESCRIPTION"),
+		Rows:       rows,
+		TableMeta: &TableMetadata{
+			ViewKey:      "skills",
+			Customizable: false,
+		},
+	}
+}
+
+// FormatSessionsView renders persisted Kopilot JSONL sessions as an offline Tier-0 table.
+func FormatSessionsView(sessions []SessionInfo, activeID, routerMode string) *ViewSpec {
+	rows := make([]TableRow, 0, len(sessions))
+	for _, s := range sessions {
+		active := ""
+		sev := SeverityInfo
+		if s.Active || (activeID != "" && s.ID == activeID) {
+			active = "*"
+		}
+		updated := "-"
+		if !s.UpdatedAt.IsZero() {
+			updated = formatCompactDuration(time.Since(s.UpdatedAt))
+		}
+		rows = append(rows, TableRow{
+			ID:       s.ID,
+			Cells:    []string{active, s.ID, fmt.Sprintf("%d", s.EventCount), updated, nonEmptyDash(s.Preview)},
+			Severity: sev,
+		})
+	}
+	sub := fmt.Sprintf("%d persisted session(s) | Enter resume | :new fresh | Esc back", len(rows))
+	if activeID != "" {
+		sub = fmt.Sprintf("active=%s | %s", activeID, sub)
+	}
+	return &ViewSpec{
+		Kind:       ViewDynamicTable,
+		Title:      "Kopilot Sessions",
+		Subtitle:   sub,
+		Tier:       TierLocalFast,
+		RouterMode: routerMode,
+		Columns:    tableColumns("ACTIVE", "SESSION", "EVENTS", "UPDATED", "PREVIEW"),
+		Rows:       rows,
+		TableMeta: &TableMetadata{
+			ViewKey:      "sessions",
+			Customizable: false,
+		},
+	}
+}

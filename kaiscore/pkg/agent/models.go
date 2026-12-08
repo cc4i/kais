@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"sort"
 	"strings"
 	"sync/atomic"
 
@@ -233,13 +235,19 @@ func systemText(cfg *genai.GenerateContentConfig) string {
 	if cfg == nil || cfg.SystemInstruction == nil {
 		return ""
 	}
-	var sys strings.Builder
+	var parts []string
 	for _, p := range cfg.SystemInstruction.Parts {
-		if p != nil && p.Text != "" {
-			sys.WriteString(p.Text)
+		if p != nil && !p.Thought && p.Text != "" {
+			parts = append(parts, p.Text)
 		}
 	}
-	return sys.String()
+	return strings.Join(parts, "\n\n")
+}
+
+const maxSSELineBytes = 4 * 1024 * 1024
+
+func isSSEContentType(ct string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(ct)), "text/event-stream")
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +264,7 @@ type anthropicHTTPModel struct {
 
 func (m *anthropicHTTPModel) Name() string { return m.modelName }
 
-func (m *anthropicHTTPModel) buildPayload(req *model.LLMRequest) map[string]any {
+func (m *anthropicHTTPModel) buildPayload(req *model.LLMRequest, stream bool) map[string]any {
 	pairer := &callIDPairer{}
 	msgs := make([]map[string]any, 0, len(req.Contents))
 	for _, c := range req.Contents {
@@ -269,7 +277,7 @@ func (m *anthropicHTTPModel) buildPayload(req *model.LLMRequest) map[string]any 
 		}
 		blocks := make([]map[string]any, 0, len(c.Parts))
 		for _, p := range c.Parts {
-			if p == nil {
+			if p == nil || p.Thought {
 				continue
 			}
 			switch {
@@ -291,12 +299,22 @@ func (m *anthropicHTTPModel) buildPayload(req *model.LLMRequest) map[string]any 
 				})
 			}
 		}
-		if len(blocks) > 0 {
-			msgs = append(msgs, map[string]any{"role": role, "content": blocks})
+		if len(blocks) == 0 {
+			continue
 		}
+		// Coalesce consecutive same-role messages to prevent Anthropic HTTP 400 alternation errors.
+		if n := len(msgs); n > 0 && msgs[n-1]["role"] == role {
+			prevBlocks, _ := msgs[n-1]["content"].([]map[string]any)
+			msgs[n-1]["content"] = append(prevBlocks, blocks...)
+			continue
+		}
+		msgs = append(msgs, map[string]any{"role": role, "content": blocks})
 	}
 
 	payload := map[string]any{"model": m.modelName, "max_tokens": 4096, "messages": msgs}
+	if stream {
+		payload["stream"] = true
+	}
 	if sys := systemText(req.Config); sys != "" {
 		payload["system"] = sys
 	}
@@ -314,9 +332,9 @@ func (m *anthropicHTTPModel) buildPayload(req *model.LLMRequest) map[string]any 
 	return payload
 }
 
-func (m *anthropicHTTPModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+func (m *anthropicHTTPModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		body, err := json.Marshal(m.buildPayload(req))
+		body, err := json.Marshal(m.buildPayload(req, stream))
 		if err != nil {
 			yield(nil, err)
 			return
@@ -331,6 +349,9 @@ func (m *anthropicHTTPModel) GenerateContent(ctx context.Context, req *model.LLM
 			return
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		if stream {
+			httpReq.Header.Set("Accept", "text/event-stream, application/json")
+		}
 		httpReq.Header.Set("anthropic-version", "2023-06-01")
 		if m.apiKey != "" {
 			httpReq.Header.Set("x-api-key", m.apiKey)
@@ -348,8 +369,16 @@ func (m *anthropicHTTPModel) GenerateContent(ctx context.Context, req *model.LLM
 			return
 		}
 
+		if stream && isSSEContentType(resp.Header.Get("Content-Type")) {
+			stopCancel := context.AfterFunc(ctx, func() { _ = resp.Body.Close() })
+			defer stopCancel()
+			streamAnthropicSSE(ctx, resp.Body, yield)
+			return
+		}
+
 		var wire struct {
-			Content []struct {
+			StopReason string `json:"stop_reason"`
+			Content    []struct {
 				Type  string         `json:"type"`
 				Text  string         `json:"text"`
 				ID    string         `json:"id"`
@@ -374,12 +403,250 @@ func (m *anthropicHTTPModel) GenerateContent(ctx context.Context, req *model.LLM
 				parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: blk.Name, Args: nonNilArgs(blk.Input)}})
 			}
 		}
+		finishReason := genai.FinishReasonStop
+		if wire.StopReason == "max_tokens" {
+			finishReason = genai.FinishReasonMaxTokens
+		}
 		yield(&model.LLMResponse{
 			Content:      &genai.Content{Role: genai.RoleModel, Parts: parts},
 			TurnComplete: true,
-			FinishReason: genai.FinishReasonStop,
+			FinishReason: finishReason,
 		}, nil)
 	}
+}
+
+func streamAnthropicSSE(ctx context.Context, body io.Reader, yield func(*model.LLMResponse, error) bool) {
+	type anthBlock struct {
+		blockType string
+		id        string
+		name      string
+		text      strings.Builder
+		inputJSON strings.Builder
+	}
+	blocks := make(map[int]*anthBlock)
+	var blockOrder []int
+	ensureBlock := func(idx int) *anthBlock {
+		if b, ok := blocks[idx]; ok {
+			return b
+		}
+		b := &anthBlock{}
+		blocks[idx] = b
+		blockOrder = append(blockOrder, idx)
+		return b
+	}
+
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
+
+	var eventType string
+	var dataLines []string
+	finishReason := genai.FinishReasonStop
+	gotMessageStop := false
+
+	flushEvent := func() (cont bool, err error) {
+		if len(dataLines) == 0 {
+			eventType = ""
+			return true, nil
+		}
+		rawData := strings.TrimSpace(strings.Join(dataLines, "\n"))
+		curEvent := eventType
+		eventType = ""
+		dataLines = nil
+		if rawData == "" {
+			return true, nil
+		}
+		var ev struct {
+			Type         string `json:"type"`
+			Index        int    `json:"index"`
+			ContentBlock *struct {
+				Type     string `json:"type"`
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
+			} `json:"content_block"`
+			Delta *struct {
+				Type        string `json:"type"`
+				Text        string `json:"text"`
+				Thinking    string `json:"thinking"`
+				PartialJSON string `json:"partial_json"`
+				StopReason  string `json:"stop_reason"`
+			} `json:"delta"`
+			Error *struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if uErr := json.Unmarshal([]byte(rawData), &ev); uErr != nil {
+			return false, fmt.Errorf("anthropic SSE decode: %w", uErr)
+		}
+		kind := ev.Type
+		if kind == "" {
+			kind = curEvent
+		}
+		switch kind {
+		case "error":
+			errType, errMsg := "error", rawData
+			if ev.Error != nil {
+				if ev.Error.Type != "" {
+					errType = ev.Error.Type
+				}
+				if ev.Error.Message != "" {
+					errMsg = ev.Error.Message
+				}
+			}
+			return false, fmt.Errorf("anthropic SSE %s: %s", errType, errMsg)
+		case "content_block_start":
+			if ev.ContentBlock != nil {
+				b := ensureBlock(ev.Index)
+				b.blockType = ev.ContentBlock.Type
+				b.id = ev.ContentBlock.ID
+				b.name = ev.ContentBlock.Name
+				if ev.ContentBlock.Text != "" {
+					b.text.WriteString(ev.ContentBlock.Text)
+					if !yield(&model.LLMResponse{
+						Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{genai.NewPartFromText(ev.ContentBlock.Text)}},
+						Partial: true,
+					}, nil) {
+						return false, nil
+					}
+				}
+				if ev.ContentBlock.Thinking != "" {
+					b.text.WriteString(ev.ContentBlock.Thinking)
+					if !yield(&model.LLMResponse{
+						Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: ev.ContentBlock.Thinking, Thought: true}}},
+						Partial: true,
+					}, nil) {
+						return false, nil
+					}
+				}
+			}
+		case "content_block_delta":
+			if ev.Delta != nil {
+				b := ensureBlock(ev.Index)
+				switch ev.Delta.Type {
+				case "text_delta":
+					if b.blockType == "" {
+						b.blockType = "text"
+					}
+					if ev.Delta.Text != "" {
+						b.text.WriteString(ev.Delta.Text)
+						if !yield(&model.LLMResponse{
+							Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{genai.NewPartFromText(ev.Delta.Text)}},
+							Partial: true,
+						}, nil) {
+							return false, nil
+						}
+					}
+				case "thinking_delta":
+					if b.blockType == "" {
+						b.blockType = "thinking"
+					}
+					if ev.Delta.Thinking != "" {
+						b.text.WriteString(ev.Delta.Thinking)
+						if !yield(&model.LLMResponse{
+							Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: ev.Delta.Thinking, Thought: true}}},
+							Partial: true,
+						}, nil) {
+							return false, nil
+						}
+					}
+				case "input_json_delta":
+					if b.blockType == "" {
+						b.blockType = "tool_use"
+					}
+					b.inputJSON.WriteString(ev.Delta.PartialJSON)
+				}
+			}
+		case "message_delta":
+			if ev.Delta != nil && ev.Delta.StopReason == "max_tokens" {
+				finishReason = genai.FinishReasonMaxTokens
+			}
+		case "message_stop":
+			gotMessageStop = true
+		}
+		return true, nil
+	}
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			yield(nil, ctx.Err())
+			return
+		}
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if line == "" {
+			cont, fErr := flushEvent()
+			if fErr != nil {
+				yield(nil, fErr)
+				return
+			}
+			if !cont {
+				return
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if val, ok := strings.CutPrefix(line, "event:"); ok {
+			eventType = strings.TrimSpace(val)
+		} else if val, ok := strings.CutPrefix(line, "data:"); ok {
+			dataLines = append(dataLines, strings.TrimSpace(val))
+		}
+	}
+	if ctx.Err() != nil {
+		yield(nil, ctx.Err())
+		return
+	}
+	if sErr := scanner.Err(); sErr != nil {
+		yield(nil, fmt.Errorf("anthropic SSE read: %w", sErr))
+		return
+	}
+	if cont, fErr := flushEvent(); fErr != nil {
+		yield(nil, fErr)
+		return
+	} else if !cont {
+		return
+	}
+	if !gotMessageStop {
+		yield(nil, errors.New("anthropic SSE stream ended unexpectedly before message_stop"))
+		return
+	}
+
+	sort.Ints(blockOrder)
+	parts := make([]*genai.Part, 0, len(blockOrder))
+	for _, idx := range blockOrder {
+		b := blocks[idx]
+		switch b.blockType {
+		case "thinking":
+			if txt := b.text.String(); txt != "" {
+				parts = append(parts, &genai.Part{Text: txt, Thought: true})
+			}
+		case "text":
+			if txt := b.text.String(); txt != "" {
+				parts = append(parts, genai.NewPartFromText(txt))
+			}
+		case "tool_use":
+			args := map[string]any{}
+			if raw := strings.TrimSpace(b.inputJSON.String()); raw != "" {
+				if err := json.Unmarshal([]byte(raw), &args); err != nil {
+					yield(nil, fmt.Errorf("anthropic SSE tool_use %q invalid JSON arguments: %w", b.name, err))
+					return
+				}
+			}
+			id := b.id
+			if id == "" {
+				id = synthesizeResponseCallID()
+			}
+			parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: b.name, Args: nonNilArgs(args)}})
+		}
+	}
+	yield(&model.LLMResponse{
+		Content:      &genai.Content{Role: genai.RoleModel, Parts: parts},
+		Partial:      false,
+		TurnComplete: true,
+		FinishReason: finishReason,
+	}, nil)
 }
 
 // ---------------------------------------------------------------------------
@@ -396,7 +663,7 @@ type openaiCompatHTTPModel struct {
 
 func (m *openaiCompatHTTPModel) Name() string { return m.modelName }
 
-func (m *openaiCompatHTTPModel) buildPayload(req *model.LLMRequest) map[string]any {
+func (m *openaiCompatHTTPModel) buildPayload(req *model.LLMRequest, stream bool) map[string]any {
 	pairer := &callIDPairer{}
 	msgs := make([]map[string]any, 0, len(req.Contents)+1)
 	if sys := systemText(req.Config); sys != "" {
@@ -414,7 +681,7 @@ func (m *openaiCompatHTTPModel) buildPayload(req *model.LLMRequest) map[string]a
 		var toolCalls []map[string]any
 		var toolMsgs []map[string]any
 		for _, p := range c.Parts {
-			if p == nil {
+			if p == nil || p.Thought {
 				continue
 			}
 			switch {
@@ -453,6 +720,9 @@ func (m *openaiCompatHTTPModel) buildPayload(req *model.LLMRequest) map[string]a
 	}
 
 	payload := map[string]any{"model": m.modelName, "messages": msgs}
+	if stream {
+		payload["stream"] = true
+	}
 	if decls := functionDeclarations(req.Config); len(decls) > 0 {
 		tools := make([]map[string]any, 0, len(decls))
 		for _, fd := range decls {
@@ -470,9 +740,9 @@ func (m *openaiCompatHTTPModel) buildPayload(req *model.LLMRequest) map[string]a
 	return payload
 }
 
-func (m *openaiCompatHTTPModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+func (m *openaiCompatHTTPModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		body, err := json.Marshal(m.buildPayload(req))
+		body, err := json.Marshal(m.buildPayload(req, stream))
 		if err != nil {
 			yield(nil, err)
 			return
@@ -483,6 +753,9 @@ func (m *openaiCompatHTTPModel) GenerateContent(ctx context.Context, req *model.
 			return
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		if stream {
+			httpReq.Header.Set("Accept", "text/event-stream, application/json")
+		}
 		if m.apiKey != "" {
 			httpReq.Header.Set("Authorization", "Bearer "+m.apiKey)
 		}
@@ -499,9 +772,17 @@ func (m *openaiCompatHTTPModel) GenerateContent(ctx context.Context, req *model.
 			return
 		}
 
+		if stream && isSSEContentType(resp.Header.Get("Content-Type")) {
+			stopCancel := context.AfterFunc(ctx, func() { _ = resp.Body.Close() })
+			defer stopCancel()
+			streamOpenAICompatSSE(ctx, resp.Body, yield)
+			return
+		}
+
 		var wire struct {
 			Choices []struct {
-				Message struct {
+				FinishReason string `json:"finish_reason"`
+				Message      struct {
 					Content   string `json:"content"`
 					ToolCalls []struct {
 						ID       string `json:"id"`
@@ -519,7 +800,11 @@ func (m *openaiCompatHTTPModel) GenerateContent(ctx context.Context, req *model.
 		}
 
 		var parts []*genai.Part
+		finishReason := genai.FinishReasonStop
 		if len(wire.Choices) > 0 {
+			if wire.Choices[0].FinishReason == "length" {
+				finishReason = genai.FinishReasonMaxTokens
+			}
 			msg := wire.Choices[0].Message
 			if msg.Content != "" {
 				parts = append(parts, genai.NewPartFromText(msg.Content))
@@ -542,9 +827,175 @@ func (m *openaiCompatHTTPModel) GenerateContent(ctx context.Context, req *model.
 		yield(&model.LLMResponse{
 			Content:      &genai.Content{Role: genai.RoleModel, Parts: parts},
 			TurnComplete: true,
-			FinishReason: genai.FinishReasonStop,
+			FinishReason: finishReason,
 		}, nil)
 	}
+}
+
+func streamOpenAICompatSSE(ctx context.Context, body io.Reader, yield func(*model.LLMResponse, error) bool) {
+	type oaiToolAccum struct {
+		id   string
+		name string
+		args strings.Builder
+	}
+	var textBuf, thoughtBuf strings.Builder
+	toolMap := make(map[int]*oaiToolAccum)
+	var toolOrder []int
+	ensureTool := func(idx int) *oaiToolAccum {
+		if tc, ok := toolMap[idx]; ok {
+			return tc
+		}
+		tc := &oaiToolAccum{}
+		toolMap[idx] = tc
+		toolOrder = append(toolOrder, idx)
+		return tc
+	}
+
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
+
+	finishReason := genai.FinishReasonStop
+	sawDone := false
+	sawFinishReason := false
+
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			yield(nil, ctx.Err())
+			return
+		}
+		line := strings.TrimSpace(strings.TrimRight(scanner.Text(), "\r"))
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		data, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue
+		}
+		data = strings.TrimSpace(data)
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			sawDone = true
+			break
+		}
+
+		var chunk struct {
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
+					ToolCalls        []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			yield(nil, fmt.Errorf("openai-compat SSE decode: %w", err))
+			return
+		}
+		if chunk.Error != nil && chunk.Error.Message != "" {
+			yield(nil, fmt.Errorf("openai-compat SSE error: %s", chunk.Error.Message))
+			return
+		}
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+		ch := chunk.Choices[0]
+		if ch.FinishReason != "" {
+			sawFinishReason = true
+			if ch.FinishReason == "length" {
+				finishReason = genai.FinishReasonMaxTokens
+			}
+		}
+		reasonDelta := ch.Delta.ReasoningContent
+		if reasonDelta == "" {
+			reasonDelta = ch.Delta.Reasoning
+		}
+		if reasonDelta != "" {
+			thoughtBuf.WriteString(reasonDelta)
+			if !yield(&model.LLMResponse{
+				Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: reasonDelta, Thought: true}}},
+				Partial: true,
+			}, nil) {
+				return
+			}
+		}
+		if ch.Delta.Content != "" {
+			textBuf.WriteString(ch.Delta.Content)
+			if !yield(&model.LLMResponse{
+				Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{genai.NewPartFromText(ch.Delta.Content)}},
+				Partial: true,
+			}, nil) {
+				return
+			}
+		}
+		for _, tc := range ch.Delta.ToolCalls {
+			acc := ensureTool(tc.Index)
+			if tc.ID != "" {
+				acc.id = tc.ID
+			}
+			if tc.Function.Name != "" {
+				acc.name = tc.Function.Name
+			}
+			if tc.Function.Arguments != "" {
+				acc.args.WriteString(tc.Function.Arguments)
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		yield(nil, ctx.Err())
+		return
+	}
+	if sErr := scanner.Err(); sErr != nil {
+		yield(nil, fmt.Errorf("openai-compat SSE read: %w", sErr))
+		return
+	}
+	if !sawDone && !sawFinishReason {
+		yield(nil, errors.New("openai-compat SSE stream ended unexpectedly before [DONE] or finish_reason"))
+		return
+	}
+
+	var parts []*genai.Part
+	if thoughtBuf.Len() > 0 {
+		parts = append(parts, &genai.Part{Text: thoughtBuf.String(), Thought: true})
+	}
+	if textBuf.Len() > 0 {
+		parts = append(parts, genai.NewPartFromText(textBuf.String()))
+	}
+	sort.Ints(toolOrder)
+	for _, idx := range toolOrder {
+		acc := toolMap[idx]
+		args := map[string]any{}
+		if raw := strings.TrimSpace(acc.args.String()); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &args); err != nil {
+				yield(nil, fmt.Errorf("openai-compat SSE tool call %q malformed JSON arguments: %w", acc.name, err))
+				return
+			}
+		}
+		id := acc.id
+		if id == "" {
+			id = synthesizeResponseCallID()
+		}
+		parts = append(parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: acc.name, Args: nonNilArgs(args)}})
+	}
+	yield(&model.LLMResponse{
+		Content:      &genai.Content{Role: genai.RoleModel, Parts: parts},
+		Partial:      false,
+		TurnComplete: true,
+		FinishReason: finishReason,
+	}, nil)
 }
 
 // ---------------------------------------------------------------------------
@@ -607,7 +1058,7 @@ func isFallbackWorthy(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	for _, token := range []string{"429", "529", "404", "rate limit", "too many requests", "overloaded", "quota", "not found"} {
+	for _, token := range []string{"429", "529", "404", "rate limit", "rate_limit", "too many requests", "overloaded", "quota", "not found"} {
 		if strings.Contains(msg, token) {
 			return true
 		}

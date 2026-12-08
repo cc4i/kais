@@ -22,6 +22,10 @@ const (
 	TableSubModeModelList
 	// TableSubModePolicyList represents the interactive :policy / :mode switcher table.
 	TableSubModePolicyList
+	// TableSubModeSkillList represents the offline :skills catalog table.
+	TableSubModeSkillList
+	// TableSubModeSessionList represents the interactive :sessions switcher table.
+	TableSubModeSessionList
 	// TableSubModeDetailYAML represents Tier-0 describe summary rows plus YAML or pure YAML output.
 	TableSubModeDetailYAML
 )
@@ -57,6 +61,12 @@ func ClassifyDynamicTable(view *engine.ViewSpec) TableSubMode {
 	if isPolicyListColumns(view.Columns) {
 		return TableSubModePolicyList
 	}
+	if isSkillListColumns(view.Columns) {
+		return TableSubModeSkillList
+	}
+	if isSessionListColumns(view.Columns) {
+		return TableSubModeSessionList
+	}
 	if view.Tier == engine.TierLocalFast && strings.TrimSpace(view.Narrative) != "" {
 		return TableSubModeDetailYAML
 	}
@@ -73,6 +83,14 @@ func isModelListColumns(cols []engine.TableColumn) bool {
 
 func isPolicyListColumns(cols []engine.TableColumn) bool {
 	return matchExactColumnNames(cols, "ACTIVE", "MODE", "ACCESS", "DESCRIPTION")
+}
+
+func isSkillListColumns(cols []engine.TableColumn) bool {
+	return matchExactColumnNames(cols, "SKILL", "SOURCE", "DESCRIPTION")
+}
+
+func isSessionListColumns(cols []engine.TableColumn) bool {
+	return matchExactColumnNames(cols, "ACTIVE", "SESSION", "EVENTS", "UPDATED", "PREVIEW")
 }
 
 func matchExactColumnNames(cols []engine.TableColumn, want ...string) bool {
@@ -127,16 +145,22 @@ func TableRowRef(view *engine.ViewSpec, filtered []engine.TableRow, cursor int) 
 
 // RenderCanvas renders any of the five typed ViewSpec kinds into SGR-safe bounded lines.
 func RenderCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
+	_, res := renderCanvasSelectableLines(view, state, theme, width, height)
+	return res
+}
+
+func renderCanvasSelectableLines(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	if width <= 0 || height <= 0 {
-		return RenderResult{}
+		return nil, RenderResult{}
 	}
 	if view == nil {
-		lines := []string{
+		lines := canvasNewlineSelectableLines([]string{
 			styleTitle(theme).Render(fitPlainCell("Kubernetes SRE Workspace", width)),
 			lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Render(fitPlainCell("No active view loaded. Press ':' for Tier-0 commands or 'i' to ask Kopilot.", width)),
-		}
-		return RenderResult{
-			Content:    clipLines(lines, width, height),
+		})
+		sel, content := clipSelectableLines(lines, width, height)
+		return sel, RenderResult{
+			Content:    content,
 			TotalLines: len(lines),
 		}
 	}
@@ -154,17 +178,21 @@ func RenderCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, 
 		return renderDiffConfirmation(view, state, theme, width, height)
 	default:
 		lines := renderViewHeader(view, state.Framed, theme, width)
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render(
-			fitPlainCell(fmt.Sprintf("Unsupported view kind %q", SanitizeInline(string(view.Kind))), width),
-		))
-		return RenderResult{
-			Content:    clipLines(lines, width, height),
+		lines = append(lines, SelectableLine{
+			Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Render(
+				fitPlainCell(fmt.Sprintf("Unsupported view kind %q", SanitizeInline(string(view.Kind))), width),
+			),
+			WrapJoin: WrapJoinNewline,
+		})
+		sel, content := clipSelectableLines(lines, width, height)
+		return sel, RenderResult{
+			Content:    content,
 			TotalLines: len(lines),
 		}
 	}
 }
 
-func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
+func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	if ClassifyDynamicTable(view) == TableSubModeDetailYAML {
 		return renderDetailYAML(view, state, theme, width, height)
 	}
@@ -173,15 +201,18 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 	// DynamicTableView in resource-list and context-list modes never renders System 2 Narrative on the canvas.
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	if filterText := strings.TrimSpace(state.Filter); filterText != "" {
-		headerLines = append(headerLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
-			fitPlainCell("Filter (/): "+filterText+"  [Esc clears filter]", width),
-		))
+		headerLines = append(headerLines, SelectableLine{
+			Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
+				fitPlainCell("Filter (/): "+filterText+"  [Esc clears filter]", width),
+			),
+			WrapJoin: WrapJoinNewline,
+		})
 	}
 	if view.Cockpit != nil && len(view.Cockpit.DegradedSources) > 0 && height >= len(headerLines)+6 {
 		headerLines = append(headerLines, renderDegradedBanner(view.Cockpit.DegradedSources, theme, width, true)...)
 	}
 	if cockpitLines := renderCockpitStrip(view.Cockpit, theme, width, height-len(headerLines)-4); len(cockpitLines) > 0 {
-		headerLines = append(headerLines, cockpitLines...)
+		headerLines = append(headerLines, canvasNewlineSelectableLines(cockpitLines)...)
 	}
 
 	filtered := FilterTableRows(view.Rows, state.Filter)
@@ -202,8 +233,9 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 	}
 
 	if len(headerLines)+colHeaderCount >= height && height > 0 {
-		return RenderResult{
-			Content:    clipLines(headerLines, width, height),
+		sel, content := clipSelectableLines(headerLines, width, height)
+		return sel, RenderResult{
+			Content:    content,
 			TotalLines: len(filtered),
 		}
 	}
@@ -218,7 +250,7 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 		sortSpec = view.TableMeta.Sort
 	}
 	colWidths, gapStr, hasAccent := computeTableLayout(cols, sortSpec, filtered, start, end, width)
-	allLines := make([]string, 0, len(headerLines)+colHeaderCount+dividerCount+max(end-start, 1))
+	allLines := make([]SelectableLine, 0, len(headerLines)+colHeaderCount+dividerCount+max(end-start, 1))
 	allLines = append(allLines, headerLines...)
 
 	if len(cols) > 0 {
@@ -236,15 +268,21 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 			prefix = "  "
 		}
 		headerRow := prefix + strings.Join(headCells, gapStr)
-		allLines = append(allLines, lipgloss.NewStyle().
-			Foreground(lipgloss.Color(pal.MutedFg)).
-			Background(lipgloss.Color(theme.TableHeaderBg)).
-			Bold(true).
-			Render(clipToWidth(headerRow, width)))
+		allLines = append(allLines, SelectableLine{
+			Styled: lipgloss.NewStyle().
+				Foreground(lipgloss.Color(pal.MutedFg)).
+				Background(lipgloss.Color(theme.TableHeaderBg)).
+				Bold(true).
+				Render(clipToWidth(headerRow, width)),
+			WrapJoin: WrapJoinNewline,
+		})
 		if dividerCount > 0 {
-			allLines = append(allLines, lipgloss.NewStyle().
-				Foreground(lipgloss.Color(pal.SubtleFg)).
-				Render(strings.Repeat("─", width)))
+			allLines = append(allLines, SelectableLine{
+				Styled: lipgloss.NewStyle().
+					Foreground(lipgloss.Color(pal.SubtleFg)).
+					Render(strings.Repeat("─", width)),
+				WrapJoin: WrapJoinNewline,
+			})
 		}
 	}
 
@@ -253,11 +291,15 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 		if strings.TrimSpace(state.Filter) != "" {
 			msg = "no matching rows (press Esc to clear filter)"
 		}
-		allLines = append(allLines, lipgloss.NewStyle().
-			Foreground(lipgloss.Color(theme.StatusHighlight)).
-			Render(fitPlainCell(msg, width)))
-		return RenderResult{
-			Content:    clipLines(allLines, width, height),
+		allLines = append(allLines, SelectableLine{
+			Styled: lipgloss.NewStyle().
+				Foreground(lipgloss.Color(theme.StatusHighlight)).
+				Render(fitPlainCell(msg, width)),
+			WrapJoin: WrapJoinNewline,
+		})
+		sel, content := clipSelectableLines(allLines, width, height)
+		return sel, RenderResult{
+			Content:    content,
 			TotalLines: 1,
 		}
 	}
@@ -265,11 +307,12 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 	styles := newTableStyles(theme, pal)
 	for idx := start; idx < end; idx++ {
 		line := formatStyledTableRow(filtered[idx], cols, colWidths, gapStr, hasAccent, idx == cursor, width, styles)
-		allLines = append(allLines, line)
+		allLines = append(allLines, SelectableLine{Styled: line, WrapJoin: WrapJoinNewline})
 	}
 
-	return RenderResult{
-		Content:    clipLines(allLines, width, height),
+	sel, content := clipSelectableLines(allLines, width, height)
+	return sel, RenderResult{
+		Content:    content,
 		TotalLines: len(filtered),
 	}
 }
@@ -297,9 +340,9 @@ const (
 
 func classifyColRole(name string) tableColRole {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
-	case "NAMESPACE", "NS", "NODE", "AGE", "VERSION":
+	case "NAMESPACE", "NS", "NODE", "AGE", "VERSION", "UPDATED":
 		return roleMuted
-	case "NAME", "CONTEXT":
+	case "NAME", "CONTEXT", "SKILL", "SESSION":
 		return roleName
 	case "ACTIVE":
 		return roleActive
@@ -789,12 +832,15 @@ func parseReadyPair(s string) (int, int, bool) {
 	return a, b, true
 }
 
-func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
+func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
-	body := make([]string, 0, len(view.Rows)+32)
+	body := make([]SelectableLine, 0, len(view.Rows)+32)
 
 	if len(view.Rows) > 0 {
-		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Summary:"))
+		body = append(body, SelectableLine{
+			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Summary:"),
+			WrapJoin: WrapJoinNewline,
+		})
 		for _, row := range view.Rows {
 			field := ""
 			value := ""
@@ -804,29 +850,35 @@ func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 			if len(row.Cells) > 1 {
 				value = SanitizeInline(strings.Join(row.Cells[1:], " "))
 			}
-			body = append(body, wrapOrSplitLines(fmt.Sprintf("  %-14s %s", field+":", value), width, state.NoWrap)...)
+			body = append(body, wrapOrSplitLinesWithMeta(fmt.Sprintf("  %-14s %s", field+":", value), width, state.NoWrap)...)
 		}
-		body = append(body, "")
+		body = append(body, SelectableLine{Styled: "", WrapJoin: WrapJoinNewline})
 	}
 
 	if narr := strings.TrimRight(SanitizeMultiline(view.Narrative), "\n"); narr != "" {
-		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Projected Manifest:"))
-		body = append(body, wrapOrSplitLines(narr, width, state.NoWrap)...)
+		body = append(body, SelectableLine{
+			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Projected Manifest:"),
+			WrapJoin: WrapJoinNewline,
+		})
+		body = append(body, wrapOrSplitLinesWithMeta(narr, width, state.NoWrap)...)
 	}
 
 	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
 }
 
-func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
+func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	p := view.Performance
 	if p == nil {
-		body := []string{lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Performance report unavailable (nil data).")}
+		body := []SelectableLine{{
+			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Performance report unavailable (nil data)."),
+			WrapJoin: WrapJoinNewline,
+		}}
 		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
 	}
 
 	pal := theme.Palette()
-	body := make([]string, 0, 28+len(p.LogSamples))
+	body := make([]SelectableLine, 0, 28+len(p.LogSamples))
 	if len(p.DegradedSources) > 0 {
 		body = append(body, renderDegradedBanner(p.DegradedSources, theme, width, state.NoWrap)...)
 	}
@@ -905,36 +957,42 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 		const cardGap = 2
 		leftCardW := (width - cardGap) / 2
 		rightCardW := width - cardGap - leftCardW
-		body = append(body, joinCardsSideBySide(
+		body = append(body, canvasNewlineSelectableLines(joinCardsSideBySide(
 			renderBoxCard("CFS THROTTLING", cfsBody, cfsColor, theme, leftCardW),
 			renderBoxCard("MEM HEADROOM / OOM", memBody, memColor, theme, rightCardW),
-		)...)
-		body = append(body, joinCardsSideBySide(
+		))...)
+		body = append(body, canvasNewlineSelectableLines(joinCardsSideBySide(
 			renderBoxCard("HPA & PDB", hpaBody, theme.BorderFocus, theme, leftCardW),
 			renderBoxCard("LOG 5XX & P95", logBody, errRateColor, theme, rightCardW),
-		)...)
+		))...)
 	} else {
 		cardW := max(width, 10)
-		body = append(body, renderBoxCard("CFS THROTTLING", cfsBody, cfsColor, theme, cardW)...)
-		body = append(body, renderBoxCard("MEM HEADROOM / OOM", memBody, memColor, theme, cardW)...)
-		body = append(body, renderBoxCard("HPA & PDB", hpaBody, theme.BorderFocus, theme, cardW)...)
-		body = append(body, renderBoxCard("LOG 5XX & P95", logBody, errRateColor, theme, cardW)...)
+		body = append(body, canvasNewlineSelectableLines(renderBoxCard("CFS THROTTLING", cfsBody, cfsColor, theme, cardW))...)
+		body = append(body, canvasNewlineSelectableLines(renderBoxCard("MEM HEADROOM / OOM", memBody, memColor, theme, cardW))...)
+		body = append(body, canvasNewlineSelectableLines(renderBoxCard("HPA & PDB", hpaBody, theme.BorderFocus, theme, cardW))...)
+		body = append(body, canvasNewlineSelectableLines(renderBoxCard("LOG 5XX & P95", logBody, errRateColor, theme, cardW))...)
 	}
 
 	if p.NetworkSignals != nil {
-		body = append(body, renderPerformanceDPv2Card(p.NetworkSignals, theme, width)...)
+		body = append(body, canvasNewlineSelectableLines(renderPerformanceDPv2Card(p.NetworkSignals, theme, width))...)
 	}
 
 	if summary := strings.TrimSpace(SanitizeMultiline(p.Summary)); summary != "" {
-		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Summary:"))
+		body = append(body,
+			SelectableLine{Styled: "", WrapJoin: WrapJoinNewline},
+			SelectableLine{Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Summary:"), WrapJoin: WrapJoinNewline},
+		)
 		for _, line := range strings.Split(summary, "\n") {
-			body = append(body, wrapOrSplitLines("  "+line, width, state.NoWrap)...)
+			body = append(body, wrapOrSplitLinesWithMeta("  "+line, width, state.NoWrap)...)
 		}
 	}
 	if len(p.LogSamples) > 0 {
-		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Log Samples:"))
+		body = append(body,
+			SelectableLine{Styled: "", WrapJoin: WrapJoinNewline},
+			SelectableLine{Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Log Samples:"), WrapJoin: WrapJoinNewline},
+		)
 		for _, sample := range p.LogSamples {
-			body = append(body, wrapOrSplitLines("  "+SanitizeInline(sample), width, state.NoWrap)...)
+			body = append(body, wrapOrSplitLinesWithMeta("  "+SanitizeInline(sample), width, state.NoWrap)...)
 		}
 	}
 
@@ -952,16 +1010,19 @@ func thresholdHighColor(val, warnAt, critAt float64, theme Theme) string {
 	}
 }
 
-func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
+func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	g := view.Graph
 	if g == nil {
-		body := make([]string, 0, 8)
+		body := make([]SelectableLine, 0, 8)
 		if view.Cockpit != nil && len(view.Cockpit.DegradedSources) > 0 {
 			body = append(body, renderDegradedBanner(view.Cockpit.DegradedSources, theme, width, state.NoWrap)...)
 		}
-		body = append(body, renderCockpitStrip(view.Cockpit, theme, width, max(height-len(headerLines)-3, 1))...)
-		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Topology graph unavailable (nil data)."))
+		body = append(body, canvasNewlineSelectableLines(renderCockpitStrip(view.Cockpit, theme, width, max(height-len(headerLines)-3, 1)))...)
+		body = append(body, SelectableLine{
+			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Topology graph unavailable (nil data)."),
+			WrapJoin: WrapJoinNewline,
+		})
 		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
 	}
 
@@ -1043,15 +1104,15 @@ func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, 
 		}
 	}
 
-	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	return renderScrollableCanvas(headerLines, canvasNewlineSelectableLines(body), state.ScrollOffset, theme, width, height)
 }
 
-func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, headerLines []string, state CanvasState, theme Theme, width, height int) RenderResult {
+func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, headerLines []SelectableLine, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	pal := theme.Palette()
-	body := make([]string, 0, 32+len(g.Nodes)+len(g.Edges)+len(view.Rows))
+	body := make([]SelectableLine, 0, 32+len(g.Nodes)+len(g.Edges)+len(view.Rows))
 	availCockpitH := max(height-len(headerLines)-8, 1)
 	if strip := renderCockpitStrip(view.Cockpit, theme, width, availCockpitH); len(strip) > 0 {
-		body = append(body, strip...)
+		body = append(body, canvasNewlineSelectableLines(strip)...)
 	}
 	if view.Cockpit != nil && len(view.Cockpit.DegradedSources) > 0 {
 		body = append(body, renderDegradedBanner(view.Cockpit.DegradedSources, theme, width, state.NoWrap)...)
@@ -1074,12 +1135,16 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 		}
 	}
 	selLine := fmt.Sprintf("Selected: %s%s  [j/k:node · d:desc · y:yaml · I:diag · t:dir · p:live]", selLabel, selStatus)
-	body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render(fitPlainCell(selLine, width)))
+	body = append(body, SelectableLine{
+		Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render(fitPlainCell(selLine, width)),
+		WrapJoin: WrapJoinNewline,
+	})
 
 	if width >= 52 && len(g.Nodes) > 0 {
-		body = append(body, renderLayeredGraphDiagram(g, state.Cursor, theme, width)...)
+		body = append(body, canvasNewlineSelectableLines(renderLayeredGraphDiagram(g, state.Cursor, theme, width))...)
 	} else {
-		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("● "+rootFQN))
+		var treeLines []string
+		treeLines = append(treeLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("● "+rootFQN))
 		selIdx := clampIndex(state.Cursor, len(g.Nodes))
 		for i, n := range g.Nodes {
 			branch := "├── "
@@ -1097,7 +1162,7 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 			} else if i == selIdx {
 				st = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true)
 			}
-			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branch)+st.Render(label))
+			treeLines = append(treeLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branch)+st.Render(label))
 		}
 		for i, e := range g.Edges {
 			branch := "├── "
@@ -1106,19 +1171,22 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 			}
 			glyph, edgeColor := edgeWireStyle(e, theme)
 			line := fmt.Sprintf("%s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
-			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branch)+
+			treeLines = append(treeLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branch)+
 				lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Bold(e.Broken).Render(line))
 		}
+		body = append(body, canvasNewlineSelectableLines(treeLines)...)
 	}
 
 	if len(view.Rows) > 0 {
-		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Prioritized Findings:"))
+		findingLines := make([]string, 0, 2+len(view.Rows))
+		findingLines = append(findingLines, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.TitleFg)).Bold(true).Render("Prioritized Findings:"))
 		for _, r := range view.Rows {
 			badge := lipgloss.NewStyle().Foreground(lipgloss.Color(cockpitSeverityColor(r.Severity, theme))).Bold(true).Render(
 				fmt.Sprintf("[%s]", strings.ToUpper(nonEmpty(string(r.Severity), "info"))),
 			)
-			body = append(body, "  "+badge+" "+SanitizeInline(strings.Join(r.Cells, " | ")))
+			findingLines = append(findingLines, "  "+badge+" "+SanitizeInline(strings.Join(r.Cells, " | ")))
 		}
+		body = append(body, canvasNewlineSelectableLines(findingLines)...)
 	}
 
 	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
@@ -1358,7 +1426,7 @@ func shortGraphKind(resource string) string {
 	}
 }
 
-func renderDegradedBanner(sources []string, theme Theme, width int, noWrap bool) []string {
+func renderDegradedBanner(sources []string, theme Theme, width int, noWrap bool) []SelectableLine {
 	cleaned := make([]string, 0, len(sources))
 	for _, src := range sources {
 		if s := strings.TrimSpace(SanitizeInline(src)); s != "" {
@@ -1370,9 +1438,12 @@ func renderDegradedBanner(sources []string, theme Theme, width int, noWrap bool)
 	}
 	msg := "! DEGRADED SOURCES: " + strings.Join(cleaned, ", ")
 	if noWrap {
-		return []string{lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(fitPlainCell(msg, width))}
+		return []SelectableLine{{
+			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(fitPlainCell(msg, width)),
+			WrapJoin: WrapJoinNewline,
+		}}
 	}
-	return wrapAndStyleLines(msg, width, false, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true))
+	return wrapAndStyleLinesWithMeta(msg, width, false, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true))
 }
 
 func renderPerformanceDPv2Card(sig *engine.NetworkSignals, theme Theme, width int) []string {
@@ -1685,9 +1756,9 @@ func renderKaisLogo(theme Theme, version string, maxWidth int) []string {
 	return styled
 }
 
-func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
+func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
-	body := make([]string, 0, 24)
+	body := make([]SelectableLine, 0, 24)
 	pal := theme.Palette()
 
 	if rep := view.LogAnomalies; rep != nil {
@@ -1700,41 +1771,51 @@ func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 		metricsLine := fmt.Sprintf("Target: %s | Total: %d | Errors: %d (%.1f/min) | p50=%.1fms p95=%.1fms p99=%.1fms",
 			SanitizeInline(rep.Target.FQN()), rep.TotalLines, rep.ErrorLines, rep.ErrorRatePerMin,
 			rep.P50Ms, rep.P95Ms, rep.P99Ms)
-		body = append(body, wrapAndStyleLines(metricsLine, width, state.NoWrap, lipgloss.NewStyle().Foreground(lipgloss.Color(rateColor)).Bold(true))...)
+		body = append(body, wrapAndStyleLinesWithMeta(metricsLine, width, state.NoWrap, lipgloss.NewStyle().Foreground(lipgloss.Color(rateColor)).Bold(true))...)
 		if len(rep.Clusters) > 0 {
 			clusterWrapW := max(width, 1)
 			if width >= 24 {
 				clusterWrapW = max(width-4, 1)
 			}
-			clusterLines := make([]string, 0, len(rep.Clusters)*2)
+			clusterLines := make([]SelectableLine, 0, len(rep.Clusters)*2)
 			for _, cl := range rep.Clusters {
 				line := fmt.Sprintf("[%s x%d] %s", SanitizeInline(cl.Level), cl.Count, SanitizeInline(cl.Signature))
-				clusterLines = append(clusterLines, wrapAndStyleLines(line, clusterWrapW, state.NoWrap, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true))...)
+				clusterLines = append(clusterLines, wrapAndStyleLinesWithMeta(line, clusterWrapW, state.NoWrap, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true))...)
 				if sample := strings.TrimSpace(SanitizeInline(cl.SampleLine)); sample != "" {
-					clusterLines = append(clusterLines, wrapAndStyleLines("  sample: "+sample, clusterWrapW, state.NoWrap, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)))...)
+					clusterLines = append(clusterLines, wrapAndStyleLinesWithMeta("  sample: "+sample, clusterWrapW, state.NoWrap, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)))...)
 				}
 			}
 			if width >= 24 {
-				body = append(body, renderBoxCard("ERROR CLUSTERS", clusterLines, theme.StatusHighlight, theme, width)...)
+				rawCluster := make([]string, len(clusterLines))
+				for i, cl := range clusterLines {
+					rawCluster[i] = cl.Styled
+				}
+				body = append(body, canvasNewlineSelectableLines(renderBoxCard("ERROR CLUSTERS", rawCluster, theme.StatusHighlight, theme, width))...)
 			} else {
 				body = append(body, clusterLines...)
 			}
 		}
 	} else {
-		body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Log anomaly report unavailable (nil data)."))
+		body = append(body, SelectableLine{
+			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Log anomaly report unavailable (nil data)."),
+			WrapJoin: WrapJoinNewline,
+		})
 	}
 
 	// Render log tail ONLY from TierLocalFast; System 2 Narrative stays inside the Kopilot drawer.
 	if view.Tier == engine.TierLocalFast && strings.TrimSpace(view.Narrative) != "" {
 		tail := strings.TrimRight(SanitizeMultiline(view.Narrative), "\n")
-		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Scrubbed Log Tail:"))
-		body = append(body, wrapOrSplitLines(tail, width, state.NoWrap)...)
+		body = append(body,
+			SelectableLine{Styled: "", WrapJoin: WrapJoinNewline},
+			SelectableLine{Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Scrubbed Log Tail:"), WrapJoin: WrapJoinNewline},
+		)
+		body = append(body, wrapOrSplitLinesWithMeta(tail, width, state.NoWrap)...)
 	}
 
 	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
 }
 
-func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) RenderResult {
+func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]string, 0, 28)
 	pal := theme.Palette()
@@ -1823,7 +1904,7 @@ func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Them
 		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(footer))
 	}
 
-	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	return renderScrollableCanvas(headerLines, canvasNewlineSelectableLines(body), state.ScrollOffset, theme, width, height)
 }
 
 func diffPDBWarnings(view *engine.ViewSpec) []string {
@@ -2355,17 +2436,23 @@ func normalizeResourceTitleBase(base string) (normalized string, clusterScoped b
 	}
 }
 
-func renderViewHeader(view *engine.ViewSpec, framed bool, theme Theme, width int) []string {
-	var lines []string
+func renderViewHeader(view *engine.ViewSpec, framed bool, theme Theme, width int) []SelectableLine {
+	var lines []SelectableLine
 	if !framed {
 		title := SanitizeInline(view.Title)
 		if title == "" {
 			title = "kais view"
 		}
-		lines = append(lines, styleTitle(theme).Render(fitPlainCell(title, width)))
+		lines = append(lines, SelectableLine{
+			Styled:   styleTitle(theme).Render(fitPlainCell(title, width)),
+			WrapJoin: WrapJoinNewline,
+		})
 	}
 	if sub := strings.TrimSpace(SanitizeInline(view.Subtitle)); sub != "" {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().MutedFg)).Render(fitPlainCell(sub, width)))
+		lines = append(lines, SelectableLine{
+			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().MutedFg)).Render(fitPlainCell(sub, width)),
+			WrapJoin: WrapJoinNewline,
+		})
 	}
 	return lines
 }
@@ -2377,67 +2464,129 @@ func styleTitle(theme Theme) lipgloss.Style {
 		Bold(true)
 }
 
-func renderScrollableCanvas(headerLines, bodyLines []string, scrollOffset int, theme Theme, width, height int) RenderResult {
+func canvasNewlineSelectableLines(lines []string) []SelectableLine {
+	if len(lines) == 0 {
+		return nil
+	}
+	out := make([]SelectableLine, len(lines))
+	for i, l := range lines {
+		out[i] = SelectableLine{Styled: l, WrapJoin: WrapJoinNewline}
+	}
+	return out
+}
+
+func clipSelectableLines(lines []SelectableLine, width, height int) ([]SelectableLine, string) {
+	if width <= 0 || height <= 0 || len(lines) == 0 {
+		return nil, ""
+	}
+	limit := min(len(lines), height)
+	out := make([]SelectableLine, limit)
+	rendered := make([]string, limit)
+	for i := range limit {
+		clipped := clipToWidth(lines[i].Styled, width)
+		out[i] = SelectableLine{
+			Styled:         clipped,
+			WrapJoin:       lines[i].WrapJoin,
+			ContPrefixCols: lines[i].ContPrefixCols,
+		}
+		rendered[i] = clipped
+	}
+	return out, strings.Join(rendered, "\n")
+}
+
+func viewportSliceSelectable(lines []SelectableLine, scrollOffset, height int) ([]SelectableLine, int) {
+	total := len(lines)
+	if total == 0 || height <= 0 {
+		return nil, total
+	}
+	maxOffset := max(total-height, 0)
+	off := min(max(scrollOffset, 0), maxOffset)
+	end := min(off+height, total)
+	return lines[off:end], total
+}
+
+func renderScrollableCanvas(headerLines, bodyLines []SelectableLine, scrollOffset int, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	total := len(bodyLines)
 	if len(headerLines) >= height {
-		return RenderResult{
-			Content:    clipLines(headerLines, width, height),
+		sel, content := clipSelectableLines(headerLines, width, height)
+		return sel, RenderResult{
+			Content:    content,
 			TotalLines: total,
 		}
 	}
 	bodyH := height - len(headerLines)
-	visible, total := viewportSlice(bodyLines, scrollOffset, bodyH)
-	all := make([]string, 0, len(headerLines)+len(visible))
+	visible, total := viewportSliceSelectable(bodyLines, scrollOffset, bodyH)
+	all := make([]SelectableLine, 0, len(headerLines)+len(visible))
 	all = append(all, headerLines...)
 	fgStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg))
-	for _, line := range visible {
-		if strings.ContainsRune(line, '\x1b') {
-			all = append(all, line)
-		} else {
-			all = append(all, fgStyle.Render(line))
+	for i, line := range visible {
+		styled := line.Styled
+		if !strings.ContainsRune(styled, '\x1b') {
+			styled = fgStyle.Render(styled)
 		}
+		wj := line.WrapJoin
+		if i == 0 {
+			wj = WrapJoinNewline
+		}
+		all = append(all, SelectableLine{
+			Styled:         styled,
+			WrapJoin:       wj,
+			ContPrefixCols: line.ContPrefixCols,
+		})
 	}
-	return RenderResult{
-		Content:    clipLines(all, width, height),
+	sel, content := clipSelectableLines(all, width, height)
+	return sel, RenderResult{
+		Content:    content,
 		TotalLines: total,
 		MaxScroll:  max(total-bodyH, 0),
 	}
 }
 
-func wrapAndStyleLines(text string, width int, noWrap bool, style lipgloss.Style) []string {
-	lines := wrapOrSplitLines(text, width, noWrap)
-	styled := make([]string, len(lines))
-	for i, l := range lines {
-		styled[i] = style.Render(l)
+func wrapAndStyleLinesWithMeta(text string, width int, noWrap bool, style lipgloss.Style) []SelectableLine {
+	lines := wrapOrSplitLinesWithMeta(text, width, noWrap)
+	for i := range lines {
+		lines[i].Styled = style.Render(lines[i].Styled)
 	}
-	return styled
+	return lines
 }
 
-func wrapOrSplitLines(text string, width int, noWrap bool) []string {
+func wrapOrSplitLinesWithMeta(text string, width int, noWrap bool) []SelectableLine {
 	normalized := strings.ReplaceAll(text, "\r\n", "\n")
 	if noWrap {
 		if width <= 0 {
 			return nil
 		}
-		return strings.Split(normalized, "\n")
+		return canvasNewlineSelectableLines(strings.Split(normalized, "\n"))
 	}
-	return wrapTextPreserveIndent(normalized, width)
+	return wrapTextPreserveIndentWithMeta(normalized, width)
 }
 
 func wrapTextPreserveIndent(text string, width int) []string {
+	meta := wrapTextPreserveIndentWithMeta(text, width)
+	if len(meta) == 0 {
+		return nil
+	}
+	out := make([]string, len(meta))
+	for i, l := range meta {
+		out[i] = l.Styled
+	}
+	return out
+}
+
+func wrapTextPreserveIndentWithMeta(text string, width int) []SelectableLine {
 	normalized := strings.ReplaceAll(text, "\r\n", "\n")
 	if width <= 0 {
 		return nil
 	}
 	paragraphs := strings.Split(normalized, "\n")
-	out := make([]string, 0, len(paragraphs))
+	out := make([]SelectableLine, 0, len(paragraphs))
 	for _, rawLine := range paragraphs {
 		if rawLine == "" {
-			out = append(out, "")
+			out = append(out, SelectableLine{Styled: "", WrapJoin: WrapJoinNewline})
 			continue
 		}
 		if lipgloss.Width(rawLine) <= width {
-			out = append(out, rawLine)
+			out = append(out, SelectableLine{Styled: rawLine, WrapJoin: WrapJoinNewline})
 			continue
 		}
 
@@ -2446,7 +2595,7 @@ func wrapTextPreserveIndent(text string, width int) []string {
 			indentEnd++
 		}
 		if indentEnd == len(rawLine) {
-			out = append(out, "")
+			out = append(out, SelectableLine{Styled: "", WrapJoin: WrapJoinNewline})
 			continue
 		}
 		indent := rawLine[:indentEnd]
@@ -2461,12 +2610,14 @@ func wrapTextPreserveIndent(text string, width int) []string {
 
 		words := strings.Fields(rawLine[indentEnd:])
 		if len(words) == 0 {
-			out = append(out, "")
+			out = append(out, SelectableLine{Styled: "", WrapJoin: WrapJoinNewline})
 			continue
 		}
 
 		cur := indent
 		curW := lipgloss.Width(cur)
+		curJoin := WrapJoinNewline
+		curPrefixCols := 0
 		hasWord := false
 		for _, w := range words {
 			ww := lipgloss.Width(w)
@@ -2476,9 +2627,11 @@ func wrapTextPreserveIndent(text string, width int) []string {
 					curW += 1 + ww
 					continue
 				}
-				out = append(out, cur)
+				out = append(out, SelectableLine{Styled: cur, WrapJoin: curJoin, ContPrefixCols: curPrefixCols})
 				cur = contIndent
 				curW = contW
+				curJoin = WrapJoinSpace
+				curPrefixCols = contW
 				hasWord = false
 			}
 			if curW+ww <= width {
@@ -2493,20 +2646,24 @@ func wrapTextPreserveIndent(text string, width int) []string {
 				avail := width - curW
 				if avail <= 0 {
 					if hasWord {
-						out = append(out, cur)
+						out = append(out, SelectableLine{Styled: cur, WrapJoin: curJoin, ContPrefixCols: curPrefixCols})
 					}
 					cur = contIndent
 					curW = contW
+					curJoin = WrapJoinHard
+					curPrefixCols = contW
 					avail = width - curW
 					hasWord = false
 				}
 				head, rest, headW := takeWidthPrefix(rem, avail)
 				if head == "" && curW > 0 {
 					if hasWord {
-						out = append(out, cur)
+						out = append(out, SelectableLine{Styled: cur, WrapJoin: curJoin, ContPrefixCols: curPrefixCols})
+						curJoin = WrapJoinHard
 					}
 					cur = ""
 					curW = 0
+					curPrefixCols = 0
 					head, rest, headW = takeWidthPrefix(rem, width)
 				}
 				if head == "" {
@@ -2523,15 +2680,17 @@ func wrapTextPreserveIndent(text string, width int) []string {
 				hasWord = true
 				rem = rest
 				if rem != "" {
-					out = append(out, cur)
+					out = append(out, SelectableLine{Styled: cur, WrapJoin: curJoin, ContPrefixCols: curPrefixCols})
 					cur = contIndent
 					curW = contW
+					curJoin = WrapJoinHard
+					curPrefixCols = contW
 					hasWord = false
 				}
 			}
 		}
 		if hasWord {
-			out = append(out, cur)
+			out = append(out, SelectableLine{Styled: cur, WrapJoin: curJoin, ContPrefixCols: curPrefixCols})
 		}
 	}
 	return out
@@ -2667,4 +2826,547 @@ func nonEmpty(val, fallback string) string {
 		return fallback
 	}
 	return val
+}
+
+func extractCanvasDefaultCopy(view *engine.ViewSpec, cursor int, filter string) (string, string) {
+	if view == nil {
+		return "", "No active view to copy"
+	}
+	switch view.Kind {
+	case engine.ViewDynamicTable:
+		sub := ClassifyDynamicTable(view)
+		if sub == TableSubModeDetailYAML {
+			if text := extractDetailYAMLCopy(view); text != "" {
+				return text, ""
+			}
+			return "", "Nothing to copy"
+		}
+		filtered := FilterTableRows(view.Rows, filter)
+		if len(filtered) == 0 {
+			return "", "No table row selected to copy"
+		}
+		row := filtered[clampIndex(cursor, len(filtered))]
+		if id := extractTableRowDefaultID(view.Columns, row, sub); id != "" {
+			return id, ""
+		}
+		return "", "No table row selected to copy"
+	case engine.ViewLogAnomaly:
+		if view.Tier == engine.TierLocalFast {
+			if tail := strings.TrimRight(SanitizeMultiline(view.Narrative), "\n"); strings.TrimSpace(tail) != "" {
+				return tail, ""
+			}
+		}
+		if text := extractLogAnomalyMetricsCopy(view.LogAnomalies); text != "" {
+			return text, ""
+		}
+		return "", "Nothing to copy"
+	case engine.ViewPerformanceCanvas:
+		if text := extractPerformanceCopy(view.Performance); text != "" {
+			return text, ""
+		}
+		return "", "Nothing to copy"
+	case engine.ViewTopologyGraph:
+		if text := extractTopologyDefaultCopy(view.Graph, cursor); text != "" {
+			return text, ""
+		}
+		return "", "Nothing to copy"
+	case engine.ViewDiffConfirmation:
+		if view.DiffPreview != nil {
+			if diffText := strings.TrimRight(SanitizeMultiline(view.DiffPreview.UnifiedDiff), "\n"); strings.TrimSpace(diffText) != "" {
+				return diffText, ""
+			}
+		}
+		if meta := extractDiffMetadataCopy(view); meta != "" {
+			return meta, ""
+		}
+		return "", "Nothing to copy"
+	default:
+		return "", "Nothing to copy"
+	}
+}
+
+func extractCanvasViewCopy(view *engine.ViewSpec, filter string) (string, string) {
+	if view == nil {
+		return "", "No active view to copy"
+	}
+	switch view.Kind {
+	case engine.ViewDynamicTable:
+		if ClassifyDynamicTable(view) == TableSubModeDetailYAML {
+			if text := extractDetailYAMLCopy(view); text != "" {
+				return text, ""
+			}
+			return "", "Nothing to copy"
+		}
+		if text := extractDynamicTableViewCopy(view, filter); text != "" {
+			return text, ""
+		}
+		return "", "Nothing to copy"
+	case engine.ViewLogAnomaly:
+		var parts []string
+		if metrics := extractLogAnomalyMetricsCopy(view.LogAnomalies); metrics != "" {
+			parts = append(parts, metrics)
+		}
+		if view.Tier == engine.TierLocalFast {
+			if tail := strings.TrimRight(SanitizeMultiline(view.Narrative), "\n"); strings.TrimSpace(tail) != "" {
+				if len(parts) > 0 {
+					parts = append(parts, "", "Scrubbed Log Tail:", tail)
+				} else {
+					parts = append(parts, tail)
+				}
+			}
+		}
+		if len(parts) == 0 {
+			return "", "Nothing to copy"
+		}
+		return strings.Join(parts, "\n"), ""
+	case engine.ViewPerformanceCanvas:
+		if text := extractPerformanceCopy(view.Performance); text != "" {
+			return text, ""
+		}
+		return "", "Nothing to copy"
+	case engine.ViewTopologyGraph:
+		if text := extractTopologyViewCopy(view); text != "" {
+			return text, ""
+		}
+		return "", "Nothing to copy"
+	case engine.ViewDiffConfirmation:
+		if text := extractDiffViewCopy(view); text != "" {
+			return text, ""
+		}
+		return "", "Nothing to copy"
+	default:
+		return "", "Nothing to copy"
+	}
+}
+
+func extractTableRowDefaultID(cols []engine.TableColumn, row engine.TableRow, sub TableSubMode) string {
+	cleanVal := func(s string) string {
+		v := strings.TrimSpace(SanitizeInline(s))
+		if v == "" || v == "-" {
+			return ""
+		}
+		return v
+	}
+
+	switch sub {
+	case TableSubModeContextList:
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+		if len(row.Cells) >= 2 {
+			if v := cleanVal(row.Cells[1]); v != "" {
+				return v
+			}
+		}
+	case TableSubModeModelList:
+		if len(row.Cells) >= 2 {
+			if v := cleanVal(row.Cells[1]); v != "" {
+				return v
+			}
+		}
+		if _, p, ok := strings.Cut(row.ID, ":"); ok {
+			if v := cleanVal(p); v != "" {
+				return v
+			}
+		}
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+	case TableSubModePolicyList:
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+		if len(row.Cells) >= 2 {
+			if v := cleanVal(row.Cells[1]); v != "" {
+				return v
+			}
+		}
+	case TableSubModeSkillList:
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+		if len(row.Cells) >= 1 {
+			if v := cleanVal(row.Cells[0]); v != "" {
+				return v
+			}
+		}
+	case TableSubModeSessionList:
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+		if len(row.Cells) >= 2 {
+			if v := cleanVal(row.Cells[1]); v != "" {
+				return v
+			}
+		}
+	default:
+		// Guard non-nil Ref with empty Name (e.g. FormatHealthView cluster findings, I-7a).
+		if row.Ref != nil && strings.TrimSpace(row.Ref.Name) != "" {
+			name := strings.TrimSpace(SanitizeInline(row.Ref.Name))
+			ns := strings.TrimSpace(SanitizeInline(row.Ref.Namespace))
+			if ns != "" {
+				return ns + "/" + name
+			}
+			return name
+		}
+		for i, col := range cols {
+			if strings.EqualFold(strings.TrimSpace(col.Name), "NAME") && i < len(row.Cells) {
+				if v := cleanVal(row.Cells[i]); v != "" {
+					return v
+				}
+			}
+		}
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+	}
+
+	for _, cell := range row.Cells {
+		if v := cleanVal(cell); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func extractDetailYAMLCopy(view *engine.ViewSpec) string {
+	var lines []string
+	if len(view.Rows) > 0 {
+		lines = append(lines, "Summary:")
+		for _, row := range view.Rows {
+			field := ""
+			value := ""
+			if len(row.Cells) > 0 {
+				field = SanitizeInline(row.Cells[0])
+			}
+			if len(row.Cells) > 1 {
+				value = SanitizeInline(strings.Join(row.Cells[1:], " "))
+			}
+			if strings.TrimSpace(field) == "" && strings.TrimSpace(value) == "" {
+				continue
+			}
+			lines = append(lines, fmt.Sprintf("  %s: %s", field, value))
+		}
+	}
+	if narr := strings.TrimRight(SanitizeMultiline(view.Narrative), "\n"); strings.TrimSpace(narr) != "" {
+		if len(lines) > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, narr)
+	}
+	out := strings.TrimRight(strings.Join(lines, "\n"), " \n")
+	if strings.TrimSpace(out) == "" {
+		return ""
+	}
+	return out
+}
+
+func extractDynamicTableViewCopy(view *engine.ViewSpec, filter string) string {
+	filtered := FilterTableRows(view.Rows, filter)
+	cols := view.Columns
+	if len(cols) == 0 && len(filtered) > 0 {
+		cols = make([]engine.TableColumn, len(filtered[0].Cells))
+		for i := range filtered[0].Cells {
+			cols[i] = engine.TableColumn{Name: fmt.Sprintf("COL%d", i+1)}
+		}
+	}
+	if len(cols) == 0 && len(filtered) == 0 {
+		return ""
+	}
+
+	n := len(cols)
+	widths := make([]int, n)
+	headers := make([]string, n)
+	for i, c := range cols {
+		h := SanitizeInline(c.Name)
+		headers[i] = h
+		widths[i] = lipgloss.Width(h)
+	}
+	cleanRows := make([][]string, len(filtered))
+	for rIdx, row := range filtered {
+		cells := make([]string, n)
+		for cIdx := range n {
+			if cIdx < len(row.Cells) {
+				val := SanitizeInline(row.Cells[cIdx])
+				cells[cIdx] = val
+				if w := lipgloss.Width(val); w > widths[cIdx] {
+					widths[cIdx] = w
+				}
+			}
+		}
+		cleanRows[rIdx] = cells
+	}
+
+	formatRow := func(cells []string) string {
+		var b strings.Builder
+		for i, cell := range cells {
+			if i > 0 {
+				b.WriteString("  ")
+			}
+			b.WriteString(cell)
+			if i < len(cells)-1 {
+				if pad := widths[i] - lipgloss.Width(cell); pad > 0 {
+					b.WriteString(strings.Repeat(" ", pad))
+				}
+			}
+		}
+		return strings.TrimRight(b.String(), " ")
+	}
+
+	lines := make([]string, 0, 1+len(cleanRows))
+	lines = append(lines, formatRow(headers))
+	for _, row := range cleanRows {
+		lines = append(lines, formatRow(row))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func extractLogAnomalyMetricsCopy(rep *engine.LogAnomalyReport) string {
+	if rep == nil {
+		return ""
+	}
+	lines := []string{
+		fmt.Sprintf("Target: %s | Total: %d | Errors: %d (%.1f/min) | p50=%.1fms p95=%.1fms p99=%.1fms",
+			SanitizeInline(rep.Target.FQN()), rep.TotalLines, rep.ErrorLines, rep.ErrorRatePerMin,
+			rep.P50Ms, rep.P95Ms, rep.P99Ms),
+	}
+	for _, cl := range rep.Clusters {
+		lines = append(lines, fmt.Sprintf("[%s x%d] %s", SanitizeInline(cl.Level), cl.Count, SanitizeInline(cl.Signature)))
+		if sample := strings.TrimSpace(SanitizeInline(cl.SampleLine)); sample != "" {
+			lines = append(lines, "  sample: "+sample)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func extractPerformanceCopy(p *engine.AppPerformanceReport) string {
+	if p == nil {
+		return ""
+	}
+	var lines []string
+	if fqn := strings.TrimSpace(SanitizeInline(p.Target.FQN())); fqn != "" {
+		lines = append(lines, "Target: "+fqn)
+	}
+	if len(p.DegradedSources) > 0 {
+		cleaned := make([]string, 0, len(p.DegradedSources))
+		for _, src := range p.DegradedSources {
+			if s := strings.TrimSpace(SanitizeInline(src)); s != "" {
+				cleaned = append(cleaned, s)
+			}
+		}
+		if len(cleaned) > 0 {
+			lines = append(lines, "Degraded Sources: "+strings.Join(cleaned, ", "))
+		}
+	}
+	lines = append(lines, fmt.Sprintf("CFS Throttling: %.1f%% | Restart Velocity: %.1f/hr", p.CFSThrottlePct, p.RestartVelocityPerHr))
+	if len(p.ExitCodes) > 0 {
+		codes := make([]int32, 0, len(p.ExitCodes))
+		for code := range p.ExitCodes {
+			codes = append(codes, code)
+		}
+		slices.Sort(codes)
+		parts := make([]string, 0, len(codes))
+		for _, c := range codes {
+			parts = append(parts, fmt.Sprintf("%d=%d", c, p.ExitCodes[c]))
+		}
+		lines = append(lines, "Exit Codes: "+strings.Join(parts, "  "))
+	}
+	lines = append(lines, fmt.Sprintf("Memory Headroom: %.1f%% | OOMKills (24h): %d | Endpoints: %d/%d ready",
+		p.MemoryHeadroomPct, p.OOMCount24h, p.ReadyEndpoints, p.TotalEndpoints))
+
+	hpaStr := "HPA: none"
+	if p.HPAMaxReplicas > 0 {
+		hpaStr = fmt.Sprintf("HPA: %d/%d (%.1f%%)", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
+	}
+	pdbStr := "PDB: none"
+	if p.HasPDB {
+		pdbStr = fmt.Sprintf("PDB: disruptions allowed %d", p.PDBDisruptionsAllowed)
+	}
+	lines = append(lines, fmt.Sprintf("%s | %s | Ingress healthy: %t", hpaStr, pdbStr, p.IngressBackendsHealthy))
+	lines = append(lines, fmt.Sprintf("Error Rate: %.1f/min | p50=%.1fms p95=%.1fms p99=%.1fms | Probes: %d/%d",
+		p.LogErrorRatePerMin, p.LatencyP50Ms, p.LatencyP95Ms, p.LatencyP99Ms, p.ReadinessFailures, p.LivenessFailures))
+
+	if sig := p.NetworkSignals; sig != nil {
+		if !sig.Available {
+			reason := SanitizeInline(nonEmpty(sig.DegradedReason, "DPv2 metrics disabled or RBAC denied"))
+			lines = append(lines, "DPv2 / eBPF Signals: unavailable ("+reason+")")
+		} else {
+			topDrop := "none"
+			if len(sig.TopDropReasons) > 0 && strings.TrimSpace(sig.TopDropReasons[0].Reason) != "" {
+				topDrop = SanitizeInline(sig.TopDropReasons[0].Reason)
+			}
+			dnsText := "DNS: n/a (L7 off)"
+			if sig.DNSAvailable {
+				dnsText = fmt.Sprintf("DNS err: %.2f/s", sig.DNSErrorRatePerS)
+			}
+			httpText := "HTTP: n/a (L7 off)"
+			if sig.HTTPL7Available {
+				httpText = fmt.Sprintf("HTTP 5xx: %.2f/s p95=%.0fms", sig.HTTP5xxRatePerS, sig.HTTPP95Ms)
+			}
+			lines = append(lines, fmt.Sprintf("DPv2 / eBPF Signals: Drops=%.2f/s (%s) | TCP RST=%.2f/s | Flows E/I=%.1f/%.1f/s | CT=%.1f%% | anetd=%d/%d | %s | %s",
+				sig.DropRatePerS, topDrop, sig.TCPRSTRatePerS,
+				sig.EgressFlowsPerS, sig.IngressFlowsPerS, sig.ConntrackUsagePct,
+				sig.HealthyAnetdPods, sig.TotalAnetdPods, dnsText, httpText))
+		}
+	}
+
+	if summary := strings.TrimRight(SanitizeMultiline(p.Summary), "\n"); strings.TrimSpace(summary) != "" {
+		lines = append(lines, "", "Summary:", summary)
+	}
+	if len(p.LogSamples) > 0 {
+		lines = append(lines, "", "Log Samples:")
+		for _, sample := range p.LogSamples {
+			lines = append(lines, "  "+SanitizeInline(sample))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func extractTopologyDefaultCopy(g *engine.BlastRadiusView, cursor int) string {
+	if g == nil {
+		return ""
+	}
+	if len(g.Nodes) > 0 {
+		n := g.Nodes[clampIndex(cursor, len(g.Nodes))]
+		if name := strings.TrimSpace(SanitizeInline(n.Ref.Name)); name != "" {
+			if ns := strings.TrimSpace(SanitizeInline(n.Ref.Namespace)); ns != "" {
+				return ns + "/" + name
+			}
+			return name
+		}
+		if id := strings.TrimSpace(SanitizeInline(n.ID)); id != "" {
+			return id
+		}
+	}
+	return strings.TrimSpace(SanitizeInline(g.Root.FQN()))
+}
+
+func extractTopologyViewCopy(view *engine.ViewSpec) string {
+	g := view.Graph
+	if g == nil {
+		return ""
+	}
+	rootFQN := nonEmpty(SanitizeInline(g.Root.FQN()), "unknown")
+	lines := []string{
+		fmt.Sprintf("Direction: %s | Root: %s | Nodes: %d | Edges: %d | Affected: %d | PDB Blockers: %d",
+			nonEmpty(SanitizeInline(g.Direction), "top-down"),
+			rootFQN, len(g.Nodes), len(g.Edges), len(g.Affected), len(g.PDBBlockers)),
+	}
+	if len(g.PDBBlockers) > 0 {
+		lines = append(lines, "PDB Blockers:")
+		for _, b := range g.PDBBlockers {
+			lines = append(lines, "  - "+SanitizeInline(b.FQN()))
+		}
+	}
+	if len(g.Nodes) > 0 {
+		lines = append(lines, "Nodes:")
+		for _, n := range g.Nodes {
+			var badges []string
+			if n.Missing {
+				badges = append(badges, "[MISSING]")
+			}
+			if n.ZeroEndpoints {
+				badges = append(badges, "[0 ENDPOINTS]")
+			}
+			if st := strings.TrimSpace(SanitizeInline(n.Status)); st != "" {
+				badges = append(badges, "("+st+")")
+			}
+			entry := strings.TrimSpace(fmt.Sprintf("%s %s", SanitizeInline(n.ID), SanitizeInline(n.Ref.FQN())))
+			if len(badges) > 0 {
+				entry += " " + strings.Join(badges, " ")
+			}
+			lines = append(lines, "  "+entry)
+		}
+	}
+	if len(g.Edges) > 0 {
+		lines = append(lines, "Edges:")
+		for _, e := range g.Edges {
+			edge := fmt.Sprintf("  %s --[%s]--> %s", SanitizeInline(e.From), SanitizeInline(e.Relation), SanitizeInline(e.To))
+			if e.Broken {
+				edge += " [BROKEN]"
+			}
+			lines = append(lines, edge)
+		}
+	}
+	if len(g.Affected) > 0 {
+		lines = append(lines, "Affected Resources:")
+		for _, ref := range g.Affected {
+			lines = append(lines, "  - "+SanitizeInline(ref.FQN()))
+		}
+	}
+	if len(view.Rows) > 0 {
+		lines = append(lines, "Prioritized Findings:")
+		for _, r := range view.Rows {
+			sev := strings.ToUpper(nonEmpty(string(r.Severity), "info"))
+			lines = append(lines, fmt.Sprintf("  [%s] %s", sev, SanitizeInline(strings.Join(r.Cells, " | "))))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func extractDiffMetadataCopy(view *engine.ViewSpec) string {
+	if view == nil {
+		return ""
+	}
+	var lines []string
+	if outcome := strings.TrimSpace(SanitizeInline(view.ConfirmOutcome)); outcome != "" {
+		line := "Outcome: " + strings.ToUpper(strings.ReplaceAll(outcome, "-", " "))
+		if aid := strings.TrimSpace(SanitizeInline(view.AuditID)); aid != "" {
+			line += " | Audit ID: " + aid
+		}
+		lines = append(lines, line)
+	} else if aid := strings.TrimSpace(SanitizeInline(view.AuditID)); aid != "" {
+		lines = append(lines, "Audit ID: "+aid)
+	}
+	if view.PendingConfirmation != nil {
+		if hint := strings.TrimSpace(SanitizeInline(view.PendingConfirmation.Hint)); hint != "" {
+			lines = append(lines, "Summary: "+hint)
+		}
+	}
+	if dp := view.DiffPreview; dp != nil {
+		if fqn := strings.TrimSpace(SanitizeInline(dp.Target.FQN())); fqn != "" {
+			lines = append(lines, "Target: "+fqn)
+		}
+		if rv := strings.TrimSpace(SanitizeInline(dp.ResourceVersion)); rv != "" {
+			lines = append(lines, "ResourceVersion: "+rv)
+		}
+		if pt := strings.TrimSpace(SanitizeInline(string(dp.PatchType))); pt != "" {
+			lines = append(lines, fmt.Sprintf("PatchType: %s | DryRunPassed: %t", pt, dp.DryRunPassed))
+		}
+	}
+	if warnings := diffPDBWarnings(view); len(warnings) > 0 {
+		lines = append(lines, "PDB Warnings:")
+		for _, w := range warnings {
+			lines = append(lines, "  ! "+SanitizeInline(w))
+		}
+	}
+	if r := view.Rollout; r != nil {
+		stateLabel := strings.ToUpper(nonEmpty(SanitizeInline(r.State), "unknown"))
+		lines = append(lines, "Rollout: "+stateLabel)
+		if r.DesiredReplicas > 0 || r.ReadyReplicas > 0 || r.AvailableReplicas > 0 {
+			lines = append(lines, fmt.Sprintf("  Replicas: %d/%d ready, %d/%d available (updated %d)",
+				r.ReadyReplicas, r.DesiredReplicas, r.AvailableReplicas, r.DesiredReplicas, r.UpdatedReplicas))
+		}
+		if msg := strings.TrimSpace(SanitizeInline(r.Message)); msg != "" {
+			lines = append(lines, "  Detail: "+msg)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func extractDiffViewCopy(view *engine.ViewSpec) string {
+	var parts []string
+	if meta := extractDiffMetadataCopy(view); meta != "" {
+		parts = append(parts, meta)
+	}
+	if view.DiffPreview != nil {
+		if diffText := strings.TrimRight(SanitizeMultiline(view.DiffPreview.UnifiedDiff), "\n"); strings.TrimSpace(diffText) != "" {
+			if len(parts) > 0 {
+				parts = append(parts, "", "Unified Diff:", diffText)
+			} else {
+				parts = append(parts, diffText)
+			}
+		}
+	}
+	return strings.Join(parts, "\n")
 }

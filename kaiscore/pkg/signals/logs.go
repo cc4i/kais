@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
@@ -44,6 +45,11 @@ func ExtractLogMetrics(
 
 	var latencies []float64
 	var samples []string
+	var recent []string
+	const (
+		maxRecentLines = 40
+		maxRecentBytes = 8 * 1024
+	)
 	clusterMap := make(map[string]*engine.LogAnomalyCluster)
 
 	reader := bufio.NewReaderSize(r, 64*1024)
@@ -54,9 +60,13 @@ func ExtractLogMetrics(
 		}
 		trimmed := strings.TrimRight(rawLine, "\r\n")
 		if strings.TrimSpace(trimmed) != "" {
-			// Scrub every line BEFORE extracting samples or metrics.
-			line := scrubber.ScrubText(trimmed)
+			// Scrub every line BEFORE extracting samples, recent tail lines, or metrics.
+			line := scrubber.ScrubInlineKV(scrubber.ScrubText(trimmed))
 			report.TotalLines++
+			recent = append(recent, line)
+			if len(recent) > maxRecentLines {
+				recent = recent[len(recent)-maxRecentLines:]
+			}
 
 			if ms, ok := parseLatencyMs(line); ok {
 				latencies = append(latencies, ms)
@@ -84,6 +94,8 @@ func ExtractLogMetrics(
 			break
 		}
 	}
+
+	report.RecentLines = clampTrailingLogLines(recent, maxRecentBytes)
 
 	report.ErrorRatePerMin = math.Round((float64(report.ErrorLines)/windowMinutes)*100) / 100
 	if len(latencies) > 0 {
@@ -149,4 +161,38 @@ func percentile(sorted []float64, p float64) float64 {
 		rank = len(sorted) - 1
 	}
 	return math.Round(sorted[rank]*100) / 100
+}
+
+func clampTrailingLogLines(lines []string, maxBytes int) []string {
+	if len(lines) == 0 || maxBytes <= 0 {
+		return nil
+	}
+	total := 0
+	start := len(lines)
+	for i := len(lines) - 1; i >= 0; i-- {
+		lineLen := len(lines[i])
+		if start < len(lines) {
+			lineLen++ // account for newline separator
+		}
+		if total+lineLen > maxBytes {
+			if start == len(lines) {
+				// Keep UTF-8-safe truncated prefix of the single newest line so non-empty logs always surface context.
+				tail := lines[i]
+				if len(tail) > maxBytes {
+					cut := maxBytes
+					for cut > 0 && !utf8.ValidString(tail[:cut]) {
+						cut--
+					}
+					tail = tail[:cut]
+				}
+				return []string{tail}
+			}
+			break
+		}
+		total += lineLen
+		start = i
+	}
+	out := make([]string, len(lines)-start)
+	copy(out, lines[start:])
+	return out
 }

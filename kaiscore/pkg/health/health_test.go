@@ -1234,3 +1234,37 @@ func TestDPv2AnalyzersPositiveFindingsAndCorrelation(t *testing.T) {
 		}
 	})
 }
+
+func TestRunnerAnalyzerNamesCanonical17(t *testing.T) {
+	t.Parallel()
+
+	r := health.NewRunner(nil, "test")
+	names := r.AnalyzerNames()
+	if len(names) != 17 {
+		t.Fatalf("len(AnalyzerNames()) = %d, want 17 (%v)", len(names), names)
+	}
+	seen := make(map[string]bool, len(names))
+	for _, n := range names {
+		if strings.TrimSpace(n) == "" {
+			t.Fatalf("empty analyzer name in %v", names)
+		}
+		if seen[n] {
+			t.Fatalf("duplicate analyzer name %q in %v", n, names)
+		}
+		seen[n] = true
+	}
+	for _, required := range []string{
+		"pod_crash_oom",
+		"scheduling_storage",
+		"node_conditions",
+		"autoscaling_pdb",
+		"quota_limits",
+		"k8s_upgrade_readiness",
+		"anetd_datapath_health",
+		"dpv2_drop_anomaly",
+	} {
+		if !seen[required] {
+			t.Errorf("AnalyzerNames() missing canonical %q", required)
+		}
+	}
+}

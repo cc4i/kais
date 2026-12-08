@@ -141,6 +141,8 @@ const (
 	ActionColumnsSave
 	// ActionColumnsReset resets column customization to defaults ("R" in OverlayColumns).
 	ActionColumnsReset
+	// ActionCopy copies active selection or focus-aware content to clipboard ("ctrl+y").
+	ActionCopy
 )
 
 // KeyMap holds the collision-free keybindings across all canvas, input, and overlay modes.
@@ -189,6 +191,7 @@ type KeyMap struct {
 	CycleSort         key.Binding
 	ChatArrowUp       key.Binding
 	ChatArrowDown     key.Binding
+	Copy              key.Binding
 }
 
 // DefaultKeyMap returns the canonical k9s-compatible keybindings with zero intra-mode collisions.
@@ -238,6 +241,7 @@ func DefaultKeyMap() KeyMap {
 		CycleSort:         key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "cycle column sort")),
 		ChatArrowUp:       key.NewBinding(key.WithKeys("up"), key.WithHelp("up", "scroll transcript up")),
 		ChatArrowDown:     key.NewBinding(key.WithKeys("down"), key.WithHelp("down", "scroll transcript down")),
+		Copy:              key.NewBinding(key.WithKeys("ctrl+y"), key.WithHelp("ctrl+y", "copy reply / row / view")),
 	}
 }
 
@@ -308,7 +312,7 @@ func resolveSingleLineInputKey(msg tea.KeyPressMsg, km KeyMap, allowComplete boo
 		return ActionSubmit
 	case allowComplete && key.Matches(msg, km.CommandComplete):
 		return ActionCommandComplete
-	case key.Matches(msg, km.ToggleDrawer, km.InsertNewline, km.SwitchFocus, km.PageUp, km.PageDown):
+	case key.Matches(msg, km.ToggleDrawer, km.InsertNewline, km.SwitchFocus, km.PageUp, km.PageDown, km.Copy):
 		return ActionIgnore
 	default:
 		return ActionDelegateInput
@@ -339,6 +343,8 @@ func resolveChatKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		return ActionChatArrowUp
 	case key.Matches(msg, km.ChatArrowDown):
 		return ActionChatArrowDown
+	case key.Matches(msg, km.Copy):
+		return ActionCopy
 	default:
 		return ActionDelegateInput
 	}
@@ -379,6 +385,7 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		{km.ResizeRight, ActionResizeRight},
 		{km.CanvasResizeRight, ActionResizeRight},
 		{km.ResizeReset, ActionResizeReset},
+		{km.Copy, ActionCopy},
 	}
 	for _, entry := range canvasBindings {
 		if key.Matches(msg, entry.binding) {
@@ -439,7 +446,8 @@ func HelpSections(km KeyMap) []HelpSection {
 			Title: "Kopilot",
 			Bindings: []key.Binding{
 				km.FocusChat, km.ToggleDrawer, km.SwitchFocus,
-				km.Enter, km.InsertNewline, km.ChatEsc,
+				key.NewBinding(key.WithKeys("enter", "shift+enter", "alt+enter", "ctrl+j"), key.WithHelp("enter/shift+enter", "send / newline in chat")),
+				km.ChatEsc, km.Copy,
 				key.NewBinding(key.WithKeys("up", "down", "pgup", "pgdown"), key.WithHelp("↑/↓,pgup/dn", "scroll transcript")),
 				key.NewBinding(key.WithKeys("a", "f", "x", "esc"), key.WithHelp("a/f/x,esc", "diff: approve / force / reject")),
 				key.NewBinding(key.WithKeys("alt+left", "alt+right", "[", "]", "="), key.WithHelp("alt+←/→,[/],=", "resize / reset split")),
