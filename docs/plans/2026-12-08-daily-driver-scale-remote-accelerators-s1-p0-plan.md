@@ -1,7 +1,8 @@
 ---
 slug: daily-driver-scale-remote-accelerators
 kind: plan
-status: in-progress
+status: shipped
+shipped: e5f5cb0
 parent: docs/specs/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-design.md
 ---
 
@@ -12,7 +13,7 @@ parent: docs/specs/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-desig
 **Plan Validation Report**: [`docs/reviews/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-plan-validation.md`](../reviews/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-plan-validation.md)  
 **Author**: @architect  
 **Date**: 2026-12-08  
-**Status**: In Progress (Approved 2026-12-08 by @cc4i)  
+**Status**: Shipped (`e5f5cb0`)  
 
 ---
 
@@ -176,7 +177,7 @@ parent: docs/specs/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-desig
   - In `kaiscore/cmd/kais-cli/cli_test.go`, unset `ANTHROPIC_API_KEY` in `TestMain`, and add CLI tests for `TestCLIUpgradeCheckTargetVersionPropagatesNormalizedTargetWithoutDoubleSubtitlePrefix` (`CO-6`/`CO-15`), `dash <compute|topo|net> --all` pre-cluster rejection (`CO-14`), `init`/`doctor` flag inheritance, formatting & exit codes (`CO-9`/`CO-15`), `models --check` vs `--check=false` auto-bootstrap isolation, and `perf` `"n/a"` table/Markdown rendering.
 - [x] **Step 4.2 (Green)**: Update `cmd/kais-tui/{main.go,root.go}` and `kaiscore/cmd/kais-cli/{main.go,root.go,format.go}` (explicitly removing legacy `kaiscore/cmd/kais-cli/root.go:362-364` duplicate subtitle prefixing).
 - [x] **Step 4.3 (Docs & Surface Map)**: Finalize `docs/FEATURE-MAP.md` (Sections 3 & 4), update `docs/plans/00-ROADMAP.md`, and run `make docs-index`.
-- [ ] **Step 4.4 (Full Proof)**: Run `make verify && make eval && make check-bands && make build-cli && make build` plus `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`.
+- [x] **Step 4.4 (Full Proof)**: Run `make verify && make eval && make check-bands && make build-cli && make build` plus `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`.
 
 ---
 
@@ -197,11 +198,11 @@ parent: docs/specs/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-desig
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `make verify` exits code `0` (docs chain, `INDEX.md`, directives, feature map, `gofmt`, `go vet`, `golangci-lint` 5-rule `depguard`, `go test -race`, zero `TODO:`/`FIXME:`).
-- [ ] **Command**: `make eval` exits code `0` (`47/47` regression evals + SHA-256 dataset lock + mutant graders).
-- [ ] **Command**: `make check-bands && make build-cli && make build` exit code `0` (`bin/kais-cli < 35 MiB`, `CGO_ENABLED=0`).
-- [ ] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
-- [ ] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, skipped tests, or stubbed production paths.
+- [x] **Command**: `make verify` exits code `0` (docs chain, `INDEX.md`, directives, feature map, `gofmt`, `go vet`, `golangci-lint` 5-rule `depguard`, `go test -race`, zero `TODO:`/`FIXME:`).
+- [x] **Command**: `make eval` exits code `0` (`47/47` regression evals + SHA-256 dataset lock + mutant graders).
+- [x] **Command**: `make check-bands && make build-cli && make build` exit code `0` (`bin/kais-cli < 35 MiB`, `CGO_ENABLED=0`).
+- [x] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
+- [x] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, skipped tests, or stubbed production paths.
 
 ---
 
