@@ -1,7 +1,8 @@
 ---
 slug: readme-showcase-overhaul
 kind: plan
-status: in-progress
+status: shipped
+shipped: 5c1f559
 parent: none
 ---
 
@@ -10,7 +11,7 @@ parent: none
 **Linked Spec**: none (public `README.md` audit against `v0.6.0`, visual showcase media, and contributor/idea onboarding refresh)  
 **Author**: @cc4i  
 **Date**: 2026-12-08  
-**Status**: In Progress (Approved)
+**Status**: Shipped (`5c1f559`)
 
 ---
 
@@ -46,19 +47,19 @@ parent: none
 ## 3. Micro-Stepped Execution Groups
 
 ### Execution Group 1: Visual Showcase Assets (Hero PNG, Animated Demo GIF & Power-Feature Cards)
-- [ ] **Step 1.1 (Red)**: Verify existing `cmd/kais-tui/release_pipeline_test.go` (`TestMarkdownLinksHomePathRegexAndActiveDocsHygiene` and `TestAgentsMDGeminiPartialBinAndClaudeSymlinks`) baseline behavior and inspect `internal/tui/theme.go` + `internal/tui/views.go` palette/chrome invariants.
-- [ ] **Step 1.2 (Green)**: Render `docs/assets/kais-hero.png` (`v0.6.0`), `docs/assets/kais-cockpits-ebpf.png`, `docs/assets/kais-columns-palette.png`, and two-pass palette-optimized `docs/assets/kais-demo.gif` (<= 4 MiB) via Playwright headless Chromium + `ffmpeg` from scratch scripts (deleted after render). Visually inspect every generated PNG and key frames of the GIF.
-- [ ] **Step 1.3 (Refactor)**: Confirm crisp typography, zero clipping/overlap, accurate `v0.6.0` labels, and lean file sizes. Run `make verify`.
+- [x] **Step 1.1 (Red)**: Verify existing `cmd/kais-tui/release_pipeline_test.go` (`TestMarkdownLinksHomePathRegexAndActiveDocsHygiene` and `TestAgentsMDGeminiPartialBinAndClaudeSymlinks`) baseline behavior and inspect `internal/tui/theme.go` + `internal/tui/views.go` palette/chrome invariants.
+- [x] **Step 1.2 (Green)**: Render `docs/assets/kais-hero.png` (`v0.6.0`), `docs/assets/kais-cockpits-ebpf.png`, `docs/assets/kais-columns-palette.png`, and two-pass palette-optimized `docs/assets/kais-demo.gif` (<= 4 MiB) via Playwright headless Chromium + `ffmpeg` from scratch scripts (deleted after render). Visually inspect every generated PNG and key frames of the GIF.
+- [x] **Step 1.3 (Refactor)**: Confirm crisp typography, zero clipping/overlap, accurate `v0.6.0` labels, and lean file sizes. Run `make verify`.
 
 ### Execution Group 2: `README.md` Overhaul & Community Idea Templates
-- [ ] **Step 2.1 (Red)**: Verify all README test contracts (`brew install cc4i/tap/kais`, `kais.yaml`, `mode: safe-projection`, `LICENSE`, `Apache-2.0`, `v3.0`, first fenced `yaml` block passing live `config.Load`, zero backticked `bin/` paths, zero stale tokens, zero broken relative links).
-- [ ] **Step 2.2 (Green)**: Rewrite `README.md` with badges, `k9s`-inspired hook, hero showcase (`kais-demo.gif` + `kais-hero.png`), power-feature visual showcase (`kais-cockpits-ebpf.png`, `kais-columns-palette.png`), 60-second quickstart, schema-valid `kais.yaml`, compact keybindings/commands tables, expandable `<details>` sections for `kais-cli` / `views.yaml` / custom `SKILL.md` / MCP, updated 17-analyzer Mermaid architecture diagram, `v0.6.0` build commands, and welcoming **Contributing & Ideas** section. Add `.github/ISSUE_TEMPLATE/*.yml`.
-- [ ] **Step 2.3 (Refactor)**: Audit every command, hotkey, CLI subcommand, and relative link against live source code; regenerate `docs/INDEX.md`; run `make verify`.
+- [x] **Step 2.1 (Red)**: Verify all README test contracts (`brew install cc4i/tap/kais`, `kais.yaml`, `mode: safe-projection`, `LICENSE`, `Apache-2.0`, `v3.0`, first fenced `yaml` block passing live `config.Load`, zero backticked `bin/` paths, zero stale tokens, zero broken relative links).
+- [x] **Step 2.2 (Green)**: Rewrite `README.md` with badges, `k9s`-inspired hook, hero showcase (`kais-demo.gif` + `kais-hero.png`), power-feature visual showcase (`kais-cockpits-ebpf.png`, `kais-columns-palette.png`), 60-second quickstart, schema-valid `kais.yaml`, compact keybindings/commands tables, expandable `<details>` sections for `kais-cli` / `views.yaml` / custom `SKILL.md` / MCP, updated 17-analyzer Mermaid architecture diagram, `v0.6.0` build commands, and welcoming **Contributing & Ideas** section. Add `.github/ISSUE_TEMPLATE/*.yml`.
+- [x] **Step 2.3 (Refactor)**: Audit every command, hotkey, CLI subcommand, and relative link against live source code; regenerate `docs/INDEX.md`; run `make verify`.
 
 ### Execution Group 3: Full Verification, Proof & Cleanup
-- [ ] **Step 3.1**: Update `docs/FEATURE-MAP.md` - DROPPED: `README.md`, `docs/assets/*`, and `.github/ISSUE_TEMPLATE/*` are outside `.sdlc/surface.json` triggers.
-- [ ] **Step 3.2**: Run `make docs-index`, `GOPROXY=off make verify`, `GOPROXY=off make eval`, and `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`.
-- [ ] **Step 3.3**: Verify clean git status (zero scratch scripts or untracked artifacts), stage explicitly, and prepare branch for review.
+- [x] **Step 3.1**: Update `docs/FEATURE-MAP.md` - DROPPED: `README.md`, `docs/assets/*`, and `.github/ISSUE_TEMPLATE/*` are outside `.sdlc/surface.json` triggers.
+- [x] **Step 3.2**: Run `make docs-index`, `GOPROXY=off make verify`, `GOPROXY=off make eval`, and `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`.
+- [x] **Step 3.3**: Verify clean git status (zero scratch scripts or untracked artifacts), stage explicitly, and prepare branch for review.
 
 ---
 
@@ -75,7 +76,7 @@ parent: none
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `make docs-index` exits code 0 with zero drift.
-- [ ] **Command**: `GOPROXY=off make verify` exits code 0 (`check-artifacts.sh`, `check_agents_md.py`, `check_feature_map.py`, Go vet/lint/test including `TestMarkdownLinksHomePathRegexAndActiveDocsHygiene`).
-- [ ] **Command**: `GOPROXY=off make eval` exits code 0 (`47/47` checks + SHA-256 dataset lock + `3/3` mutant graders).
-- [ ] **Visual Proof**: Rendered PNGs and GIF keyframes visually verified for clarity, alignment, and `v0.6.0` accuracy.
+- [x] **Command**: `make docs-index` exits code 0 with zero drift.
+- [x] **Command**: `GOPROXY=off make verify` exits code 0 (`check-artifacts.sh`, `check_agents_md.py`, `check_feature_map.py`, Go vet/lint/test including `TestMarkdownLinksHomePathRegexAndActiveDocsHygiene`).
+- [x] **Command**: `GOPROXY=off make eval` exits code 0 (`47/47` checks + SHA-256 dataset lock + `3/3` mutant graders).
+- [x] **Visual Proof**: Rendered PNGs and GIF keyframes visually verified for clarity, alignment, and `v0.6.0` accuracy.

@@ -137,7 +137,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 
 | Artifact | Kind | Status | Shipped |
 |---|---|---|---|
-| [2026-12-08-readme-showcase-overhaul-plan.md](plans/2026-12-08-readme-showcase-overhaul-plan.md) | plan | in-progress | - |
+| [2026-12-08-readme-showcase-overhaul-plan.md](plans/2026-12-08-readme-showcase-overhaul-plan.md) | plan | shipped | 5c1f559 |
 
 No design spec (`parent: none`).
 
