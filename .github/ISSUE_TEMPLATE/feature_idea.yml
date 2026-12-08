@@ -1,0 +1,41 @@
+name: Feature / Idea
+description: Share a feature idea, SRE workflow improvement, or new CNI / CRD / MCP integration.
+title: "[Idea]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What Kubernetes / SRE pain point does this solve?
+      description: Tell us what slows down your incident triage, cluster navigation, or daily workflow today.
+      placeholder: e.g., When investigating Istio VirtualService 503s, I have to switch across three terminals...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed UX or capability
+      description: How would you like this to feel in `kais` TUI or `kais-cli`?
+      placeholder: e.g., A prebaked `:vs` view plus a deterministic analyzer checking dangling destinations...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary area
+      options:
+        - TUI UX / Keybindings / Views
+        - Zero-Token SRE Cockpits & Analyzers
+        - Kopilot AI / Skills / Models
+        - eBPF / Networking / Gateway API
+        - Headless CLI (kais-cli)
+        - MCP Connectors / Integrations
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: willing
+    attributes:
+      label: Collaboration
+      options:
+        - label: I would be open to helping test or contribute a PR for this idea.

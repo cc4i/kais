@@ -1,0 +1,32 @@
+name: SRE Skill / Runbook Idea
+description: Propose a new built-in SRE SKILL.md runbook for Kopilot (e.g., DNS, HPA thrashing, Cert-Manager, GPU scheduling).
+title: "[Skill]: "
+labels: ["enhancement", "skills"]
+body:
+  - type: input
+    id: skill_name
+    attributes:
+      label: Proposed skill name
+      description: Lowercase kebab-case identifier (matches kaiscore/skills/<name>/SKILL.md).
+      placeholder: e.g., coredns-latency-triage
+    validations:
+      required: true
+  - type: textarea
+    id: triggers
+    attributes:
+      label: When should Kopilot activate this runbook?
+      description: Specific symptoms, Kubernetes events, or operator queries that should trigger this skill.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Key diagnostic signals & safe checks
+      description: Which read-only cluster resources, logs, metrics, or eBPF flows should the runbook correlate?
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: When should Kopilot NOT trigger this runbook?
+      description: Helps prevent false-positive skill activation on unrelated incidents.
