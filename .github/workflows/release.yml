@@ -154,6 +154,77 @@ jobs:
             dist/*.tar.gz
             dist/checksums.txt
 
+      - name: Polish GitHub Release Notes (Install & Verification Footer)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          VERSION: ${{ needs.release-please.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import textwrap
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          repo = os.environ["REPO"]
+          marker = "<!-- kais-release-footer -->"
+
+          res = subprocess.run(
+              ["gh", "release", "view", tag, "--repo", repo, "--json", "body", "--jq", ".body"],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+          body = res.stdout.strip()
+          if marker in body:
+              print(f"Release {tag} already includes {marker}; skipping footer append.")
+              raise SystemExit(0)
+
+          body = re.sub(r"^## \[?\d+\.\d+\.\d+\]?[^\n]*\n*", "", body)
+          footer = textwrap.dedent(f"""\
+          ---
+
+          ### Install & Upgrade
+
+          ```bash
+          # Homebrew (macOS & Linux) — installs both kais (TUI) and kais-cli
+          brew install --cask cc4i/tap/kais
+
+          # Upgrade an existing installation
+          brew upgrade --cask cc4i/tap/kais
+          ```
+
+          ### Verify Artifacts & Provenance
+
+          Every release ships static `darwin`/`linux` (`amd64`/`arm64`) archives, SHA-256 checksums (`checksums.txt`), SPDX SBOMs (`*.spdx.json`), and SLSA Build Provenance attestations:
+
+          ```bash
+          # Verify archive checksum
+          sha256sum -c checksums.txt --ignore-missing
+
+          # Verify SLSA Build Provenance via GitHub CLI
+          gh attestation verify kais_{version}_darwin_arm64.tar.gz --repo cc4i/kais
+          ```
+          {marker}
+          """)
+          new_body = f"{body}\n\n{footer}" if body else footer
+
+          with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md", delete=False) as tf:
+              tf.write(new_body)
+              notes_path = tf.name
+          try:
+              subprocess.run(
+                  ["gh", "release", "edit", tag, "--repo", repo, "--notes-file", notes_path],
+                  check=True,
+              )
+          finally:
+              os.unlink(notes_path)
+          PY
+
   smoke-test:
     name: Homebrew Cask Smoke Test (${{ matrix.os }})
     needs: [release-please, publish]
