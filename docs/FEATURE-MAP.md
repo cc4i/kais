@@ -1,6 +1,6 @@
 # `kais` Feature & Governance Surface Map
 
-**Verified against `626be0d` (2026-12-09).**
+**Verified against `ee8b193` (2026-12-10).**
 
 Authoritative inventory of `kais` user-facing and developer-facing surfaces. `.sdlc/scripts/check_feature_map.py` enforces that branches modifying triggered paths in `.sdlc/surface.json` update this map or supply a `Feature-map: none - <reason>` git commit trailer.
 
@@ -137,6 +137,7 @@ Authoritative inventory of `kais` user-facing and developer-facing surfaces. `.s
   - `internal/tui`: `?` Keyboard Shortcuts overlay no longer renders the block-glyph KAIS logo card (deleted `renderKaisLogo`); version and `by CC` credit move to the overlay subtitle as sanitized plain text, and the header wordmark is unchanged ([plan](plans/2026-12-09-daily-driver-scale-remote-accelerators-help-overlay-no-logo-plan.md)).
   - `.sdlc/scripts/check_docs_chain.py` & `.sdlc/scripts/check_feature_map.py`: plan `shipped:` SHAs and the `Verified against` stamp also pass when reachable from `MERGE_HEAD` during an in-progress merge (merging `main` into a feature branch), with `.sdlc/tests/test_merge_head_reachability.py` covering normal, merging, and unrelated-SHA cases ([plan](plans/2026-12-09-release-pipeline-docs-audit-tidy-merge-head-reachability-plan.md)).
   - `kaiscore` lint & CI hygiene: cleared 52 `golangci-lint v2.13.2` findings (`%w` wrapping, closed response bodies, dead assignments/unused code removed, saturating integer conversions, tagged switches, lowercase error strings), justified `//nolint:gosec` on allowlisted direct-argv executors and validated config paths, `gosec` G101/G304/G306 excluded for `_test.go` fixtures only in `.golangci.yml`, and `TestInformerReaderInitialListCapAbortsAndFallsBack` `SyncTimeout` raised to 30s so the 10,000-item cap (not the timeout) is exercised on slow runners ([plan](plans/2026-12-09-release-pipeline-docs-audit-tidy-ci-lint-flake-plan.md)).
+  - Release notes: `scripts/release_notes.py` writes adk-python-style notes from conventional commits (Highlights, Breaking Changes, New Features, Bug Fixes, Improvements & Performance, Security; fixed component tags; folded Install & verify; `**Full Changelog**` last) using Gemini (`GEMINI_API_KEY`, `KAIS_RELEASE_NOTES_MODEL` default `gemini-4-hydrogen`, JSON schema, SHA/tag validation) with a deterministic fallback; wired into `release.yml` `publish`, manual `release-notes.yml` regenerate, and `make release-notes TAG=` dry run ([plan](plans/2026-12-10-release-pipeline-docs-audit-tidy-gemini-release-notes-plan.md)).
 
 ## 4. Generative Terminal UI Shell (Bubble Tea Path D)
 

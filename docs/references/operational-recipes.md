@@ -148,3 +148,16 @@ def isolate_cloud_and_llm_credentials(
 ```
 
 Pair this with network-layer transport mocks (`httpx.MockTransport` or injected fake clients) so any accidental outbound call fails immediately rather than silently billing an account.
+
+---
+
+## 4. Gemini-Written Release Notes
+
+Release notes follow the [`google/adk-python`](https://github.com/google/adk-python/releases) layout: `Highlights`, `Breaking Changes`, `New Features`, `Bug Fixes`, `Improvements & Performance`, `Security` (empty sections omitted), component tags (`[TUI]`, `[Kopilot/AI]`, `[K8s]`, `[Accelerators]`, `[Remote]`, `[Policy/HITL]`, `[MCP]`, `[CLI]`, `[Docs]`, `[CI]`), a folded Install & verify block, and `**Full Changelog**` as the last line.
+
+- **Source**: conventional commits in `<previous tag>..<tag>` (`scripts/release_notes.py`). `docs`/`chore`/`ci`/`test`/`build` commits and `sdlc`/`lint`/`release` scopes are excluded.
+- **Writer**: Gemini via the Interactions API with a JSON schema; bullets may only cite input commit SHAs and allowed tags. Any error or a missing key falls back to a deterministic grouped list, so a release never fails on notes.
+- **Setup**: repo secret `GEMINI_API_KEY` (`gh secret set GEMINI_API_KEY`) and optional repo variable `KAIS_RELEASE_NOTES_MODEL` (default `gemini-4-hydrogen`).
+- **Automatic**: the `publish` job in `.github/workflows/release.yml` rewrites the notes right after GoReleaser.
+- **Preview locally**: `make release-notes TAG=v0.7.0` (uses `GEMINI_API_KEY` if exported).
+- **Regenerate an existing release**: `gh workflow run release-notes.yml -f tag=v0.7.0`.

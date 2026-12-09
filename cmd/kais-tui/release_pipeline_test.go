@@ -543,10 +543,9 @@ func TestReleaseWorkflowTokensForkGuardAndSyftPath(t *testing.T) {
 		"actions/attest-build-provenance@v",
 		"dist/*.tar.gz",
 		"dist/checksums.txt",
-		"<!-- kais-release-footer -->",
-		`"gh", "release", "edit"`,
-		"brew upgrade --cask cc4i/tap/kais",
-		"gh attestation verify",
+		"python3 scripts/release_notes.py --tag \"$TAG\" --repo \"$REPO\" --publish",
+		"GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}",
+		"KAIS_RELEASE_NOTES_MODEL: ${{ vars.KAIS_RELEASE_NOTES_MODEL }}",
 		"macos-latest",
 		"ubuntu-latest",
 		"brew shellenv",
@@ -556,6 +555,21 @@ func TestReleaseWorkflowTokensForkGuardAndSyftPath(t *testing.T) {
 	} {
 		if !strings.Contains(relRaw, want) {
 			t.Errorf("release.yml missing required fragment %q", want)
+		}
+	}
+
+	// 4b. Manual release-notes regeneration workflow reuses the same script and secrets.
+	notesRaw := readRepoFile(t, ".github/workflows/release-notes.yml")
+	for _, want := range []string{
+		"workflow_dispatch:",
+		"permissions: {}",
+		"contents: write",
+		"fetch-depth: 0",
+		"GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}",
+		"python3 scripts/release_notes.py --tag \"$TAG\" --repo \"$REPO\" --publish",
+	} {
+		if !strings.Contains(notesRaw, want) {
+			t.Errorf("release-notes.yml missing required fragment %q", want)
 		}
 	}
 
