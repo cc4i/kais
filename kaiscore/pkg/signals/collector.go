@@ -383,7 +383,7 @@ func (c *Collector) scrubTelemetry(s string) string {
 }
 
 func (c *Collector) collectNodeStats(ctx context.Context, pods []engine.ResourceDoc, fallbackNS string) (map[string][]engine.ContainerStatsSample, []string) {
-	nsp, ok := c.reader.(engine.NodeStatsProvider)
+	nsp, ok := engine.AsNodeStatsProvider(c.reader)
 	if !ok {
 		return nil, nil
 	}
@@ -652,7 +652,7 @@ func podKey(ns, fallbackNS, name string) string {
 }
 
 func (c *Collector) collectNetworkSignals(ctx context.Context, ns string, matchedPods []engine.ResourceDoc, rep *engine.AppPerformanceReport) {
-	ntp, ok := c.reader.(engine.NetworkTelemetryProvider)
+	ntp, ok := engine.AsNetworkTelemetryProvider(c.reader)
 	if !ok {
 		return
 	}

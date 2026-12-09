@@ -81,30 +81,26 @@ func eventObservedAt(ev engine.ResourceDoc) *time.Time {
 	)
 }
 
-// helmReleaseMetadata extracts ONLY safe release status and manifest headers; config/values are never read.
-type helmReleaseMetadata struct {
-	Name    string `json:"name"`
-	Version int    `json:"version"`
-	Info    struct {
-		Status       string `json:"status"`
-		LastDeployed string `json:"last_deployed"`
-	} `json:"info"`
-	Manifest string `json:"manifest"`
+// helmManifestView wraps engine.DecodeHelmReleaseMetadata with strictly filtered
+// "apiVersion:" header lines for upgrade.go's deprecated-API scan (zero config/values or Secret data).
+type helmManifestView struct {
+	Name     string
+	Manifest string
 }
 
-func decodeHelmReleaseMetadata(secret engine.ResourceDoc) (*helmReleaseMetadata, bool) {
-	if fmt.Sprint(secret.Raw["type"]) != "helm.sh/release.v1" {
+func decodeHelmReleaseMetadata(secret engine.ResourceDoc) (*helmManifestView, bool) {
+	meta, ok := engine.DecodeHelmReleaseMetadata(secret)
+	if !ok {
 		return nil, false
 	}
 	rawStr, ok := asMap(secret.Raw, "data")["release"].(string)
-	if !ok || rawStr == "" {
-		return nil, false
+	if !ok || strings.TrimSpace(rawStr) == "" {
+		return &helmManifestView{Name: meta.Name}, true
 	}
-	step1, err := base64.StdEncoding.DecodeString(rawStr)
+	step1, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rawStr))
 	if err != nil {
-		return nil, false
+		return &helmManifestView{Name: meta.Name}, true
 	}
-	// Helm v3 double-encodes Secret.data["release"]; handle both double and single base64.
 	payload := step1
 	if step2, err2 := base64.StdEncoding.DecodeString(string(step1)); err2 == nil {
 		payload = step2
@@ -112,20 +108,31 @@ func decodeHelmReleaseMetadata(secret engine.ResourceDoc) (*helmReleaseMetadata,
 	if len(payload) >= 2 && payload[0] == 0x1f && payload[1] == 0x8b {
 		gz, err := gzip.NewReader(bytes.NewReader(payload))
 		if err != nil {
-			return nil, false
+			return &helmManifestView{Name: meta.Name}, true
 		}
 		defer func() { _ = gz.Close() }()
 		unpacked, err := io.ReadAll(io.LimitReader(gz, 8*1024*1024))
 		if err != nil {
-			return nil, false
+			return &helmManifestView{Name: meta.Name}, true
 		}
 		payload = unpacked
 	}
-	var meta helmReleaseMetadata
-	if err := json.Unmarshal(payload, &meta); err != nil {
-		return nil, false
+	var onlyManifest struct {
+		Manifest string `json:"manifest"`
 	}
-	return &meta, true
+	if err := json.Unmarshal(payload, &onlyManifest); err != nil {
+		return &helmManifestView{Name: meta.Name}, true
+	}
+	var apiLines []string
+	for _, line := range strings.Split(onlyManifest.Manifest, "\n") {
+		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "apiVersion:") {
+			apiLines = append(apiLines, trimmed)
+		}
+	}
+	return &helmManifestView{
+		Name:     meta.Name,
+		Manifest: strings.Join(apiLines, "\n"),
+	}, true
 }
 
 // 10. helm_gitops (stdlib Helm v3 release metadata + optional ArgoCD/Flux checks)
@@ -142,7 +149,7 @@ func (helmGitOpsAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, n
 		return nil, err
 	}
 	for _, s := range secrets {
-		meta, ok := decodeHelmReleaseMetadata(s)
+		meta, ok := engine.DecodeHelmReleaseMetadata(s)
 		if !ok {
 			continue
 		}

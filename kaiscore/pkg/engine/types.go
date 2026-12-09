@@ -99,29 +99,33 @@ type ViewSubMode string
 
 // Supported semantic sub-modes attached to typed ViewSpecs.
 const (
-	ViewSubModeUnspecified  ViewSubMode = ""
-	ViewSubModeResourceList ViewSubMode = "resource-list"
-	ViewSubModeContextList  ViewSubMode = "context-list"
-	ViewSubModeModelList    ViewSubMode = "model-list"
-	ViewSubModePolicyList   ViewSubMode = "policy-list"
-	ViewSubModeSkillList    ViewSubMode = "skill-list"
-	ViewSubModeSessionList  ViewSubMode = "session-list"
-	ViewSubModeDetailYAML   ViewSubMode = "detail-yaml"
-	ViewSubModeDescribe     ViewSubMode = "describe"
-	ViewSubModeHealth       ViewSubMode = "health"
-	ViewSubModeUpgradeCheck ViewSubMode = "upgrade-check"
-	ViewSubModeAudit        ViewSubMode = "audit"
-	ViewSubModeFlows        ViewSubMode = "flows"
-	ViewSubModeDashSRE      ViewSubMode = "dash-sre"
-	ViewSubModeDashCompute  ViewSubMode = "dash-compute"
-	ViewSubModeDashTopo     ViewSubMode = "dash-topo"
-	ViewSubModeDashNet      ViewSubMode = "dash-net"
-	ViewSubModeBlastRadius  ViewSubMode = "blast-radius"
-	ViewSubModePerf         ViewSubMode = "perf"
-	ViewSubModeLogAnomaly   ViewSubMode = "log-anomaly"
-	ViewSubModeDiffConfirm  ViewSubMode = "diff-confirm"
-	ViewSubModeDiagnose     ViewSubMode = "diagnose"
-	ViewSubModeAIResponse   ViewSubMode = "ai-response"
+	ViewSubModeUnspecified     ViewSubMode = ""
+	ViewSubModeResourceList    ViewSubMode = "resource-list"
+	ViewSubModeContextList     ViewSubMode = "context-list"
+	ViewSubModeModelList       ViewSubMode = "model-list"
+	ViewSubModePolicyList      ViewSubMode = "policy-list"
+	ViewSubModeSkillList       ViewSubMode = "skill-list"
+	ViewSubModeSessionList     ViewSubMode = "session-list"
+	ViewSubModeDetailYAML      ViewSubMode = "detail-yaml"
+	ViewSubModeDescribe        ViewSubMode = "describe"
+	ViewSubModeHealth          ViewSubMode = "health"
+	ViewSubModeUpgradeCheck    ViewSubMode = "upgrade-check"
+	ViewSubModeAudit           ViewSubMode = "audit"
+	ViewSubModeFlows           ViewSubMode = "flows"
+	ViewSubModeDashSRE         ViewSubMode = "dash-sre"
+	ViewSubModeDashCompute     ViewSubMode = "dash-compute"
+	ViewSubModeDashTopo        ViewSubMode = "dash-topo"
+	ViewSubModeDashNet         ViewSubMode = "dash-net"
+	ViewSubModeBlastRadius     ViewSubMode = "blast-radius"
+	ViewSubModePerf            ViewSubMode = "perf"
+	ViewSubModeLogAnomaly      ViewSubMode = "log-anomaly"
+	ViewSubModeDiffConfirm     ViewSubMode = "diff-confirm"
+	ViewSubModeDiagnose        ViewSubMode = "diagnose"
+	ViewSubModeAIResponse      ViewSubMode = "ai-response"
+	ViewSubModeContainerList   ViewSubMode = "container-list"
+	ViewSubModeHelmList        ViewSubMode = "helm-list"
+	ViewSubModeHelmHistory     ViewSubMode = "helm-history"
+	ViewSubModePortForwardList ViewSubMode = "port-forward-list"
 )
 
 // Valid reports whether s is empty (legacy untyped backward compatibility) or a known ViewSubMode.
@@ -149,7 +153,11 @@ func (s ViewSubMode) Valid() bool {
 		ViewSubModeLogAnomaly,
 		ViewSubModeDiffConfirm,
 		ViewSubModeDiagnose,
-		ViewSubModeAIResponse:
+		ViewSubModeAIResponse,
+		ViewSubModeContainerList,
+		ViewSubModeHelmList,
+		ViewSubModeHelmHistory,
+		ViewSubModePortForwardList:
 		return true
 	default:
 		return false

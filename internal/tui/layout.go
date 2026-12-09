@@ -54,6 +54,7 @@ type layoutCacheKey struct {
 	policyMode         engine.PolicyMode
 	kopilotModel       string
 	routerModel        string
+	activePortForwards int
 }
 
 func splitPctBoundsForWidth(width int) (minPct, maxPct int) {
@@ -116,7 +117,7 @@ func computeLayoutMetrics(key layoutCacheKey, ws engine.WorkspaceState) LayoutMe
 		return LayoutMetrics{Width: key.width, Height: key.height, DividerX: -1}
 	}
 
-	hl := buildHeaderSpec(ws, key.version, key.redactionMode, key.pathText, key.theme, key.width, key.height)
+	hl := buildHeaderSpec(ws, key.version, key.redactionMode, key.pathText, key.activePortForwards, key.theme, key.width, key.height)
 	topCount := len(hl.lines)
 	if key.alertBannerVisible {
 		topCount++
@@ -219,6 +220,7 @@ func (m *Model) makeLayoutCacheKey(ws engine.WorkspaceState) layoutCacheKey {
 		policyMode:         ws.PolicyMode,
 		kopilotModel:       ws.ActiveKopilotModel,
 		routerModel:        ws.ActiveRouterModel,
+		activePortForwards: m.activePortForwards,
 	}
 }
 

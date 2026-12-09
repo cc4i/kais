@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -20,7 +21,10 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
-const maxDiscoveryKindRunes = 128
+const (
+	maxDiscoveryKindRunes   = 128
+	defaultDiscoveryTimeout = 10 * time.Second
+)
 
 var (
 	reANSIDiscovery      = regexp.MustCompile(`\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\|$)|[PX^_][^\x1b]*(?:\x1b\\|$)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])|\x{009b}[0-9;?]*[ -/]*[@-~]|\x{009d}[^\x07\x1b\x{009c}]*(?:\x07|\x1b\\|\x{009c}|$)`)
@@ -34,6 +38,13 @@ type DiscoverySource interface {
 	ServerGroupsAndResources() ([]*metav1.APIGroup, []*metav1.APIResourceList, error)
 }
 
+// ContextDiscoverySource is optionally implemented by DiscoverySource backends (such as restHelper)
+// to honor caller context deadlines and perform Kubernetes Aggregated Discovery (apidiscovery.k8s.io/v2).
+type ContextDiscoverySource interface {
+	ServerVersionContext(ctx context.Context) (*version.Info, error)
+	ServerGroupsAndResourcesContext(ctx context.Context) ([]*metav1.APIGroup, []*metav1.APIResourceList, error)
+}
+
 // DiscoveryRegistry caches live server API capabilities and resolves GVR preferences.
 type DiscoveryRegistry struct {
 	disc DiscoverySource
@@ -42,6 +53,8 @@ type DiscoveryRegistry struct {
 	loaded     bool
 	caps       *engine.ServerCapabilities
 	available  map[engine.GVR]bool
+	verbs      map[engine.GVR]metav1.Verbs
+	namespaced map[engine.GVR]bool
 	aliases    map[string]engine.GVR
 	discovered []engine.DiscoveredResource
 }
@@ -49,9 +62,11 @@ type DiscoveryRegistry struct {
 // NewDiscoveryRegistry creates a DiscoveryRegistry backed by disc (may be nil for alias-only offline fallback).
 func NewDiscoveryRegistry(disc DiscoverySource) *DiscoveryRegistry {
 	return &DiscoveryRegistry{
-		disc:      disc,
-		available: make(map[engine.GVR]bool),
-		aliases:   defaultAliasMap(),
+		disc:       disc,
+		available:  make(map[engine.GVR]bool),
+		verbs:      make(map[engine.GVR]metav1.Verbs),
+		namespaced: make(map[engine.GVR]bool),
+		aliases:    defaultAliasMap(),
 	}
 }
 
@@ -156,7 +171,7 @@ func defaultAliasMap() map[string]engine.GVR {
 	}
 }
 
-func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
+func (r *DiscoveryRegistry) ensureLoaded(ctx context.Context) error {
 	r.mu.RLock()
 	if r.loaded {
 		r.mu.RUnlock()
@@ -170,19 +185,46 @@ func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
 		return nil
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	discCtx, cancel := context.WithTimeout(ctx, defaultDiscoveryTimeout)
+	defer cancel()
+
 	caps := &engine.ServerCapabilities{ServerSideDryRun: true}
+	var (
+		svErr           error
+		listErr         error
+		discoveredCount int
+	)
 	if r.disc != nil {
-		if sv, err := r.disc.ServerVersion(); err == nil && sv != nil {
+		var (
+			sv    *version.Info
+			lists []*metav1.APIResourceList
+		)
+		if cd, ok := r.disc.(ContextDiscoverySource); ok {
+			sv, svErr = cd.ServerVersionContext(discCtx)
+			_, lists, listErr = cd.ServerGroupsAndResourcesContext(discCtx)
+		} else {
+			sv, svErr = r.disc.ServerVersion()
+			_, lists, listErr = r.disc.ServerGroupsAndResources()
+			if len(lists) == 0 {
+				var prefErr error
+				lists, prefErr = r.disc.ServerPreferredResources()
+				if len(lists) > 0 {
+					listErr = nil
+				} else if listErr == nil {
+					listErr = prefErr
+				}
+			}
+		}
+		if svErr == nil && sv != nil {
 			caps.ServerVersion = sv.GitVersion
 			caps.Major = parseVersionInt(sv.Major)
 			caps.Minor = parseVersionInt(sv.Minor)
 			caps.SPDYOverWebSocket = caps.Major > 1 || (caps.Major == 1 && caps.Minor >= 31)
 		}
 
-		_, lists, _ := r.disc.ServerGroupsAndResources()
-		if len(lists) == 0 {
-			lists, _ = r.disc.ServerPreferredResources()
-		}
 		type discoveredEntry struct {
 			gvr        engine.GVR
 			kind       string
@@ -205,6 +247,11 @@ func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
 			for _, res := range rl.APIResources {
 				gvr := engine.GVR{Group: gv.Group, Version: gv.Version, Resource: res.Name}
 				r.available[gvr] = true
+				r.namespaced[gvr] = res.Namespaced
+				if len(res.Verbs) > 0 {
+					r.verbs[gvr] = slices.Clone(res.Verbs)
+				}
+				discoveredCount++
 				switch {
 				case res.Name == "pods/ephemeralcontainers":
 					caps.EphemeralContainers = true
@@ -386,8 +433,92 @@ func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
 	}
 
 	r.caps = caps
-	r.loaded = true
+	// Leave loaded=false when live discovery failed completely with 0 discovered resources
+	// so the next command retries discovery cleanly after transient startup/network outages.
+	if r.disc == nil || discoveredCount > 0 || (listErr == nil && svErr == nil) {
+		r.loaded = true
+	}
 	return nil
+}
+
+// SupportsWatch reports whether gvr supports both list and watch verbs according to
+// server discovery. Metrics APIs (metrics.k8s.io/*) and subresources always return false.
+func (r *DiscoveryRegistry) SupportsWatch(ctx context.Context, gvr engine.GVR) bool {
+	if strings.EqualFold(strings.TrimSpace(gvr.Group), "metrics.k8s.io") || strings.Contains(gvr.Resource, "/") {
+		return false
+	}
+	if r == nil {
+		return true
+	}
+	_ = r.ensureLoaded(ctx)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if verbs, ok := r.verbs[gvr]; ok && len(verbs) > 0 {
+		return hasDiscoveryVerb(verbs, "list") && hasDiscoveryVerb(verbs, "watch")
+	}
+	return true
+}
+
+// IsClusterScoped reports whether gvr is cluster-scoped using live discovery metadata
+// with a built-in fallback set for well-known cluster-scoped Kubernetes resources.
+func (r *DiscoveryRegistry) IsClusterScoped(ctx context.Context, gvr engine.GVR) bool {
+	if r != nil {
+		_ = r.ensureLoaded(ctx)
+		return r.IsClusterScopedCached(gvr)
+	}
+	return isKnownClusterScopedGVR(gvr)
+}
+
+// IsClusterScopedCached reports whether gvr is cluster-scoped using only already-loaded
+// in-memory discovery metadata (zero network I/O) plus built-in cluster-scoped defaults.
+func (r *DiscoveryRegistry) IsClusterScopedCached(gvr engine.GVR) bool {
+	if r != nil {
+		r.mu.RLock()
+		ns, ok := r.namespaced[gvr]
+		r.mu.RUnlock()
+		if ok {
+			return !ns
+		}
+	}
+	return isKnownClusterScopedGVR(gvr)
+}
+
+func hasDiscoveryVerb(verbs metav1.Verbs, want string) bool {
+	for _, v := range verbs {
+		if strings.EqualFold(strings.TrimSpace(v), want) {
+			return true
+		}
+	}
+	return false
+}
+
+func isKnownClusterScopedGVR(gvr engine.GVR) bool {
+	group := strings.ToLower(strings.TrimSpace(gvr.Group))
+	res := strings.ToLower(strings.TrimSpace(gvr.Resource))
+	switch group {
+	case "", "core":
+		switch res {
+		case "nodes", "namespaces", "persistentvolumes":
+			return true
+		}
+	case "apiextensions.k8s.io":
+		return res == "customresourcedefinitions"
+	case "rbac.authorization.k8s.io":
+		return res == "clusterroles" || res == "clusterrolebindings"
+	case "admissionregistration.k8s.io":
+		return res == "validatingwebhookconfigurations" || res == "mutatingwebhookconfigurations"
+	case "gateway.networking.k8s.io":
+		return res == "gatewayclasses"
+	case "storage.k8s.io":
+		return res == "storageclasses"
+	case "networking.k8s.io":
+		return res == "ingressclasses"
+	case "scheduling.k8s.io":
+		return res == "priorityclasses"
+	case "networking.gke.io":
+		return res == "networkloggings"
+	}
+	return false
 }
 
 // DiscoveredResources returns a defensive snapshot of cached, sanitized, server-discovered

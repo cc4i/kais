@@ -30,6 +30,26 @@ func renderViewSpec(w io.Writer, view *engine.ViewSpec, format string) error {
 	}
 }
 
+func renderLogStreamChunk(w io.Writer, chunk engine.LogStreamChunk, format string) error {
+	if w == nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "json":
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(chunk)
+	case "", "table", "md", "markdown":
+		if chunk.Line == "" {
+			return nil
+		}
+		_, err := fmt.Fprintln(w, chunk.Line)
+		return err
+	default:
+		return fmt.Errorf("unsupported output format %q (expected table, json, or md)", format)
+	}
+}
+
 // routingMeta renders "[tier | routerMode]" (deduplicated) for human-readable formats only.
 func routingMeta(view *engine.ViewSpec) string {
 	tier, mode := string(view.Tier), strings.TrimSpace(view.RouterMode)

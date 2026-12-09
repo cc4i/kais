@@ -508,13 +508,17 @@ func TestModelFilterShortcutsAndScrolling(t *testing.T) {
 
 	// Chaining d -> y -> l -> Shift-I preserves pay-0 target.
 	sendAndDrain(t, m, keyMsg("d"))
-	// "/" on detail/YAML shows non-error hint without altering ActiveResource.
+	// Universal "/" opens FocusFilter on detail/YAML without altering ActiveResource; Esc returns cleanly.
 	sendAndDrain(t, m, keyMsg("/"))
-	if m.Focus() != tui.FocusCanvas {
-		t.Errorf("expected / on detail view to remain in FocusCanvas")
+	if m.Focus() != tui.FocusFilter {
+		t.Errorf("expected universal / on detail view to open FocusFilter, got %v", m.Focus())
 	}
-	if !strings.Contains(strings.ToLower(m.StatusMessage()), "table") {
-		t.Errorf("expected table filter hint on detail view, got %q", m.StatusMessage())
+	sendAndDrain(t, m, keyMsg("esc"))
+	if m.Focus() != tui.FocusCanvas {
+		t.Errorf("expected Esc to return from detail search to FocusCanvas, got %v", m.Focus())
+	}
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "pay-0" {
+		t.Errorf("detail view search altered ActiveResource: got %+v, want pay-0", ws.ActiveResource)
 	}
 	// Scrolling detail view changes view content.
 	beforeDetail := m.View().Content
@@ -984,12 +988,18 @@ func TestModelCtrlVAndDualLaneCancellation(t *testing.T) {
 			t.Errorf("Ctrl-V should remain responsive during AI streaming")
 		}
 		sendAndDrain(t, m, keyMsg("esc"))
-		// Close chat -> FocusCanvas, press d -> blocked!
+		// Close chat -> FocusCanvas: read-only 'd' runs non-blockingly (Spec S3 4.3),
+		// while state-mutating shortcut '0' (:ns all) stays blocked while aiStreaming=true!
 		sendAndDrain(t, m, keyMsg("esc"))
-		beforeBlocked := len(disp.snapshotDispatches())
+		beforeReadOnly := len(disp.snapshotDispatches())
 		sendAndDrain(t, m, keyMsg("d"))
+		if len(disp.snapshotDispatches()) != beforeReadOnly+1 {
+			t.Errorf("read-only 'd' describe should run non-blockingly while aiStreaming=true")
+		}
+		beforeBlocked := len(disp.snapshotDispatches())
+		sendAndDrain(t, m, keyMsg("0"))
 		if len(disp.snapshotDispatches()) != beforeBlocked {
-			t.Errorf("overlapping Tier-0 shortcut must be blocked while aiStreaming=true")
+			t.Errorf("state-mutating shortcut must be blocked while aiStreaming=true")
 		}
 		if !strings.Contains(strings.ToLower(m.StatusMessage()), "ctrl-c") {
 			t.Errorf("expected AI active Ctrl-C hint, got %q", m.StatusMessage())
@@ -1478,7 +1488,10 @@ func TestModelAsyncEnrichmentLiveRefreshAndKopilotBranding(t *testing.T) {
 	if !m.AsyncEnrichmentEnabled() {
 		t.Fatalf("expected AsyncEnrichmentEnabled() = true")
 	}
-	initAndResize(t, m, 120, 36)
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 36})
+	for _, msg := range execCmd(t, m.Init()) {
+		sendAndDrainLiveTicks(t, m, msg, 0)
+	}
 
 	plain := tui.SanitizeMultiline(m.View().Content)
 	for _, want := range []string{"▄▀", "v0.2.0-dev", "by CC", "Kopilot", "S1 Triage", "1 critical netpol blocker detected"} {
@@ -1511,7 +1524,7 @@ func TestModelAsyncEnrichmentLiveRefreshAndKopilotBranding(t *testing.T) {
 	for _, r := range "po" {
 		sendAndDrain(t, m, tea.KeyPressMsg{Code: r, Text: string(r)})
 	}
-	sendAndDrain(t, m, keyMsg("enter"))
+	sendAndDrainLiveTicks(t, m, keyMsg("enter"), 0)
 	close(staleGate)
 	for _, staleMsg := range execCmd(t, delayedEnrichCmd) {
 		m.Update(staleMsg)
@@ -6970,14 +6983,15 @@ func TestModelTopologyViewportScrollDecoupledFromNodeCursor(t *testing.T) {
 		t.Fatalf("live tick refresh lost GraphExpanded/GraphShowAllEdges state:\n%s", afterTick)
 	}
 
-	// 7. Navigate away (:po) and press Esc -> ViewHistoryEntry restores GraphExpanded & GraphShowAllEdges.
+	// 7. Navigate away (:po) and press Esc -> ViewHistoryEntry restores GraphExpanded & GraphShowAllEdges
+	//    and re-arms live auto-refresh on both :po and :dash net.
 	sendAndDrain(t, m, keyMsg(":"))
 	sendAndDrain(t, m, tea.PasteMsg{Content: "po"})
-	sendAndDrain(t, m, keyMsg("enter"))
+	sendAndDrainLiveTicks(t, m, keyMsg("enter"), 0)
 	if strings.Contains(tui.SanitizeMultiline(m.View().Content), "expanded") {
 		t.Errorf("non-topology destination :po must not show topology expanded badge")
 	}
-	sendAndDrain(t, m, keyMsg("esc"))
+	sendAndDrainLiveTicks(t, m, keyMsg("esc"), 0)
 	restored := tui.SanitizeMultiline(m.View().Content)
 	if !strings.Contains(restored, "expanded") || !strings.Contains(restored, "E:sel-edges") {
 		t.Fatalf("Esc back to :dash net did not restore GraphExpanded/GraphShowAllEdges:\n%s", restored)

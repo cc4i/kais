@@ -27,6 +27,7 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
+	"github.com/cc4i/kais/kaiscore/pkg/remote"
 )
 
 var version = "v0.2.0-dev"
@@ -37,20 +38,26 @@ type readerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.Clus
 // contextManagerFactoryFunc builds the single-owner local kubeconfig ContextManager.
 type contextManagerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.ContextManager, error)
 
+// contextManagerWithOptsFactoryFunc builds a ContextManager with explicit KubeContextOptions.
+type contextManagerWithOptsFactoryFunc func(kubeconfigPath, contextOverride string, opts k8s.KubeContextOptions) (engine.ContextManager, error)
+
 type cliDeps struct {
-	stdin                 io.Reader
-	stdout                io.Writer
-	stderr                io.Writer
-	auditPath             string
-	sessionDir            string
-	isTTY                 func() bool
-	stopSignal            func()
-	rolloutWatchTimeout   time.Duration
-	rolloutPollInterval   time.Duration
-	readerFactory         readerFactoryFunc
-	contextManagerFactory contextManagerFactoryFunc
-	ollamaProbe           func(context.Context) (string, bool)
-	httpClient            *http.Client
+	stdin                         io.Reader
+	stdout                        io.Writer
+	stderr                        io.Writer
+	auditPath                     string
+	sessionDir                    string
+	isTTY                         func() bool
+	stopSignal                    func()
+	rolloutWatchTimeout           time.Duration
+	rolloutPollInterval           time.Duration
+	readerFactory                 readerFactoryFunc
+	contextManagerFactory         contextManagerFactoryFunc
+	contextManagerWithOptsFactory contextManagerWithOptsFactoryFunc
+	remoteExecutor                engine.RemoteExecutor
+	portForwardManager            engine.PortForwardManager
+	ollamaProbe                   func(context.Context) (string, bool)
+	httpClient                    *http.Client
 }
 
 type hitlFlags struct {
@@ -115,9 +122,17 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	root.PersistentFlags().BoolVar(&flags.readOnly, "readonly", false, "enforce read-only observe policy mode")
 	root.PersistentFlags().BoolVar(&flags.airgapped, "airgapped", false, "block non-local AI endpoints (local Ollama remains allowed)")
 
-	resolveCluster := func(allowFallback bool) (engine.ContextManager, engine.ClusterReader, string, func(), error) {
-		if deps.contextManagerFactory != nil {
-			mgr, err := deps.contextManagerFactory(flags.kubeconfig, flags.context)
+	resolveCluster := func(allowFallback bool, k8sOpts k8s.KubeContextOptions) (engine.ContextManager, engine.ClusterReader, string, func(), error) {
+		if deps.contextManagerWithOptsFactory != nil || deps.contextManagerFactory != nil {
+			var (
+				mgr engine.ContextManager
+				err error
+			)
+			if deps.contextManagerWithOptsFactory != nil {
+				mgr, err = deps.contextManagerWithOptsFactory(flags.kubeconfig, flags.context, k8sOpts)
+			} else {
+				mgr, err = deps.contextManagerFactory(flags.kubeconfig, flags.context)
+			}
 			if err == nil {
 				return mgr, nil, mgr.CurrentContext(), mgr.Close, nil
 			}
@@ -133,6 +148,12 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		reader, name, err := deps.readerFactory(flags.kubeconfig, flags.context)
 		if err != nil {
 			return nil, nil, "", nil, err
+		}
+		if dr, ok := reader.(*k8s.DirectReader); ok && dr != nil {
+			dr.SetPortForwardManager(k8sOpts.PortForwardManager)
+			if k8sOpts.HubbleConfig != nil {
+				dr.SetHubbleConfig(*k8sOpts.HubbleConfig)
+			}
 		}
 		return nil, reader, name, reader.Close, nil
 	}
@@ -157,12 +178,41 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			return nil, nil, err
 		}
 
-		mgr, reader, ctxName, cleanup, err := resolveCluster(opts.allowInClusterFallback)
+		auditPath := deps.auditPath
+		if auditPath == "" {
+			auditPath = policy.DefaultAuditPath()
+		}
+		gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath)).WithScrubber(scrubber)
+
+		remoteMgr := remote.NewManager(flags.kubeconfig, cfg.Remote, cfg.Airgapped, gate, scrubber)
+		remoteExec := remoteMgr.RemoteExecutor()
+		if deps.remoteExecutor != nil {
+			remoteExec = deps.remoteExecutor
+		}
+		pfMgr := remoteMgr.PortForwardManager()
+		if deps.portForwardManager != nil {
+			pfMgr = deps.portForwardManager
+		}
+
+		hubbleCfg := cfg.Remote.Hubble
+		k8sOpts := k8s.KubeContextOptions{
+			UseInformers:       false,
+			DialHook:           remoteMgr.DialHook(),
+			PortForwardManager: pfMgr,
+			HubbleConfig:       &hubbleCfg,
+		}
+
+		mgr, reader, ctxName, baseCleanup, err := resolveCluster(opts.allowInClusterFallback, k8sOpts)
 		if err != nil {
 			if !opts.allowNoCluster {
+				remoteMgr.CloseAll()
 				return nil, nil, err
 			}
-			mgr, reader, ctxName, cleanup = nil, nil, strings.TrimSpace(flags.context), func() {}
+			mgr, reader, ctxName, baseCleanup = nil, nil, strings.TrimSpace(flags.context), func() {}
+		}
+		cleanup := func() {
+			baseCleanup()
+			remoteMgr.CloseAll()
 		}
 		if ac, ok := mgr.(engine.AirgapConfigurable); ok {
 			ac.SetAirgapped(cfg.Airgapped)
@@ -170,12 +220,6 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		if ac, ok := reader.(engine.AirgapConfigurable); ok {
 			ac.SetAirgapped(cfg.Airgapped)
 		}
-
-		auditPath := deps.auditPath
-		if auditPath == "" {
-			auditPath = policy.DefaultAuditPath()
-		}
-		gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath)).WithScrubber(scrubber)
 
 		var s1 engine.DecisionRouter
 		if p, ok := cfg.AI.Profiles[cfg.AI.System1Profile]; ok && p.Provider == engine.ProviderGeminiDecision {
@@ -250,18 +294,21 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		}
 
 		orch := orchestrator.New(orchestrator.Dependencies{
-			ContextManager: mgr,
-			Reader:         reader,
-			DecisionRouter: s1,
-			DeepAgent:      s2,
-			SessionCatalog: sessSvc,
-			PolicyGate:     gate,
-			Scrubber:       scrubber,
-			ClusterContext: ctxName,
-			Namespace:      effectiveCLINamespace(flags),
-			ViewsConfig:    kaisViews,
-			K9sViews:       k9sViews,
-			ViewsDir:       cfg.ConfigDir,
+			ContextManager:     mgr,
+			Reader:             reader,
+			DecisionRouter:     s1,
+			DeepAgent:          s2,
+			SessionCatalog:     sessSvc,
+			PolicyGate:         gate,
+			Scrubber:           scrubber,
+			ClusterContext:     ctxName,
+			Namespace:          effectiveCLINamespace(flags),
+			ViewsConfig:        kaisViews,
+			K9sViews:           k9sViews,
+			ViewsDir:           cfg.ConfigDir,
+			RemoteExecutor:     remoteExec,
+			PortForwardManager: pfMgr,
+			DefaultDebugImage:  cfg.Remote.DefaultDebugImage,
 		})
 		return orch, cleanup, nil
 	}
@@ -726,7 +773,493 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		},
 	}
 
-	root.AddCommand(healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd, auditCmd, undoCmd, dashCmd, flowsCmd, sessionsCmd, initCmd, doctorCmd)
+	// 15. logs (live -f multi-pod streaming + snapshot flags)
+	var (
+		logsFollow        bool
+		logsPrevious      bool
+		logsSince         string
+		logsTail          int64
+		logsContainer     string
+		logsTimestamps    bool
+		logsAllContainers bool
+	)
+	logsCmd := &cobra.Command{
+		Use:   "logs <pod|kind/name>",
+		Short: "Fetch or live-stream (-f) scrubbed single-pod or multi-pod workload logs",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			normNS := effectiveCLINamespace(flags)
+			if logsFollow {
+				orch, cleanup, err := buildOrch(cmd.Context(), tier0)
+				if err != nil {
+					return err
+				}
+				defer cleanup()
+
+				ref, err := parseCLILogTarget(args[0], normNS)
+				if err != nil {
+					return err
+				}
+				var sinceSecs int64
+				if strings.TrimSpace(logsSince) != "" {
+					d, dErr := time.ParseDuration(strings.TrimSpace(logsSince))
+					if dErr != nil || d < time.Second || d > 7*24*time.Hour {
+						return fmt.Errorf("invalid --since duration %q (must be between 1s and 168h)", logsSince)
+					}
+					sinceSecs = int64(d / time.Second)
+				}
+				if cmd.Flags().Changed("tail") && (logsTail < 1 || logsTail > 2000) {
+					return fmt.Errorf("invalid --tail %d (must be between 1 and 2000)", logsTail)
+				}
+				ch, err := orch.StreamLogs(cmd.Context(), engine.LogStreamOptions{
+					Target:        ref,
+					Container:     logsContainer,
+					TailLines:     logsTail,
+					SinceSeconds:  sinceSecs,
+					Previous:      logsPrevious,
+					Follow:        true,
+					Timestamps:    logsTimestamps,
+					AllContainers: logsAllContainers,
+				})
+				if err != nil {
+					return err
+				}
+				out := deps.stdout
+				if out == nil {
+					out = cmd.OutOrStdout()
+				}
+				for chunk := range ch {
+					if err := renderLogStreamChunk(out, chunk, flags.format); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+
+			var b strings.Builder
+			b.WriteString("logs ")
+			b.WriteString(strings.TrimSpace(args[0]))
+			if normNS != "" {
+				b.WriteString(" -n ")
+				b.WriteString(normNS)
+			}
+			if strings.TrimSpace(logsContainer) != "" {
+				b.WriteString(" -c ")
+				b.WriteString(strings.TrimSpace(logsContainer))
+			}
+			if logsPrevious {
+				b.WriteString(" -p")
+			}
+			if strings.TrimSpace(logsSince) != "" {
+				b.WriteString(" --since=")
+				b.WriteString(strings.TrimSpace(logsSince))
+			}
+			if cmd.Flags().Changed("tail") {
+				b.WriteString(" --tail=")
+				b.WriteString(strconv.FormatInt(logsTail, 10))
+			}
+			if logsTimestamps {
+				b.WriteString(" --timestamps")
+			}
+			if logsAllContainers {
+				b.WriteString(" --all-containers")
+			}
+			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: b.String(), Namespace: normNS})
+			if err != nil {
+				return err
+			}
+			return renderViewSpec(deps.stdout, view, flags.format)
+		},
+	}
+	logsCmd.Flags().BoolVarP(&logsFollow, "follow", "f", false, "stream logs live (bounded <= 8 pods for workloads)")
+	logsCmd.Flags().BoolVarP(&logsPrevious, "previous", "p", false, "retrieve logs from previous terminated container instance")
+	logsCmd.Flags().StringVar(&logsSince, "since", "", "return logs newer than a relative duration (1s..168h)")
+	logsCmd.Flags().Int64Var(&logsTail, "tail", 0, "number of trailing log lines to show (1..2000)")
+	logsCmd.Flags().StringVarP(&logsContainer, "container", "c", "", "container name")
+	logsCmd.Flags().BoolVar(&logsTimestamps, "timestamps", false, "include RFC3339 timestamps on each log line")
+	logsCmd.Flags().BoolVar(&logsAllContainers, "all-containers", false, "include logs from all containers in target pod(s)")
+
+	// 16. helm [release]
+	helmCmd := &cobra.Command{
+		Use:   "helm [release]",
+		Short: "Inspect Helm v3 release metadata and revision history (zero config/values exposure)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			normNS := effectiveCLINamespace(flags)
+			input := "helm"
+			if len(args) == 1 && strings.TrimSpace(args[0]) != "" {
+				input += " " + strings.TrimSpace(args[0])
+			}
+			if flags.allNamespaces || normNS == "" {
+				input += " -A"
+			} else {
+				input += " -n " + normNS
+			}
+			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: input, Namespace: normNS})
+			if err != nil {
+				return err
+			}
+			return renderViewSpec(deps.stdout, view, flags.format)
+		},
+	}
+
+	// 17. scale <target> <replicas>
+	var scaleHITL hitlFlags
+	scaleCmd := &cobra.Command{
+		Use:   "scale <target> <replicas>",
+		Short: "Scale a Deployment, StatefulSet, or ReplicaSet (0..1000, propose mode required)",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateHITLFlags(scaleHITL, flags.readOnly, true, false); err != nil {
+				return err
+			}
+			normNS := effectiveCLINamespace(flags)
+			input := fmt.Sprintf("scale %s %s", strings.TrimSpace(args[0]), strings.TrimSpace(args[1]))
+			if normNS != "" {
+				input += " -n " + normNS
+			}
+			return dispatchWithHITL(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: input, Namespace: normNS}, scaleHITL, false)
+		},
+	}
+	addHITLFlags(scaleCmd, &scaleHITL)
+
+	// 18. restart <target>
+	var restartHITL hitlFlags
+	restartCmd := &cobra.Command{
+		Use:   "restart <target>",
+		Short: "Trigger a rolling restart on a Deployment, StatefulSet, or DaemonSet (propose mode required)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateHITLFlags(restartHITL, flags.readOnly, true, false); err != nil {
+				return err
+			}
+			normNS := effectiveCLINamespace(flags)
+			input := "restart " + strings.TrimSpace(args[0])
+			if normNS != "" {
+				input += " -n " + normNS
+			}
+			return dispatchWithHITL(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: input, Namespace: normNS}, restartHITL, false)
+		},
+	}
+	addHITLFlags(restartCmd, &restartHITL)
+
+	// 19. delete <target>
+	var (
+		deleteHITL        hitlFlags
+		deleteGracePeriod int64
+		deletePropagation string
+	)
+	deleteCmd := &cobra.Command{
+		Use:   "delete <kind/name>",
+		Short: "Delete a Kubernetes resource with dry-run confirmation (blocks Secrets and system namespaces)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateHITLFlags(deleteHITL, flags.readOnly, true, false); err != nil {
+				return err
+			}
+			normNS := effectiveCLINamespace(flags)
+			var b strings.Builder
+			b.WriteString("delete ")
+			b.WriteString(strings.TrimSpace(args[0]))
+			if normNS != "" {
+				b.WriteString(" -n ")
+				b.WriteString(normNS)
+			}
+			if cmd.Flags().Changed("grace-period") {
+				b.WriteString(" --grace-period=")
+				b.WriteString(strconv.FormatInt(deleteGracePeriod, 10))
+			}
+			if p := strings.TrimSpace(deletePropagation); p != "" {
+				b.WriteString(" --propagation=")
+				b.WriteString(p)
+			}
+			return dispatchWithHITL(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: b.String(), Namespace: normNS}, deleteHITL, false)
+		},
+	}
+	addHITLFlags(deleteCmd, &deleteHITL)
+	deleteCmd.Flags().Int64Var(&deleteGracePeriod, "grace-period", -1, "grace period seconds before termination (0..3600)")
+	deleteCmd.Flags().StringVar(&deletePropagation, "propagation", "", "deletion propagation policy (Background, Foreground, Orphan)")
+
+	// 20. cordon <node>
+	var cordonHITL hitlFlags
+	cordonCmd := &cobra.Command{
+		Use:   "cordon <node>",
+		Short: "Mark a Kubernetes node unschedulable (propose mode required)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateHITLFlags(cordonHITL, flags.readOnly, true, false); err != nil {
+				return err
+			}
+			input := "cordon " + strings.TrimSpace(args[0])
+			return dispatchWithHITL(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: input}, cordonHITL, false)
+		},
+	}
+	addHITLFlags(cordonCmd, &cordonHITL)
+
+	// 21. uncordon <node>
+	var uncordonHITL hitlFlags
+	uncordonCmd := &cobra.Command{
+		Use:   "uncordon <node>",
+		Short: "Mark a Kubernetes node schedulable (propose mode required)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateHITLFlags(uncordonHITL, flags.readOnly, true, false); err != nil {
+				return err
+			}
+			input := "uncordon " + strings.TrimSpace(args[0])
+			return dispatchWithHITL(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: input}, uncordonHITL, false)
+		},
+	}
+	addHITLFlags(uncordonCmd, &uncordonHITL)
+
+	// 22. drain <node>
+	var (
+		drainHITL             hitlFlags
+		drainIgnoreDaemonSets bool
+		drainDeleteEmptyDir   bool
+		drainForce            bool
+		drainTimeout          string
+		drainGracePeriod      int64
+	)
+	drainCmd := &cobra.Command{
+		Use:   "drain <node>",
+		Short: "Cordon a node and evict pods respecting PodDisruptionBudgets (propose mode required)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			effHITL := drainHITL
+			if drainForce && drainHITL.yes {
+				effHITL.force = true
+			}
+			if err := validateHITLFlags(effHITL, flags.readOnly, true, false); err != nil {
+				return err
+			}
+			var b strings.Builder
+			b.WriteString("drain ")
+			b.WriteString(strings.TrimSpace(args[0]))
+			if drainIgnoreDaemonSets {
+				b.WriteString(" --ignore-daemonsets")
+			}
+			if drainDeleteEmptyDir {
+				b.WriteString(" --delete-emptydir-data")
+			}
+			if drainForce {
+				b.WriteString(" --force")
+			}
+			if t := strings.TrimSpace(drainTimeout); t != "" {
+				b.WriteString(" --timeout=")
+				b.WriteString(t)
+			}
+			if cmd.Flags().Changed("grace-period") {
+				b.WriteString(" --grace-period=")
+				b.WriteString(strconv.FormatInt(drainGracePeriod, 10))
+			}
+			return dispatchWithHITL(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: b.String()}, effHITL, false)
+		},
+	}
+	drainCmd.Flags().BoolVar(&drainHITL.yes, "yes", false, "approve pending drain confirmation")
+	drainCmd.Flags().BoolVar(&drainHITL.no, "no", false, "reject pending drain confirmation")
+	drainCmd.Flags().BoolVar(&drainIgnoreDaemonSets, "ignore-daemonsets", false, "ignore DaemonSet-managed pods during drain")
+	drainCmd.Flags().BoolVar(&drainDeleteEmptyDir, "delete-emptydir-data", false, "evict pods using local emptyDir storage")
+	drainCmd.Flags().BoolVar(&drainForce, "force", false, "evict unmanaged standalone pods and override PDB blockers when paired with --yes")
+	drainCmd.Flags().StringVar(&drainTimeout, "timeout", "", "eviction wait timeout (e.g. 60s)")
+	drainCmd.Flags().Int64Var(&drainGracePeriod, "grace-period", -1, "pod eviction grace period seconds (0..3600)")
+
+	// 23. trigger <cronjob>
+	var triggerHITL hitlFlags
+	triggerCmd := &cobra.Command{
+		Use:   "trigger <cronjob>",
+		Short: "Create a manual batch/v1 Job from a CronJob template (propose mode required)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateHITLFlags(triggerHITL, flags.readOnly, true, false); err != nil {
+				return err
+			}
+			normNS := effectiveCLINamespace(flags)
+			input := "trigger " + strings.TrimSpace(args[0])
+			if normNS != "" {
+				input += " -n " + normNS
+			}
+			return dispatchWithHITL(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: input, Namespace: normNS}, triggerHITL, false)
+		},
+	}
+	addHITLFlags(triggerCmd, &triggerHITL)
+
+	// 24. exec <pod> [-- cmd...]
+	var (
+		execContainer string
+		execTTY       bool
+		execAttach    bool
+	)
+	execCmd := &cobra.Command{
+		Use:   "exec <pod> [-- command...]",
+		Short: "Execute an interactive or non-interactive command in a container via in-process remotecommand (propose mode required)",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			orch, cleanup, err := buildOrch(cmd.Context(), tier0)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+
+			ns, pod, err := parseCLIPodTarget(args[0], effectiveCLINamespace(flags))
+			if err != nil {
+				return err
+			}
+			var remoteArgs []string
+			if dash := cmd.ArgsLenAtDash(); dash >= 0 {
+				remoteArgs = append([]string(nil), args[dash:]...)
+			} else if len(args) > 1 {
+				remoteArgs = append([]string(nil), args[1:]...)
+			}
+			useTTY := isStdinTTY(deps)
+			if cmd.Flags().Changed("tty") {
+				useTTY = execTTY
+			}
+			req, err := orch.PrepareRemoteExec(cmd.Context(), engine.ExecRequest{
+				Namespace:  ns,
+				Pod:        pod,
+				Container:  execContainer,
+				Command:    remoteArgs,
+				TTY:        useTTY,
+				AttachOnly: execAttach,
+			})
+			if err != nil {
+				return err
+			}
+			execImpl := orch.RemoteExecutor()
+			if execImpl == nil {
+				return errors.New("remote executor unavailable")
+			}
+			return execImpl.Exec(cmd.Context(), req, engine.TTYStreams{
+				Stdin:  deps.stdin,
+				Stdout: deps.stdout,
+				Stderr: deps.stderr,
+			})
+		},
+	}
+	execCmd.Flags().StringVarP(&execContainer, "container", "c", "", "target container name")
+	execCmd.Flags().BoolVarP(&execTTY, "tty", "t", false, "allocate a pseudo-TTY (defaults to auto-detected stdin TTY)")
+	execCmd.Flags().BoolVar(&execAttach, "attach", false, "attach to running container process instead of exec")
+
+	// 25. debug <pod> [-- cmd...]
+	var (
+		debugImage   string
+		debugTarget  string
+		debugProfile string
+	)
+	debugCmd := &cobra.Command{
+		Use:   "debug <pod> [-- command...]",
+		Short: "Attach a non-privileged v1.EphemeralContainer debugger to a Pod (propose mode required)",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			orch, cleanup, err := buildOrch(cmd.Context(), tier0)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+
+			ns, pod, err := parseCLIPodTarget(args[0], effectiveCLINamespace(flags))
+			if err != nil {
+				return err
+			}
+			var remoteArgs []string
+			if dash := cmd.ArgsLenAtDash(); dash >= 0 {
+				remoteArgs = append([]string(nil), args[dash:]...)
+			} else if len(args) > 1 {
+				remoteArgs = append([]string(nil), args[1:]...)
+			}
+			req, err := orch.PrepareRemoteDebug(cmd.Context(), engine.DebugRequest{
+				Namespace:       ns,
+				Pod:             pod,
+				TargetContainer: debugTarget,
+				Image:           debugImage,
+				Profile:         debugProfile,
+				Command:         remoteArgs,
+			})
+			if err != nil {
+				return err
+			}
+			execImpl := orch.RemoteExecutor()
+			if execImpl == nil {
+				return errors.New("remote executor unavailable")
+			}
+			ephemName, err := execImpl.Debug(cmd.Context(), req, engine.TTYStreams{
+				Stdin:  deps.stdin,
+				Stdout: deps.stdout,
+				Stderr: deps.stderr,
+			})
+			if err != nil {
+				return err
+			}
+			if ephemName != "" && deps.stderr != nil {
+				_, _ = fmt.Fprintf(deps.stderr, "ephemeral debug container %s exited\n", ephemName)
+			}
+			return nil
+		},
+	}
+	debugCmd.Flags().StringVar(&debugImage, "image", "", "ephemeral debug container image (defaults to remote.defaultDebugImage or busybox:1.36)")
+	debugCmd.Flags().StringVar(&debugTarget, "target", "", "target container name for process namespace sharing")
+	debugCmd.Flags().StringVar(&debugProfile, "profile", "restricted", "security profile: restricted | general | netadmin")
+
+	// 26. pf [list | stop <id> | <pod|svc>/<name> <local:remote|remote>]
+	pfCmd := &cobra.Command{
+		Use:     "pf [list | stop <id> | <pod|svc>/<name> <local:remote|remote>]",
+		Aliases: []string{"port-forward", "portforward"},
+		Short:   "Start, list, or stop auto-reconnecting loopback (127.0.0.1) port-forward tunnels",
+		Args:    cobra.RangeArgs(0, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			normNS := effectiveCLINamespace(flags)
+			if len(args) == 0 || (len(args) == 1 && strings.EqualFold(strings.TrimSpace(args[0]), "list")) {
+				view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: "pf", Namespace: normNS})
+				if err != nil {
+					return err
+				}
+				return renderViewSpec(deps.stdout, view, flags.format)
+			}
+			if len(args) == 2 && strings.EqualFold(strings.TrimSpace(args[0]), "stop") {
+				view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: "pf stop " + strings.TrimSpace(args[1]), Namespace: normNS})
+				if err != nil {
+					return err
+				}
+				return renderViewSpec(deps.stdout, view, flags.format)
+			}
+			if len(args) != 2 {
+				return errors.New("usage: pf [list | stop <id> | <pod|svc>/<name> <local:remote|remote>]")
+			}
+
+			orch, cleanup, err := buildOrch(cmd.Context(), tier0)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+
+			input := fmt.Sprintf("pf %s %s", strings.TrimSpace(args[0]), strings.TrimSpace(args[1]))
+			if normNS != "" {
+				input += " -n " + normNS
+			}
+			view, err := orch.Dispatch(cmd.Context(), engine.Action{
+				Kind:      engine.ActionCLI,
+				Input:     input,
+				Namespace: normNS,
+				Format:    flags.format,
+			}, nil)
+			if err != nil {
+				return err
+			}
+			if err := renderViewSpec(deps.stdout, view, flags.format); err != nil {
+				return err
+			}
+			<-cmd.Context().Done()
+			return nil
+		},
+	}
+
+	root.AddCommand(
+		healthCmd, upgradeCmd, perfCmd, diagnoseCmd, askCmd, ctxCmd, modelsCmd,
+		auditCmd, undoCmd, dashCmd, flowsCmd, sessionsCmd, initCmd, doctorCmd,
+		logsCmd, helmCmd, scaleCmd, restartCmd, deleteCmd, cordonCmd, uncordonCmd,
+		drainCmd, triggerCmd, execCmd, debugCmd, pfCmd,
+	)
 
 	registerResourceCLI := func(kind string, aliases []string, short string) {
 		var wide bool
@@ -1071,7 +1604,8 @@ func handleCLIPendingConfirmation(
 			return rejectAndRender("context changed mid-turn under --yes",
 				fmt.Errorf("refusing --yes: pending context %q differs from starting context %q", pending.Context, startCtx))
 		}
-		if normNS := effectiveCLINamespace(flags); normNS != "" && pending.Target.Namespace != normNS {
+		targetGVR := engine.GVR{Group: pending.Target.Group, Version: pending.Target.Version, Resource: pending.Target.Resource}
+		if normNS := effectiveCLINamespace(flags); normNS != "" && !engine.IsClusterScopedGVR(targetGVR) && pending.Target.Namespace != normNS {
 			return rejectAndRender("target namespace outside -n scope under --yes",
 				fmt.Errorf("refusing --yes: target %s is outside requested namespace %q", pending.Target.FQN(), normNS))
 		}
@@ -1198,4 +1732,111 @@ func sanitizeCLIStatus(s string) string {
 		b.WriteByte(c)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func addHITLFlags(cmd *cobra.Command, hf *hitlFlags) {
+	cmd.Flags().BoolVar(&hf.yes, "yes", false, "approve pending confirmation without interactive prompt")
+	cmd.Flags().BoolVar(&hf.no, "no", false, "reject pending confirmation without applying")
+	cmd.Flags().BoolVar(&hf.force, "force", false, "override PDB blockers when combined with --yes")
+}
+
+func parseCLILogTarget(raw, defaultNS string) (engine.ResourceRef, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return engine.ResourceRef{}, errors.New("logs target must not be empty")
+	}
+	parts := strings.Split(s, "/")
+	for _, p := range parts {
+		if strings.TrimSpace(p) == "" {
+			return engine.ResourceRef{}, fmt.Errorf("invalid logs target %q", raw)
+		}
+	}
+	ns := strings.TrimSpace(defaultNS)
+	switch len(parts) {
+	case 1:
+		return engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: ns, Name: parts[0]}, nil
+	case 2:
+		gvr, ok := parseCLIKnownLogKind(parts[0])
+		if ok {
+			return engine.ResourceRef{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource, Namespace: ns, Name: parts[1]}, nil
+		}
+		if ns == "" {
+			ns = parts[0]
+		}
+		return engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: ns, Name: parts[1]}, nil
+	case 3:
+		gvr, ok := parseCLIKnownLogKind(parts[0])
+		if !ok {
+			return engine.ResourceRef{}, fmt.Errorf("unsupported logs resource kind %q", parts[0])
+		}
+		if ns == "" {
+			ns = parts[1]
+		}
+		return engine.ResourceRef{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource, Namespace: ns, Name: parts[2]}, nil
+	default:
+		return engine.ResourceRef{}, fmt.Errorf("invalid logs target %q (expected pod, kind/name, or kind/namespace/name)", raw)
+	}
+}
+
+func parseCLIKnownLogKind(kind string) (engine.GVR, bool) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "po", "pod", "pods":
+		return engine.GVRPods, true
+	case "deploy", "deployment", "deployments":
+		return engine.GVRDeployments, true
+	case "sts", "statefulset", "statefulsets":
+		return engine.GVRStatefulSets, true
+	case "ds", "daemonset", "daemonsets":
+		return engine.GVRDaemonSets, true
+	case "rs", "replicaset", "replicasets":
+		return engine.GVRReplicaSets, true
+	case "job", "jobs":
+		return engine.GVRJobs, true
+	default:
+		return engine.GVR{}, false
+	}
+}
+
+func parseCLIPodTarget(raw, defaultNS string) (ns, pod string, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", errors.New("pod target must not be empty")
+	}
+	parts := strings.Split(s, "/")
+	for _, p := range parts {
+		if strings.TrimSpace(p) == "" {
+			return "", "", fmt.Errorf("invalid pod target %q", raw)
+		}
+	}
+	ns = strings.TrimSpace(defaultNS)
+	switch len(parts) {
+	case 1:
+		pod = parts[0]
+	case 2:
+		switch strings.ToLower(parts[0]) {
+		case "po", "pod", "pods":
+			pod = parts[1]
+		default:
+			if ns == "" {
+				ns = parts[0]
+			}
+			pod = parts[1]
+		}
+	case 3:
+		switch strings.ToLower(parts[0]) {
+		case "po", "pod", "pods":
+			if ns == "" {
+				ns = parts[1]
+			}
+			pod = parts[2]
+		default:
+			return "", "", fmt.Errorf("target %q must reference a Pod", raw)
+		}
+	default:
+		return "", "", fmt.Errorf("invalid pod target %q (expected pod, pod/name, ns/pod, or pod/ns/name)", raw)
+	}
+	if ns == "" {
+		ns = "default"
+	}
+	return ns, pod, nil
 }

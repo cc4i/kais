@@ -21,6 +21,14 @@ func newLocalContextManager(kubeconfigPath, contextOverride string) (engine.Cont
 	return mgr, nil
 }
 
+func newLocalContextManagerWithOptions(kubeconfigPath, contextOverride string, opts k8s.KubeContextOptions) (engine.ContextManager, error) {
+	mgr, err := k8s.NewKubeContextManagerWithOptions(kubeconfigPath, contextOverride, opts)
+	if err != nil {
+		return nil, err
+	}
+	return mgr, nil
+}
+
 func runMain(ctx context.Context, deps tuiDeps, args []string) error {
 	cmd := newRootCmd(deps)
 	if args != nil {
@@ -34,11 +42,12 @@ func main() {
 	defer stop()
 
 	if err := runMain(ctx, tuiDeps{
-		stdout:                os.Stdout,
-		stderr:                os.Stderr,
-		readerFactory:         k8s.NewDirectReaderFromKubeconfig,
-		contextManagerFactory: newLocalContextManager,
-		ollamaProbe:           config.DefaultOllamaProbe,
+		stdout:                           os.Stdout,
+		stderr:                           os.Stderr,
+		readerFactory:                    k8s.NewDirectReaderFromKubeconfig,
+		contextManagerFactory:            newLocalContextManager,
+		contextManagerWithOptionsFactory: newLocalContextManagerWithOptions,
+		ollamaProbe:                      config.DefaultOllamaProbe,
 	}, nil); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

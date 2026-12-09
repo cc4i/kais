@@ -245,7 +245,7 @@ func (dpv2ObservabilityReadinessAnalyzer) AnalyzeWithReason(ctx context.Context,
 
 	hubbleReady := caps != nil && caps.HubbleRelay
 	if !hubbleReady {
-		if hp, ok := r.(engine.HubbleProbeProvider); ok {
+		if hp, ok := engine.AsHubbleProbeProvider(r); ok {
 			if detected, hErr := hp.DetectHubbleRelay(ctx); hErr == nil && detected {
 				hubbleReady = true
 			}
@@ -253,7 +253,7 @@ func (dpv2ObservabilityReadinessAnalyzer) AnalyzeWithReason(ctx context.Context,
 	}
 
 	metricsActive := false
-	if tp, ok := r.(engine.NetworkTelemetryProvider); ok {
+	if tp, ok := engine.AsNetworkTelemetryProvider(r); ok {
 		if sig, sErr := tp.NetworkSignals(ctx, engine.NetworkSignalsQuery{Namespace: ns}); sErr == nil && sig != nil && sig.Available {
 			metricsActive = true
 		}
@@ -288,7 +288,7 @@ func (dpv2DropAnomalyAnalyzer) RequiredGVRs() []engine.GVR {
 }
 
 func (dpv2DropAnomalyAnalyzer) Analyze(ctx context.Context, r engine.ClusterReader, ns string) ([]engine.Finding, error) {
-	tp, ok := r.(engine.NetworkTelemetryProvider)
+	tp, ok := engine.AsNetworkTelemetryProvider(r)
 	if !ok {
 		return nil, fmt.Errorf("%w: NetworkTelemetryProvider not implemented", ErrAnalyzerSkippedAPI)
 	}

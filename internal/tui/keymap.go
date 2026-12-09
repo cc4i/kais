@@ -31,6 +31,8 @@ const (
 	OverlayHelp
 	// OverlayColumns displays the "c" interactive table column visibility and reorder modal.
 	OverlayColumns
+	// OverlaySecretDecode displays the ephemeral local-only "x" Secret decode modal.
+	OverlaySecretDecode
 )
 
 // KeyAction identifies the normalized intent resolved from a key press in a given focus/overlay.
@@ -147,6 +149,34 @@ const (
 	ActionToggleGraphExpand
 	// ActionToggleGraphEdges toggles selected-node vs all Wire Flow edges on topology views ("E" / "shift+e" in FocusCanvas).
 	ActionToggleGraphEdges
+	// ActionSearchNext jumps to the next "/" search match ("n" in FocusCanvas / OverlayHelp / OverlayPayload).
+	ActionSearchNext
+	// ActionSearchPrev jumps to the previous "/" search match ("N" / "shift+n" in FocusCanvas / OverlayHelp / OverlayPayload).
+	ActionSearchPrev
+	// ActionOverlayClearSearch clears an active in-overlay "/" search query before closing the overlay on Esc.
+	ActionOverlayClearSearch
+	// ActionToggleLogFollow toggles live log follow streaming ("f" in FocusCanvas on log views).
+	ActionToggleLogFollow
+	// ActionSecretDecode opens the ephemeral local-only Secret decode modal ("x" on v1/secrets rows).
+	ActionSecretDecode
+	// ActionSecretToggleReveal toggles masked vs revealed values inside OverlaySecretDecode ("Space" / "r").
+	ActionSecretToggleReveal
+	// ActionExecShell opens an in-process interactive pod/container exec session ("S" / "shift+s").
+	ActionExecShell
+	// ActionDebugPod injects and attaches an ephemeral debug container ("B" / "shift+b").
+	ActionDebugPod
+	// ActionPortForward starts or inspects loopback-only port-forwards ("F" / "shift+f").
+	ActionPortForward
+	// ActionRolloutRestart previews a Tier-0 rollout restart ("R" / "shift+r").
+	ActionRolloutRestart
+	// ActionDeleteResource previews a Tier-0 delete or stops a port-forward ("D" / "shift+d").
+	ActionDeleteResource
+	// ActionCordonNode previews a Tier-0 node cordon ("C" / "shift+c").
+	ActionCordonNode
+	// ActionUncordonNode previews a Tier-0 node uncordon ("U" / "shift+u").
+	ActionUncordonNode
+	// ActionTriggerCronJob previews a manual Job trigger from a CronJob ("T" / "shift+t").
+	ActionTriggerCronJob
 )
 
 // KeyMap holds the collision-free keybindings across all canvas, input, and overlay modes.
@@ -198,6 +228,18 @@ type KeyMap struct {
 	Copy              key.Binding
 	ToggleGraphExpand key.Binding
 	ToggleGraphEdges  key.Binding
+	SearchNext        key.Binding
+	SearchPrev        key.Binding
+	LogFollow         key.Binding
+	SecretDecode      key.Binding
+	ExecShell         key.Binding
+	DebugPod          key.Binding
+	PortForward       key.Binding
+	RolloutRestart    key.Binding
+	DeleteResource    key.Binding
+	CordonNode        key.Binding
+	UncordonNode      key.Binding
+	TriggerCronJob    key.Binding
 }
 
 // DefaultKeyMap returns the canonical k9s-compatible keybindings with zero intra-mode collisions.
@@ -232,7 +274,7 @@ func DefaultKeyMap() KeyMap {
 		Chip4:             key.NewBinding(key.WithKeys("4"), key.WithHelp("4", "action chip 4")),
 		AllNamespaces:     key.NewBinding(key.WithKeys("0"), key.WithHelp("0", "all namespaces")),
 		OpenCommand:       key.NewBinding(key.WithKeys(":"), key.WithHelp(":", "command bar")),
-		OpenFilter:        key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter table")),
+		OpenFilter:        key.NewBinding(key.WithKeys("/"), key.WithHelp("/", "filter / search pane")),
 		FocusChat:         key.NewBinding(key.WithKeys("i"), key.WithHelp("i", "focus kopilot chat")),
 		Quit:              key.NewBinding(key.WithKeys("q"), key.WithHelp("q", "quit")),
 		ResizeLeft:        key.NewBinding(key.WithKeys("alt+left"), key.WithHelp("alt+←", "shrink left pane")),
@@ -250,6 +292,18 @@ func DefaultKeyMap() KeyMap {
 		Copy:              key.NewBinding(key.WithKeys("ctrl+y"), key.WithHelp("ctrl+y", "copy reply / row / view")),
 		ToggleGraphExpand: key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "expand/collapse topology")),
 		ToggleGraphEdges:  key.NewBinding(key.WithKeys("E", "shift+e"), key.WithHelp("E", "all/selected wire edges")),
+		SearchNext:        key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "next search match")),
+		SearchPrev:        key.NewBinding(key.WithKeys("N", "shift+n"), key.WithHelp("N", "prev search match")),
+		LogFollow:         key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "toggle live log follow")),
+		SecretDecode:      key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "decode secret (local)")),
+		ExecShell:         key.NewBinding(key.WithKeys("S", "shift+s"), key.WithHelp("S", "pod/container exec")),
+		DebugPod:          key.NewBinding(key.WithKeys("B", "shift+b"), key.WithHelp("B", "ephemeral debug pod")),
+		PortForward:       key.NewBinding(key.WithKeys("F", "shift+f"), key.WithHelp("F", "loopback port-forward")),
+		RolloutRestart:    key.NewBinding(key.WithKeys("R", "shift+r"), key.WithHelp("R", "rollout restart")),
+		DeleteResource:    key.NewBinding(key.WithKeys("D", "shift+d"), key.WithHelp("D", "delete / stop pf")),
+		CordonNode:        key.NewBinding(key.WithKeys("C", "shift+c"), key.WithHelp("C", "cordon node")),
+		UncordonNode:      key.NewBinding(key.WithKeys("U", "shift+u"), key.WithHelp("U", "uncordon node")),
+		TriggerCronJob:    key.NewBinding(key.WithKeys("T", "shift+t"), key.WithHelp("T", "trigger cronjob")),
 	}
 }
 
@@ -260,18 +314,12 @@ func ResolveKey(overlay OverlayKind, focus FocusMode, msg tea.KeyPressMsg, km Ke
 	}
 
 	switch overlay {
-	case OverlayPayload:
-		if key.Matches(msg, km.OverlayPayload, km.OverlayEsc, km.Quit) {
-			return ActionOverlayClose
-		}
-		return resolveScrollKey(msg, km)
-	case OverlayHelp:
-		if key.Matches(msg, km.OverlayHelp, km.OverlayEsc, km.Quit) {
-			return ActionOverlayClose
-		}
-		return resolveScrollKey(msg, km)
+	case OverlayPayload, OverlayHelp:
+		return ResolveOverlayKeyWithSearch(overlay, msg, km, false, false)
 	case OverlayColumns:
 		return resolveColumnsOverlayKey(msg, km)
+	case OverlaySecretDecode:
+		return resolveSecretOverlayKey(msg, km)
 	case OverlayNone:
 	}
 
@@ -288,6 +336,49 @@ func ResolveKey(overlay OverlayKind, focus FocusMode, msg tea.KeyPressMsg, km Ke
 		return resolveChatKey(msg, km)
 	case FocusCanvas:
 		return resolveCanvasKey(msg, km)
+	default:
+		return ActionIgnore
+	}
+}
+
+// ResolveOverlayKeyWithSearch resolves msg for an active modal overlay taking in-overlay "/"
+// search state into account:
+//   - While searchInputActive is true, keys route to the overlay search bar (Enter submits,
+//     Esc cancels input without closing the overlay, printable characters delegate to input).
+//   - While searchQueryActive is true on OverlayHelp or OverlayPayload, Esc emits
+//     ActionOverlayClearSearch before a subsequent Esc emits ActionOverlayClose.
+func ResolveOverlayKeyWithSearch(overlay OverlayKind, msg tea.KeyPressMsg, km KeyMap, searchInputActive, searchQueryActive bool) KeyAction {
+	if key.Matches(msg, km.CtrlC) {
+		return ActionCtrlC
+	}
+	switch overlay {
+	case OverlayPayload, OverlayHelp:
+		if searchInputActive {
+			return resolveSingleLineInputKey(msg, km, false)
+		}
+		if searchQueryActive && key.Matches(msg, km.OverlayEsc) {
+			return ActionOverlayClearSearch
+		}
+		if overlay == OverlayPayload && key.Matches(msg, km.OverlayPayload, km.OverlayEsc, km.Quit) {
+			return ActionOverlayClose
+		}
+		if overlay == OverlayHelp && key.Matches(msg, km.OverlayHelp, km.OverlayEsc, km.Quit) {
+			return ActionOverlayClose
+		}
+		if key.Matches(msg, km.OpenFilter) {
+			return ActionOpenFilter
+		}
+		if key.Matches(msg, km.SearchNext) {
+			return ActionSearchNext
+		}
+		if key.Matches(msg, km.SearchPrev) {
+			return ActionSearchPrev
+		}
+		return resolveScrollKey(msg, km)
+	case OverlayColumns:
+		return resolveColumnsOverlayKey(msg, km)
+	case OverlaySecretDecode:
+		return resolveSecretOverlayKey(msg, km)
 	default:
 		return ActionIgnore
 	}
@@ -368,8 +459,10 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		{km.Enter, ActionCanvasEnter},
 		{km.SwitchFocus, ActionSwitchFocus},
 		{km.Logs, ActionLogs},
+		{km.LogFollow, ActionToggleLogFollow},
 		{km.Describe, ActionDescribe},
 		{km.YAML, ActionYAML},
+		{km.SecretDecode, ActionSecretDecode},
 		{km.Diagnose, ActionDiagnose},
 		{km.ToggleTopo, ActionToggleTopo},
 		{km.ToggleGraphExpand, ActionToggleGraphExpand},
@@ -387,6 +480,8 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		{km.Chip4, ActionChip4},
 		{km.OpenCommand, ActionOpenCommand},
 		{km.OpenFilter, ActionOpenFilter},
+		{km.SearchNext, ActionSearchNext},
+		{km.SearchPrev, ActionSearchPrev},
 		{km.FocusChat, ActionFocusChat},
 		{km.OverlayHelp, ActionOverlayHelp},
 		{km.Quit, ActionQuit},
@@ -396,6 +491,14 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		{km.CanvasResizeRight, ActionResizeRight},
 		{km.ResizeReset, ActionResizeReset},
 		{km.Copy, ActionCopy},
+		{km.ExecShell, ActionExecShell},
+		{km.DebugPod, ActionDebugPod},
+		{km.PortForward, ActionPortForward},
+		{km.RolloutRestart, ActionRolloutRestart},
+		{km.DeleteResource, ActionDeleteResource},
+		{km.CordonNode, ActionCordonNode},
+		{km.UncordonNode, ActionUncordonNode},
+		{km.TriggerCronJob, ActionTriggerCronJob},
 	}
 	for _, entry := range canvasBindings {
 		if key.Matches(msg, entry.binding) {
@@ -426,6 +529,17 @@ func resolveColumnsOverlayKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 	}
 }
 
+func resolveSecretOverlayKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
+	switch {
+	case key.Matches(msg, km.OverlayEsc, km.Quit, km.SecretDecode):
+		return ActionOverlayClose
+	case msg.Code == tea.KeySpace || msg.String() == " " || msg.String() == "space" || key.Matches(msg, km.Refresh):
+		return ActionSecretToggleReveal
+	default:
+		return resolveScrollKey(msg, km)
+	}
+}
+
 // HelpSection groups related keybindings for display in OverlayHelp.
 type HelpSection struct {
 	Title    string
@@ -441,6 +555,7 @@ func HelpSections(km KeyMap) []HelpSection {
 				km.ScrollDown, km.ScrollUp, km.PageDown, km.PageUp,
 				km.ScrollTop, km.ScrollBottom, km.Enter, km.CanvasEsc,
 				km.OpenCommand, km.OpenFilter,
+				key.NewBinding(key.WithKeys("n", "N", "shift+n"), key.WithHelp("n/N", "next / prev search match")),
 			},
 		},
 		{
@@ -463,6 +578,16 @@ func HelpSections(km KeyMap) []HelpSection {
 				key.NewBinding(key.WithKeys("up", "down", "pgup", "pgdown"), key.WithHelp("↑/↓,pgup/dn", "scroll transcript")),
 				key.NewBinding(key.WithKeys("a", "f", "x", "esc"), key.WithHelp("a/f/x,esc", "diff: approve / force / reject")),
 				key.NewBinding(key.WithKeys("alt+left", "alt+right", "[", "]", "="), key.WithHelp("alt+←/→,[/],=", "resize / reset split")),
+			},
+		},
+		{
+			Title: "Operations & Remote",
+			Bindings: []key.Binding{
+				km.LogFollow, km.SecretDecode,
+				key.NewBinding(key.WithKeys("S", "B"), key.WithHelp("S/B", "pod exec / ephemeral debug")),
+				km.PortForward,
+				key.NewBinding(key.WithKeys("R", "D"), key.WithHelp("R/D", "rollout restart / delete")),
+				key.NewBinding(key.WithKeys("C", "U", "T"), key.WithHelp("C/U/T", "cordon / uncordon / trigger")),
 			},
 		},
 		{

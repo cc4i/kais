@@ -62,6 +62,8 @@ type tableSnapshot struct {
 	docs             []engine.ResourceDoc
 	metrics          *engine.MetricsSnapshot
 	metricsAttempted bool
+	truncated        bool
+	truncatedCount   int
 
 	wide    bool
 	hasCols bool
@@ -322,7 +324,7 @@ func (o *Orchestrator) handleFlows(ctx context.Context, cmd parsedCommand, ns, c
 	}
 
 	var snap *engine.FlowSnapshot
-	if fp, ok := reader.(engine.NetworkFlowProvider); ok {
+	if fp, ok := engine.AsNetworkFlowProvider(reader); ok {
 		got, err := fp.GetFlows(ctx, engine.FlowQuery{
 			Namespace: flowNS,
 			Pod:       pod,
@@ -502,17 +504,26 @@ func (o *Orchestrator) renderResourceList(ctx context.Context, title string, gvr
 
 	var (
 		docs             []engine.ResourceDoc
+		listMeta         engine.ListMeta
 		listErr          error
 		metricsSnap      *engine.MetricsSnapshot
 		metricsAttempted bool
 	)
+	listFn := func() {
+		if br, ok := engine.AsBoundedListReader(reader); ok {
+			docs, listMeta, listErr = br.ListBounded(ctx, gvr, engine.ListOptions{Namespace: listNS})
+			return
+		}
+		docs, listErr = reader.List(ctx, gvr, engine.ListOptions{Namespace: listNS})
+		listMeta.ItemCount = len(docs)
+	}
 	if runMetrics {
 		metricsAttempted = true
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			docs, listErr = reader.List(ctx, gvr, engine.ListOptions{Namespace: listNS})
+			listFn()
 		}()
 		go func() {
 			defer wg.Done()
@@ -524,7 +535,7 @@ func (o *Orchestrator) renderResourceList(ctx context.Context, title string, gvr
 		}()
 		wg.Wait()
 	} else {
-		docs, listErr = reader.List(ctx, gvr, engine.ListOptions{Namespace: listNS})
+		listFn()
 	}
 	if listErr != nil {
 		return nil, listErr
@@ -542,6 +553,7 @@ func (o *Orchestrator) renderResourceList(ctx context.Context, title string, gvr
 		Metrics:           metricsSnap,
 		ScrubCell:         o.scrubCellFn(),
 	})
+	appendTruncationSubtitle(view, listMeta.Truncated, listMeta.ItemCount)
 
 	snap := &tableSnapshot{
 		key: tableSnapshotKey{
@@ -558,6 +570,8 @@ func (o *Orchestrator) renderResourceList(ctx context.Context, title string, gvr
 		docs:             docs,
 		metrics:          metricsSnap,
 		metricsAttempted: metricsAttempted,
+		truncated:        listMeta.Truncated,
+		truncatedCount:   listMeta.ItemCount,
 		wide:             wide,
 		hasCols:          hasCols,
 		columns:          explicitCols,
@@ -1045,7 +1059,7 @@ func (o *Orchestrator) renderCachedSnapshotOnly(_ context.Context, snap *tableSn
 			ScrubCell:  o.scrubCellFn(),
 		})
 	}
-	return engine.FormatResourceTableWithOptions(snap.title, snap.gvr, snap.docs, engine.ResourceTableOptions{
+	view := engine.FormatResourceTableWithOptions(snap.title, snap.gvr, snap.docs, engine.ResourceTableOptions{
 		Tier:              engine.TierLocalFast,
 		RouterMode:        tier0Mode,
 		AllNamespaces:     snap.allNS,
@@ -1057,6 +1071,26 @@ func (o *Orchestrator) renderCachedSnapshotOnly(_ context.Context, snap *tableSn
 		Metrics:           snap.metrics,
 		ScrubCell:         o.scrubCellFn(),
 	})
+	appendTruncationSubtitle(view, snap.truncated, snap.truncatedCount)
+	return view
+}
+
+func appendTruncationSubtitle(view *engine.ViewSpec, truncated bool, count int) {
+	if view == nil || !truncated {
+		return
+	}
+	if count <= 0 {
+		count = len(view.Rows)
+	}
+	notice := fmt.Sprintf("showing %d+ items — narrow namespace or filter", count)
+	if strings.Contains(view.Subtitle, notice) {
+		return
+	}
+	if strings.TrimSpace(view.Subtitle) == "" {
+		view.Subtitle = notice
+		return
+	}
+	view.Subtitle = view.Subtitle + " | " + notice
 }
 
 func snapshotSessionKey(snap *tableSnapshot) sessionViewKey {

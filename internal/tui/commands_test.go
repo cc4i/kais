@@ -1002,3 +1002,127 @@ func TestMatchPaletteLiveCRDCompletionPrecedenceCollisionAndStage2Flags(t *testi
 		}
 	})
 }
+
+func TestCommandPaletteS3VerbsStage2HintsAndUncappedHelp(t *testing.T) {
+	t.Parallel()
+
+	cache := tui.PaletteCacheData{
+		Contexts:        []string{"prod-gke"},
+		KopilotProfiles: []string{"gemini-fast"},
+		RouterProfiles:  []string{"router-gemini"},
+		Namespaces:      []string{"all", "payments", "kube-system"},
+		Targets:         []string{"svc/payments", "deploy/api", "pod/checkout-0"},
+	}
+
+	candTexts := func(m tui.PaletteMatch) []string {
+		out := make([]string, 0, len(m.Candidates))
+		for _, c := range m.Candidates {
+			out = append(out, c.Text)
+		}
+		return out
+	}
+
+	// 1. All 12 S3 verbs registered in CommandSpecs with usage, summary, and Stage-1 exact top match.
+	specs := tui.CommandSpecs()
+	byVerb := make(map[string]tui.CommandSpec, len(specs))
+	for _, sp := range specs {
+		byVerb[sp.Verb] = sp
+	}
+	s3Verbs := []string{
+		"helm", "scale", "restart", "delete", "cordon", "uncordon",
+		"drain", "trigger", "exec", "attach", "debug", "pf",
+	}
+	for _, verb := range s3Verbs {
+		sp, ok := byVerb[verb]
+		if !ok {
+			t.Fatalf("CommandSpecs missing S3 verb %q", verb)
+		}
+		if sp.Usage == "" || sp.Summary == "" {
+			t.Errorf("CommandSpec(%q) missing Usage/Summary", verb)
+		}
+		m := tui.MatchPalette(verb, 0, cache)
+		if len(m.Candidates) == 0 || m.Candidates[0].Text != verb {
+			t.Errorf("MatchPalette(%q) top candidate = %+v, want %q", verb, m.Candidates, verb)
+		}
+	}
+
+	// Verify aliases match in Stage 1.
+	for _, alias := range []string{"helmreleases", "rollout-restart", "del", "shell", "port-forward", "portforward"} {
+		m := tui.MatchPalette(alias, 0, cache)
+		if len(m.Candidates) == 0 {
+			t.Errorf("MatchPalette(%q) returned 0 candidates for S3 alias", alias)
+		}
+	}
+
+	// 2. Stage-2 hints for :logs (-f/--follow, --timestamps, --all-containers) while preserving targets.
+	logsPostTarget := candTexts(tui.MatchPalette(":logs deploy/api ", 0, cache))
+	for _, flag := range []string{"-f", "--follow", "--timestamps", "--all-containers", "-c", "-p", "--since", "--tail"} {
+		if !slices.Contains(logsPostTarget, flag) {
+			t.Errorf("MatchPalette(\":logs deploy/api \") = %v, missing %q", logsPostTarget, flag)
+		}
+	}
+	logsWithFlags := candTexts(tui.MatchPalette(":logs -f --timestamps --all-containers ", 0, cache))
+	for _, target := range cache.Targets {
+		if !slices.Contains(logsWithFlags, target) {
+			t.Errorf("MatchPalette(\":logs -f --timestamps --all-containers \") = %v, missing target %q", logsWithFlags, target)
+		}
+	}
+	logsDedupe := candTexts(tui.MatchPalette(":logs deploy/api -f --timestamps ", 0, cache))
+	if slices.Contains(logsDedupe, "-f") || slices.Contains(logsDedupe, "--follow") || slices.Contains(logsDedupe, "--timestamps") {
+		t.Errorf("MatchPalette(\":logs deploy/api -f --timestamps \") re-suggested already-used flags: %v", logsDedupe)
+	}
+	if gotCmd, gotOpen := tui.ResolveCommandSubmit(":logs deploy/api --tim", 0, false, cache); gotCmd != ":logs deploy/api --timestamps" || gotOpen {
+		t.Errorf("ResolveCommandSubmit(\":logs deploy/api --tim\") = (%q, %v), want (\":logs deploy/api --timestamps\", false)", gotCmd, gotOpen)
+	}
+
+	// 3. Stage-2 hints for :helm, :drain, :debug, :delete, :exec, :attach, :pf.
+	if got := candTexts(tui.MatchPalette(":helm ", 0, cache)); !slices.Equal(got, []string{"-n", "-A"}) {
+		t.Errorf("MatchPalette(\":helm \") = %v, want [-n -A]", got)
+	}
+	if got := candTexts(tui.MatchPalette(":helm -n ", 0, cache)); !slices.Contains(got, "payments") {
+		t.Errorf("MatchPalette(\":helm -n \") = %v, missing payments", got)
+	}
+	if got := candTexts(tui.MatchPalette(":drain worker-1 ", 0, cache)); !slices.Contains(got, "--ignore-daemonsets") || !slices.Contains(got, "--delete-emptydir-data") || !slices.Contains(got, "--force") {
+		t.Errorf("MatchPalette(\":drain worker-1 \") = %v, missing drain flags", got)
+	}
+	if got := candTexts(tui.MatchPalette(":drain --ignore-daemonsets --timeout 60s ", 0, cache)); !slices.Contains(got, "deploy/api") {
+		t.Errorf("MatchPalette(\":drain --ignore-daemonsets --timeout 60s \") = %v, lost positional target completion", got)
+	}
+	if got := candTexts(tui.MatchPalette(":debug pod/checkout-0 ", 0, cache)); !slices.Contains(got, "--image") || !slices.Contains(got, "--target") || !slices.Contains(got, "--profile") {
+		t.Errorf("MatchPalette(\":debug pod/checkout-0 \") = %v, missing debug flags", got)
+	}
+	if got := candTexts(tui.MatchPalette(":debug pod/checkout-0 --profile ", 0, cache)); !slices.Equal(got, []string{"restricted", "general", "netadmin"}) {
+		t.Errorf("MatchPalette(\":debug pod/checkout-0 --profile \") = %v, want [restricted general netadmin]", got)
+	}
+	if got := candTexts(tui.MatchPalette(":debug --image busybox:1.36 --target app ", 0, cache)); !slices.Contains(got, "pod/checkout-0") {
+		t.Errorf("MatchPalette(\":debug --image ... --target ... \") = %v, lost target completion", got)
+	}
+	if got := candTexts(tui.MatchPalette(":delete pod/checkout-0 --propagation ", 0, cache)); !slices.Equal(got, []string{"Background", "Foreground", "Orphan"}) {
+		t.Errorf("MatchPalette(\":delete pod/checkout-0 --propagation \") = %v, want [Background Foreground Orphan]", got)
+	}
+	for _, verb := range []string{"exec", "attach"} {
+		if got := candTexts(tui.MatchPalette(":"+verb+" pod/checkout-0 ", 0, cache)); !slices.Contains(got, "-c") {
+			t.Errorf("MatchPalette(\":%s pod/checkout-0 \") = %v, missing -c", verb, got)
+		}
+	}
+	pfArgs := candTexts(tui.MatchPalette(":pf ", 0, cache))
+	for _, want := range []string{"list", "stop", "svc/payments"} {
+		if !slices.Contains(pfArgs, want) {
+			t.Errorf("MatchPalette(\":pf \") = %v, missing %q", pfArgs, want)
+		}
+	}
+
+	// 4. Uncapped RenderHelpCommands includes Operations & Remote and all 12 S3 verbs within width 40.
+	uncapped := tui.RenderHelpCommands(tui.DefaultTheme(), 40, 0)
+	for i, line := range uncapped {
+		if w := lipgloss.Width(line); w > 40 {
+			t.Errorf("uncapped RenderHelpCommands line %d width=%d > 40: %q", i, w, line)
+		}
+	}
+	joined := tui.SanitizeMultiline(strings.Join(uncapped, "\n"))
+	for _, want := range append([]string{"Operations & Remote"}, s3Verbs...) {
+		if !strings.Contains(joined, want) {
+			t.Errorf("uncapped RenderHelpCommands missing %q in:\n%s", want, joined)
+		}
+	}
+}

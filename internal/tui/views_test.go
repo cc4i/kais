@@ -3,6 +3,7 @@ package tui_test
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1140,8 +1141,8 @@ func TestRenderHelpOverlayTwoColumnNoClipAnd96x12ScrollOverlays(t *testing.T) {
 	theme := tui.DefaultTheme()
 	km := tui.DefaultKeyMap()
 
-	if sections := tui.HelpSections(km); len(sections) != 4 {
-		t.Fatalf("HelpSections count = %d, want 4", len(sections))
+	if sections := tui.HelpSections(km); len(sections) != 5 {
+		t.Fatalf("HelpSections count = %d, want 5", len(sections))
 	}
 
 	// >= 94 width (innerW >= 92): uncapped scrollable two-column layout preserving >= 52 cols for left bindings and full right commands.
@@ -1183,12 +1184,20 @@ func TestRenderHelpOverlayTwoColumnNoClipAnd96x12ScrollOverlays(t *testing.T) {
 	if !strings.Contains(tui.SanitizeMultiline(stackedTop.Content), "Navigation") {
 		t.Errorf("80x24 top missing Navigation")
 	}
-	stackedMid := tui.RenderHelpOverlay(km, 34, theme, 80, 24)
+	stackedMid := tui.RenderHelpOverlay(km, 36, theme, 80, 24)
 	assertRenderBoundsAndClean(t, "help-stacked-mid-80x24", stackedMid.Content, 80, 24)
 	plainMid := tui.SanitizeMultiline(stackedMid.Content)
-	for _, want := range []string{"diff: approve / force / reject", "resize / reset split", "Overlays", "Commands (:)", "models"} {
+	for _, want := range []string{"diff: approve / force / reject", "resize / reset split", "Operations & Remote", "Overlays"} {
 		if !strings.Contains(plainMid, want) {
 			t.Errorf("80x24 mid HelpOverlay missing %q in:\n%s", want, plainMid)
+		}
+	}
+	stackedCmds := tui.RenderHelpOverlay(km, 48, theme, 80, 24)
+	assertRenderBoundsAndClean(t, "help-stacked-cmds-80x24", stackedCmds.Content, 80, 24)
+	plainCmds := tui.SanitizeMultiline(stackedCmds.Content)
+	for _, want := range []string{"Overlays", "Commands (:)", "models"} {
+		if !strings.Contains(plainCmds, want) {
+			t.Errorf("80x24 commands HelpOverlay missing %q in:\n%s", want, plainCmds)
 		}
 	}
 	stackedBot := tui.RenderHelpOverlay(km, 999, theme, 80, 24)
@@ -2274,7 +2283,14 @@ func TestRenderCanvasSelectableLinesParityAndBoxedBoundaries(t *testing.T) {
 		t.Helper()
 		sel, res := tui.RenderCanvasSelectableLinesForTest(view, state, theme, w, h)
 		wantRes := tui.RenderCanvas(view, state, theme, w, h)
-		if res != wantRes {
+		if res.Content != wantRes.Content ||
+			res.TotalLines != wantRes.TotalLines ||
+			res.MaxScroll != wantRes.MaxScroll ||
+			res.HasSelectedRow != wantRes.HasSelectedRow ||
+			res.SelectedRowTop != wantRes.SelectedRowTop ||
+			res.SelectedRowBot != wantRes.SelectedRowBot ||
+			res.SearchError != wantRes.SearchError ||
+			!slices.Equal(res.SearchMatches, wantRes.SearchMatches) {
 			t.Errorf("%s: RenderResult mismatch: got %+v, want %+v", name, res, wantRes)
 		}
 		joined := make([]string, len(sel))
@@ -3414,5 +3430,205 @@ func TestRenderLayeredGraphDiagramHeightAwareWindowingExpandAndSelectedEdges(t *
 	} {
 		nr := tui.RenderCanvas(view, tui.CanvasState{Cursor: 15, GraphExpanded: true, GraphShowAllEdges: true}, theme, tc.w, tc.h)
 		assertRenderBoundsAndClean(t, tc.name, nr.Content, tc.w, tc.h)
+	}
+}
+
+func TestViewsS3SubModesFormattingTruncationAndSearchHighlights(t *testing.T) {
+	t.Parallel()
+
+	theme := tui.DefaultTheme()
+	ws := engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod"}
+
+	// 1. ClassifyDynamicTable & FormatPaneTitle for all 4 S3 SubModes.
+	podRef := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-0"}
+	containersView := engine.FormatContainersView(podRef, []engine.ContainerRowInfo{
+		{Name: "init-db", Type: "init", Image: "busybox:1.36", State: "Completed", Ready: true, Restarts: 0},
+		{Name: "app", Type: "container", Image: "gcr.io/demo/app:v2", State: "CrashLoopBackOff", Ready: false, Restarts: 7},
+		{Name: "kais-debug-1", Type: "ephemeral", Image: "busybox:1.36", State: "Running", Ready: true, Restarts: 0},
+	}, engine.TierLocalFast, "off")
+
+	helmListView := engine.FormatHelmView([]*engine.HelmReleaseMeta{
+		{
+			Name:      "checkout",
+			Version:   3,
+			Namespace: "prod",
+			Info:      engine.HelmReleaseInfo{Status: "deployed"},
+			Chart:     engine.HelmChartMeta{Metadata: engine.HelmChartMetadata{Name: "checkout", Version: "1.4.0", AppVersion: "2.1.0"}},
+		},
+	}, "prod", 0, engine.TierLocalFast, "off")
+
+	helmHistView := engine.FormatHelmHistoryView("checkout", "prod", []*engine.HelmReleaseMeta{
+		{
+			Name:      "checkout",
+			Version:   3,
+			Namespace: "prod",
+			Info:      engine.HelmReleaseInfo{Status: "deployed", Description: "Upgrade complete"},
+			Chart:     engine.HelmChartMeta{Metadata: engine.HelmChartMetadata{Name: "checkout", Version: "1.4.0", AppVersion: "2.1.0"}},
+			ManifestResources: []engine.ResourceRef{
+				{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+				{Version: "v1", Resource: "services", Namespace: "prod", Name: "checkout-svc"},
+			},
+		},
+		{
+			Name:      "checkout",
+			Version:   2,
+			Namespace: "prod",
+			Info:      engine.HelmReleaseInfo{Status: "superseded", Description: "Prior release"},
+			Chart:     engine.HelmChartMeta{Metadata: engine.HelmChartMetadata{Name: "checkout", Version: "1.3.0", AppVersion: "2.0.0"}},
+		},
+	}, engine.TierLocalFast, "off")
+
+	pfView := engine.FormatPortForwardsView([]engine.PortForwardInfo{
+		{
+			ID:          "pf-1",
+			Context:     "prod-gke",
+			Namespace:   "prod",
+			Target:      "svc/metrics-svc",
+			ResolvedPod: "metrics-0",
+			LocalAddr:   "127.0.0.1:18080",
+			RemotePort:  8080,
+			Status:      "Active",
+			Reconnects:  1,
+		},
+	}, "prod-gke", engine.TierLocalFast, "off")
+
+	subModeCases := []struct {
+		name      string
+		view      *engine.ViewSpec
+		wantSub   tui.TableSubMode
+		wantTitle string
+		wantBody  []string
+	}{
+		{
+			name:      "ContainerList",
+			view:      containersView,
+			wantSub:   tui.TableSubModeContainerList,
+			wantTitle: "Containers · pod/checkout-0 (prod)",
+			wantBody:  []string{"init-db", "app", "kais-debug-1", "CrashLoopBackOff"},
+		},
+		{
+			name:      "HelmList",
+			view:      helmListView,
+			wantSub:   tui.TableSubModeHelmList,
+			wantTitle: "Helm Releases (prod)",
+			wantBody:  []string{"checkout", "deployed", "checkout-1.4.0"},
+		},
+		{
+			name:      "HelmHistory with manifest resource inventory",
+			view:      helmHistView,
+			wantSub:   tui.TableSubModeHelmHistory,
+			wantTitle: "Helm History · checkout (prod)",
+			wantBody:  []string{"Upgrade complete", "superseded", "Latest revision 3 manifest resources", "deployments prod/checkout-api", "services prod/checkout-svc"},
+		},
+		{
+			name:      "PortForwardList",
+			view:      pfView,
+			wantSub:   tui.TableSubModePortForwardList,
+			wantTitle: "Port Forwards",
+			wantBody:  []string{"pf-1", "127.0.0.1:18080", "8080", "Active"},
+		},
+	}
+
+	for _, tc := range subModeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tui.ClassifyDynamicTable(tc.view); got != tc.wantSub {
+				t.Errorf("ClassifyDynamicTable() = %v, want %v", got, tc.wantSub)
+			}
+			if got := tui.FormatPaneTitle(tc.view, ws); got != tc.wantTitle {
+				t.Errorf("FormatPaneTitle() = %q, want %q", got, tc.wantTitle)
+			}
+			res := tui.RenderCanvas(tc.view, tui.CanvasState{}, theme, 110, 22)
+			assertRenderBoundsAndClean(t, tc.name, res.Content, 110, 22)
+			plain := tui.SanitizeMultiline(res.Content)
+			for _, want := range tc.wantBody {
+				if !strings.Contains(plain, want) {
+					t.Errorf("%s render missing %q in:\n%s", tc.name, want, plain)
+				}
+			}
+		})
+	}
+
+	// 2. Truncation subtitle disclosure via CanvasState.Truncated and ViewSpec.Warnings.
+	podsView := &engine.ViewSpec{
+		Kind:     engine.ViewDynamicTable,
+		SubMode:  engine.ViewSubModeResourceList,
+		Title:    "Pods (all)",
+		Subtitle: "5000 pod(s)",
+		Tier:     engine.TierLocalFast,
+		Columns: []engine.TableColumn{
+			{Name: "NAMESPACE", Key: "namespace"},
+			{Name: "NAME", Key: "name"},
+			{Name: "STATUS", Key: "status"},
+		},
+		Rows: []engine.TableRow{
+			{ID: "prod/checkout-0", Cells: []string{"prod", "checkout-0", "CrashLoopBackOff"}},
+			{ID: "prod/checkout-1", Cells: []string{"prod", "checkout-1", "Running"}},
+			{ID: "staging/api-2", Cells: []string{"staging", "api-2", "Pending"}},
+		},
+	}
+	truncRes := tui.RenderCanvas(podsView, tui.CanvasState{Truncated: true, TruncatedCount: 5000}, theme, 110, 16)
+	assertRenderBoundsAndClean(t, "truncated-table", truncRes.Content, 110, 16)
+	wantTrunc := "showing 5000+ items — narrow namespace or filter"
+	if !strings.Contains(tui.SanitizeMultiline(truncRes.Content), wantTrunc) {
+		t.Errorf("truncated table missing %q in:\n%s", wantTrunc, tui.SanitizeMultiline(truncRes.Content))
+	}
+
+	warnTruncView := *podsView
+	warnTruncView.Warnings = []string{tui.FormatTruncationSubtitle(5000)}
+	warnTruncRes := tui.RenderCanvas(&warnTruncView, tui.CanvasState{}, theme, 110, 16)
+	if !strings.Contains(tui.SanitizeMultiline(warnTruncRes.Content), wantTrunc) {
+		t.Errorf("warning-based truncated table missing %q in:\n%s", wantTrunc, tui.SanitizeMultiline(warnTruncRes.Content))
+	}
+
+	// 3. Column-predicate table filtering + cell highlight + fail-safe invalid regex banner.
+	predRes := tui.RenderCanvas(podsView, tui.CanvasState{Filter: "status=CrashLoopBackOff"}, theme, 100, 16)
+	assertRenderBoundsAndClean(t, "pred-filter", predRes.Content, 100, 16)
+	predPlain := tui.SanitizeMultiline(predRes.Content)
+	if !strings.Contains(predPlain, "checkout-0") || strings.Contains(predPlain, "checkout-1") || strings.Contains(predPlain, "api-2") {
+		t.Errorf("column predicate status=CrashLoopBackOff misfiltered:\n%s", predPlain)
+	}
+	if predRes.TotalLines != 1 {
+		t.Errorf("column predicate TotalLines = %d, want 1", predRes.TotalLines)
+	}
+
+	badRegexRes := tui.RenderCanvas(podsView, tui.CanvasState{Filter: "/[unclosed/"}, theme, 100, 16)
+	assertRenderBoundsAndClean(t, "bad-regex-table", badRegexRes.Content, 100, 16)
+	if badRegexRes.SearchError == "" {
+		t.Errorf("expected non-empty SearchError for invalid regex")
+	}
+	badPlain := tui.SanitizeMultiline(badRegexRes.Content)
+	if !strings.Contains(badPlain, "invalid:") || !strings.Contains(badPlain, "checkout-0") || !strings.Contains(badPlain, "api-2") {
+		t.Errorf("invalid regex should show inline error and keep all rows visible:\n%s", badPlain)
+	}
+
+	// 4. Non-table scrollable canvas "/" search (YAML & Logs) returns SearchMatches + "[1/N]" + SGR highlight.
+	logView := &engine.ViewSpec{
+		Kind:     engine.ViewLogAnomaly,
+		SubMode:  engine.ViewSubModeLogAnomaly,
+		Title:    "Logs: prod/checkout-0",
+		Subtitle: "tail 100",
+		Tier:     engine.TierLocalFast,
+		LogAnomalies: &engine.LogAnomalyReport{
+			Target:     podRef,
+			TotalLines: 4,
+			ErrorLines: 2,
+		},
+		Narrative: "INFO booting server\nERROR OOMKilled container app\nINFO retrying\nERROR OOMKilled exit 137",
+	}
+	searchLogRes := tui.RenderCanvas(logView, tui.CanvasState{SearchQuery: "OOMKilled", ActiveMatchIndex: 0}, theme, 100, 20)
+	assertRenderBoundsAndClean(t, "search-log", searchLogRes.Content, 100, 20)
+	if len(searchLogRes.SearchMatches) != 2 {
+		t.Errorf("log view SearchMatches = %v, want 2 matches", searchLogRes.SearchMatches)
+	}
+	searchLogPlain := tui.SanitizeMultiline(searchLogRes.Content)
+	if !strings.Contains(searchLogPlain, "[1/2]") {
+		t.Errorf("log view search header missing [1/2] indicator in:\n%s", searchLogPlain)
+	}
+
+	badLogSearch := tui.RenderCanvas(logView, tui.CanvasState{SearchQuery: "~[bad"}, theme, 100, 20)
+	assertRenderBoundsAndClean(t, "bad-search-log", badLogSearch.Content, 100, 20)
+	if badLogSearch.SearchError == "" || !strings.Contains(tui.SanitizeMultiline(badLogSearch.Content), "INFO booting server") {
+		t.Errorf("invalid log search failed to stay fail-safe: err=%q content=\n%s", badLogSearch.SearchError, tui.SanitizeMultiline(badLogSearch.Content))
 	}
 }

@@ -27,27 +27,40 @@ func normalizeNamespace(ns string) string {
 
 // parsedCommand is a k9s-compatible Tier-0 command (":po -n prod", "health", "perf checkout-api", "ctx prod-gke").
 type parsedCommand struct {
-	verb          string
-	target        string
-	extraTargets  []string
-	namespace     string
-	hasNamespace  bool
-	allNamespaces bool
-	container     string
-	bottomUp      bool
-	wide          bool
-	hasSort       bool
-	sortSpec      string
-	hasCols       bool
-	colsSpec      string
-	verdict       string
-	limit         int
-	previous      bool
-	sinceSeconds  int64
-	tailLines     int64
-	targetVersion string
-	includeAll    bool
-	parseErr      error
+	verb             string
+	target           string
+	extraTargets     []string
+	namespace        string
+	hasNamespace     bool
+	allNamespaces    bool
+	container        string
+	bottomUp         bool
+	wide             bool
+	hasSort          bool
+	sortSpec         string
+	hasCols          bool
+	colsSpec         string
+	verdict          string
+	limit            int
+	previous         bool
+	sinceSeconds     int64
+	tailLines        int64
+	targetVersion    string
+	includeAll       bool
+	follow           bool
+	timestamps       bool
+	allContainers    bool
+	gracePeriod      *int64
+	propagation      string
+	ignoreDaemonSets bool
+	deleteEmptyDir   bool
+	force            bool
+	drainTimeout     time.Duration
+	debugImage       string
+	debugTarget      string
+	debugProfile     string
+	execArgs         []string
+	parseErr         error
 }
 
 func parseCommand(input, defaultNS string) parsedCommand {
@@ -59,6 +72,10 @@ func parseCommand(input, defaultNS string) parsedCommand {
 	cmd.verb = strings.ToLower(strings.TrimPrefix(fields[0], ":"))
 	for i := 1; i < len(fields); i++ {
 		f := fields[i]
+		if f == "--" && (cmd.verb == "exec" || cmd.verb == "attach" || cmd.verb == "debug") {
+			cmd.execArgs = append([]string(nil), fields[i+1:]...)
+			break
+		}
 		switch {
 		case f == "-A" || f == "--all-namespaces":
 			cmd.allNamespaces = true
@@ -236,7 +253,103 @@ func parseCommand(input, defaultNS string) parsedCommand {
 			cmd.targetVersion = norm
 		case f == "--all":
 			cmd.includeAll = true
-		case f == "-" || !strings.HasPrefix(f, "-"):
+		case f == "-f" || f == "--follow":
+			cmd.follow = true
+		case f == "--timestamps":
+			cmd.timestamps = true
+		case f == "--all-containers":
+			cmd.allContainers = true
+		case f == "--ignore-daemonsets":
+			cmd.ignoreDaemonSets = true
+		case f == "--delete-emptydir-data":
+			cmd.deleteEmptyDir = true
+		case f == "--force":
+			cmd.force = true
+		case f == "--grace-period":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --grace-period requires an integer value (0..3600)")
+				return cmd
+			}
+			gp, err := validateGracePeriodFlag(fields[i+1])
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.gracePeriod = &gp
+			i++
+		case strings.HasPrefix(f, "--grace-period="):
+			gp, err := validateGracePeriodFlag(strings.TrimPrefix(f, "--grace-period="))
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.gracePeriod = &gp
+		case f == "--propagation":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --propagation requires Background, Foreground, or Orphan")
+				return cmd
+			}
+			prop, err := validatePropagationFlag(fields[i+1])
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.propagation = prop
+			i++
+		case strings.HasPrefix(f, "--propagation="):
+			prop, err := validatePropagationFlag(strings.TrimPrefix(f, "--propagation="))
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.propagation = prop
+		case f == "--timeout":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --timeout requires a duration value (10ms..30m)")
+				return cmd
+			}
+			dur, err := validateDrainTimeoutFlag(fields[i+1])
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.drainTimeout = dur
+			i++
+		case strings.HasPrefix(f, "--timeout="):
+			dur, err := validateDrainTimeoutFlag(strings.TrimPrefix(f, "--timeout="))
+			if err != nil {
+				cmd.parseErr = err
+				return cmd
+			}
+			cmd.drainTimeout = dur
+		case f == "--image":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --image requires a container image reference")
+				return cmd
+			}
+			cmd.debugImage = fields[i+1]
+			i++
+		case strings.HasPrefix(f, "--image="):
+			cmd.debugImage = strings.TrimPrefix(f, "--image=")
+		case f == "--target":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --target requires a container name")
+				return cmd
+			}
+			cmd.debugTarget = fields[i+1]
+			i++
+		case strings.HasPrefix(f, "--target="):
+			cmd.debugTarget = strings.TrimPrefix(f, "--target=")
+		case f == "--profile":
+			if i+1 >= len(fields) {
+				cmd.parseErr = fmt.Errorf("flag --profile requires restricted, general, or netadmin")
+				return cmd
+			}
+			cmd.debugProfile = fields[i+1]
+			i++
+		case strings.HasPrefix(f, "--profile="):
+			cmd.debugProfile = strings.TrimPrefix(f, "--profile=")
+		case f == "-" || !strings.HasPrefix(f, "-") || (cmd.verb == "scale" && isSignedIntegerToken(f)):
 			if cmd.target == "" {
 				cmd.target = f
 			} else {
@@ -258,11 +371,65 @@ func parseCommand(input, defaultNS string) parsedCommand {
 		cmd.parseErr = fmt.Errorf("flag --target-version is only supported on 'upgrade-check'")
 		return cmd
 	}
-	if (cmd.previous || cmd.sinceSeconds > 0 || cmd.tailLines > 0) && cmd.verb != "logs" {
-		cmd.parseErr = fmt.Errorf("log flags (-p/--previous, --since, --tail) are only supported on ':logs'")
+	if (cmd.previous || cmd.sinceSeconds > 0 || cmd.tailLines > 0 || cmd.follow || cmd.timestamps || cmd.allContainers) && cmd.verb != "logs" {
+		cmd.parseErr = fmt.Errorf("log flags (-p/--previous, -f/--follow, --timestamps, --all-containers, --since, --tail) are only supported on ':logs'")
+		return cmd
+	}
+	if cmd.gracePeriod != nil && cmd.verb != "delete" && cmd.verb != "drain" {
+		cmd.parseErr = fmt.Errorf("flag --grace-period is only supported on ':delete' and ':drain'")
+		return cmd
+	}
+	if cmd.propagation != "" && cmd.verb != "delete" {
+		cmd.parseErr = fmt.Errorf("flag --propagation is only supported on ':delete'")
+		return cmd
+	}
+	if (cmd.ignoreDaemonSets || cmd.deleteEmptyDir || cmd.force || cmd.drainTimeout > 0) && cmd.verb != "drain" {
+		cmd.parseErr = fmt.Errorf("drain flags (--ignore-daemonsets, --delete-emptydir-data, --force, --timeout) are only supported on ':drain'")
+		return cmd
+	}
+	if (cmd.debugImage != "" || cmd.debugTarget != "" || cmd.debugProfile != "") && cmd.verb != "debug" {
+		cmd.parseErr = fmt.Errorf("debug flags (--image, --target, --profile) are only supported on ':debug'")
 		return cmd
 	}
 	return cmd
+}
+
+func isSignedIntegerToken(tok string) bool {
+	if len(tok) < 2 || tok[0] != '-' {
+		return false
+	}
+	_, err := strconv.Atoi(tok)
+	return err == nil
+}
+
+func validateGracePeriodFlag(raw string) (int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	n, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || n < 0 || n > 3600 {
+		return 0, fmt.Errorf("invalid --grace-period %q (must be an integer between 0 and 3600)", raw)
+	}
+	return n, nil
+}
+
+func validatePropagationFlag(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "background":
+		return "Background", nil
+	case "foreground":
+		return "Foreground", nil
+	case "orphan":
+		return "Orphan", nil
+	default:
+		return "", fmt.Errorf("invalid --propagation %q (expected Background, Foreground, or Orphan)", raw)
+	}
+}
+
+func validateDrainTimeoutFlag(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d < 10*time.Millisecond || d > 30*time.Minute {
+		return 0, fmt.Errorf("invalid --timeout %q (must be between 10ms and 30m)", raw)
+	}
+	return d, nil
 }
 
 func validateSinceFlag(raw string) (int64, error) {

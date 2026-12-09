@@ -406,6 +406,54 @@ func (o *Orchestrator) handleLogs(ctx context.Context, act engine.Action, cmd pa
 		return nil, err
 	}
 
+	tailLines := cmd.tailLines
+	if tailLines <= 0 {
+		tailLines = maxLogTailLines
+	}
+
+	if cmd.allContainers && strings.TrimSpace(cmd.container) == "" {
+		podDoc := engine.ResourceDoc{Ref: podRef}
+		if got, gErr := reader.Get(ctx, engine.GVRPods, podRef.Namespace, podRef.Name); gErr == nil && got != nil {
+			podDoc = *got
+		}
+		containers := resolveLogContainersForPod(podDoc, "", true)
+		var combined bytes.Buffer
+		for _, cName := range containers {
+			opts := engine.LogOptions{
+				Container:     cName,
+				TailLines:     tailLines,
+				SinceSeconds:  cmd.sinceSeconds,
+				Previous:      cmd.previous,
+				Timestamps:    cmd.timestamps,
+				AllContainers: true,
+			}
+			rc, pErr := reader.PodLogs(ctx, podRef.Namespace, podRef.Name, cName, opts)
+			if pErr != nil || rc == nil {
+				continue
+			}
+			chunk, rErr := readLimitedAndClose(rc)
+			if rErr != nil {
+				continue
+			}
+			cLabel := nonEmptyContainerLabel(cName)
+			for _, line := range strings.Split(strings.ReplaceAll(string(chunk), "\r\n", "\n"), "\n") {
+				if strings.TrimSpace(line) == "" {
+					continue
+				}
+				fmt.Fprintf(&combined, "[%s/%s] %s\n", podRef.Name, cLabel, line)
+			}
+		}
+		rawBytes := combined.Bytes()
+		rep, _, parseErr := signals.ExtractLogMetrics(bytes.NewReader(rawBytes), o.deps.Scrubber, podRef, 5.0)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		view := engine.FormatLogAnomalyView(rep, engine.TierLocalFast, tier0Mode, nil)
+		view.Narrative = buildScrubbedLogTail(rawBytes, o.deps.Scrubber, int(tailLines))
+		o.updateWorkspace(view, &podRef)
+		return view, nil
+	}
+
 	container := strings.TrimSpace(cmd.container)
 	if container == "" {
 		if podDoc, gErr := reader.Get(ctx, engine.GVRPods, podRef.Namespace, podRef.Name); gErr == nil && podDoc != nil {
@@ -413,16 +461,12 @@ func (o *Orchestrator) handleLogs(ctx context.Context, act engine.Action, cmd pa
 		}
 	}
 
-	tailLines := cmd.tailLines
-	if tailLines <= 0 {
-		tailLines = maxLogTailLines
-	}
-
 	opts := engine.LogOptions{
 		Container:    container,
 		TailLines:    tailLines,
 		SinceSeconds: cmd.sinceSeconds,
 		Previous:     cmd.previous,
+		Timestamps:   cmd.timestamps,
 	}
 	rc, err := reader.PodLogs(ctx, podRef.Namespace, podRef.Name, container, opts)
 	if err != nil {
@@ -443,6 +487,9 @@ func (o *Orchestrator) handleLogs(ctx context.Context, act engine.Action, cmd pa
 
 	view := engine.FormatLogAnomalyView(rep, engine.TierLocalFast, tier0Mode, nil)
 	view.Narrative = buildScrubbedLogTail(rawBytes, o.deps.Scrubber, int(tailLines))
+	if cmd.follow {
+		view.Subtitle = strings.TrimSpace(view.Subtitle + " | live follow (-f)")
+	}
 	o.updateWorkspace(view, &podRef)
 	return view, nil
 }

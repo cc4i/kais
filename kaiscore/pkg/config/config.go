@@ -42,6 +42,19 @@ const (
 	DefaultAutoAnthropicModel = "claude-sonnet-5"
 	DefaultOllamaBaseURL      = "http://127.0.0.1:11434/v1"
 	DefaultOllamaTagsURL      = "http://127.0.0.1:11434/api/tags"
+
+	// Remote private transport modes configured per kube context.
+	RemoteTransportDirect    = "direct"
+	RemoteTransportSSH       = "ssh"
+	RemoteTransportSOCKS5    = "socks5"
+	RemoteTransportGCPIAP    = "gcp-iap"
+	RemoteTransportAWSSSM    = "aws-ssm"
+	RemoteTransportTailscale = "tailscale"
+
+	// Default remote transport and debug settings.
+	DefaultRemoteTimeoutSeconds = 15
+	DefaultTailscaleSOCKS5Addr  = "127.0.0.1:1055"
+	DefaultDebugImage           = "busybox:1.36"
 )
 
 // LoadOptions controls configuration paths and CLI security overrides.
@@ -138,6 +151,73 @@ type UIConfig struct {
 	Mouse bool `json:"mouse" yaml:"mouse"`
 }
 
+// HubbleRemoteConfig configures Hubble Relay auto-port-forward and TLS/mTLS settings.
+type HubbleRemoteConfig struct {
+	AutoPortForward    bool   `json:"autoPortForward" yaml:"autoPortForward"`
+	TLS                bool   `json:"tls" yaml:"tls"`
+	AutoCerts          bool   `json:"autoCerts" yaml:"autoCerts"`
+	CAFile             string `json:"caFile,omitempty" yaml:"caFile,omitempty"`
+	CertFile           string `json:"certFile,omitempty" yaml:"certFile,omitempty"`
+	KeyFile            string `json:"keyFile,omitempty" yaml:"keyFile,omitempty"`
+	ServerName         string `json:"serverName,omitempty" yaml:"serverName,omitempty"`
+	InsecureSkipVerify bool   `json:"insecureSkipVerify" yaml:"insecureSkipVerify"`
+}
+
+// SSHTransportConfig configures multi-hop SSH bastion tunneling for rest.Config.Dial.
+type SSHTransportConfig struct {
+	Bastion        string   `json:"bastion" yaml:"bastion"`
+	JumpHosts      []string `json:"jumpHosts,omitempty" yaml:"jumpHosts,omitempty"`
+	IdentityFile   string   `json:"identityFile,omitempty" yaml:"identityFile,omitempty"`
+	KnownHostsFile string   `json:"knownHostsFile,omitempty" yaml:"knownHostsFile,omitempty"`
+}
+
+// SOCKS5TransportConfig configures SOCKS5 proxy tunneling using env-var auth references.
+type SOCKS5TransportConfig struct {
+	Address     string `json:"address" yaml:"address"`
+	UsernameEnv string `json:"usernameEnv,omitempty" yaml:"usernameEnv,omitempty"`
+	PasswordEnv string `json:"passwordEnv,omitempty" yaml:"passwordEnv,omitempty"`
+}
+
+// GCPIAPConfig configures zero-SDK gcloud IAP TCP tunneling parameters.
+type GCPIAPConfig struct {
+	Project    string `json:"project" yaml:"project"`
+	Zone       string `json:"zone" yaml:"zone"`
+	Instance   string `json:"instance" yaml:"instance"`
+	RemotePort int    `json:"remotePort" yaml:"remotePort"`
+}
+
+// AWSSSMConfig configures zero-SDK AWS SSM port-forwarding session parameters.
+type AWSSSMConfig struct {
+	Target     string `json:"target" yaml:"target"`
+	RemoteHost string `json:"remoteHost" yaml:"remoteHost"`
+	RemotePort int    `json:"remotePort" yaml:"remotePort"`
+	Region     string `json:"region,omitempty" yaml:"region,omitempty"`
+	Profile    string `json:"profile,omitempty" yaml:"profile,omitempty"`
+}
+
+// TailscaleConfig configures local loopback Tailscale SOCKS5 tunneling.
+type TailscaleConfig struct {
+	SOCKS5Addr string `json:"socks5Addr,omitempty" yaml:"socks5Addr,omitempty"`
+}
+
+// RemoteContextConfig binds one kube context name to a private remote transport hook.
+type RemoteContextConfig struct {
+	Transport      string                 `json:"transport" yaml:"transport"`
+	TimeoutSeconds int                    `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
+	SSH            *SSHTransportConfig    `json:"ssh,omitempty" yaml:"ssh,omitempty"`
+	SOCKS5         *SOCKS5TransportConfig `json:"socks5,omitempty" yaml:"socks5,omitempty"`
+	GCPIAP         *GCPIAPConfig          `json:"gcpIAP,omitempty" yaml:"gcpIAP,omitempty"`
+	AWSSSM         *AWSSSMConfig          `json:"awsSSM,omitempty" yaml:"awsSSM,omitempty"`
+	Tailscale      *TailscaleConfig       `json:"tailscale,omitempty" yaml:"tailscale,omitempty"`
+}
+
+// RemoteConfig configures private cluster transports, ephemeral debug defaults, and Hubble Relay TLS/PF.
+type RemoteConfig struct {
+	DefaultDebugImage string                         `json:"defaultDebugImage,omitempty" yaml:"defaultDebugImage,omitempty"`
+	Hubble            HubbleRemoteConfig             `json:"hubble" yaml:"hubble"`
+	Contexts          map[string]RemoteContextConfig `json:"contexts,omitempty" yaml:"contexts,omitempty"`
+}
+
 // Config is the immutable, validated runtime configuration returned by Load.
 type Config struct {
 	APIVersion  string
@@ -148,6 +228,7 @@ type Config struct {
 	MCP         MCPConfig
 	K9sFallback K9sFallbackConfig
 	UI          UIConfig
+	Remote      RemoteConfig
 	Fallback    FallbackPaths
 	ConfigDir   string
 	SourceFile  string
@@ -277,9 +358,10 @@ var (
 		"Mcp-Protocol-Version": {},
 		"Mcp-Session-Id":       {},
 	}
-	ipv4LinkLocalPrefix = netip.MustParsePrefix("169.254.0.0/16")
-	ipv6LinkLocalPrefix = netip.MustParsePrefix("fe80::/10")
-	awsIPv6MetadataAddr = netip.MustParseAddr("fd00:ec2::254")
+	ipv4UnspecifiedPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	ipv4LinkLocalPrefix   = netip.MustParsePrefix("169.254.0.0/16")
+	ipv6LinkLocalPrefix   = netip.MustParsePrefix("fe80::/10")
+	awsIPv6MetadataAddr   = netip.MustParseAddr("fd00:ec2::254")
 )
 
 // IsForbiddenMCPEnvVar reports whether name is a blocked ambient credential or
@@ -320,7 +402,9 @@ func IsCloudMetadataHost(host string) bool {
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
 		unmapped := addr.WithZone("").Unmap()
-		if ipv4LinkLocalPrefix.Contains(unmapped) || ipv6LinkLocalPrefix.Contains(unmapped) || unmapped == awsIPv6MetadataAddr {
+		if unmapped.IsUnspecified() || ipv4UnspecifiedPrefix.Contains(unmapped) ||
+			ipv4LinkLocalPrefix.Contains(unmapped) || ipv6LinkLocalPrefix.Contains(unmapped) ||
+			unmapped == awsIPv6MetadataAddr {
 			return true
 		}
 	}

@@ -65,10 +65,19 @@ func checkImports(relPath string, imports []string) []firewallViolation {
 		if inOrchestratorBoundary && hasImportPrefix(imp, "github.com/cc4i/kais/kaiscore/pkg/doctor") {
 			violations = append(violations, firewallViolation{rule: "Layering (pkg/orchestrator must not import pkg/doctor)", file: rel, importPath: imp})
 		}
-		if strings.HasPrefix(rel, "pkg/k8s/") && !isTestFile {
+		if hasImportPrefix(imp, "helm.sh/helm/v3") || hasImportPrefix(imp, "github.com/aws/aws-sdk-go-v2") || (hasImportPrefix(imp, "cloud.google.com/go/compute") && !hasImportPrefix(imp, "cloud.google.com/go/compute/metadata")) {
+			violations = append(violations, firewallViolation{rule: "Binary budget (zero Helm/cloud SDK imports)", file: rel, importPath: imp})
+		}
+		if strings.HasPrefix(rel, "pkg/k8s/") && hasImportPrefix(imp, "github.com/cc4i/kais/kaiscore/pkg/remote") {
+			violations = append(violations, firewallViolation{rule: "Layering (pkg/k8s must not import pkg/remote)", file: rel, importPath: imp})
+		}
+		if strings.HasPrefix(rel, "pkg/remote/") && hasImportPrefix(imp, "github.com/cc4i/kais/kaiscore/pkg/k8s") {
+			violations = append(violations, firewallViolation{rule: "Layering (pkg/remote must not import pkg/k8s)", file: rel, importPath: imp})
+		}
+		if inK8sBoundary && !isTestFile {
 			for _, denied := range k8sUmbrellaDenied {
 				if hasImportPrefix(imp, denied) {
-					violations = append(violations, firewallViolation{rule: "Binary budget (lean pkg/k8s imports)", file: rel, importPath: imp})
+					violations = append(violations, firewallViolation{rule: "Binary budget (lean pkg/k8s and pkg/remote imports)", file: rel, importPath: imp})
 				}
 			}
 		}
@@ -173,16 +182,34 @@ func TestKaiscoreGoModContainsZeroProhibitedModules(t *testing.T) {
 		t.Fatalf("reading kaiscore/go.mod: %v", err)
 	}
 	content := string(data)
-	prohibited := []string{
+	prohibitedPrefixes := []string{
 		"github.com/derailed/k9s",
 		"github.com/derailed/tview",
 		"github.com/derailed/tcell",
-		"github.com/charmbracelet/",
-		"charm.land/",
+		"github.com/charmbracelet",
+		"charm.land",
+		"helm.sh/helm/v3",
+		"github.com/aws/aws-sdk-go-v2",
 	}
-	for _, mod := range prohibited {
-		if strings.Contains(content, mod) {
+	prohibitedExact := map[string]bool{
+		"cloud.google.com/go/compute": true,
+	}
+	for _, rawLine := range strings.Split(content, "\n") {
+		fields := strings.Fields(rawLine)
+		if len(fields) == 0 {
+			continue
+		}
+		mod := fields[0]
+		if mod == "require" && len(fields) >= 2 {
+			mod = fields[1]
+		}
+		if prohibitedExact[mod] {
 			t.Errorf("kaiscore/go.mod must not depend on prohibited module %q", mod)
+		}
+		for _, prefix := range prohibitedPrefixes {
+			if hasImportPrefix(mod, prefix) {
+				t.Errorf("kaiscore/go.mod must not depend on prohibited module %q (matched prefix %q)", mod, prefix)
+			}
 		}
 	}
 }
@@ -279,6 +306,36 @@ func TestFirewallRejectsProhibitedImports(t *testing.T) {
 			relPath:   "cmd/kais-cli/root.go",
 			src:       `package main; import _ "github.com/spf13/cobra"`,
 			wantCount: 0,
+		},
+		{
+			name:      "Binary budget rejects umbrella kubernetes clientset in non-test pkg/remote",
+			relPath:   "pkg/remote/exec.go",
+			src:       `package remote; import _ "k8s.io/client-go/kubernetes"`,
+			wantCount: 1,
+		},
+		{
+			name:      "Binary budget rejects discovery and dynamicinformer in non-test pkg/remote",
+			relPath:   "pkg/remote/debug.go",
+			src:       `package remote; import (_ "k8s.io/client-go/discovery"; _ "k8s.io/client-go/dynamic/dynamicinformer")`,
+			wantCount: 2,
+		},
+		{
+			name:      "Binary budget permits remotecommand and portforward in non-test pkg/remote",
+			relPath:   "pkg/remote/exec.go",
+			src:       `package remote; import (_ "k8s.io/client-go/tools/remotecommand"; _ "k8s.io/client-go/tools/portforward")`,
+			wantCount: 0,
+		},
+		{
+			name:      "Layering rejects pkg/k8s importing pkg/remote",
+			relPath:   "pkg/k8s/hubble_flows.go",
+			src:       `package k8s; import _ "github.com/cc4i/kais/kaiscore/pkg/remote"`,
+			wantCount: 1,
+		},
+		{
+			name:      "Layering rejects pkg/remote importing pkg/k8s",
+			relPath:   "pkg/remote/manager.go",
+			src:       `package remote; import _ "github.com/cc4i/kais/kaiscore/pkg/k8s"`,
+			wantCount: 1,
 		},
 		{
 			name:      "Layering rejects pkg/agent import in pkg/orchestrator",

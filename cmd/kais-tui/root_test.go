@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
+	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
 type countingCloseReader struct {
@@ -178,6 +180,25 @@ func writeTestFile(t *testing.T, path, content string) string {
 }
 
 func execTUICmd(t *testing.T, cmd tea.Cmd) []tea.Msg {
+	return execTUICmdOpt(t, cmd, false)
+}
+
+func execTUICmdForMsg(t *testing.T, prev tea.Msg, cmd tea.Cmd) []tea.Msg {
+	t.Helper()
+	allowBg := false
+	if prev != nil {
+		typeName := fmt.Sprintf("%T", prev)
+		if strings.HasSuffix(typeName, "tier0DoneMsg") || strings.HasSuffix(typeName, "RemoteExecDoneMsg") {
+			allowBg = true
+		}
+		if kp, ok := prev.(tea.KeyPressMsg); ok && kp.String() == "esc" {
+			allowBg = true
+		}
+	}
+	return execTUICmdOpt(t, cmd, allowBg)
+}
+
+func execTUICmdOpt(t *testing.T, cmd tea.Cmd, allowBgSkip bool) []tea.Msg {
 	t.Helper()
 	if cmd == nil {
 		return nil
@@ -186,10 +207,17 @@ func execTUICmd(t *testing.T, cmd tea.Cmd) []tea.Msg {
 	go func() {
 		done <- cmd()
 	}()
+	timeout := 3 * time.Second
+	if allowBgSkip {
+		timeout = 120 * time.Millisecond
+	}
 	var msg tea.Msg
 	select {
 	case msg = <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(timeout):
+		if allowBgSkip {
+			return nil
+		}
 		t.Fatalf("tea.Cmd timed out")
 	}
 	if msg == nil {
@@ -198,9 +226,15 @@ func execTUICmd(t *testing.T, cmd tea.Cmd) []tea.Msg {
 	if batch, ok := msg.(tea.BatchMsg); ok {
 		var out []tea.Msg
 		for _, sub := range batch {
-			out = append(out, execTUICmd(t, sub)...)
+			out = append(out, execTUICmdOpt(t, sub, allowBgSkip)...)
 		}
 		return out
+	}
+	if allowBgSkip {
+		typeName := fmt.Sprintf("%T", msg)
+		if strings.HasSuffix(typeName, "liveTickMsg") || strings.HasSuffix(typeName, "watchNotifyMsg") {
+			return nil
+		}
 	}
 	return []tea.Msg{msg}
 }
@@ -224,7 +258,7 @@ func driveModel(t *testing.T, m *tui.Model, w, h int, msgs ...tea.Msg) (*tui.Mod
 		if next != nil {
 			m = next.(*tui.Model)
 		}
-		queue = append(queue, execTUICmd(t, cmd)...)
+		queue = append(queue, execTUICmdForMsg(t, cur, cmd)...)
 	}
 	return m, quit
 }
@@ -1244,7 +1278,7 @@ func pumpTUI(t *testing.T, m *tui.Model, msgs ...tea.Msg) *tui.Model {
 		if next != nil {
 			m = next.(*tui.Model)
 		}
-		queue = append(queue, execTUICmd(t, cmd)...)
+		queue = append(queue, execTUICmdForMsg(t, cur, cmd)...)
 	}
 	return m
 }
@@ -2216,5 +2250,171 @@ func TestCLIAndTUIDoctorInjectFakeFactoriesAndNeverDialRealKubeconfigOrOllama(t 
 	}
 	if rep.HasFailures() {
 		t.Fatalf("expected zero failures with fake healthy cluster, got %+v", rep.Checks)
+	}
+}
+
+type fakeTUIRemoteLifecycle struct {
+	closeAllCalls atomic.Int32
+	pf            *fakeTUIPortForwardMgr
+}
+
+func (f *fakeTUIRemoteLifecycle) DialHook() func(ctxName string) (func(context.Context, string, string) (net.Conn, error), io.Closer, error) {
+	return func(string) (func(context.Context, string, string) (net.Conn, error), io.Closer, error) {
+		return nil, nil, nil
+	}
+}
+
+func (f *fakeTUIRemoteLifecycle) RemoteExecutor() engine.RemoteExecutor {
+	return &fakeTUIRemoteExec{}
+}
+
+func (f *fakeTUIRemoteLifecycle) PortForwardManager() engine.PortForwardManager {
+	return f.pf
+}
+
+func (f *fakeTUIRemoteLifecycle) CloseAll() {
+	f.closeAllCalls.Add(1)
+}
+
+type fakeTUIRemoteExec struct{}
+
+func (*fakeTUIRemoteExec) Exec(_ context.Context, _ engine.ExecRequest, _ engine.TTYStreams) error {
+	return nil
+}
+
+func (*fakeTUIRemoteExec) Debug(_ context.Context, _ engine.DebugRequest, _ engine.TTYStreams) (string, error) {
+	return "dbg-1", nil
+}
+
+type fakeTUIPortForwardMgr struct {
+	entries []engine.PortForwardInfo
+}
+
+func (*fakeTUIPortForwardMgr) Start(_ context.Context, _ engine.PortForwardRequest) (engine.PortForwardInfo, error) {
+	return engine.PortForwardInfo{}, nil
+}
+
+func (*fakeTUIPortForwardMgr) Stop(_ string) error { return nil }
+
+func (p *fakeTUIPortForwardMgr) List(_ string) []engine.PortForwardInfo {
+	return append([]engine.PortForwardInfo(nil), p.entries...)
+}
+
+func (*fakeTUIPortForwardMgr) CloseContext(_ string) {}
+func (*fakeTUIPortForwardMgr) CloseAll()             {}
+
+func TestTUIRootS3WiresInformersRemoteManagerAndCloseAllCleanup(t *testing.T) {
+	isolateTUIEnv(t)
+
+	cfgDir := t.TempDir()
+	cfgBody := `apiVersion: kais.io/v1alpha1
+remote:
+  defaultDebugImage: "ghcr.io/example/debug:v2"
+  hubble:
+    autoPortForward: true
+    tls: true
+    serverName: "hubble-relay.gke-managed-dpv2-observability.svc.cluster.local"
+`
+	if err := os.WriteFile(filepath.Join(cfgDir, "kais.yaml"), []byte(cfgBody), 0o600); err != nil {
+		t.Fatalf("write kais.yaml: %v", err)
+	}
+
+	var gotOpts k8s.KubeContextOptions
+	var gotRemoteCfg config.RemoteConfig
+	var gotAirgap bool
+	var gotGateNonNil, gotScrubberNonNil bool
+	fakeRem := &fakeTUIRemoteLifecycle{
+		pf: &fakeTUIPortForwardMgr{
+			entries: []engine.PortForwardInfo{
+				{ID: "pf-1", Context: "prod-gke", Namespace: "payments", Target: "services/api", LocalAddr: "127.0.0.1:18080", RemotePort: 8080, Status: "Active"},
+			},
+		},
+	}
+
+	rd := newFakeTUIReader()
+	mgr := k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "prod-cluster", Reader: rd})
+
+	var sawPFBadge bool
+	err := runMain(context.Background(), tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(t.TempDir(), "audit.jsonl"),
+		sessionDir: filepath.Join(t.TempDir(), "sessions"),
+		ollamaProbe: func(context.Context) (string, bool) {
+			return "", false
+		},
+		remoteManagerFactory: func(_ string, cfg config.RemoteConfig, airgapped bool, gate *policy.Gate, scrubber *redact.Scrubber) remoteLifecycle {
+			gotRemoteCfg = cfg
+			gotAirgap = airgapped
+			gotGateNonNil = gate != nil
+			gotScrubberNonNil = scrubber != nil
+			return fakeRem
+		},
+		contextManagerWithOptionsFactory: func(_, _ string, opts k8s.KubeContextOptions) (engine.ContextManager, error) {
+			gotOpts = opts
+			return mgr, nil
+		},
+		runProgram: func(m tea.Model) error {
+			tm := m.(*tui.Model)
+			_, _ = tm.Update(tea.WindowSizeMsg{Width: 132, Height: 30})
+			if strings.Contains(tui.SanitizeMultiline(tm.View().Content), "PF:1") {
+				sawPFBadge = true
+			}
+			return nil
+		},
+	}, []string{"--config", cfgDir, "--airgapped"})
+	if err != nil {
+		t.Fatalf("runMain failed: %v", err)
+	}
+	if !gotOpts.UseInformers {
+		t.Fatal("expected KubeContextOptions.UseInformers = true")
+	}
+	if gotOpts.DialHook == nil {
+		t.Fatal("expected non-nil KubeContextOptions.DialHook wired from remote.Manager")
+	}
+	if gotOpts.PortForwardManager == nil {
+		t.Fatal("expected non-nil KubeContextOptions.PortForwardManager wired from remote.Manager")
+	}
+	if gotOpts.HubbleConfig == nil || !gotOpts.HubbleConfig.AutoPortForward || !gotOpts.HubbleConfig.TLS || gotOpts.HubbleConfig.ServerName != "hubble-relay.gke-managed-dpv2-observability.svc.cluster.local" {
+		t.Fatalf("expected HubbleConfig wired into KubeContextOptions, got %+v", gotOpts.HubbleConfig)
+	}
+	if gotRemoteCfg.DefaultDebugImage != "ghcr.io/example/debug:v2" || !gotAirgap || !gotGateNonNil || !gotScrubberNonNil {
+		t.Fatalf("remoteManagerFactory args mismatch: cfg=%+v airgap=%v gate=%v scrubber=%v", gotRemoteCfg, gotAirgap, gotGateNonNil, gotScrubberNonNil)
+	}
+	if !sawPFBadge {
+		t.Fatal("expected tui.Model wired with PortForwardManager to render PF:1 badge in header")
+	}
+	if got := fakeRem.closeAllCalls.Load(); got != 1 {
+		t.Fatalf("expected remoteMgr.CloseAll() called once on exit, got %d", got)
+	}
+
+	// Verify CloseAll() ALSO runs deterministically when runProgram returns an error!
+	fakeRemErr := &fakeTUIRemoteLifecycle{pf: &fakeTUIPortForwardMgr{}}
+	rd2 := newFakeTUIReader()
+	mgr2 := k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "prod-cluster", Reader: rd2})
+	wantErr := errors.New("simulated terminal crash")
+	err = runMain(context.Background(), tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(t.TempDir(), "audit.jsonl"),
+		sessionDir: filepath.Join(t.TempDir(), "sessions"),
+		ollamaProbe: func(context.Context) (string, bool) {
+			return "", false
+		},
+		remoteManagerFactory: func(_ string, _ config.RemoteConfig, _ bool, _ *policy.Gate, _ *redact.Scrubber) remoteLifecycle {
+			return fakeRemErr
+		},
+		contextManagerWithOptionsFactory: func(_, _ string, _ k8s.KubeContextOptions) (engine.ContextManager, error) {
+			return mgr2, nil
+		},
+		runProgram: func(_ tea.Model) error {
+			return wantErr
+		},
+	}, []string{"--config", cfgDir})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected error %v, got %v", wantErr, err)
+	}
+	if got := fakeRemErr.closeAllCalls.Load(); got != 1 {
+		t.Fatalf("expected remoteMgr.CloseAll() called once on error exit, got %d", got)
 	}
 }

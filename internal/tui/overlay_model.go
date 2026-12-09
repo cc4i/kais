@@ -5,30 +5,45 @@ import (
 	"slices"
 	"strings"
 
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
 type overlayPreparedKey struct {
-	kind          OverlayKind
-	payload       string
-	redactionMode engine.RedactionMode
-	policyMode    engine.PolicyMode
-	clusterCtx    string
-	version       string
-	theme         Theme
-	width         int
-	height        int
+	kind              OverlayKind
+	payload           string
+	redactionMode     engine.RedactionMode
+	policyMode        engine.PolicyMode
+	clusterCtx        string
+	version           string
+	theme             Theme
+	width             int
+	height            int
+	searchQuery       string
+	searchMatchIdx    int
+	searchInputActive bool
+	searchInputView   string
 }
 
-// OverlayModel owns modal overlay state (Help, Payload Inspector, Columns Editor) and
-// caches formatted overlay body lines in Update() so scroll ticks slice in O(viewport height).
+// OverlayModel owns modal overlay state (Help, Payload Inspector, Columns Editor, Local Secret Decode),
+// in-overlay "/" search state, and Update-managed prepared body caches so scroll ticks slice in O(viewport height).
 type OverlayModel struct {
 	kind          OverlayKind
 	priorFocus    FocusMode
 	scroll        int
 	columnsDraft  []engine.ColumnOption
 	columnsCursor int
+	secret        SecretOverlayState
+
+	// In-overlay "/" search state (OverlayHelp / OverlayPayload — Carry-Over CO-6).
+	searchInput       textinput.Model
+	searchInputActive bool
+	searchInputView   string
+	searchQuery       string
+	searchMatchIdx    int
+	searchMatches     []int
+	searchError       string
 
 	// Update-managed prepared overlay cache (Help & Payload; read-only inside View()).
 	preparedValid       bool
@@ -41,15 +56,41 @@ type OverlayModel struct {
 	preparedRenderCount uint64
 }
 
+func (o *OverlayModel) clearSearch() {
+	o.searchInputActive = false
+	o.searchInputView = ""
+	o.searchQuery = ""
+	o.searchMatchIdx = 0
+	o.searchMatches = nil
+	o.searchError = ""
+	o.searchInput.SetValue("")
+	o.searchInput.Blur()
+	o.preparedValid = false
+}
+
+func (o *OverlayModel) syncSearchInputSnapshot() {
+	if o.searchInputActive {
+		o.searchInputView = SanitizeInline(o.searchInput.View())
+	} else {
+		o.searchInputView = ""
+	}
+}
+
 func (o *OverlayModel) open(kind OverlayKind, currentFocus FocusMode) {
 	if o.kind == OverlayNone {
 		o.priorFocus = currentFocus
 	}
+	if o.kind == OverlaySecretDecode && kind != OverlaySecretDecode {
+		o.secret.Close()
+	}
+	o.clearSearch()
 	o.kind = kind
 	o.scroll = 0
 }
 
 func (o *OverlayModel) close() FocusMode {
+	o.secret.Close()
+	o.clearSearch()
 	o.kind = OverlayNone
 	o.scroll = 0
 	return o.priorFocus
@@ -81,22 +122,30 @@ func (o *OverlayModel) makePreparedKey(ws engine.WorkspaceState, redMode engine.
 	switch o.kind {
 	case OverlayPayload:
 		return overlayPreparedKey{
-			kind:          OverlayPayload,
-			payload:       ws.LastPayload,
-			redactionMode: redMode,
-			policyMode:    ws.PolicyMode,
-			clusterCtx:    ws.ClusterContext,
-			theme:         theme,
-			width:         width,
-			height:        height,
+			kind:              OverlayPayload,
+			payload:           ws.LastPayload,
+			redactionMode:     redMode,
+			policyMode:        ws.PolicyMode,
+			clusterCtx:        ws.ClusterContext,
+			theme:             theme,
+			width:             width,
+			height:            height,
+			searchQuery:       o.searchQuery,
+			searchMatchIdx:    o.searchMatchIdx,
+			searchInputActive: o.searchInputActive,
+			searchInputView:   o.searchInputView,
 		}
 	case OverlayHelp:
 		return overlayPreparedKey{
-			kind:    OverlayHelp,
-			version: version,
-			theme:   theme,
-			width:   width,
-			height:  height,
+			kind:              OverlayHelp,
+			version:           version,
+			theme:             theme,
+			width:             width,
+			height:            height,
+			searchQuery:       o.searchQuery,
+			searchMatchIdx:    o.searchMatchIdx,
+			searchInputActive: o.searchInputActive,
+			searchInputView:   o.searchInputView,
 		}
 	default:
 		return overlayPreparedKey{kind: o.kind, width: width, height: height}
@@ -115,6 +164,12 @@ func (o *OverlayModel) ensurePrepared(km KeyMap, ws engine.WorkspaceState, redMo
 	o.preparedRenderCount++
 	o.preparedKey = key
 
+	innerW := width
+	if width >= 12 && height >= 5 {
+		innerW = width - 2
+	}
+
+	var rawBodyLines []string
 	switch o.kind {
 	case OverlayPayload:
 		bodyText, redactedCount := FormatPayloadBody(ws.LastPayload)
@@ -124,29 +179,44 @@ func (o *OverlayModel) ensurePrepared(km KeyMap, ws engine.WorkspaceState, redMo
 			nonEmpty(SanitizeInline(ws.ClusterContext), "none"),
 			redactedCount,
 		)
-		var bodyLines []string
 		if bodyText == "" {
-			bodyLines = []string{
+			rawBodyLines = []string{
 				"No outbound LLM payload recorded for this cluster context yet.",
 				"Tier-0 commands (:po, d, y, l, I) run 100% locally with zero LLM egress.",
 				"Submit a natural-language Kopilot query to inspect live SafeProjection JSON.",
 			}
 		} else {
-			bodyLines = strings.Split(strings.TrimRight(bodyText, "\n"), "\n")
+			rawBodyLines = strings.Split(strings.TrimRight(bodyText, "\n"), "\n")
 		}
 		o.preparedTitle = "SafeProjection Outbound Payload Inspector (Ctrl-V)"
 		o.preparedSubtitle = meta
-		o.preparedFooter = "j/k PgUp/PgDn g/G scroll | Esc / Ctrl-V / q close"
-		o.preparedBodyLines = bodyLines
+		o.preparedFooter = "j/k PgUp/PgDn g/G scroll | / search | Esc / Ctrl-V / q close"
 	case OverlayHelp:
-		innerW := width
-		if width >= 12 && height >= 5 {
-			innerW = width - 2
-		}
 		o.preparedTitle = "Keyboard Shortcuts (?)"
 		o.preparedSubtitle = "Mode-aware zero-collision k9s + Kopilot keybindings"
-		o.preparedFooter = "j/k PgUp/PgDn g/G scroll | ? / Esc / q close"
-		o.preparedBodyLines = buildHelpOverlayLines(km, version, theme, innerW, height)
+		o.preparedFooter = "j/k PgUp/PgDn g/G scroll | / search | ? / Esc / q close"
+		rawBodyLines = buildHelpOverlayLines(km, version, theme, innerW, height)
+	}
+
+	q := strings.TrimSpace(o.searchQuery)
+	if q != "" {
+		hlLines, idx := ApplySearchToLines(rawBodyLines, q, o.searchMatchIdx, theme)
+		o.preparedBodyLines = hlLines
+		o.searchMatches = idx.Matches
+		o.searchError = idx.Query.ErrorMessage()
+		if o.searchInputActive {
+			o.preparedFooter = o.searchInputView + "  " + idx.Indicator() + " (Enter apply | Esc cancel)"
+		} else {
+			bar := FormatSearchStatusBar(q, idx, theme, innerW)
+			o.preparedFooter = bar + " | n/N jump | Esc clear"
+		}
+	} else {
+		o.preparedBodyLines = rawBodyLines
+		o.searchMatches = nil
+		o.searchError = ""
+		if o.searchInputActive {
+			o.preparedFooter = o.searchInputView + "  (Enter apply | Esc cancel)"
+		}
 	}
 
 	bodyH := overlayBodyHeight(width, height)
@@ -175,6 +245,8 @@ func (o *OverlayModel) maxScrollOffset(km KeyMap, ws engine.WorkspaceState, redM
 			title = currentView.Title
 		}
 		return RenderColumnsOverlay(title, viewsDir, o.columnsDraft, o.columnsCursor, 0, theme, width, height).MaxScroll
+	case OverlaySecretDecode:
+		return RenderSecretDecodeOverlay(o.secret.decode, o.secret.revealed, 0, theme, width, height).MaxScroll
 	default:
 		return 0
 	}
@@ -210,6 +282,8 @@ func (o *OverlayModel) renderReadOnly(km KeyMap, ws engine.WorkspaceState, redMo
 			title = currentView.Title
 		}
 		return RenderColumnsOverlay(title, viewsDir, o.columnsDraft, o.columnsCursor, o.scroll, theme, width, height)
+	case OverlaySecretDecode:
+		return RenderSecretDecodeOverlay(o.secret.decode, o.secret.revealed, o.scroll, theme, width, height)
 	default:
 		return RenderResult{}
 	}
@@ -223,8 +297,152 @@ func (m *Model) openOverlay(kind OverlayKind) {
 }
 
 func (m *Model) closeOverlay() {
+	if m.overlays.kind == OverlaySecretDecode {
+		m.secretIdleSeq++
+	}
 	prior := m.overlays.close()
 	m.setFocus(prior)
+}
+
+func (m *Model) wipeAndCloseSecretOverlay(status string) {
+	if m.secretCancel != nil {
+		m.secretCancel()
+		m.secretCancel = nil
+	}
+	m.secretReqID++
+	m.secretIdleSeq++
+	wasOpen := m.overlays.kind == OverlaySecretDecode
+	m.overlays.secret.Close()
+	if wasOpen {
+		prior := m.overlays.close()
+		m.setFocus(prior)
+		if status != "" {
+			m.statusMsg = status
+		}
+	}
+}
+
+func (m *Model) handleOverlayKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.overlays.kind == OverlayColumns {
+		return m.handleColumnsOverlayAction(action)
+	}
+	if m.overlays.kind == OverlaySecretDecode {
+		return m.handleSecretOverlayAction(action)
+	}
+	if m.overlays.searchInputActive {
+		switch action {
+		case ActionCancelInput:
+			m.overlays.clearSearch()
+			m.statusMsg = "Overlay search cancelled"
+			return m, nil
+		case ActionSubmit:
+			m.overlays.searchInputActive = false
+			m.overlays.searchInput.Blur()
+			m.overlays.searchQuery = m.overlays.searchInput.Value()
+			m.overlays.searchMatchIdx = 0
+			m.overlays.preparedValid = false
+			m.scrollOverlayToSearchMatch()
+			return m, nil
+		case ActionDelegateInput:
+			var cmd tea.Cmd
+			m.overlays.searchInput, cmd = m.overlays.searchInput.Update(msg)
+			m.overlays.searchQuery = m.overlays.searchInput.Value()
+			m.overlays.searchMatchIdx = 0
+			m.overlays.preparedValid = false
+			m.scrollOverlayToSearchMatch()
+			return m, cmd
+		default:
+			return m, nil
+		}
+	}
+	switch action {
+	case ActionOpenFilter:
+		m.overlays.searchInputActive = true
+		m.overlays.searchInput.SetValue(m.overlays.searchQuery)
+		m.overlays.searchInput.CursorEnd()
+		m.overlays.searchInput.Focus()
+		m.overlays.preparedValid = false
+		return m, nil
+	case ActionOverlayClearSearch:
+		m.overlays.clearSearch()
+		m.statusMsg = "Overlay search cleared"
+		return m, nil
+	case ActionSearchNext:
+		m.jumpOverlaySearchMatch(1)
+		return m, nil
+	case ActionSearchPrev:
+		m.jumpOverlaySearchMatch(-1)
+		return m, nil
+	case ActionIgnore:
+		return m, nil
+	default:
+		m.scrollOverlay(action)
+		return m, nil
+	}
+}
+
+func (m *Model) handleSecretOverlayAction(action KeyAction) (tea.Model, tea.Cmd) {
+	switch action {
+	case ActionSecretToggleReveal:
+		rev := m.overlays.secret.ToggleReveal(m.now())
+		m.secretIdleSeq++
+		if rev {
+			m.statusMsg = "Local secret values REVEALED (auto-wipes on Esc/q/blur/idle)"
+		} else {
+			m.statusMsg = "Local secret values MASKED"
+		}
+		return m, scheduleSecretIdleTickCmd(m.baseCtx, m.secretIdleSeq, m.effectiveSecretIdleTTL())
+	case ActionScrollDown, ActionScrollUp, ActionPageDown, ActionPageUp, ActionScrollTop, ActionScrollBottom:
+		m.scrollOverlay(action)
+		m.overlays.secret.SetScrollOffset(m.overlays.scroll, m.now())
+		m.secretIdleSeq++
+		return m, scheduleSecretIdleTickCmd(m.baseCtx, m.secretIdleSeq, m.effectiveSecretIdleTTL())
+	default:
+		return m, nil
+	}
+}
+
+func (m *Model) jumpOverlaySearchMatch(delta int) {
+	if strings.TrimSpace(m.overlays.searchQuery) == "" {
+		return
+	}
+	ws := m.effectiveHeaderWorkspace()
+	lm := m.currentLayout(ws)
+	m.overlays.ensurePrepared(m.keyMap, ws, m.redactionMode, m.version, m.theme, lm.OverlayW, lm.OverlayH)
+	n := len(m.overlays.searchMatches)
+	if n == 0 {
+		if m.overlays.searchError != "" {
+			m.statusMsg = SanitizeInline(m.overlays.searchError)
+		} else {
+			m.statusMsg = "No matches in overlay"
+		}
+		return
+	}
+	next := (m.overlays.searchMatchIdx + delta) % n
+	if next < 0 {
+		next += n
+	}
+	m.overlays.searchMatchIdx = next
+	m.overlays.preparedValid = false
+	m.scrollOverlayToSearchMatch()
+	m.statusMsg = fmt.Sprintf("Overlay match %d/%d", next+1, n)
+}
+
+func (m *Model) scrollOverlayToSearchMatch() {
+	ws := m.effectiveHeaderWorkspace()
+	lm := m.currentLayout(ws)
+	m.overlays.ensurePrepared(m.keyMap, ws, m.redactionMode, m.version, m.theme, lm.OverlayW, lm.OverlayH)
+	if len(m.overlays.searchMatches) == 0 {
+		return
+	}
+	idx := clampIndex(m.overlays.searchMatchIdx, len(m.overlays.searchMatches))
+	lineIdx := m.overlays.searchMatches[idx]
+	bodyH := overlayBodyHeight(lm.OverlayW, lm.OverlayH)
+	if bodyH <= 0 {
+		return
+	}
+	target := max(lineIdx-bodyH/3, 0)
+	m.overlays.scroll = min(target, m.overlays.preparedMaxScroll)
 }
 
 func (m *Model) scrollOverlay(action KeyAction) {

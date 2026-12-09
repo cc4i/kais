@@ -202,6 +202,10 @@ func (m *Model) captureKopilotSnapshot(lm LayoutMetrics, geom PaneGeometry) []Se
 }
 
 func (m *Model) handleCopyAction() (tea.Model, tea.Cmd) {
+	if m.overlays.kind == OverlaySecretDecode {
+		m.statusMsg = "Clipboard copy disabled for local Secret view"
+		return m, nil
+	}
 	if m.sel.state.hasSelection() {
 		r0, c0, r1, c1 := m.sel.state.normalized()
 		text := extractSelection(m.sel.state.snapshot, r0, c0, r1, c1)
@@ -426,6 +430,8 @@ func (m *Model) handleMouseClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		targetCmd = ":policy"
 	case (hl.HasKopilot && hl.Kopilot.contains(msg.X, msg.Y)) || (hl.HasRouter && hl.Router.contains(msg.X, msg.Y)):
 		targetCmd = ":models"
+	case hl.HasPortForwards && hl.PortForwards.contains(msg.X, msg.Y):
+		targetCmd = ":pf"
 	}
 	if targetCmd != "" {
 		m.sel.clearSelection()

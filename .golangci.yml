@@ -72,6 +72,8 @@ linters:
               desc: "Boundary: internal/tui must not import kaiscore/pkg/k8s directly."
             - pkg: "github.com/cc4i/kais/kaiscore/pkg/agent"
               desc: "Boundary: internal/tui must not import kaiscore/pkg/agent directly."
+            - pkg: "github.com/cc4i/kais/kaiscore/pkg/remote"
+              desc: "Boundary: internal/tui must not import kaiscore/pkg/remote directly."
 
         cmd_boundary:
           files:

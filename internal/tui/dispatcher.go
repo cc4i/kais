@@ -18,3 +18,26 @@ type Dispatcher interface {
 	SetActiveResource(ref *engine.ResourceRef)
 	SetNamespace(ns string)
 }
+
+// DrillDownProvider is optionally implemented by Dispatchers supporting contextual
+// k9s-style Enter drill-downs (Deploy/STS/DS/RS/Job->Pods, Pod->Containers, Node->Pods, etc.).
+type DrillDownProvider interface {
+	DrillDown(ctx context.Context, target engine.ResourceRef) (*engine.ViewSpec, error)
+}
+
+// RemoteSessionPreparer is optionally implemented by Dispatchers supporting policy- and RBAC-gated
+// pre-flight preparation for in-process exec/attach/debug sessions.
+type RemoteSessionPreparer interface {
+	PrepareRemoteExec(ctx context.Context, req engine.ExecRequest) (engine.ExecRequest, error)
+	PrepareRemoteDebug(ctx context.Context, req engine.DebugRequest) (engine.DebugRequest, error)
+}
+
+// RemoteExecutorProvider is optionally implemented by Dispatchers exposing a native RemoteExecutor.
+type RemoteExecutorProvider interface {
+	RemoteExecutor() engine.RemoteExecutor
+}
+
+// PortForwardProvider is optionally implemented by Dispatchers exposing a supervised PortForwardManager.
+type PortForwardProvider interface {
+	PortForwardManager() engine.PortForwardManager
+}

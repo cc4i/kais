@@ -68,6 +68,90 @@
         "mouse": { "type": "boolean", "default": true }
       }
     },
+    "remote": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defaultDebugImage": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "hubble": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "autoPortForward": { "type": "boolean", "default": true },
+            "tls": { "type": "boolean", "default": false },
+            "autoCerts": { "type": "boolean", "default": false },
+            "caFile": { "type": "string" },
+            "certFile": { "type": "string" },
+            "keyFile": { "type": "string" },
+            "serverName": { "type": "string" },
+            "insecureSkipVerify": { "type": "boolean", "default": false }
+          }
+        },
+        "contexts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["transport"],
+            "additionalProperties": false,
+            "properties": {
+              "transport": { "type": "string", "enum": ["direct", "ssh", "socks5", "gcp-iap", "aws-ssm", "tailscale"] },
+              "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 60, "default": 15 },
+              "ssh": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["bastion"],
+                "properties": {
+                  "bastion": { "type": "string", "minLength": 1, "maxLength": 320 },
+                  "jumpHosts": { "type": "array", "maxItems": 4, "items": { "type": "string", "minLength": 1, "maxLength": 320 } },
+                  "identityFile": { "type": "string" },
+                  "knownHostsFile": { "type": "string" }
+                }
+              },
+              "socks5": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["address"],
+                "properties": {
+                  "address": { "type": "string", "minLength": 1, "maxLength": 260 },
+                  "usernameEnv": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
+                  "passwordEnv": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" }
+                }
+              },
+              "gcpIAP": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["project", "zone", "instance", "remotePort"],
+                "properties": {
+                  "project": { "type": "string", "pattern": "^[a-z][a-z0-9-]{4,29}$" },
+                  "zone": { "type": "string", "pattern": "^[a-z]+-[a-z0-9]+-[a-z]$" },
+                  "instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,62}$" },
+                  "remotePort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                }
+              },
+              "awsSSM": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["target", "remoteHost", "remotePort"],
+                "properties": {
+                  "target": { "type": "string", "pattern": "^(i-[0-9a-f]{8,17}|mi-[0-9a-f]{17})$" },
+                  "remoteHost": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$" },
+                  "remotePort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                  "region": { "type": "string", "pattern": "^[a-z]{2}-[a-z]+-[0-9]$" },
+                  "profile": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+                }
+              },
+              "tailscale": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "socks5Addr": { "type": "string", "pattern": "^(127\\.0\\.0\\.1|localhost|\\[::1\\]):[0-9]{1,5}$", "default": "127.0.0.1:1055" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "mcp": {
       "type": "object",
       "additionalProperties": false,

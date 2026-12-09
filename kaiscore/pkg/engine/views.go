@@ -788,3 +788,61 @@ func FormatSessionsView(sessions []SessionInfo, activeID, routerMode string) *Vi
 		},
 	}
 }
+
+// ContainerRowInfo describes one init, regular, or ephemeral container inside a Pod drill-down view.
+type ContainerRowInfo struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"` // "init" | "container" | "ephemeral"
+	Image    string `json:"image"`
+	State    string `json:"state"`
+	Ready    bool   `json:"ready"`
+	Restarts int32  `json:"restarts"`
+}
+
+// FormatContainersView renders a Pod's init, regular, and ephemeral containers as a drill-down table.
+func FormatContainersView(pod ResourceRef, containers []ContainerRowInfo, tier RoutingTier, routerMode string) *ViewSpec {
+	rows := make([]TableRow, 0, len(containers))
+	for _, c := range containers {
+		readyStr := "false"
+		if c.Ready {
+			readyStr = "true"
+		}
+		var sev Severity
+		lowerState := strings.ToLower(strings.TrimSpace(c.State))
+		switch {
+		case strings.Contains(lowerState, "crashloop") || strings.Contains(lowerState, "oom") || strings.Contains(lowerState, "error") || strings.Contains(lowerState, "backoff"):
+			sev = SeverityCritical
+		case !c.Ready && !strings.Contains(lowerState, "completed"):
+			sev = SeverityWarning
+		}
+		ref := pod
+		rows = append(rows, TableRow{
+			ID:       c.Name,
+			Cells:    []string{c.Name, nonEmptyDash(c.Type), nonEmptyDash(c.State), readyStr, strconv.FormatInt(int64(c.Restarts), 10), nonEmptyDash(c.Image)},
+			Ref:      &ref,
+			Severity: sev,
+		})
+	}
+	targetCopy := pod
+	return &ViewSpec{
+		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModeContainerList,
+		Target:     &targetCopy,
+		Scope:      strings.TrimSpace(pod.Namespace),
+		Title:      fmt.Sprintf("Containers: %s", pod.FQN()),
+		Subtitle:   fmt.Sprintf("%d container(s) | Enter logs | S exec | Esc back", len(rows)),
+		Tier:       tier,
+		RouterMode: routerMode,
+		Columns:    tableColumns("NAME", "TYPE", "STATE", "READY", "RESTARTS", "IMAGE"),
+		Rows:       rows,
+		Chips: []ActionChip{
+			{Hotkey: "1", Label: "All Logs", Command: fmt.Sprintf("logs pod/%s -n %s --all-containers", pod.Name, pod.Namespace), Tier: TierLocalFast},
+			{Hotkey: "2", Label: "Describe Pod", Command: fmt.Sprintf("describe pod/%s -n %s", pod.Name, pod.Namespace), Tier: TierLocalFast},
+		},
+		TableMeta: &TableMetadata{
+			ViewKey:      "containers",
+			Namespace:    pod.Namespace,
+			Customizable: false,
+		},
+	}
+}

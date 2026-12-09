@@ -19,12 +19,15 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
 const (
-	defaultListLimit = int64(500)
-	canICacheTTL     = 5 * time.Minute
+	defaultListLimit    = int64(500)
+	defaultMaxListItems = int64(5000)
+	hardMaxListItems    = int64(20000)
+	canICacheTTL        = 5 * time.Minute
 )
 
 // ClusterHelper provides discovery, pod log streaming, and SelfSubjectAccessReview
@@ -57,6 +60,9 @@ type DirectReader struct {
 	httpClient  *http.Client
 	airgapped   atomic.Bool
 
+	closeMu    sync.Mutex
+	dialCloser io.Closer
+
 	canIMu    sync.RWMutex
 	canICache map[string]canICacheEntry
 
@@ -65,9 +71,23 @@ type DirectReader struct {
 
 	cadvisorMu      sync.Mutex
 	cadvisorSamples map[cadvisorSampleKey]cadvisorCounterSample
+
+	hubbleMu             sync.Mutex
+	pfManager            engine.PortForwardManager
+	hubbleCfg            config.HubbleRemoteConfig
+	hubblePFID           string
+	hubblePFAddr         string
+	hubblePFNamespace    string
+	hubblePFServicePort  int
+	hubblePFDeniedReason string
 }
 
 var (
+	_ engine.ClusterReader              = (*DirectReader)(nil)
+	_ engine.BoundedListReader          = (*DirectReader)(nil)
+	_ engine.ClusterMutator             = (*DirectReader)(nil)
+	_ engine.PDBEvaluator               = (*DirectReader)(nil)
+	_ engine.RolloutWatcher             = (*DirectReader)(nil)
 	_ engine.NodeStatsProvider          = (*DirectReader)(nil)
 	_ engine.DiscoveredResourceProvider = (*DirectReader)(nil)
 )
@@ -89,7 +109,37 @@ func NewDirectReader(helper ClusterHelper, dyn dynamic.Interface, contextName st
 		canICache:       make(map[string]canICacheEntry),
 		anetdSamples:    make(map[string]anetdNodeSample),
 		cadvisorSamples: make(map[cadvisorSampleKey]cadvisorCounterSample),
+		hubbleCfg:       config.HubbleRemoteConfig{AutoPortForward: true},
 	}
+}
+
+// SetPortForwardManager injects a supervised loopback PortForwardManager for lazy Hubble Relay tunneling.
+func (d *DirectReader) SetPortForwardManager(pf engine.PortForwardManager) {
+	if d == nil {
+		return
+	}
+	d.hubbleMu.Lock()
+	d.pfManager = pf
+	d.hubbleMu.Unlock()
+}
+
+// SetHubbleConfig updates Hubble Relay auto-port-forward and TLS/mTLS settings.
+func (d *DirectReader) SetHubbleConfig(cfg config.HubbleRemoteConfig) {
+	if d == nil {
+		return
+	}
+	d.hubbleMu.Lock()
+	d.hubbleCfg = cfg
+	d.hubblePFDeniedReason = ""
+	d.hubbleMu.Unlock()
+}
+
+// SupportsWatch reports whether gvr advertises list+watch capability on the cluster.
+func (d *DirectReader) SupportsWatch(ctx context.Context, gvr engine.GVR) bool {
+	if d == nil || d.discovery == nil {
+		return !strings.EqualFold(strings.TrimSpace(gvr.Group), "metrics.k8s.io") && !strings.Contains(gvr.Resource, "/")
+	}
+	return d.discovery.SupportsWatch(ctx, gvr)
 }
 
 // SetAirgapped configures airgapped host validation for out-of-band endpoints such as Hubble Relay.
@@ -142,39 +192,84 @@ func (d *DirectReader) Get(ctx context.Context, gvr engine.GVR, ns, name string)
 	return &doc, nil
 }
 
-// List retrieves matching objects using Limit pagination (default 500) and server-side selectors.
+func effectiveMaxListItems(requested int64) int64 {
+	if requested <= 0 {
+		return defaultMaxListItems
+	}
+	if requested > hardMaxListItems {
+		return hardMaxListItems
+	}
+	return requested
+}
+
+// List retrieves matching objects using bounded Limit pagination (default 500/page, 5,000 max items).
 func (d *DirectReader) List(ctx context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, error) {
+	docs, _, err := d.ListBounded(ctx, gvr, opts)
+	return docs, err
+}
+
+// ListBounded retrieves matching objects with explicit total-item ceilings (default 5,000, hard cap
+// 20,000) and returns truncation metadata when Continue pagination stops at the ceiling.
+func (d *DirectReader) ListBounded(ctx context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, engine.ListMeta, error) {
 	if d.dyn == nil {
-		return nil, errors.New("dynamic kubernetes client is nil")
+		return nil, engine.ListMeta{}, errors.New("dynamic kubernetes client is nil")
 	}
 	limit := opts.Limit
 	if limit <= 0 {
 		limit = defaultListLimit
 	}
+	maxItems := effectiveMaxListItems(opts.MaxItems)
 	ri := d.resourceClient(gvr, opts.Namespace)
 
-	var docs []engine.ResourceDoc
+	var (
+		docs      []engine.ResourceDoc
+		truncated bool
+	)
 	cont := ""
 	for {
+		remaining := maxItems - int64(len(docs))
+		if remaining <= 0 {
+			break
+		}
+		pageLimit := limit
+		if remaining < pageLimit {
+			pageLimit = remaining
+		}
 		list, err := ri.List(ctx, metav1.ListOptions{
 			LabelSelector: opts.LabelSelector,
 			FieldSelector: opts.FieldSelector,
-			Limit:         limit,
+			Limit:         pageLimit,
 			Continue:      cont,
 		})
 		if err != nil {
-			return nil, wrapK8sError(err)
+			return nil, engine.ListMeta{}, wrapK8sError(err)
 		}
 		for i := range list.Items {
+			if int64(len(docs)) >= maxItems {
+				truncated = true
+				break
+			}
 			docs = append(docs, unstructuredToDoc(gvr, &list.Items[i]))
 		}
 		next := list.GetContinue()
+		if truncated {
+			break
+		}
+		if int64(len(docs)) >= maxItems {
+			if next != "" && next != cont {
+				truncated = true
+			}
+			break
+		}
 		if next == "" || next == cont {
 			break
 		}
 		cont = next
 	}
-	return docs, nil
+	return docs, engine.ListMeta{
+		Truncated: truncated,
+		ItemCount: len(docs),
+	}, nil
 }
 
 // Describe returns a YAML summary of the target object with managedFields removed.
@@ -284,13 +379,19 @@ func isMutatingVerb(verb string) bool {
 	}
 }
 
-// CanI checks RBAC permissions using SelfSubjectAccessReview. Mutating verbs bypass the
-// cache so live RBAC revocations take effect immediately; read-only verbs use a 5-minute TTL cache.
+func isSecretGVR(gvr engine.GVR) bool {
+	group := strings.ToLower(strings.TrimSpace(gvr.Group))
+	return (group == "" || group == "core") && strings.EqualFold(strings.TrimSpace(gvr.Resource), "secrets")
+}
+
+// CanI checks RBAC permissions using SelfSubjectAccessReview. Mutating verbs and all v1/secrets
+// checks bypass the cache so live RBAC revocations take effect immediately; non-secret read-only
+// verbs use a 5-minute TTL cache.
 func (d *DirectReader) CanI(ctx context.Context, ns string, gvr engine.GVR, name, verb string) (bool, error) {
 	if d.helper == nil {
 		return true, nil
 	}
-	if isMutatingVerb(verb) {
+	if isMutatingVerb(verb) || isSecretGVR(gvr) {
 		allowed, err := d.helper.CheckAccess(ctx, ns, gvr, name, verb)
 		if err != nil {
 			return false, wrapK8sError(err)
@@ -380,6 +481,106 @@ func (d *DirectReader) ApplyPatch(ctx context.Context, gvr engine.GVR, ns, name 
 	return &doc, nil
 }
 
+// Delete deletes a Kubernetes resource with optional Server-Side DryRunAll, grace period, and propagation policy.
+func (d *DirectReader) Delete(ctx context.Context, gvr engine.GVR, ns, name string, opts engine.DeleteOptions) error {
+	if d.dyn == nil {
+		return errors.New("dynamic kubernetes client is nil")
+	}
+	if strings.TrimSpace(name) == "" {
+		return errors.New("delete target name must not be empty")
+	}
+	delOpts := metav1.DeleteOptions{}
+	if opts.DryRun {
+		delOpts.DryRun = []string{metav1.DryRunAll}
+	}
+	if opts.GracePeriodSeconds != nil {
+		gp := *opts.GracePeriodSeconds
+		delOpts.GracePeriodSeconds = &gp
+	}
+	if pp := strings.TrimSpace(opts.PropagationPolicy); pp != "" {
+		var policy metav1.DeletionPropagation
+		switch strings.ToLower(pp) {
+		case "background":
+			policy = metav1.DeletePropagationBackground
+		case "foreground":
+			policy = metav1.DeletePropagationForeground
+		case "orphan":
+			policy = metav1.DeletePropagationOrphan
+		default:
+			return fmt.Errorf("invalid deletion propagation policy %q (want Background, Foreground, or Orphan)", opts.PropagationPolicy)
+		}
+		delOpts.PropagationPolicy = &policy
+	}
+	err := d.resourceClient(gvr, ns).Delete(ctx, name, delOpts)
+	return wrapK8sError(err)
+}
+
+// Create creates a Kubernetes object (with optional Server-Side DryRunAll) via the dynamic client.
+func (d *DirectReader) Create(ctx context.Context, gvr engine.GVR, ns string, obj map[string]any, dryRun bool) (*engine.ResourceDoc, error) {
+	if d.dyn == nil {
+		return nil, errors.New("dynamic kubernetes client is nil")
+	}
+	if obj == nil {
+		return nil, errors.New("create object must not be nil")
+	}
+	u := (&unstructured.Unstructured{Object: obj}).DeepCopy()
+	if ns != "" && u.GetNamespace() == "" {
+		u.SetNamespace(ns)
+	}
+	createOpts := metav1.CreateOptions{}
+	if dryRun {
+		createOpts.DryRun = []string{metav1.DryRunAll}
+	}
+	created, err := d.resourceClient(gvr, ns).Create(ctx, u, createOpts)
+	if err != nil {
+		return nil, wrapK8sError(err)
+	}
+	doc := unstructuredToDoc(gvr, created)
+	return &doc, nil
+}
+
+// EvictPod submits a policy/v1 Eviction to /api/v1/namespaces/{ns}/pods/{pod}/eviction without
+// importing the umbrella client-go/kubernetes Clientset, preserving HTTP 429 PDB responses.
+func (d *DirectReader) EvictPod(ctx context.Context, ns, pod string, gracePeriodSeconds *int64, dryRun bool) error {
+	if d.dyn == nil {
+		return errors.New("dynamic kubernetes client is nil")
+	}
+	if strings.TrimSpace(ns) == "" || strings.TrimSpace(pod) == "" {
+		return errors.New("evict pod requires non-empty namespace and pod name")
+	}
+	eviction := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "policy/v1",
+			"kind":       "Eviction",
+			"metadata": map[string]any{
+				"name":      pod,
+				"namespace": ns,
+			},
+		},
+	}
+	if gracePeriodSeconds != nil {
+		eviction.Object["deleteOptions"] = map[string]any{
+			"gracePeriodSeconds": *gracePeriodSeconds,
+		}
+	}
+	createOpts := metav1.CreateOptions{}
+	if dryRun {
+		createOpts.DryRun = []string{metav1.DryRunAll}
+	}
+	_, err := d.resourceClient(engine.GVRPods, ns).Create(ctx, eviction, createOpts, "eviction")
+	return wrapK8sError(err)
+}
+
+// EvaluatePDBBlockers implements engine.PDBEvaluator for pre-flight disruption budget checks.
+func (d *DirectReader) EvaluatePDBBlockers(ctx context.Context, gvr engine.GVR, ns, name, postApplyYAML string) ([]string, bool) {
+	return EvaluatePDBBlockers(ctx, d, gvr, ns, name, postApplyYAML)
+}
+
+// WatchRollout implements engine.RolloutWatcher using bounded rollout readiness polling.
+func (d *DirectReader) WatchRollout(ctx context.Context, gvr engine.GVR, ns, name string, minGen int64, onProgress func(engine.RolloutStatus)) *engine.RolloutStatus {
+	return WatchRolloutReadiness(ctx, d, gvr, ns, name, minGen, RolloutWatchOptions{}, onProgress)
+}
+
 func wrapK8sError(err error) error {
 	if err == nil {
 		return nil
@@ -396,10 +597,34 @@ func wrapK8sError(err error) error {
 	}
 }
 
-// Close releases idle HTTP connections held by the DirectReader. It is safe to call repeatedly.
+// Close releases idle HTTP connections, any lazy internal Hubble port-forward, and any
+// custom private-transport dialer closer held by the DirectReader. It is safe to call repeatedly.
 func (d *DirectReader) Close() {
-	if d != nil && d.httpClient != nil {
+	if d == nil {
+		return
+	}
+	d.hubbleMu.Lock()
+	pfID := d.hubblePFID
+	pfMgr := d.pfManager
+	d.hubblePFID = ""
+	d.hubblePFAddr = ""
+	d.hubblePFNamespace = ""
+	d.hubblePFServicePort = 0
+	d.hubbleMu.Unlock()
+	if pfID != "" && pfMgr != nil {
+		_ = pfMgr.Stop(pfID)
+	}
+
+	if d.httpClient != nil {
 		d.httpClient.CloseIdleConnections()
+	}
+
+	d.closeMu.Lock()
+	closer := d.dialCloser
+	d.dialCloser = nil
+	d.closeMu.Unlock()
+	if closer != nil {
+		_ = closer.Close()
 	}
 }
 

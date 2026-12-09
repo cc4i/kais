@@ -29,6 +29,8 @@ const (
 	CategoryAIAndPolicy CommandCategory = "AI & Policy"
 	// CategoryWorkspace groups local TUI layout and interaction controls.
 	CategoryWorkspace CommandCategory = "Workspace"
+	// CategoryOperations groups Tier-0 policy-gated cluster mutations and remote exec/debug/port-forward commands.
+	CategoryOperations CommandCategory = "Operations & Remote"
 )
 
 // CommandArgKind identifies Stage-2 completion behavior for a command.
@@ -94,6 +96,7 @@ var commandSpecs = []CommandSpec{
 	{Verb: "httproute", Aliases: []string{"httproutes"}, Category: CategoryResources, Usage: ":httproute [-n ns]", Summary: "HTTPRoutes (Gateway API)"},
 	{Verb: "grpcroute", Aliases: []string{"grpcroutes"}, Category: CategoryResources, Usage: ":grpcroute [-n ns]", Summary: "GRPCRoutes (Gateway API)"},
 	{Verb: "refgrant", Aliases: []string{"referencegrant", "referencegrants"}, Category: CategoryResources, Usage: ":refgrant [-n ns]", Summary: "ReferenceGrants (Gateway API)"},
+	{Verb: "helm", Aliases: []string{"helmreleases"}, Category: CategoryResources, Usage: ":helm [release] [-n ns|-A]", Summary: "Helm v3 releases & history"},
 
 	// Inspection & diagnostics
 	{Verb: "topo", Aliases: []string{"graph"}, Category: CategoryInspection, Usage: ":topo <target>", Summary: "Blast-radius topology", TakesArgs: true, ArgKind: ArgTarget},
@@ -101,7 +104,7 @@ var commandSpecs = []CommandSpec{
 	{Verb: "diagnose", Category: CategoryInspection, Usage: ":diagnose <target>", Summary: "Multi-signal diagnostics", TakesArgs: true, ArgKind: ArgTarget},
 	{Verb: "describe", Category: CategoryInspection, Usage: ":describe <target>", Summary: "Redacted summary & YAML", TakesArgs: true, ArgKind: ArgTarget},
 	{Verb: "yaml", Category: CategoryInspection, Usage: ":yaml <target>", Summary: "Redacted YAML manifest", TakesArgs: true, ArgKind: ArgTarget},
-	{Verb: "logs", Category: CategoryInspection, Usage: ":logs <target>", Summary: "Redacted pod/container logs", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "logs", Category: CategoryInspection, Usage: ":logs <target> [-f] [--timestamps] [--all-containers]", Summary: "Redacted pod/workload logs", TakesArgs: true, ArgKind: ArgTarget},
 	{Verb: "flows", Aliases: []string{"hubble"}, Category: CategoryInspection, Usage: ":flows [target] [--verdict DROPPED]", Summary: "Live Hubble eBPF flows", TakesArgs: true, ArgKind: ArgTarget},
 	{Verb: "health", Category: CategoryInspection, Usage: ":health", Summary: "Cluster health report"},
 	{Verb: "upgrade-check", Category: CategoryInspection, Usage: ":upgrade-check", Summary: "K8s upgrade readiness"},
@@ -126,6 +129,19 @@ var commandSpecs = []CommandSpec{
 	{Verb: "cols", Category: CategoryWorkspace, Usage: ":cols [+col|-col|set|reset|save]", Summary: "Customize or save table columns", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"reset", "save"}},
 	{Verb: "sort", Category: CategoryWorkspace, Usage: ":sort <col> [asc|desc]", Summary: "Sort table by column", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"asc", "desc"}},
 	{Verb: "copy", Category: CategoryWorkspace, Usage: ":copy [code|last|all|view]", Summary: "Copy pane/reply/code", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"code", "last", "all", "view"}},
+
+	// Policy-gated Tier-0 operational mutations & Phase 5 remote exec/debug/port-forward
+	{Verb: "scale", Category: CategoryOperations, Usage: ":scale <target> <0..1000>", Summary: "Scale workload replicas (propose)", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "restart", Aliases: []string{"rollout-restart"}, Category: CategoryOperations, Usage: ":restart <target>", Summary: "Rollout restart workload (propose)", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "delete", Aliases: []string{"del"}, Category: CategoryOperations, Usage: ":delete <target> [--grace-period N]", Summary: "Delete resource (propose)", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "cordon", Category: CategoryOperations, Usage: ":cordon <node>", Summary: "Mark node unschedulable (propose)", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "uncordon", Category: CategoryOperations, Usage: ":uncordon <node>", Summary: "Mark node schedulable (propose)", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "drain", Category: CategoryOperations, Usage: ":drain <node> [--ignore-daemonsets]", Summary: "Cordon & evict node pods (propose)", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "trigger", Category: CategoryOperations, Usage: ":trigger <cronjob>", Summary: "Create manual Job from CronJob", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "exec", Aliases: []string{"shell"}, Category: CategoryOperations, Usage: ":exec <pod> [-c container] [-- cmd]", Summary: "Interactive pod shell (propose)", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "attach", Category: CategoryOperations, Usage: ":attach <pod> [-c container]", Summary: "Attach to container TTY (propose)", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "debug", Category: CategoryOperations, Usage: ":debug <pod> [--image img] [--target c]", Summary: "Ephemeral debug container (propose)", TakesArgs: true, ArgKind: ArgTarget},
+	{Verb: "pf", Aliases: []string{"port-forward", "portforward"}, Category: CategoryOperations, Usage: ":pf [list|<target> <local>:<remote>|stop <id>]", Summary: "Loopback port-forward tunnels", TakesArgs: true, ArgKind: ArgTarget},
 }
 
 // CommandSpecs returns a defensive copy of the declarative ":" command registry.
@@ -561,6 +577,12 @@ func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []ca
 		if (verb == "flows" || verb == "hubble") && last == "--verdict" {
 			return stringPoolSeeds([]string{"DROPPED", "FORWARDED", "AUDIT", "ERROR"}, CategoryInspection, "Hubble flow verdict")
 		}
+		if verb == "debug" && last == "--profile" {
+			return stringPoolSeeds([]string{"restricted", "general", "netadmin"}, CategoryOperations, "Ephemeral debug security profile")
+		}
+		if (verb == "delete" || verb == "del") && last == "--propagation" {
+			return stringPoolSeeds([]string{"Background", "Foreground", "Orphan"}, CategoryOperations, "Deletion propagation policy")
+		}
 		if isValueTakingFlag(last) {
 			return nil
 		}
@@ -625,6 +647,16 @@ func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []ca
 				{text: "--target-version", desc: "Target Kubernetes minor version (e.g. 1.34)", category: sp.Category, needsSpace: true},
 			}
 		}
+		if sp.Verb == "helm" && len(posArgs) == 0 &&
+			!hasFlagInArgs(prevArgs, "-n") &&
+			!hasFlagInArgs(prevArgs, "--namespace") &&
+			!hasFlagInArgs(prevArgs, "-A") &&
+			!hasFlagInArgs(prevArgs, "--all-namespaces") {
+			return []candidateSeed{
+				{text: "-n", desc: "Namespace scope", category: CategoryResources, needsSpace: true},
+				{text: "-A", desc: "All namespaces", category: CategoryResources},
+			}
+		}
 	case ArgCtx:
 		if len(posArgs) == 0 {
 			return stringPoolSeeds(cache.Contexts, sp.Category, "Kubeconfig context")
@@ -634,8 +666,19 @@ func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []ca
 			return stringPoolSeeds(cache.Namespaces, sp.Category, "Cluster namespace")
 		}
 	case ArgTarget:
+		var seeds []candidateSeed
 		if len(posArgs) == 0 {
-			return stringPoolSeeds(cache.Targets, sp.Category, "Target resource")
+			if sp.Verb == "pf" {
+				seeds = append(seeds,
+					candidateSeed{text: "list", desc: "List active loopback port-forwards", category: sp.Category},
+					candidateSeed{text: "stop", desc: "Stop active port-forward by ID", category: sp.Category, needsSpace: true},
+				)
+			}
+			seeds = append(seeds, stringPoolSeeds(cache.Targets, sp.Category, "Target resource")...)
+		}
+		seeds = append(seeds, stage2FlagHints(sp.Verb, sp.Category, prevArgs)...)
+		if len(seeds) > 0 {
+			return seeds
 		}
 	case ArgUndo:
 		if len(posArgs) == 0 {
@@ -660,11 +703,57 @@ func lookupCommandSpec(verb string) (CommandSpec, bool) {
 	return CommandSpec{}, false
 }
 
+func stage2FlagHints(verb string, cat CommandCategory, prevArgs []string) []candidateSeed {
+	var hints []candidateSeed
+	addBool := func(flag, alias, desc string) {
+		if hasFlagInArgs(prevArgs, flag) || (alias != "" && hasFlagInArgs(prevArgs, alias)) {
+			return
+		}
+		hints = append(hints, candidateSeed{text: flag, desc: desc, category: cat})
+	}
+	addVal := func(flag, alias, desc string) {
+		if hasFlagInArgs(prevArgs, flag) || (alias != "" && hasFlagInArgs(prevArgs, alias)) {
+			return
+		}
+		hints = append(hints, candidateSeed{text: flag, desc: desc, category: cat, needsSpace: true})
+	}
+
+	switch verb {
+	case "logs":
+		addBool("-f", "--follow", "Stream live logs incrementally")
+		addBool("--follow", "-f", "Stream live logs incrementally")
+		addBool("--timestamps", "", "Prefix each line with RFC3339 timestamp")
+		addBool("--all-containers", "", "Include init/regular/ephemeral containers")
+		addVal("-c", "--container", "Select specific container")
+		addBool("-p", "--previous", "Show previous terminated container logs")
+		addVal("--since", "", "Duration window (e.g. 5m, 1h)")
+		addVal("--tail", "", "Line count tail cap")
+	case "drain":
+		addBool("--ignore-daemonsets", "", "Skip DaemonSet-managed pods")
+		addBool("--delete-emptydir-data", "", "Allow evicting pods using emptyDir")
+		addBool("--force", "", "Proceed past unmanaged pods / zero-budget PDB")
+		addVal("--timeout", "", "Drain wait timeout (e.g. 60s)")
+		addVal("--grace-period", "", "Pod termination grace seconds")
+	case "debug":
+		addVal("--image", "", "Ephemeral debug container image")
+		addVal("--target", "", "Target container process namespace")
+		addVal("--profile", "", "Security profile (restricted|general|netadmin)")
+	case "delete":
+		addVal("--grace-period", "", "Termination grace period seconds")
+		addVal("--propagation", "", "Deletion propagation (Background|Foreground|Orphan)")
+	case "exec", "attach":
+		addVal("-c", "--container", "Target container name")
+	}
+	return hints
+}
+
 func isValueTakingFlag(tok string) bool {
 	switch tok {
 	case "-n", "--namespace", "-c", "--container",
 		"--since", "--tail", "--target-version",
-		"--verdict", "--limit", "--sort", "--cols":
+		"--verdict", "--limit", "--sort", "--cols",
+		"--image", "--target", "--profile",
+		"--timeout", "--grace-period", "--propagation", "--max-pods":
 		return true
 	default:
 		return false
@@ -1035,6 +1124,32 @@ func RenderHelpCommands(theme Theme, width, maxLines int) []string {
 		lines = append(lines, fitANSICell("  "+descStyle.Render(strings.Join(chunk, "  ")), width))
 	}
 
+	appendWrappedVerbs := func(verbs []string) {
+		maxW := max(width-2, 1)
+		var lineVerbs []string
+		curW := 0
+		for _, v := range verbs {
+			addW := len(v)
+			if curW > 0 {
+				addW += 2
+			}
+			if curW > 0 && curW+addW > maxW {
+				lines = append(lines, fitANSICell("  "+descStyle.Render(strings.Join(lineVerbs, "  ")), width))
+				lineVerbs = lineVerbs[:0]
+				curW = 0
+			}
+			lineVerbs = append(lineVerbs, v)
+			if curW == 0 {
+				curW = len(v)
+			} else {
+				curW += 2 + len(v)
+			}
+		}
+		if len(lineVerbs) > 0 {
+			lines = append(lines, fitANSICell("  "+descStyle.Render(strings.Join(lineVerbs, "  ")), width))
+		}
+	}
+
 	lines = append(lines, "", catStyle.Render(fitPlainCell(string(CategoryResources), width)))
 	var resVerbs []string
 	for _, sp := range commandSpecs {
@@ -1042,28 +1157,17 @@ func RenderHelpCommands(theme Theme, width, maxLines int) []string {
 			resVerbs = append(resVerbs, sp.Verb)
 		}
 	}
-	maxW := max(width-2, 1)
-	var lineVerbs []string
-	curW := 0
-	for _, v := range resVerbs {
-		addW := len(v)
-		if curW > 0 {
-			addW += 2
-		}
-		if curW > 0 && curW+addW > maxW {
-			lines = append(lines, fitANSICell("  "+descStyle.Render(strings.Join(lineVerbs, "  ")), width))
-			lineVerbs = lineVerbs[:0]
-			curW = 0
-		}
-		lineVerbs = append(lineVerbs, v)
-		if curW == 0 {
-			curW = len(v)
-		} else {
-			curW += 2 + len(v)
+	appendWrappedVerbs(resVerbs)
+
+	var opsVerbs []string
+	for _, sp := range commandSpecs {
+		if sp.Category == CategoryOperations {
+			opsVerbs = append(opsVerbs, sp.Verb)
 		}
 	}
-	if len(lineVerbs) > 0 {
-		lines = append(lines, fitANSICell("  "+descStyle.Render(strings.Join(lineVerbs, "  ")), width))
+	if len(opsVerbs) > 0 {
+		lines = append(lines, "", catStyle.Render(fitPlainCell(string(CategoryOperations), width)))
+		appendWrappedVerbs(opsVerbs)
 	}
 
 	if maxLines > 0 && len(lines) > maxLines {

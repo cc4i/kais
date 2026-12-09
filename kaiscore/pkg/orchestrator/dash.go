@@ -19,7 +19,9 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 
 	switch sub {
 	case "sre":
-		runner := health.NewRunner(reader, ctxName)
+		snap := engine.NewSnapshotCacheReader(reader)
+		defer snap.Clear()
+		runner := health.NewRunner(snap, ctxName)
 		var (
 			rep *engine.HealthReport
 			err error
@@ -66,7 +68,7 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 			}
 		}
 		o.scrubHealthReport(rep)
-		pods, _ := reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: ns})
+		pods, _ := snap.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: ns})
 		view := engine.FormatDashSREViewWithOptions(rep, len(pods), opts, tier0Mode)
 		o.cacheFixedSortableView(ctxName, "dash-sre", view)
 		o.syncWorkspaceView(view)
@@ -196,7 +198,9 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		return view, nil
 
 	case "net":
-		rep, err := health.NewRunner(reader, ctxName).RunAnalyzers(
+		snap := engine.NewSnapshotCacheReader(reader)
+		defer snap.Clear()
+		rep, g, err := health.NewRunner(snap, ctxName).RunAnalyzersWithGraph(
 			ctx,
 			ns,
 			"networking_policy",
@@ -210,17 +214,19 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 			return nil, err
 		}
 		o.scrubHealthReport(rep)
-		g, err := graph.NewBuilder(reader).Build(ctx, ns)
-		if err != nil {
-			return nil, err
+		if g == nil {
+			g, err = graph.NewBuilder(snap).Build(ctx, ns)
+			if err != nil {
+				return nil, err
+			}
 		}
 		bv := g.NetworkOverview(ns)
 		if cmd.bottomUp {
 			bv = g.BottomUp(bv.Root)
 		}
 
-		sig := o.collectDashNetSignals(ctx, reader, ns, bv)
-		hubbleAvailable := o.detectDashNetHubble(ctx, reader)
+		sig := o.collectDashNetSignals(ctx, snap, ns)
+		hubbleAvailable := o.detectDashNetHubble(ctx, snap)
 		view := engine.FormatDashNetViewWithSignals(rep, bv, sig, hubbleAvailable, tier0Mode)
 		o.scrubDashNetView(view)
 		o.syncWorkspaceView(view)
@@ -231,24 +237,13 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 	}
 }
 
-func (o *Orchestrator) collectDashNetSignals(ctx context.Context, reader engine.ClusterReader, ns string, bv *engine.BlastRadiusView) *engine.NetworkSignals {
-	sigProv, ok := reader.(engine.NetworkTelemetryProvider)
+func (o *Orchestrator) collectDashNetSignals(ctx context.Context, reader engine.ClusterReader, ns string) *engine.NetworkSignals {
+	sigProv, ok := engine.AsNetworkTelemetryProvider(reader)
 	if !ok {
 		return nil
 	}
-	var nodeNames []string
-	if bv != nil {
-		seen := make(map[string]bool)
-		for _, n := range bv.Nodes {
-			if strings.EqualFold(n.Ref.Resource, "nodes") && strings.TrimSpace(n.Ref.Name) != "" && !seen[n.Ref.Name] {
-				seen[n.Ref.Name] = true
-				nodeNames = append(nodeNames, n.Ref.Name)
-			}
-		}
-	}
 	sig, err := sigProv.NetworkSignals(ctx, engine.NetworkSignalsQuery{
 		Namespace: ns,
-		NodeNames: nodeNames,
 	})
 	if err != nil {
 		sig = &engine.NetworkSignals{
@@ -276,7 +271,7 @@ func (o *Orchestrator) detectDashNetHubble(ctx context.Context, reader engine.Cl
 	if caps, err := reader.Capabilities(ctx); err == nil && caps != nil && caps.HubbleRelay {
 		return true
 	}
-	if hp, ok := reader.(engine.HubbleProbeProvider); ok {
+	if hp, ok := engine.AsHubbleProbeProvider(reader); ok {
 		if okProbe, err := hp.DetectHubbleRelay(ctx); err == nil && okProbe {
 			return true
 		}

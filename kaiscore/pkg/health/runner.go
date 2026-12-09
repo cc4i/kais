@@ -109,7 +109,14 @@ func (r *Runner) AnalyzerNames() []string {
 // Run executes all 17 analyzers concurrently (bounded pool), builds BlastRadiusGraph,
 // correlates incidents, and computes a 0-100 cluster health score.
 func (r *Runner) Run(ctx context.Context, ns string) (*engine.HealthReport, error) {
-	return r.runSubset(ctx, ns, r.analyzers)
+	rep, _, err := r.RunWithGraph(ctx, ns)
+	return rep, err
+}
+
+// RunWithGraph executes all 17 analyzers concurrently over an ephemeral singleflight
+// SnapshotCacheReader and returns both the HealthReport and the single built BlastRadiusGraph.
+func (r *Runner) RunWithGraph(ctx context.Context, ns string) (*engine.HealthReport, *graph.Graph, error) {
+	return r.runSubsetWithGraph(ctx, ns, r.analyzers)
 }
 
 // RunRuntime executes the runtime-focused analyzer subset for live operational triage,
@@ -125,7 +132,8 @@ func (r *Runner) RunRuntime(ctx context.Context, ns string) (*engine.HealthRepor
 			selected = append(selected, a)
 		}
 	}
-	return r.runSubset(ctx, ns, selected)
+	rep, _, err := r.runSubsetWithGraph(ctx, ns, selected)
+	return rep, err
 }
 
 // RunUpgradeReadiness executes Analyzer #13 (k8s_upgrade_readiness) directly.
@@ -159,13 +167,21 @@ func (r *Runner) RunUpgradeReadinessWithTarget(ctx context.Context, ns, targetVe
 			return nil, fmt.Errorf("target Kubernetes version %s is not an upgrade from current cluster version v%d.%d (downgrade or same-version target rejected)", analyzer.targetLabel, major, caps.Minor)
 		}
 	}
-	return r.runSubset(ctx, ns, []Analyzer{analyzer})
+	rep, _, err := r.runSubsetWithGraph(ctx, ns, []Analyzer{analyzer})
+	return rep, err
 }
 
 // RunAnalyzers executes only analyzers whose Name() matches names (or all analyzers when names is empty).
 func (r *Runner) RunAnalyzers(ctx context.Context, ns string, names ...string) (*engine.HealthReport, error) {
+	rep, _, err := r.RunAnalyzersWithGraph(ctx, ns, names...)
+	return rep, err
+}
+
+// RunAnalyzersWithGraph executes only matching analyzers (or all when names is empty) over a single
+// SnapshotCacheReader and returns both the HealthReport and the single built BlastRadiusGraph.
+func (r *Runner) RunAnalyzersWithGraph(ctx context.Context, ns string, names ...string) (*engine.HealthReport, *graph.Graph, error) {
 	if len(names) == 0 {
-		return r.Run(ctx, ns)
+		return r.RunWithGraph(ctx, ns)
 	}
 	want := make(map[string]bool, len(names))
 	for _, n := range names {
@@ -177,12 +193,20 @@ func (r *Runner) RunAnalyzers(ctx context.Context, ns string, names ...string) (
 			selected = append(selected, a)
 		}
 	}
-	return r.runSubset(ctx, ns, selected)
+	return r.runSubsetWithGraph(ctx, ns, selected)
 }
 
-func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*engine.HealthReport, error) {
+func (r *Runner) runSubsetWithGraph(ctx context.Context, ns string, list []Analyzer) (*engine.HealthReport, *graph.Graph, error) {
 	if r.reader == nil {
-		return nil, fmt.Errorf("cluster reader is nil")
+		return nil, nil, fmt.Errorf("cluster reader is nil")
+	}
+
+	// Reuse a caller-owned SnapshotCacheReader (e.g. :dash net) or wrap in an ephemeral
+	// per-run cache cleared on return so stale cluster objects never persist across runs.
+	runReader, alreadyCached := r.reader.(*engine.SnapshotCacheReader)
+	if !alreadyCached || runReader == nil {
+		runReader = engine.NewSnapshotCacheReader(r.reader)
+		defer runReader.Clear()
 	}
 
 	type result struct {
@@ -218,7 +242,7 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 				if len(candidates) == 0 {
 					continue
 				}
-				resolvedGVR, found, pErr := r.reader.PreferredGVR(ctx, candidates...)
+				resolvedGVR, found, pErr := runReader.PreferredGVR(ctx, candidates...)
 				if pErr != nil || !found {
 					sum.Status = engine.AnalyzerSkippedAPI
 					sum.Reason = fmt.Sprintf("API unavailable: %s", formatGVRGroup(candidates))
@@ -230,7 +254,7 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 				if engine.IsClusterScopedGVR(resolvedGVR) {
 					checkNS = ""
 				}
-				allowed, cErr := r.reader.CanI(ctx, checkNS, resolvedGVR, "", "list")
+				allowed, cErr := runReader.CanI(ctx, checkNS, resolvedGVR, "", "list")
 				if cErr != nil || !allowed {
 					sum.Status = engine.AnalyzerSkippedRBAC
 					sum.Reason = fmt.Sprintf("RBAC denied list on %s", resolvedGVR.String())
@@ -246,9 +270,9 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 				err        error
 			)
 			if ra, ok := a.(ReasonedAnalyzer); ok {
-				findings, passReason, err = ra.AnalyzeWithReason(ctx, r.reader, ns)
+				findings, passReason, err = ra.AnalyzeWithReason(ctx, runReader, ns)
 			} else {
-				findings, err = a.Analyze(ctx, r.reader, ns)
+				findings, err = a.Analyze(ctx, runReader, ns)
 			}
 			sum.DurationMs = time.Since(start).Milliseconds()
 			if err != nil {
@@ -299,10 +323,10 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 		return report.Findings[i].ID < report.Findings[j].ID
 	})
 
-	g, _ := graph.NewBuilder(r.reader).Build(ctx, ns)
+	g, _ := graph.NewBuilder(runReader).Build(ctx, ns)
 	report.Incidents = Correlate(report.Findings, g)
 	report.Score = ComputeScore(report.Findings)
-	return report, nil
+	return report, g, nil
 }
 
 func formatGVRGroup(candidates []engine.GVR) string {

@@ -53,21 +53,24 @@ func (e *AINotConfiguredError) Error() string {
 type Dependencies struct {
 	// ContextManager, when set, is the single owner of the active context and reader; Reader and
 	// ClusterContext are then ignored.
-	ContextManager    engine.ContextManager
-	Reader            engine.ClusterReader
-	ModelManager      engine.ModelManager
-	DecisionRouter    engine.DecisionRouter
-	DeepAgent         engine.DeepAgent
-	SkillCatalog      engine.SkillCatalogProvider
-	SessionCatalog    engine.SessionCatalogProvider
-	PolicyGate        *policy.Gate
-	Scrubber          *redact.Scrubber
-	ClusterContext    string
-	Namespace         string
-	EscalateThreshold float64
-	ViewsConfig       *config.ViewsConfig
-	K9sViews          *config.ViewsConfig
-	ViewsDir          string
+	ContextManager     engine.ContextManager
+	Reader             engine.ClusterReader
+	ModelManager       engine.ModelManager
+	DecisionRouter     engine.DecisionRouter
+	DeepAgent          engine.DeepAgent
+	SkillCatalog       engine.SkillCatalogProvider
+	SessionCatalog     engine.SessionCatalogProvider
+	PolicyGate         *policy.Gate
+	Scrubber           *redact.Scrubber
+	ClusterContext     string
+	Namespace          string
+	EscalateThreshold  float64
+	ViewsConfig        *config.ViewsConfig
+	K9sViews           *config.ViewsConfig
+	ViewsDir           string
+	RemoteExecutor     engine.RemoteExecutor
+	PortForwardManager engine.PortForwardManager
+	DefaultDebugImage  string
 }
 
 // Orchestrator owns the single shared WorkspaceState and unified Action dispatch bus.
@@ -89,6 +92,7 @@ type Orchestrator struct {
 	inFlightTurnID         uint64
 	inFlightCtx            string
 	confirmInFlight        int64
+	pendingTier0           *tier0PendingOp
 
 	viewsCfg       *config.ViewsConfig
 	k9sViews       *config.ViewsConfig
@@ -103,6 +107,8 @@ type Orchestrator struct {
 var (
 	_ engine.PaletteCacheProvider   = (*Orchestrator)(nil)
 	_ engine.SessionCatalogProvider = (*Orchestrator)(nil)
+	_ engine.LogStreamReader        = (*Orchestrator)(nil)
+	_ engine.LocalSecretDecoder     = (*Orchestrator)(nil)
 )
 
 // New constructs a centralized Orchestrator; the workspace policy mode follows PolicyGate.
@@ -247,7 +253,7 @@ func (o *Orchestrator) CachedPaletteData() engine.PaletteCache {
 	cachedRes := cloneDiscoveredResources(o.cachedResources)
 	o.mu.RUnlock()
 	if len(cachedRes) == 0 && o.deps.ContextManager == nil {
-		if drp, ok := o.deps.Reader.(engine.DiscoveredResourceProvider); ok && drp != nil {
+		if drp, ok := engine.AsDiscoveredResourceProvider(o.deps.Reader); ok {
 			cachedRes = cloneDiscoveredResources(drp.DiscoveredResources())
 		}
 	}
@@ -406,12 +412,14 @@ func (o *Orchestrator) invalidatePending(reason string) {
 	if strings.TrimSpace(reason) == "" {
 		reason = "superseded-by-new-prompt"
 	}
+	o.invalidateTier0Pending(reason)
 	if ca, ok := o.deepAgent().(engine.ConfirmationAgent); ok && ca != nil {
 		ca.InvalidatePending(reason)
 	}
 }
 
 func (o *Orchestrator) invalidatePendingIfStale(liveCtx string, liveEpoch uint64) {
+	o.invalidateTier0PendingIfStale(liveCtx, liveEpoch, "context-switched")
 	if ca, ok := o.deepAgent().(engine.ConfirmationAgent); ok && ca != nil {
 		ca.InvalidatePendingIfStale(liveCtx, liveEpoch, "context-switched")
 	}
@@ -542,6 +550,9 @@ func (o *Orchestrator) Dispatch(ctx context.Context, act engine.Action, onDelta 
 
 func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 	o.syncContext()
+	if o.hasMatchingTier0Confirm(act.Confirm.ConfirmationID) {
+		return o.confirmTier0Pending(ctx, act)
+	}
 	da := o.deepAgent()
 	confAgent, ok := da.(engine.ConfirmationAgent)
 	if !ok || confAgent == nil {
@@ -839,6 +850,45 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 	case "flows", "hubble":
 		return o.handleFlows(ctx, cmd, ns, ctxName, reader)
 
+	case "helm":
+		return o.handleHelm(ctx, cmd, ns, ctxName, reader)
+
+	case "containers":
+		return o.handleContainers(ctx, act, cmd, ns, reader)
+
+	case "drill":
+		return o.handleDrillCommand(ctx, act, cmd, ns, ctxName, reader)
+
+	case "scale":
+		return o.handleScale(ctx, act, cmd, ns, ctxName, reader)
+
+	case "restart", "rollout":
+		return o.handleRestart(ctx, act, cmd, ns, ctxName, reader)
+
+	case "delete":
+		return o.handleDelete(ctx, act, cmd, ns, ctxName, reader)
+
+	case "cordon":
+		return o.handleCordonUncordon(ctx, act, cmd, ctxName, reader, true)
+
+	case "uncordon":
+		return o.handleCordonUncordon(ctx, act, cmd, ctxName, reader, false)
+
+	case "drain":
+		return o.handleDrain(ctx, act, cmd, ctxName, reader)
+
+	case "trigger":
+		return o.handleTrigger(ctx, act, cmd, ns, ctxName, reader)
+
+	case "pf", "port-forward", "portforward", "portforwards":
+		return o.handlePortForward(ctx, act, cmd, ns, ctxName, reader)
+
+	case "exec", "attach":
+		return o.handleRemoteExecCommand(ctx, act, cmd, ns, ctxName, reader)
+
+	case "debug":
+		return o.handleRemoteDebugCommand(ctx, act, cmd, ns, ctxName, reader)
+
 	default:
 		// Tier-0 k9s resource alias fast-path (":po -n prod", ":no", ":deploy", ":svc") with 0 AI calls.
 		gvr, err := reader.ResolveGVR(ctx, cmd.verb)
@@ -880,7 +930,7 @@ func (o *Orchestrator) refreshServerVersionIfNeeded(ctx context.Context, ctxName
 	}
 	ver := strings.TrimSpace(caps.ServerVersion)
 	var discovered []engine.DiscoveredResource
-	if drp, ok := reader.(engine.DiscoveredResourceProvider); ok && drp != nil {
+	if drp, ok := engine.AsDiscoveredResourceProvider(reader); ok {
 		discovered = cloneDiscoveredResources(drp.DiscoveredResources())
 	}
 	o.mu.Lock()
@@ -1156,9 +1206,12 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 	bareDefault := rawTarget != "" && !strings.Contains(rawTarget, "/")
 	targetRef = resolveNamespacedRefIfEmpty(ctx, reader, targetRef, bareDefault)
 
-	healthRep, _ := health.NewRunner(reader, ctxName).Run(ctx, targetRef.Namespace)
+	snap := engine.NewSnapshotCacheReader(reader)
+	defer snap.Clear()
+
+	healthRep, g, _ := health.NewRunner(snap, ctxName).RunWithGraph(ctx, targetRef.Namespace)
 	o.scrubHealthReport(healthRep)
-	perfRep, perfErr := signals.NewCollector(reader, o.deps.Scrubber).AnalyzeWorkload(ctx, targetRef.Namespace, targetRef.Name)
+	perfRep, perfErr := signals.NewCollector(snap, o.deps.Scrubber).AnalyzeWorkload(ctx, targetRef.Namespace, targetRef.Name)
 	if perfErr != nil {
 		return nil, perfErr
 	}
@@ -1166,7 +1219,10 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 		perfRep.Target = targetRef
 	}
 	var bv *engine.BlastRadiusView
-	if g, gErr := graph.NewBuilder(reader).Build(ctx, targetRef.Namespace); gErr == nil {
+	if g == nil {
+		g, _ = graph.NewBuilder(snap).Build(ctx, targetRef.Namespace)
+	}
+	if g != nil {
 		bv = g.TopDown(targetRef)
 	}
 

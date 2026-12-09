@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/version"
@@ -18,13 +20,23 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
 const (
-	defaultClientQPS   = float32(30)
-	defaultClientBurst = 60
+	defaultClientQPS          = float32(30)
+	defaultClientBurst        = 60
+	legacyDiscoveryWorkers    = 8
+	maxDiscoveryResponseBytes = 16 << 20 // 16 MiB defensive cap per discovery response
+	aggregatedDiscoveryAccept = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,application/json"
 )
+
+type readerBuildOptions struct {
+	DialHook           func(ctxName string) (func(context.Context, string, string) (net.Conn, error), io.Closer, error)
+	PortForwardManager engine.PortForwardManager
+	HubbleConfig       *config.HubbleRemoteConfig
+}
 
 // NewDirectReaderFromKubeconfig builds a lean DirectReader from kubeconfig/in-cluster
 // config with QPS=30 and Burst=60 and zero umbrella kubernetes/scheme bloat.
@@ -67,25 +79,59 @@ func NewDirectReaderFromKubeconfig(kubeconfigPath, contextOverride string) (engi
 // newDirectReaderFromRESTConfig builds a lean DirectReader (QPS=30, Burst=60) that retains its
 // HTTP client so Close can release idle connections when contexts are switched.
 func newDirectReaderFromRESTConfig(restCfg *rest.Config, ctxName string) (*DirectReader, error) {
+	return newDirectReaderFromRESTConfigWithOptions(restCfg, ctxName, readerBuildOptions{})
+}
+
+func newDirectReaderFromRESTConfigWithOptions(restCfg *rest.Config, ctxName string, opts readerBuildOptions) (*DirectReader, error) {
 	cfg := rest.CopyConfig(restCfg)
 	cfg.QPS = defaultClientQPS
 	cfg.Burst = defaultClientBurst
 
+	var dialCloser io.Closer
+	if opts.DialHook != nil {
+		dialFn, closer, err := opts.DialHook(ctxName)
+		if err != nil {
+			return nil, fmt.Errorf("configure remote dialer for context %q: %w", ctxName, err)
+		}
+		if dialFn != nil {
+			cfg.Dial = dialFn
+		}
+		dialCloser = closer
+	}
+
 	httpClient, err := rest.HTTPClientFor(cfg)
 	if err != nil {
+		if dialCloser != nil {
+			_ = dialCloser.Close()
+		}
 		return nil, fmt.Errorf("create kubernetes HTTP client: %w", err)
 	}
 	dyn, err := dynamic.NewForConfigAndClient(cfg, httpClient)
 	if err != nil {
+		httpClient.CloseIdleConnections()
+		if dialCloser != nil {
+			_ = dialCloser.Close()
+		}
 		return nil, fmt.Errorf("create dynamic kubernetes client: %w", err)
 	}
 
+	streamClient := *httpClient
+	streamClient.Timeout = 0
+
 	helper := &restHelper{
-		baseURL: strings.TrimRight(cfg.Host, "/"),
-		client:  httpClient,
+		baseURL:      strings.TrimRight(cfg.Host, "/"),
+		client:       httpClient,
+		streamClient: &streamClient,
 	}
 	reader := NewDirectReader(helper, dyn, ctxName)
 	reader.httpClient = httpClient
+	reader.dialCloser = dialCloser
+	if opts.PortForwardManager != nil {
+		reader.SetPortForwardManager(opts.PortForwardManager)
+	}
+	if opts.HubbleConfig != nil {
+		reader.SetHubbleConfig(*opts.HubbleConfig)
+	}
 	return reader, nil
 }
 
@@ -95,72 +141,331 @@ type NodeProxyGetter interface {
 	NodeProxyGet(ctx context.Context, nodeName, subPath string) (io.ReadCloser, int, error)
 }
 
-// restHelper implements ClusterHelper, DiscoverySource, PodProxyGetter, and NodeProxyGetter
-// directly over rest.HTTPClientFor without importing kube-openapi or kubernetes/scheme.
+// restHelper implements ClusterHelper, DiscoverySource, ContextDiscoverySource, PodProxyGetter,
+// and NodeProxyGetter directly over rest.HTTPClientFor without importing kube-openapi or kubernetes/scheme.
 type restHelper struct {
-	baseURL string
-	client  *http.Client
+	baseURL      string
+	client       *http.Client
+	streamClient *http.Client
 }
 
-var _ NodeProxyGetter = (*restHelper)(nil)
+var (
+	_ NodeProxyGetter        = (*restHelper)(nil)
+	_ ContextDiscoverySource = (*restHelper)(nil)
+)
+
+type apiGroupDiscoveryList struct {
+	Kind       string              `json:"kind"`
+	APIVersion string              `json:"apiVersion"`
+	Items      []apiGroupDiscovery `json:"items"`
+}
+
+type apiGroupDiscovery struct {
+	Metadata struct {
+		Name string `json:"name"`
+	} `json:"metadata"`
+	Versions []apiVersionDiscovery `json:"versions"`
+}
+
+type apiVersionDiscovery struct {
+	Version   string                 `json:"version"`
+	Freshness string                 `json:"freshness"`
+	Resources []apiResourceDiscovery `json:"resources"`
+}
+
+type apiResourceDiscovery struct {
+	Resource         string                    `json:"resource"`
+	ResponseKind     *apiGroupVersionKind      `json:"responseKind"`
+	Scope            string                    `json:"scope"`
+	SingularResource string                    `json:"singularResource"`
+	Verbs            []string                  `json:"verbs"`
+	ShortNames       []string                  `json:"shortNames"`
+	Subresources     []apiSubresourceDiscovery `json:"subresources"`
+}
+
+type apiSubresourceDiscovery struct {
+	Subresource  string               `json:"subresource"`
+	ResponseKind *apiGroupVersionKind `json:"responseKind"`
+	Verbs        []string             `json:"verbs"`
+}
+
+type apiGroupVersionKind struct {
+	Group   string `json:"group"`
+	Version string `json:"version"`
+	Kind    string `json:"kind"`
+}
+
+func isAggregatedDiscoveryList(doc apiGroupDiscoveryList) bool {
+	if doc.Kind != "APIGroupDiscoveryList" {
+		return false
+	}
+	return doc.APIVersion == "apidiscovery.k8s.io/v2" || doc.APIVersion == "apidiscovery.k8s.io/v2beta1"
+}
 
 func (h *restHelper) Discovery() DiscoverySource { return h }
 
 func (h *restHelper) ServerVersion() (*version.Info, error) {
+	return h.ServerVersionContext(context.Background())
+}
+
+func (h *restHelper) ServerVersionContext(ctx context.Context) (*version.Info, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var info version.Info
-	if err := h.getJSON(context.Background(), "/version", &info); err != nil {
+	if err := h.getJSON(ctx, "/version", &info); err != nil {
 		return nil, err
 	}
 	return &info, nil
 }
 
 func (h *restHelper) ServerPreferredResources() ([]*metav1.APIResourceList, error) {
-	_, lists, err := h.ServerGroupsAndResources()
+	_, lists, err := h.ServerGroupsAndResourcesContext(context.Background())
 	return lists, err
 }
 
 func (h *restHelper) ServerGroupsAndResources() ([]*metav1.APIGroup, []*metav1.APIResourceList, error) {
-	var lists []*metav1.APIResourceList
-	var coreList metav1.APIResourceList
-	if err := h.getJSON(context.Background(), "/api/v1", &coreList); err == nil {
-		if coreList.GroupVersion == "" {
-			coreList.GroupVersion = "v1"
-		}
-		lists = append(lists, &coreList)
+	return h.ServerGroupsAndResourcesContext(context.Background())
+}
+
+// ServerGroupsAndResourcesContext attempts Kubernetes Aggregated Discovery (apidiscovery.k8s.io/v2
+// and v2beta1) in 2 concurrent requests (GET /api and GET /apis), falling back to a bounded 8-worker
+// concurrent legacy discovery pool on Kubernetes <1.26 or Stale freshness while honoring ctx.
+func (h *restHelper) ServerGroupsAndResourcesContext(ctx context.Context) ([]*metav1.APIGroup, []*metav1.APIResourceList, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	var groupList metav1.APIGroupList
-	if err := h.getJSON(context.Background(), "/apis", &groupList); err != nil {
-		return nil, lists, err
-	}
-	groups := make([]*metav1.APIGroup, 0, len(groupList.Groups))
-	for i := range groupList.Groups {
-		g := groupList.Groups[i]
-		groups = append(groups, &g)
+	var (
+		apiBody, apisBody []byte
+		apiErr, apisErr   error
+		wg                sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		apiBody, apiErr = h.getRaw(ctx, "/api", aggregatedDiscoveryAccept)
+	}()
+	go func() {
+		defer wg.Done()
+		apisBody, apisErr = h.getRaw(ctx, "/apis", aggregatedDiscoveryAccept)
+	}()
+	wg.Wait()
 
-		seenGV := make(map[string]bool, len(g.Versions)+1)
-		var groupVersions []string
-		for _, v := range g.Versions {
-			if v.GroupVersion != "" && !seenGV[v.GroupVersion] {
-				seenGV[v.GroupVersion] = true
-				groupVersions = append(groupVersions, v.GroupVersion)
+	var (
+		groups         []*metav1.APIGroup
+		lists          []*metav1.APIResourceList
+		needLegacyCore = true
+		legacyGVs      []string
+	)
+
+	if apiErr == nil && len(apiBody) > 0 {
+		var coreAgg apiGroupDiscoveryList
+		if json.Unmarshal(apiBody, &coreAgg) == nil && isAggregatedDiscoveryList(coreAgg) {
+			coreLists, staleCore := convertAggregatedCoreDiscovery(coreAgg)
+			if len(coreLists) > 0 && len(staleCore) == 0 {
+				lists = append(lists, coreLists...)
+				needLegacyCore = false
 			}
 		}
-		if g.PreferredVersion.GroupVersion != "" && !seenGV[g.PreferredVersion.GroupVersion] {
-			seenGV[g.PreferredVersion.GroupVersion] = true
-			groupVersions = append(groupVersions, g.PreferredVersion.GroupVersion)
-		}
-		for _, gv := range groupVersions {
-			var rl metav1.APIResourceList
-			if err := h.getJSON(context.Background(), "/apis/"+gv, &rl); err == nil {
-				if rl.GroupVersion == "" {
-					rl.GroupVersion = gv
+	}
+
+	if apisErr == nil && len(apisBody) > 0 {
+		var apisAgg apiGroupDiscoveryList
+		if json.Unmarshal(apisBody, &apisAgg) == nil && isAggregatedDiscoveryList(apisAgg) {
+			aggGroups, aggLists, staleGVs := convertAggregatedNamedGroups(apisAgg)
+			groups = append(groups, aggGroups...)
+			lists = append(lists, aggLists...)
+			legacyGVs = append(legacyGVs, staleGVs...)
+		} else {
+			var groupList metav1.APIGroupList
+			if err := json.Unmarshal(apisBody, &groupList); err == nil {
+				for i := range groupList.Groups {
+					g := groupList.Groups[i]
+					groups = append(groups, &g)
+					seenGV := make(map[string]bool, len(g.Versions)+1)
+					for _, v := range g.Versions {
+						if v.GroupVersion != "" && !seenGV[v.GroupVersion] {
+							seenGV[v.GroupVersion] = true
+							legacyGVs = append(legacyGVs, v.GroupVersion)
+						}
+					}
+					if g.PreferredVersion.GroupVersion != "" && !seenGV[g.PreferredVersion.GroupVersion] {
+						seenGV[g.PreferredVersion.GroupVersion] = true
+						legacyGVs = append(legacyGVs, g.PreferredVersion.GroupVersion)
+					}
 				}
-				lists = append(lists, &rl)
+			} else {
+				apisErr = err
 			}
+		}
+	}
+
+	// Build bounded legacy discovery work items (at most 8 concurrent workers).
+	type legacyJob struct {
+		path      string
+		defaultGV string
+	}
+	var jobs []legacyJob
+	if needLegacyCore {
+		jobs = append(jobs, legacyJob{path: "/api/v1", defaultGV: "v1"})
+	}
+	for _, gv := range legacyGVs {
+		jobs = append(jobs, legacyJob{path: "/apis/" + gv, defaultGV: gv})
+	}
+
+	if len(jobs) > 0 && ctx.Err() == nil {
+		fetched := make([]*metav1.APIResourceList, len(jobs))
+		workers := legacyDiscoveryWorkers
+		if len(jobs) < workers {
+			workers = len(jobs)
+		}
+		jobCh := make(chan int, len(jobs))
+		for idx := range jobs {
+			jobCh <- idx
+		}
+		close(jobCh)
+
+		var lwg sync.WaitGroup
+		lwg.Add(workers)
+		for range workers {
+			go func() {
+				defer lwg.Done()
+				for idx := range jobCh {
+					if ctx.Err() != nil {
+						return
+					}
+					j := jobs[idx]
+					var rl metav1.APIResourceList
+					if err := h.getJSON(ctx, j.path, &rl); err == nil {
+						if rl.GroupVersion == "" {
+							rl.GroupVersion = j.defaultGV
+						}
+						fetched[idx] = &rl
+					}
+				}
+			}()
+		}
+		lwg.Wait()
+
+		for _, rl := range fetched {
+			if rl != nil {
+				lists = append(lists, rl)
+			}
+		}
+	}
+
+	if len(lists) == 0 {
+		if ctx.Err() != nil {
+			return groups, nil, ctx.Err()
+		}
+		if apisErr != nil {
+			return groups, nil, apisErr
+		}
+		if apiErr != nil {
+			return groups, nil, apiErr
 		}
 	}
 	return groups, lists, nil
+}
+
+func convertAggregatedCoreDiscovery(doc apiGroupDiscoveryList) ([]*metav1.APIResourceList, []string) {
+	var lists []*metav1.APIResourceList
+	var stale []string
+	for _, item := range doc.Items {
+		if strings.TrimSpace(item.Metadata.Name) != "" {
+			continue
+		}
+		for _, ver := range item.Versions {
+			v := strings.TrimSpace(ver.Version)
+			if v == "" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(ver.Freshness), "Stale") {
+				stale = append(stale, v)
+				continue
+			}
+			lists = append(lists, convertAggregatedVersionToList(v, ver.Resources))
+		}
+	}
+	return lists, stale
+}
+
+func convertAggregatedNamedGroups(doc apiGroupDiscoveryList) ([]*metav1.APIGroup, []*metav1.APIResourceList, []string) {
+	groups := make([]*metav1.APIGroup, 0, len(doc.Items))
+	var lists []*metav1.APIResourceList
+	var stale []string
+	for _, item := range doc.Items {
+		groupName := strings.TrimSpace(item.Metadata.Name)
+		g := &metav1.APIGroup{Name: groupName}
+		for i, ver := range item.Versions {
+			v := strings.TrimSpace(ver.Version)
+			if v == "" {
+				continue
+			}
+			gv := v
+			if groupName != "" {
+				gv = groupName + "/" + v
+			}
+			gvd := metav1.GroupVersionForDiscovery{GroupVersion: gv, Version: v}
+			g.Versions = append(g.Versions, gvd)
+			if i == 0 {
+				g.PreferredVersion = gvd
+			}
+			if strings.EqualFold(strings.TrimSpace(ver.Freshness), "Stale") {
+				stale = append(stale, gv)
+				continue
+			}
+			lists = append(lists, convertAggregatedVersionToList(gv, ver.Resources))
+		}
+		if groupName != "" {
+			groups = append(groups, g)
+		}
+	}
+	return groups, lists, stale
+}
+
+func convertAggregatedVersionToList(gv string, resources []apiResourceDiscovery) *metav1.APIResourceList {
+	apiResources := make([]metav1.APIResource, 0, len(resources))
+	for _, res := range resources {
+		name := strings.TrimSpace(res.Resource)
+		if name == "" {
+			continue
+		}
+		namespaced := strings.EqualFold(strings.TrimSpace(res.Scope), "Namespaced")
+		kind := ""
+		if res.ResponseKind != nil {
+			kind = res.ResponseKind.Kind
+		}
+		apiResources = append(apiResources, metav1.APIResource{
+			Name:         name,
+			SingularName: res.SingularResource,
+			Namespaced:   namespaced,
+			Kind:         kind,
+			Verbs:        metav1.Verbs(res.Verbs),
+			ShortNames:   res.ShortNames,
+		})
+		for _, sub := range res.Subresources {
+			subName := strings.TrimSpace(sub.Subresource)
+			if subName == "" {
+				continue
+			}
+			subKind := ""
+			if sub.ResponseKind != nil {
+				subKind = sub.ResponseKind.Kind
+			}
+			apiResources = append(apiResources, metav1.APIResource{
+				Name:       name + "/" + subName,
+				Namespaced: namespaced,
+				Kind:       subKind,
+				Verbs:      metav1.Verbs(sub.Verbs),
+			})
+		}
+	}
+	return &metav1.APIResourceList{
+		GroupVersion: gv,
+		APIResources: apiResources,
+	}
 }
 
 func (h *restHelper) PodLogs(ctx context.Context, ns, pod, container string, opts engine.LogOptions) (io.ReadCloser, error) {
@@ -181,6 +486,12 @@ func (h *restHelper) PodLogs(ctx context.Context, ns, pod, container string, opt
 	if opts.Previous {
 		q.Set("previous", "true")
 	}
+	if opts.Follow {
+		q.Set("follow", "true")
+	}
+	if opts.Timestamps {
+		q.Set("timestamps", "true")
+	}
 	endpoint := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s/log", h.baseURL, url.PathEscape(ns), url.PathEscape(pod))
 	if encoded := q.Encode(); encoded != "" {
 		endpoint += "?" + encoded
@@ -189,14 +500,32 @@ func (h *restHelper) PodLogs(ctx context.Context, ns, pod, container string, opt
 	if err != nil {
 		return nil, err
 	}
-	resp, err := h.client.Do(req)
+	client := h.client
+	if opts.Follow {
+		if h.streamClient != nil {
+			client = h.streamClient
+		} else if h.client != nil && h.client.Timeout != 0 {
+			copyClient := *h.client
+			copyClient.Timeout = 0
+			client = &copyClient
+		}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("pod logs HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		msg := scrubK8sErrorText(strings.TrimSpace(string(body)))
+		switch resp.StatusCode {
+		case http.StatusForbidden:
+			return nil, fmt.Errorf("%w: pod logs HTTP %d: %s", engine.ErrForbidden, resp.StatusCode, msg)
+		case http.StatusNotFound:
+			return nil, fmt.Errorf("%w: pod logs HTTP %d: %s", engine.ErrNotFound, resp.StatusCode, msg)
+		default:
+			return nil, fmt.Errorf("pod logs HTTP %d: %s", resp.StatusCode, msg)
+		}
 	}
 	return resp.Body, nil
 }
@@ -258,21 +587,33 @@ func (h *restHelper) CheckAccess(ctx context.Context, ns string, gvr engine.GVR,
 	return out.Status.Allowed, nil
 }
 
-func (h *restHelper) getJSON(ctx context.Context, path string, dst any) error {
+func (h *restHelper) getRaw(ctx context.Context, path, accept string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.baseURL+path, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	req.Header.Set("Accept", "application/json")
+	if accept == "" {
+		accept = "application/json"
+	}
+	req.Header.Set("Accept", accept)
 	resp, err := h.client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("GET %s HTTP %d", path, resp.StatusCode)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("GET %s HTTP %d", path, resp.StatusCode)
 	}
-	return json.NewDecoder(resp.Body).Decode(dst)
+	return io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryResponseBytes))
+}
+
+func (h *restHelper) getJSON(ctx context.Context, path string, dst any) error {
+	body, err := h.getRaw(ctx, path, "application/json")
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, dst)
 }
 
 // ProxyGet performs a bounded read-only HTTP GET against a pod's proxy subresource port.

@@ -11,12 +11,20 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
+type filterTarget uint8
+
+const (
+	filterTargetCanvas filterTarget = iota
+	filterTargetKopilot
+)
+
 // CommandPaletteModel owns the ":" command input, "/" filter input, bounded session
 // command history, Stage-1/Stage-2 completion cursor, live CRD palette cache, seen namespaces,
 // and Update-managed read-only input view snapshots.
 type CommandPaletteModel struct {
 	cmdInput       textinput.Model
 	filterInput    textinput.Model
+	filterTarget   filterTarget
 	cmdHistory     CommandHistory
 	cursor         int
 	navigated      bool
@@ -277,8 +285,24 @@ func (m *Model) dispatchColonCommand(raw string, kind engine.ActionKind) (tea.Mo
 	if handled, next, cmd := m.handleLocalWorkspaceCommand(norm); handled {
 		return next, cmd
 	}
+	if m.aiStreaming && isStateMutatingTier0Command(norm) {
+		m.statusMsg = "AI stream active — press Ctrl-C to cancel first"
+		return m, nil
+	}
 	if fields := strings.Fields(strings.TrimPrefix(norm, ":")); len(fields) > 0 {
 		switch strings.ToLower(fields[0]) {
+		case "logs":
+			if hasFollowLogFlag(fields[1:]) {
+				if _, ok := m.disp.(engine.LogStreamReader); ok {
+					return m.startLogStreamFromCommand(norm)
+				}
+			}
+		case "exec", "attach", "debug":
+			if m.remoteExecutor() != nil {
+				if _, ok := m.disp.(RemoteSessionPreparer); ok {
+					return m.launchRemoteCommand(norm)
+				}
+			}
 		case "cols", "sort", "wide":
 			if m.canvas.currentView != nil && m.canvas.currentView.TableMeta != nil {
 				input := norm
@@ -310,6 +334,38 @@ func (m *Model) dispatchColonCommand(raw string, kind engine.ActionKind) (tea.Mo
 		nil,
 		true,
 	)
+}
+
+func isStateMutatingTier0Command(input string) bool {
+	fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(input), ":"))
+	if len(fields) == 0 {
+		return false
+	}
+	verb := strings.ToLower(fields[0])
+	switch verb {
+	case "ctx", "context", "contexts",
+		"model", "policy", "mode",
+		"undo", "new", "clear",
+		"scale", "restart", "delete",
+		"cordon", "uncordon", "drain", "trigger",
+		"exec", "attach", "debug":
+		return true
+	case "ns", "namespace", "namespaces", "session", "sessions":
+		return len(fields) >= 2 && !strings.HasPrefix(fields[1], "-")
+	case "pf", "port-forward", "portforward":
+		return len(fields) >= 2
+	default:
+		return false
+	}
+}
+
+func hasFollowLogFlag(args []string) bool {
+	for _, a := range args {
+		if a == "-f" || a == "--follow" {
+			return true
+		}
+	}
+	return false
 }
 
 func pickerOriginCommand(norm string) string {
@@ -467,6 +523,29 @@ func onOffLabel(v bool) string {
 }
 
 func (m *Model) handleFilterKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.palette.filterTarget == filterTargetKopilot {
+		switch action {
+		case ActionCancelInput:
+			m.kopilot.clearSearch()
+			m.palette.filterInput.SetValue("")
+			m.palette.filterTarget = filterTargetCanvas
+			m.setFocus(FocusChat)
+			return m, nil
+		case ActionSubmit:
+			m.applyKopilotSearchValue(m.palette.filterInput.Value())
+			m.palette.filterTarget = filterTargetCanvas
+			m.setFocus(FocusChat)
+			return m, nil
+		case ActionDelegateInput:
+			var cmd tea.Cmd
+			m.palette.filterInput, cmd = m.palette.filterInput.Update(msg)
+			m.applyKopilotSearchValue(m.palette.filterInput.Value())
+			return m, cmd
+		default:
+			return m, nil
+		}
+	}
+
 	switch action {
 	case ActionCancelInput:
 		m.clearFilterState()
@@ -475,18 +554,14 @@ func (m *Model) handleFilterKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mode
 		m.syncActiveResourceForView(m.canvas.currentView)
 		return m, nil
 	case ActionSubmit:
-		m.canvas.activeFilter = m.palette.filterInput.Value()
-		m.canvas.cursor = 0
-		m.canvas.invalidateAllCaches()
+		m.applyCanvasSearchValue(m.palette.filterInput.Value())
 		m.setFocus(FocusCanvas)
 		m.syncActiveResourceForView(m.canvas.currentView)
 		return m, nil
 	case ActionDelegateInput:
 		var cmd tea.Cmd
 		m.palette.filterInput, cmd = m.palette.filterInput.Update(msg)
-		m.canvas.activeFilter = m.palette.filterInput.Value()
-		m.canvas.cursor = 0
-		m.canvas.invalidateAllCaches()
+		m.applyCanvasSearchValue(m.palette.filterInput.Value())
 		m.syncActiveResourceForView(m.canvas.currentView)
 		return m, cmd
 	default:
@@ -494,17 +569,56 @@ func (m *Model) handleFilterKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mode
 	}
 }
 
+func (m *Model) applyCanvasSearchValue(val string) {
+	m.canvas.activeFilter = val
+	m.canvas.cursor = 0
+	m.canvas.searchMatchIdx = 0
+	m.canvas.invalidateAllCaches()
+	if sq := ParseSearchQuery(val); !sq.Valid() && sq.ErrorMessage() != "" {
+		m.statusMsg = SanitizeInline(sq.ErrorMessage())
+	}
+	if !m.canvas.isTableListMode() && strings.TrimSpace(val) != "" {
+		m.scrollCanvasToSearchMatch()
+	}
+}
+
+func (m *Model) applyKopilotSearchValue(val string) {
+	m.kopilot.searchQuery = val
+	m.kopilot.searchMatchIdx = 0
+	m.kopilot.preparedValid = false
+	if sq := ParseSearchQuery(val); !sq.Valid() && sq.ErrorMessage() != "" {
+		m.statusMsg = SanitizeInline(sq.ErrorMessage())
+	}
+	if strings.TrimSpace(val) != "" {
+		lm := m.currentLayout(m.effectiveHeaderWorkspace())
+		if lm.KopilotInnerW > 0 && lm.KopilotChatH > 0 {
+			lines := m.kopilot.ensurePrepared(m.aiStreaming, m.activeKopilotLabel(), lm.KopilotInnerW, m.theme, m.mdCache)
+			m.scrollKopilotToSearchMatch(len(lines), lm.KopilotChatH)
+		}
+	}
+}
+
 func (m *Model) handleOpenFilter() (tea.Model, tea.Cmd) {
-	if m.canvas.currentView == nil || m.canvas.currentView.Kind != engine.ViewDynamicTable {
-		m.statusMsg = "Filter applies to table views only"
+	if m.canvas.currentView == nil {
+		m.statusMsg = "Nothing to search"
 		return m, nil
 	}
-	sub := ClassifyDynamicTable(m.canvas.currentView)
-	if sub == TableSubModeDetailYAML {
-		m.statusMsg = "Filter applies to table views only"
-		return m, nil
+	m.palette.filterTarget = filterTargetCanvas
+	if m.canvas.isTableListMode() {
+		m.palette.filterInput.Placeholder = "filter table (col=val, !pat, /re/)..."
+	} else {
+		m.palette.filterInput.Placeholder = "search view (/re/, !pat)..."
 	}
 	m.palette.filterInput.SetValue(m.canvas.activeFilter)
+	m.palette.filterInput.CursorEnd()
+	m.setFocus(FocusFilter)
+	return m, nil
+}
+
+func (m *Model) handleOpenKopilotSearch() (tea.Model, tea.Cmd) {
+	m.palette.filterTarget = filterTargetKopilot
+	m.palette.filterInput.Placeholder = "search Kopilot transcript (/re/, !pat)..."
+	m.palette.filterInput.SetValue(m.kopilot.searchQuery)
 	m.palette.filterInput.CursorEnd()
 	m.setFocus(FocusFilter)
 	return m, nil

@@ -15,12 +15,14 @@ import (
 )
 
 type kopilotPreparedKey struct {
-	entryVersion  uint64
-	streamVersion uint64
-	aiStreaming   bool
-	kopilotLabel  string
-	width         int
-	theme         Theme
+	entryVersion   uint64
+	streamVersion  uint64
+	aiStreaming    bool
+	kopilotLabel   string
+	searchQuery    string
+	searchMatchIdx int
+	width          int
+	theme          Theme
 }
 
 type kopilotComposerKey struct {
@@ -47,6 +49,12 @@ type KopilotModel struct {
 	streamToolSteps   []toolTraceStep
 	streamVersion     uint64
 
+	// Universal "/" transcript search state.
+	searchQuery    string
+	searchMatchIdx int
+	searchMatches  []int
+	searchError    string
+
 	// Update-managed transcript & composer caches (strictly read-only inside View()).
 	preparedValid       bool
 	preparedKey         kopilotPreparedKey
@@ -70,7 +78,19 @@ func (k *KopilotModel) appendEntry(e chatEntry) {
 func (k *KopilotModel) clearEntries() {
 	k.entries = nil
 	k.scrollBack = 0
+	k.searchQuery = ""
+	k.searchMatchIdx = 0
+	k.searchMatches = nil
+	k.searchError = ""
 	k.entryVersion++
+	k.preparedValid = false
+}
+
+func (k *KopilotModel) clearSearch() {
+	k.searchQuery = ""
+	k.searchMatchIdx = 0
+	k.searchMatches = nil
+	k.searchError = ""
 	k.preparedValid = false
 }
 
@@ -188,12 +208,14 @@ func (k *KopilotModel) syncComposerSnapshot(taW, taH int, focused bool, theme Th
 
 func (k *KopilotModel) makePreparedKey(aiStreaming bool, kopilotLabel string, width int, theme Theme) kopilotPreparedKey {
 	return kopilotPreparedKey{
-		entryVersion:  k.entryVersion,
-		streamVersion: k.streamVersion,
-		aiStreaming:   aiStreaming,
-		kopilotLabel:  kopilotLabel,
-		width:         width,
-		theme:         theme,
+		entryVersion:   k.entryVersion,
+		streamVersion:  k.streamVersion,
+		aiStreaming:    aiStreaming,
+		kopilotLabel:   kopilotLabel,
+		searchQuery:    k.searchQuery,
+		searchMatchIdx: k.searchMatchIdx,
+		width:          width,
+		theme:          theme,
 	}
 }
 
@@ -209,7 +231,17 @@ func (k *KopilotModel) ensurePrepared(aiStreaming bool, kopilotLabel string, wid
 	}
 	k.preparedRenderCount++
 	k.preparedKey = key
-	k.preparedLines = k.renderTranscriptLines(aiStreaming, kopilotLabel, width, theme, mdCache)
+	lines := k.renderTranscriptLines(aiStreaming, kopilotLabel, width, theme, mdCache)
+	if q := strings.TrimSpace(k.searchQuery); q != "" {
+		hlLines, idx := ApplySearchToSelectableLines(lines, q, k.searchMatchIdx, theme)
+		k.preparedLines = hlLines
+		k.searchMatches = idx.Matches
+		k.searchError = idx.Query.ErrorMessage()
+	} else {
+		k.preparedLines = lines
+		k.searchMatches = nil
+		k.searchError = ""
+	}
 	k.preparedValid = true
 	return k.preparedLines
 }
@@ -223,7 +255,12 @@ func (k *KopilotModel) preparedLinesReadOnly(aiStreaming bool, kopilotLabel stri
 	if k.preparedValid && k.preparedKey == key {
 		return k.preparedLines
 	}
-	return k.renderTranscriptLines(aiStreaming, kopilotLabel, width, theme, mdCache)
+	lines := k.renderTranscriptLines(aiStreaming, kopilotLabel, width, theme, mdCache)
+	if q := strings.TrimSpace(k.searchQuery); q != "" {
+		hlLines, _ := ApplySearchToSelectableLines(lines, q, k.searchMatchIdx, theme)
+		return hlLines
+	}
+	return lines
 }
 
 func (k *KopilotModel) maxScrollBack(aiStreaming bool, kopilotLabel string, innerW, transH int, theme Theme, mdCache *MarkdownCache) int {
@@ -866,6 +903,11 @@ func (m *Model) handleChatKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model,
 	case ActionCopy:
 		return m.handleCopyAction()
 	case ActionBlurToCanvas:
+		if strings.TrimSpace(m.kopilot.searchQuery) != "" {
+			m.kopilot.clearSearch()
+			m.statusMsg = "Kopilot search cleared"
+			return m, nil
+		}
 		m.setFocus(FocusCanvas)
 		return m, nil
 	case ActionSwitchFocus:
@@ -920,6 +962,22 @@ func (m *Model) handleChatKey(action KeyAction, msg tea.KeyPressMsg) (tea.Model,
 			SessionID: m.sessionID,
 		})
 	case ActionDelegateInput:
+		if m.kopilot.chatInput.Value() == "" {
+			keyStr := msg.String()
+			if keyStr == "/" && len(m.kopilot.entries) > 0 {
+				return m.handleOpenKopilotSearch()
+			}
+			if strings.TrimSpace(m.kopilot.searchQuery) != "" {
+				switch keyStr {
+				case "n":
+					m.jumpKopilotSearchMatch(1)
+					return m, nil
+				case "N", "shift+n":
+					m.jumpKopilotSearchMatch(-1)
+					return m, nil
+				}
+			}
+		}
 		var cmd tea.Cmd
 		m.kopilot.chatInput, cmd = m.kopilot.chatInput.Update(msg)
 		return m, cmd
@@ -1006,11 +1064,22 @@ func (m *Model) renderKopilotInner(innerW, innerH int, pal Palette) []string {
 	out := make([]string, 0, innerH)
 	if sessHeaderH > 0 {
 		prefix := "Session: " + SanitizeInline(m.sessionID)
-		var text string
+		var suffix string
+		if q := strings.TrimSpace(m.kopilot.searchQuery); q != "" {
+			idx := SearchIndex{
+				Query:   ParseSearchQuery(q),
+				Matches: m.kopilot.searchMatches,
+				Current: m.kopilot.searchMatchIdx,
+			}
+			suffix = fmt.Sprintf(" · /%s %s", clipWithEllipsis(SanitizeInline(q), max(innerW/4, 6)), idx.Indicator())
+		}
 		if back > 0 {
-			suffix := fmt.Sprintf(" · ↑%d", back)
+			suffix += fmt.Sprintf(" · ↑%d", back)
+		}
+		var text string
+		if suffix != "" {
 			if sufW := lipgloss.Width(suffix); sufW >= innerW {
-				text = fitPlainCell(fmt.Sprintf("↑%d", back), innerW)
+				text = fitPlainCell(strings.TrimPrefix(suffix, " · "), innerW)
 			} else {
 				head := clipWithEllipsis(prefix, innerW-sufW)
 				text = fitPlainCell(head+suffix, innerW)
@@ -1078,6 +1147,46 @@ func (m *Model) activeKopilotLabel() string {
 		}
 	}
 	return strings.TrimSpace(SanitizeInline(m.s2Label))
+}
+
+func (m *Model) jumpKopilotSearchMatch(delta int) {
+	if strings.TrimSpace(m.kopilot.searchQuery) == "" {
+		return
+	}
+	lm := m.currentLayout(m.effectiveHeaderWorkspace())
+	if lm.KopilotInnerW <= 0 || lm.KopilotChatH <= 0 {
+		return
+	}
+	lines := m.kopilot.ensurePrepared(m.aiStreaming, m.activeKopilotLabel(), lm.KopilotInnerW, m.theme, m.mdCache)
+	n := len(m.kopilot.searchMatches)
+	if n == 0 {
+		if m.kopilot.searchError != "" {
+			m.statusMsg = SanitizeInline(m.kopilot.searchError)
+		} else {
+			m.statusMsg = "No matches in Kopilot transcript"
+		}
+		return
+	}
+	next := (m.kopilot.searchMatchIdx + delta) % n
+	if next < 0 {
+		next += n
+	}
+	m.kopilot.searchMatchIdx = next
+	m.kopilot.preparedValid = false
+	m.scrollKopilotToSearchMatch(len(lines), lm.KopilotChatH)
+	m.statusMsg = fmt.Sprintf("Kopilot match %d/%d", next+1, n)
+}
+
+func (m *Model) scrollKopilotToSearchMatch(totalLines, transH int) {
+	if len(m.kopilot.searchMatches) == 0 || transH <= 0 {
+		return
+	}
+	idx := clampIndex(m.kopilot.searchMatchIdx, len(m.kopilot.searchMatches))
+	lineIdx := m.kopilot.searchMatches[idx]
+	maxBack := max(totalLines-transH, 0)
+	targetTop := max(lineIdx-transH/3, 0)
+	targetBack := max(totalLines-transH-targetTop, 0)
+	m.kopilot.scrollBack = min(max(targetBack, 0), maxBack)
 }
 
 func wrapPlainLinesWithMeta(text string, width int) []SelectableLine {

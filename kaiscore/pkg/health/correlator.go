@@ -94,7 +94,7 @@ func Correlate(findings []engine.Finding, g *graph.Graph) []engine.Incident {
 
 func isWorkloadChildResource(resource string) bool {
 	switch strings.ToLower(strings.TrimSpace(resource)) {
-	case "pods", "replicasets":
+	case "pods", "replicasets", "jobs":
 		return true
 	default:
 		return false
@@ -103,11 +103,15 @@ func isWorkloadChildResource(resource string) bool {
 
 func isWorkloadControllerResource(resource string) bool {
 	switch strings.ToLower(strings.TrimSpace(resource)) {
-	case "deployments", "statefulsets", "daemonsets":
+	case "deployments", "statefulsets", "daemonsets", "cronjobs":
 		return true
 	default:
 		return false
 	}
+}
+
+func isJobResource(resource string) bool {
+	return strings.EqualFold(strings.TrimSpace(resource), "jobs")
 }
 
 func findOwningWorkloadController(start engine.ResourceRef, up *engine.BlastRadiusView) (engine.ResourceRef, bool) {
@@ -128,6 +132,7 @@ func findOwningWorkloadController(start engine.ResourceRef, up *engine.BlastRadi
 	visited := map[string]bool{startID: true}
 	queue := []string{startID}
 	var controllers []engine.ResourceRef
+	var jobOwners []engine.ResourceRef
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -136,18 +141,27 @@ func findOwningWorkloadController(start engine.ResourceRef, up *engine.BlastRadi
 				continue
 			}
 			visited[parentID] = true
-			if n, ok := nodesByID[parentID]; ok && isWorkloadControllerResource(n.Ref.Resource) {
-				controllers = append(controllers, n.Ref)
-				continue
+			if n, ok := nodesByID[parentID]; ok {
+				if isWorkloadControllerResource(n.Ref.Resource) {
+					controllers = append(controllers, n.Ref)
+					continue
+				}
+				if isJobResource(n.Ref.Resource) {
+					jobOwners = append(jobOwners, n.Ref)
+				}
 			}
 			queue = append(queue, parentID)
 		}
 	}
-	if len(controllers) == 0 {
-		return engine.ResourceRef{}, false
+	if len(controllers) > 0 {
+		sort.Slice(controllers, func(i, j int) bool { return graph.NodeID(controllers[i]) < graph.NodeID(controllers[j]) })
+		return controllers[0], true
 	}
-	sort.Slice(controllers, func(i, j int) bool { return graph.NodeID(controllers[i]) < graph.NodeID(controllers[j]) })
-	return controllers[0], true
+	if len(jobOwners) > 0 {
+		sort.Slice(jobOwners, func(i, j int) bool { return graph.NodeID(jobOwners[i]) < graph.NodeID(jobOwners[j]) })
+		return jobOwners[0], true
+	}
+	return engine.ResourceRef{}, false
 }
 
 // ComputeScore calculates a deterministic 0-100 cluster health score with per-analyzer

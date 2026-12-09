@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -63,10 +64,38 @@ type rawConfig struct {
 	MCP         rawMCPConfig         `yaml:"mcp"`
 	K9sFallback rawK9sFallbackConfig `yaml:"k9sFallback"`
 	UI          rawUIConfig          `yaml:"ui"`
+	Remote      rawRemoteConfig      `yaml:"remote"`
 }
 
 type rawUIConfig struct {
 	Mouse *bool `yaml:"mouse"`
+}
+
+type rawRemoteConfig struct {
+	DefaultDebugImage string                            `yaml:"defaultDebugImage"`
+	Hubble            rawHubbleRemoteConfig             `yaml:"hubble"`
+	Contexts          map[string]rawRemoteContextConfig `yaml:"contexts"`
+}
+
+type rawHubbleRemoteConfig struct {
+	AutoPortForward    *bool  `yaml:"autoPortForward"`
+	TLS                bool   `yaml:"tls"`
+	AutoCerts          bool   `yaml:"autoCerts"`
+	CAFile             string `yaml:"caFile"`
+	CertFile           string `yaml:"certFile"`
+	KeyFile            string `yaml:"keyFile"`
+	ServerName         string `yaml:"serverName"`
+	InsecureSkipVerify bool   `yaml:"insecureSkipVerify"`
+}
+
+type rawRemoteContextConfig struct {
+	Transport      string                 `yaml:"transport"`
+	TimeoutSeconds *int                   `yaml:"timeoutSeconds"`
+	SSH            *SSHTransportConfig    `yaml:"ssh"`
+	SOCKS5         *SOCKS5TransportConfig `yaml:"socks5"`
+	GCPIAP         *GCPIAPConfig          `yaml:"gcpIAP"`
+	AWSSSM         *AWSSSMConfig          `yaml:"awsSSM"`
+	Tailscale      *TailscaleConfig       `yaml:"tailscale"`
 }
 
 type rawMCPConfig struct {
@@ -159,6 +188,9 @@ func Load(opts LoadOptions) (*Config, error) {
 		if err := validateAirgappedMCPServers(cfg.MCP.Servers); err != nil {
 			return nil, err
 		}
+		if err := validateAirgappedRemote(cfg.Remote); err != nil {
+			return nil, err
+		}
 	}
 
 	if opts.AutoBootstrap && len(cfg.AI.Profiles) == 0 {
@@ -200,6 +232,12 @@ func defaultConfig() *Config {
 		},
 		UI: UIConfig{
 			Mouse: true,
+		},
+		Remote: RemoteConfig{
+			Hubble: HubbleRemoteConfig{
+				AutoPortForward: true,
+			},
+			Contexts: map[string]RemoteContextConfig{},
 		},
 	}
 }
@@ -302,6 +340,12 @@ func parseAndValidateYAML(data []byte, cfg *Config) error {
 	if raw.UI.Mouse != nil {
 		cfg.UI.Mouse = *raw.UI.Mouse
 	}
+
+	remoteCfg, err := parseAndValidateRemote(raw.Remote, cfg.AI.Profiles, cfg.MCP.DeveloperKnowledge.APIKeyEnv)
+	if err != nil {
+		return err
+	}
+	cfg.Remote = remoteCfg
 
 	return nil
 }
@@ -919,6 +963,444 @@ func WriteStarterConfig(dir string, force bool) (string, error) {
 		return "", fmt.Errorf("replace %s: %w", target, err)
 	}
 	return target, nil
+}
+
+var (
+	reSSHUser       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	reHostnameLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+	reDebugImageRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$`)
+)
+
+// ParseSSHEndpoint parses and validates an SSH [user@]host[:port] endpoint,
+// rejecting cloud metadata/unspecified hosts, control characters, and out-of-range ports.
+func ParseSSHEndpoint(raw string) (user, host, port string, err error) {
+	if containsCRLFNUL(raw) {
+		return "", "", "", errors.New("SSH endpoint must not contain CR, LF, or NUL characters")
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", "", errors.New("SSH endpoint must not be empty")
+	}
+	if strings.ContainsAny(s, " \t") {
+		return "", "", "", errors.New("SSH endpoint must not contain whitespace")
+	}
+	hostPort := s
+	if u, rest, hasUser := strings.Cut(s, "@"); hasUser {
+		if !reSSHUser.MatchString(u) {
+			return "", "", "", fmt.Errorf("invalid SSH username %q", u)
+		}
+		if strings.Contains(rest, "@") {
+			return "", "", "", errors.New("SSH endpoint must contain at most one '@'")
+		}
+		user = u
+		hostPort = rest
+	}
+	if hostPort == "" {
+		return "", "", "", errors.New("SSH endpoint missing host")
+	}
+
+	switch {
+	case strings.HasPrefix(hostPort, "["):
+		if strings.Contains(hostPort, "]:") {
+			h, p, splitErr := net.SplitHostPort(hostPort)
+			if splitErr != nil {
+				return "", "", "", fmt.Errorf("invalid SSH host:port: %w", splitErr)
+			}
+			host, port = h, p
+		} else if strings.HasSuffix(hostPort, "]") {
+			host = hostPort[1 : len(hostPort)-1]
+			port = "22"
+		} else {
+			return "", "", "", errors.New("invalid bracketed IPv6 SSH endpoint")
+		}
+	case strings.Count(hostPort, ":") == 1:
+		h, p, splitErr := net.SplitHostPort(hostPort)
+		if splitErr != nil {
+			return "", "", "", fmt.Errorf("invalid SSH host:port: %w", splitErr)
+		}
+		host, port = h, p
+	case strings.Count(hostPort, ":") == 0:
+		host = hostPort
+		port = "22"
+	default:
+		if _, parseErr := netip.ParseAddr(hostPort); parseErr != nil {
+			return "", "", "", errors.New("invalid IPv6 SSH endpoint (wrap host:port in brackets)")
+		}
+		host = hostPort
+		port = "22"
+	}
+
+	if err := validateRemoteHost("SSH host", host); err != nil {
+		return "", "", "", err
+	}
+	if err := validatePortString(port); err != nil {
+		return "", "", "", err
+	}
+	return user, host, port, nil
+}
+
+func validatePortString(port string) error {
+	p, err := strconv.Atoi(strings.TrimSpace(port))
+	if err != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("port %q must be between 1 and 65535", port)
+	}
+	return nil
+}
+
+func validateRemoteHost(label, host string) error {
+	if containsCRLFNUL(host) {
+		return fmt.Errorf("%s must not contain CR, LF, or NUL characters", label)
+	}
+	h := normalizeHost(host)
+	if h == "" {
+		return fmt.Errorf("%s must not be empty", label)
+	}
+	if strings.HasPrefix(h, "-") {
+		return fmt.Errorf("%s %q must not start with '-'", label, host)
+	}
+	if IsCloudMetadataHost(h) {
+		return fmt.Errorf("%s %q targets a blocked cloud metadata or unspecified address", label, host)
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return nil
+	}
+	labels := strings.Split(h, ".")
+	for _, lbl := range labels {
+		if !reHostnameLabel.MatchString(lbl) {
+			return fmt.Errorf("%s %q is not a valid IP or hostname", label, host)
+		}
+	}
+	return nil
+}
+
+func expandHomePath(p string) (string, error) {
+	cleaned := strings.TrimSpace(p)
+	if strings.HasPrefix(cleaned, "~/") || cleaned == "~" {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", errors.New("cannot resolve user home directory for '~' path")
+		}
+		if cleaned == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, cleaned[2:]), nil
+	}
+	return cleaned, nil
+}
+
+func validateRemoteFilePath(field, rawPath string, requirePrivateMode0600 bool) (string, error) {
+	if containsCRLFNUL(rawPath) {
+		return "", &ValidationError{Field: field, Message: "path must not contain CR, LF, or NUL characters"}
+	}
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", nil
+	}
+	expanded, err := expandHomePath(trimmed)
+	if err != nil {
+		return "", &ValidationError{Field: field, Message: err.Error()}
+	}
+	info, err := os.Lstat(expanded)
+	if err != nil {
+		return "", &ValidationError{Field: field, Message: fmt.Sprintf("cannot inspect file %q: %v", trimmed, err)}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", &ValidationError{Field: field, Message: fmt.Sprintf("symlink %q is not permitted", trimmed)}
+	}
+	if !info.Mode().IsRegular() {
+		return "", &ValidationError{Field: field, Message: fmt.Sprintf("path %q must be a regular file", trimmed)}
+	}
+	if requirePrivateMode0600 && info.Mode().Perm()&0o077 != 0 {
+		return "", &ValidationError{Field: field, Message: fmt.Sprintf("private key %q has permissive mode %#o (require 0600 or stricter)", trimmed, info.Mode().Perm())}
+	}
+	return expanded, nil
+}
+
+func parseAndValidateRemote(raw rawRemoteConfig, profiles map[string]engine.ModelProfile, devKnowledgeAPIKeyEnv string) (RemoteConfig, error) {
+	out := RemoteConfig{
+		Hubble: HubbleRemoteConfig{
+			AutoPortForward:    true,
+			TLS:                raw.Hubble.TLS,
+			AutoCerts:          raw.Hubble.AutoCerts,
+			ServerName:         strings.TrimSpace(raw.Hubble.ServerName),
+			InsecureSkipVerify: raw.Hubble.InsecureSkipVerify,
+		},
+		Contexts: map[string]RemoteContextConfig{},
+	}
+
+	if img := strings.TrimSpace(raw.DefaultDebugImage); img != "" {
+		if containsCRLFNUL(raw.DefaultDebugImage) || !reDebugImageRef.MatchString(img) {
+			return RemoteConfig{}, &ValidationError{Field: "remote.defaultDebugImage", Message: fmt.Sprintf("invalid debug container image reference %q", img)}
+		}
+		out.DefaultDebugImage = img
+	}
+
+	if raw.Hubble.AutoPortForward != nil {
+		out.Hubble.AutoPortForward = *raw.Hubble.AutoPortForward
+	}
+	if containsCRLFNUL(raw.Hubble.ServerName) || strings.ContainsAny(out.Hubble.ServerName, " \t") {
+		return RemoteConfig{}, &ValidationError{Field: "remote.hubble.serverName", Message: "invalid TLS serverName"}
+	}
+	var err error
+	if out.Hubble.CAFile, err = validateRemoteFilePath("remote.hubble.caFile", raw.Hubble.CAFile, false); err != nil {
+		return RemoteConfig{}, err
+	}
+	if out.Hubble.CertFile, err = validateRemoteFilePath("remote.hubble.certFile", raw.Hubble.CertFile, false); err != nil {
+		return RemoteConfig{}, err
+	}
+	if out.Hubble.KeyFile, err = validateRemoteFilePath("remote.hubble.keyFile", raw.Hubble.KeyFile, true); err != nil {
+		return RemoteConfig{}, err
+	}
+	if (out.Hubble.CertFile == "") != (out.Hubble.KeyFile == "") {
+		return RemoteConfig{}, &ValidationError{Field: "remote.hubble", Message: "certFile and keyFile must both be configured together for mTLS"}
+	}
+
+	if len(raw.Contexts) == 0 {
+		return out, nil
+	}
+
+	configuredSecretEnvs := make(map[string]struct{}, len(profiles)+1)
+	for _, prof := range profiles {
+		if k := strings.ToUpper(strings.TrimSpace(prof.APIKeyEnv)); k != "" {
+			configuredSecretEnvs[k] = struct{}{}
+		}
+	}
+	if k := strings.ToUpper(strings.TrimSpace(devKnowledgeAPIKeyEnv)); k != "" {
+		configuredSecretEnvs[k] = struct{}{}
+	}
+
+	ctxNames := make([]string, 0, len(raw.Contexts))
+	for name := range raw.Contexts {
+		ctxNames = append(ctxNames, name)
+	}
+	sort.Strings(ctxNames)
+
+	for _, name := range ctxNames {
+		rc := raw.Contexts[name]
+		prefix := fmt.Sprintf("remote.contexts.%s", name)
+		timeout := DefaultRemoteTimeoutSeconds
+		if rc.TimeoutSeconds != nil {
+			if *rc.TimeoutSeconds < 1 || *rc.TimeoutSeconds > 60 {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".timeoutSeconds", Message: "must be between 1 and 60"}
+			}
+			timeout = *rc.TimeoutSeconds
+		}
+
+		if err := validateTransportBlockExclusivity(prefix, rc); err != nil {
+			return RemoteConfig{}, err
+		}
+
+		parsed := RemoteContextConfig{
+			Transport:      rc.Transport,
+			TimeoutSeconds: timeout,
+		}
+		switch rc.Transport {
+		case RemoteTransportDirect:
+		case RemoteTransportSSH:
+			sshCfg := *rc.SSH
+			if _, _, _, pErr := ParseSSHEndpoint(sshCfg.Bastion); pErr != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".ssh.bastion", Message: pErr.Error()}
+			}
+			sshCfg.Bastion = strings.TrimSpace(sshCfg.Bastion)
+			if len(sshCfg.JumpHosts) > 0 {
+				jumps := make([]string, len(sshCfg.JumpHosts))
+				for i, jh := range sshCfg.JumpHosts {
+					if _, _, _, pErr := ParseSSHEndpoint(jh); pErr != nil {
+						return RemoteConfig{}, &ValidationError{Field: fmt.Sprintf("%s.ssh.jumpHosts[%d]", prefix, i), Message: pErr.Error()}
+					}
+					jumps[i] = strings.TrimSpace(jh)
+				}
+				sshCfg.JumpHosts = jumps
+			}
+			if sshCfg.IdentityFile, err = validateRemoteFilePath(prefix+".ssh.identityFile", sshCfg.IdentityFile, true); err != nil {
+				return RemoteConfig{}, err
+			}
+			if sshCfg.KnownHostsFile, err = validateRemoteFilePath(prefix+".ssh.knownHostsFile", sshCfg.KnownHostsFile, false); err != nil {
+				return RemoteConfig{}, err
+			}
+			parsed.SSH = &sshCfg
+		case RemoteTransportSOCKS5:
+			s5 := *rc.SOCKS5
+			s5.Address = strings.TrimSpace(s5.Address)
+			h, p, splitErr := net.SplitHostPort(s5.Address)
+			if splitErr != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".socks5.address", Message: fmt.Sprintf("invalid host:port %q", s5.Address)}
+			}
+			if err := validateRemoteHost("SOCKS5 host", h); err != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".socks5.address", Message: err.Error()}
+			}
+			if err := validatePortString(p); err != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".socks5.address", Message: err.Error()}
+			}
+			if uEnv := strings.TrimSpace(s5.UsernameEnv); uEnv != "" {
+				if err := validateMCPEnvRef(prefix+".socks5.usernameEnv", uEnv, configuredSecretEnvs); err != nil {
+					return RemoteConfig{}, err
+				}
+				s5.UsernameEnv = uEnv
+			}
+			if pEnv := strings.TrimSpace(s5.PasswordEnv); pEnv != "" {
+				if err := validateMCPEnvRef(prefix+".socks5.passwordEnv", pEnv, configuredSecretEnvs); err != nil {
+					return RemoteConfig{}, err
+				}
+				s5.PasswordEnv = pEnv
+			}
+			parsed.SOCKS5 = &s5
+		case RemoteTransportGCPIAP:
+			iap := *rc.GCPIAP
+			if containsCRLFNUL(iap.Project) || containsCRLFNUL(iap.Zone) || containsCRLFNUL(iap.Instance) {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".gcpIAP", Message: "fields must not contain CR, LF, or NUL"}
+			}
+			if iap.RemotePort < 1 || iap.RemotePort > 65535 {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".gcpIAP.remotePort", Message: "must be between 1 and 65535"}
+			}
+			parsed.GCPIAP = &iap
+		case RemoteTransportAWSSSM:
+			ssm := *rc.AWSSSM
+			if containsCRLFNUL(ssm.Target) || containsCRLFNUL(ssm.RemoteHost) || containsCRLFNUL(ssm.Region) || containsCRLFNUL(ssm.Profile) {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".awsSSM", Message: "fields must not contain CR, LF, or NUL"}
+			}
+			if err := validateRemoteHost("awsSSM.remoteHost", ssm.RemoteHost); err != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".awsSSM.remoteHost", Message: err.Error()}
+			}
+			if ssm.RemotePort < 1 || ssm.RemotePort > 65535 {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".awsSSM.remotePort", Message: "must be between 1 and 65535"}
+			}
+			if strings.HasPrefix(ssm.Profile, "-") {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".awsSSM.profile", Message: "profile must not start with '-'"}
+			}
+			parsed.AWSSSM = &ssm
+		case RemoteTransportTailscale:
+			ts := TailscaleConfig{SOCKS5Addr: DefaultTailscaleSOCKS5Addr}
+			if rc.Tailscale != nil && strings.TrimSpace(rc.Tailscale.SOCKS5Addr) != "" {
+				ts.SOCKS5Addr = strings.TrimSpace(rc.Tailscale.SOCKS5Addr)
+			}
+			h, p, splitErr := net.SplitHostPort(ts.SOCKS5Addr)
+			if splitErr != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".tailscale.socks5Addr", Message: fmt.Sprintf("invalid host:port %q", ts.SOCKS5Addr)}
+			}
+			if !isStrictLoopbackHost(h) {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".tailscale.socks5Addr", Message: fmt.Sprintf("host %q must be loopback (127.0.0.1, ::1, or localhost)", h)}
+			}
+			if err := validatePortString(p); err != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".tailscale.socks5Addr", Message: err.Error()}
+			}
+			parsed.Tailscale = &ts
+		default:
+			return RemoteConfig{}, &ValidationError{Field: prefix + ".transport", Message: fmt.Sprintf("unsupported remote transport %q", rc.Transport)}
+		}
+		out.Contexts[name] = parsed
+	}
+	return out, nil
+}
+
+func validateTransportBlockExclusivity(prefix string, rc rawRemoteContextConfig) error {
+	hasSSH := rc.SSH != nil
+	hasS5 := rc.SOCKS5 != nil
+	hasIAP := rc.GCPIAP != nil
+	hasSSM := rc.AWSSSM != nil
+	hasTS := rc.Tailscale != nil
+
+	switch rc.Transport {
+	case RemoteTransportDirect:
+		if hasSSH || hasS5 || hasIAP || hasSSM || hasTS {
+			return &ValidationError{Field: prefix, Message: "direct transport must not configure transport-specific sub-blocks"}
+		}
+	case RemoteTransportSSH:
+		if !hasSSH {
+			return &ValidationError{Field: prefix + ".ssh", Message: "ssh transport requires ssh configuration"}
+		}
+		if hasS5 || hasIAP || hasSSM || hasTS {
+			return &ValidationError{Field: prefix, Message: "ssh transport must not configure non-ssh sub-blocks"}
+		}
+	case RemoteTransportSOCKS5:
+		if !hasS5 {
+			return &ValidationError{Field: prefix + ".socks5", Message: "socks5 transport requires socks5 configuration"}
+		}
+		if hasSSH || hasIAP || hasSSM || hasTS {
+			return &ValidationError{Field: prefix, Message: "socks5 transport must not configure non-socks5 sub-blocks"}
+		}
+	case RemoteTransportGCPIAP:
+		if !hasIAP {
+			return &ValidationError{Field: prefix + ".gcpIAP", Message: "gcp-iap transport requires gcpIAP configuration"}
+		}
+		if hasSSH || hasS5 || hasSSM || hasTS {
+			return &ValidationError{Field: prefix, Message: "gcp-iap transport must not configure non-gcpIAP sub-blocks"}
+		}
+	case RemoteTransportAWSSSM:
+		if !hasSSM {
+			return &ValidationError{Field: prefix + ".awsSSM", Message: "aws-ssm transport requires awsSSM configuration"}
+		}
+		if hasSSH || hasS5 || hasIAP || hasTS {
+			return &ValidationError{Field: prefix, Message: "aws-ssm transport must not configure non-awsSSM sub-blocks"}
+		}
+	case RemoteTransportTailscale:
+		if hasSSH || hasS5 || hasIAP || hasSSM {
+			return &ValidationError{Field: prefix, Message: "tailscale transport must not configure non-tailscale sub-blocks"}
+		}
+	}
+	return nil
+}
+
+func isStrictLoopbackHost(host string) bool {
+	h := normalizeHost(host)
+	if h == "" || IsCloudMetadataHost(h) {
+		return false
+	}
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.WithZone("").Unmap().IsLoopback()
+}
+
+func validateAirgappedRemote(remote RemoteConfig) error {
+	if len(remote.Contexts) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(remote.Contexts))
+	for name := range remote.Contexts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		rc := remote.Contexts[name]
+		switch rc.Transport {
+		case RemoteTransportGCPIAP, RemoteTransportAWSSSM:
+			return &AirgappedViolationError{
+				Profile:  "remote:" + name,
+				Endpoint: rc.Transport,
+				Reason:   fmt.Sprintf("cloud tunnel transport %q is blocked in --airgapped mode", rc.Transport),
+			}
+		case RemoteTransportSSH:
+			if rc.SSH == nil {
+				continue
+			}
+			endpoints := append([]string{rc.SSH.Bastion}, rc.SSH.JumpHosts...)
+			for _, ep := range endpoints {
+				_, host, _, err := ParseSSHEndpoint(ep)
+				if err != nil || !IsAllowedAirgappedHost(host) {
+					return &AirgappedViolationError{
+						Profile:  "remote:" + name,
+						Endpoint: host,
+						Reason:   fmt.Sprintf("SSH host %q is not localhost, loopback, RFC1918/ULA private IP, or .local/.internal", host),
+					}
+				}
+			}
+		case RemoteTransportSOCKS5:
+			if rc.SOCKS5 == nil {
+				continue
+			}
+			host, _, err := net.SplitHostPort(rc.SOCKS5.Address)
+			if err != nil || !IsAllowedAirgappedHost(host) {
+				return &AirgappedViolationError{
+					Profile:  "remote:" + name,
+					Endpoint: host,
+					Reason:   fmt.Sprintf("SOCKS5 host %q is not localhost, loopback, RFC1918/ULA private IP, or .local/.internal", host),
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func validateAirgappedMCPServers(servers []MCPServerConfig) error {

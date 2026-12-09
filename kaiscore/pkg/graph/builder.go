@@ -69,6 +69,8 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 	statefulSets, _ := b.reader.List(ctx, engine.GVRStatefulSets, opts)
 	daemonSets, _ := b.reader.List(ctx, engine.GVRDaemonSets, opts)
 	replicaSets, _ := b.reader.List(ctx, engine.GVRReplicaSets, opts)
+	cronJobs, _ := b.reader.List(ctx, engine.GVRCronJobs, opts)
+	jobs, _ := b.reader.List(ctx, engine.GVRJobs, opts)
 	pods, _ := b.reader.List(ctx, engine.GVRPods, opts)
 	anetdPods := collectAnetdPods(ctx, b.reader, ns, pods)
 	nodes, _ := b.reader.List(ctx, engine.GVRNodes, engine.ListOptions{})
@@ -97,6 +99,8 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 	register(statefulSets)
 	register(daemonSets)
 	register(replicaSets)
+	register(cronJobs)
+	register(jobs)
 	register(pods)
 	register(anetdPods)
 	register(nodes)
@@ -333,6 +337,26 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 		}
 	}
 
+	cronJobsByKey := make(map[string]engine.ResourceDoc, len(cronJobs))
+	for _, cj := range cronJobs {
+		cronJobsByKey[cj.Ref.Namespace+"/"+cj.Ref.Name] = cj
+	}
+	jobsByKey := make(map[string]engine.ResourceDoc, len(jobs))
+	jobToCronJob := make(map[string]string, len(jobs))
+	for _, job := range jobs {
+		jobsByKey[job.Ref.Namespace+"/"+job.Ref.Name] = job
+		jobID := NodeID(job.Ref)
+		for _, o := range job.OwnerRefs {
+			if o.Kind == "CronJob" {
+				if cj, ok := cronJobsByKey[job.Ref.Namespace+"/"+o.Name]; ok {
+					cjID := NodeID(cj.Ref)
+					g.addEdge(cjID, jobID, "owns", false)
+					jobToCronJob[job.Ref.Namespace+"/"+job.Ref.Name] = cjID
+				}
+			}
+		}
+	}
+
 	for _, p := range pods {
 		pID := NodeID(p.Ref)
 		for _, o := range p.OwnerRefs {
@@ -342,6 +366,15 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 				g.addEdge(NodeID(rsRef), pID, "owns", false)
 				if wID, ok := rsToOwner[p.Ref.Namespace+"/"+o.Name]; ok {
 					g.addEdge(wID, pID, "manages", false)
+				}
+			case "Job":
+				jobRef := engine.ResourceRef{Group: "batch", Version: "v1", Resource: "jobs", Namespace: p.Ref.Namespace, Name: o.Name}
+				if job, ok := jobsByKey[p.Ref.Namespace+"/"+o.Name]; ok {
+					jobRef = job.Ref
+				}
+				g.addEdge(NodeID(jobRef), pID, "owns", false)
+				if cjID, ok := jobToCronJob[p.Ref.Namespace+"/"+o.Name]; ok {
+					g.addEdge(cjID, pID, "manages", false)
 				}
 			case "Deployment", "StatefulSet", "DaemonSet":
 				if owner, ok := workloadsByKey[o.Kind+"/"+p.Ref.Namespace+"/"+o.Name]; ok {
@@ -447,7 +480,7 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 	}
 
 	// Optional bounded runtime Hubble flow / FQDN overlay (<= 40 edges).
-	if fp, ok := b.reader.(engine.NetworkFlowProvider); ok {
+	if fp, ok := engine.AsNetworkFlowProvider(b.reader); ok {
 		snap, fErr := fp.GetFlows(ctx, engine.FlowQuery{Namespace: ns, Limit: 200})
 		if fErr == nil && snap != nil && snap.Available {
 			g.overlayRuntimeFlows(snap.Flows, ns)

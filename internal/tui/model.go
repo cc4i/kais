@@ -55,6 +55,13 @@ type Options struct {
 	InitialSessionResumed bool
 	Clipboard             ClipboardWriter
 	Now                   func() time.Time
+	RemoteExecutor        engine.RemoteExecutor
+	PortForwardManager    engine.PortForwardManager
+	WatchNotifier         engine.WatchChangeNotifier
+	ContextManager        engine.ContextManager
+	DefaultDebugImage     string
+	SecretIdleTTL         time.Duration
+	WatchDebounce         time.Duration
 }
 
 type pendingInvalidator interface {
@@ -93,22 +100,30 @@ type Model struct {
 	enrichTimeout       time.Duration
 	autoRefreshInterval time.Duration
 
-	theme     Theme
-	keyMap    KeyMap
-	mdCache   *MarkdownCache
-	clipboard ClipboardWriter
-	nowFunc   func() time.Time
+	theme             Theme
+	keyMap            KeyMap
+	mdCache           *MarkdownCache
+	clipboard         ClipboardWriter
+	nowFunc           func() time.Time
+	remoteExecOpt     engine.RemoteExecutor
+	pfMgrOpt          engine.PortForwardManager
+	watchNotifierOpt  engine.WatchChangeNotifier
+	ctxMgr            engine.ContextManager
+	defaultDebugImage string
+	secretIdleTTL     time.Duration
+	watchDebounce     time.Duration
 
-	width             int
-	height            int
-	drawerOpen        bool
-	userToggledDrawer bool
-	mouseEnabled      bool
-	wrapLines         bool
-	splitPct          int
-	draggingDivider   bool
-	focus             FocusMode
-	viewsDir          string
+	width              int
+	height             int
+	drawerOpen         bool
+	userToggledDrawer  bool
+	mouseEnabled       bool
+	wrapLines          bool
+	splitPct           int
+	draggingDivider    bool
+	focus              FocusMode
+	viewsDir           string
+	activePortForwards int
 
 	// Pure Update-managed geometry & sub-models (strictly read-only inside View()).
 	layout      LayoutMetrics
@@ -154,6 +169,25 @@ type Model struct {
 	livePaused  bool
 	liveTickSeq uint64
 
+	watchSeq    uint64
+	watchCtx    context.Context
+	watchCancel context.CancelFunc
+	watchCh     <-chan struct{}
+	watchGVR    engine.GVR
+	watchNS     string
+
+	logStreamReqID  uint64
+	logFollowing    bool
+	logStreamCancel context.CancelFunc
+	logStreamCh     <-chan engine.LogStreamChunk
+
+	secretReqID   uint64
+	secretCancel  context.CancelFunc
+	secretIdleSeq uint64
+
+	remotePrepReqID  uint64
+	remotePrepCancel context.CancelFunc
+
 	statusMsg string
 }
 
@@ -198,6 +232,12 @@ func NewModel(opts Options) *Model {
 	fltIn.Placeholder = "filter table..."
 	fltIn.CharLimit = MaxInputPasteBytes
 	fltIn.SetStyles(tiStyles)
+
+	ovSearchIn := textinput.New()
+	ovSearchIn.Prompt = "/"
+	ovSearchIn.Placeholder = "search overlay..."
+	ovSearchIn.CharLimit = MaxInputPasteBytes
+	ovSearchIn.SetStyles(tiStyles)
 
 	ta := textarea.New()
 	ta.Placeholder = "Ask Kopilot about pods, errors, diffs..."
@@ -267,8 +307,15 @@ func NewModel(opts Options) *Model {
 		mdCache:             NewMarkdownCacheForTheme(theme),
 		clipboard:           clip,
 		nowFunc:             nowFn,
+		remoteExecOpt:       opts.RemoteExecutor,
+		pfMgrOpt:            opts.PortForwardManager,
+		watchNotifierOpt:    opts.WatchNotifier,
+		ctxMgr:              opts.ContextManager,
+		defaultDebugImage:   strings.TrimSpace(opts.DefaultDebugImage),
+		secretIdleTTL:       opts.SecretIdleTTL,
+		watchDebounce:       opts.WatchDebounce,
 		focus:               FocusCanvas,
-		overlays:            OverlayModel{priorFocus: FocusCanvas},
+		overlays:            OverlayModel{priorFocus: FocusCanvas, searchInput: ovSearchIn},
 		palette:             CommandPaletteModel{cmdInput: cmdIn, filterInput: fltIn},
 		kopilot:             KopilotModel{chatInput: ta},
 		runID:               runID,
@@ -415,6 +462,9 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.sel.clearSelection()
 			}
 		}
+		if m.overlays.kind == OverlaySecretDecode || m.overlays.secret.Active() {
+			m.wipeAndCloseSecretOverlay("Local secret view wiped on terminal blur")
+		}
 		return m, nil
 
 	case tea.MouseWheelMsg:
@@ -450,6 +500,30 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case liveTickMsg:
 		return m.handleLiveTick(msg)
 
+	case watchNotifyMsg:
+		return m.handleWatchNotify(msg)
+
+	case logStreamOpenedMsg:
+		return m.handleLogStreamOpened(msg)
+
+	case logChunkMsg:
+		return m.handleLogChunk(msg)
+
+	case logStreamClosedMsg:
+		return m.handleLogStreamClosed(msg)
+
+	case secretDecodeDoneMsg:
+		return m.handleSecretDecodeDone(msg)
+
+	case secretIdleTickMsg:
+		return m.handleSecretIdleTick(msg)
+
+	case remoteExecPreparedMsg:
+		return m.handleRemoteExecPrepared(msg)
+
+	case RemoteExecDoneMsg:
+		return m.handleRemoteExecDone(msg)
+
 	case sessionHistoryLoadedMsg:
 		return m.handleSessionHistoryLoaded(msg)
 
@@ -465,6 +539,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) syncLayoutAndCaches() {
 	ws := m.effectiveHeaderWorkspace()
+	m.activePortForwards = m.countActivePortForwards(ws.ClusterContext)
 	key := m.makeLayoutCacheKey(ws)
 	if !m.layoutValid || m.layoutKey != key {
 		m.layout = computeLayoutMetrics(key, ws)
@@ -488,6 +563,7 @@ func (m *Model) syncLayoutAndCaches() {
 		m.kopilot.scrollBack = min(max(m.kopilot.scrollBack, 0), maxB)
 	}
 	if m.overlays.kind != OverlayNone && lm.OverlayW > 0 && lm.OverlayH > 0 {
+		m.overlays.syncSearchInputSnapshot()
 		m.overlays.ensurePrepared(m.keyMap, ws, m.redactionMode, m.version, m.theme, lm.OverlayW, lm.OverlayH)
 		maxO := m.overlays.maxScrollOffset(m.keyMap, ws, m.redactionMode, m.version, m.viewsDir, m.canvas.currentView, m.theme, lm.OverlayW, lm.OverlayH)
 		m.overlays.scroll = min(max(m.overlays.scroll, 0), maxO)
@@ -516,11 +592,7 @@ func (m *Model) handleTier0Done(msg tier0DoneMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if msg.isLiveRefresh && !clusterChanged && m.sel.state.active() && m.sel.state.pane == SelectionPaneCanvas {
-		if m.autoRefreshInterval > 0 && !m.livePaused && m.canvas.isLiveDashView() {
-			m.liveTickSeq++
-			return m, scheduleLiveTickCmd(m.liveTickSeq, m.autoRefreshInterval)
-		}
-		return m, nil
+		return m, m.armLiveRefreshCmd(true)
 	}
 
 	if msg.err != nil {
@@ -531,6 +603,9 @@ func (m *Model) handleTier0Done(msg tier0DoneMsg) (tea.Model, tea.Cmd) {
 			m.statusMsg = "Tier-0 request cancelled"
 		default:
 			m.statusMsg = "Error: " + SanitizeInline(msg.err.Error())
+		}
+		if msg.isLiveRefresh && !m.livePaused && m.isCurrentViewLive() {
+			return m, m.armLiveRefreshCmd(true)
 		}
 		return m, nil
 	}
@@ -550,11 +625,8 @@ func (m *Model) handleTier0Done(msg tier0DoneMsg) (tea.Model, tea.Cmd) {
 	if ec := m.startEnrich(msg.view, curCluster); ec != nil {
 		cmds = append(cmds, ec)
 	}
-	if m.autoRefreshInterval > 0 && !m.livePaused && m.canvas.isLiveDashView() {
-		m.liveTickSeq++
-		if tc := scheduleLiveTickCmd(m.liveTickSeq, m.autoRefreshInterval); tc != nil {
-			cmds = append(cmds, tc)
-		}
+	if liveCmd := m.armLiveRefreshCmd(msg.isLiveRefresh && !clusterChanged); liveCmd != nil {
+		cmds = append(cmds, liveCmd)
 	}
 	switch len(cmds) {
 	case 0:
@@ -672,6 +744,10 @@ func hasAuditUndoChips(chips []engine.ActionChip) bool {
 }
 
 func (m *Model) onClusterSwitched() {
+	m.wipeAndCloseSecretOverlay("")
+	m.stopLogStream()
+	m.stopWatchSubscription()
+	m.cancelRemotePrep()
 	m.sel.clearSelection()
 	m.sel.resetClickStreak()
 	m.scrubPendingConfirmations()
@@ -777,6 +853,13 @@ func isNarrativeOnlyAIView(v *engine.ViewSpec) bool {
 
 func (m *Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	if m.overlays.kind != OverlayNone {
+		if m.overlays.searchInputActive {
+			m.insertSingleLinePaste(&m.overlays.searchInput, msg.Content)
+			m.overlays.searchQuery = m.overlays.searchInput.Value()
+			m.overlays.searchMatchIdx = 0
+			m.overlays.preparedValid = false
+			m.scrollOverlayToSearchMatch()
+		}
 		return m, nil
 	}
 	m.sel.clearSelection()
@@ -801,10 +884,12 @@ func (m *Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case FocusFilter:
 		m.insertSingleLinePaste(&m.palette.filterInput, msg.Content)
-		m.canvas.activeFilter = m.palette.filterInput.Value()
-		m.canvas.cursor = 0
-		m.canvas.invalidateAllCaches()
-		m.syncActiveResourceForView(m.canvas.currentView)
+		if m.palette.filterTarget == filterTargetKopilot {
+			m.applyKopilotSearchValue(m.palette.filterInput.Value())
+		} else {
+			m.applyCanvasSearchValue(m.palette.filterInput.Value())
+			m.syncActiveResourceForView(m.canvas.currentView)
+		}
 		return m, nil
 	default:
 		return m, nil
@@ -812,7 +897,18 @@ func (m *Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	action := ResolveKey(m.overlays.kind, m.focus, msg, m.keyMap)
+	var action KeyAction
+	if m.overlays.kind != OverlayNone {
+		action = ResolveOverlayKeyWithSearch(
+			m.overlays.kind,
+			msg,
+			m.keyMap,
+			m.overlays.searchInputActive,
+			strings.TrimSpace(m.overlays.searchQuery) != "",
+		)
+	} else {
+		action = ResolveKey(m.overlays.kind, m.focus, msg, m.keyMap)
+	}
 
 	switch action {
 	case ActionCtrlC:
@@ -831,14 +927,7 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.overlays.kind != OverlayNone {
-		if m.overlays.kind == OverlayColumns {
-			return m.handleColumnsOverlayAction(action)
-		}
-		if action == ActionIgnore {
-			return m, nil
-		}
-		m.scrollOverlay(action)
-		return m, nil
+		return m.handleOverlayKey(action, msg)
 	}
 
 	if m.focus == FocusCanvas && action == ActionCanvasEsc && m.sel.state.hasSelection() {
@@ -960,18 +1049,22 @@ func (m *Model) handleCtrlC() (tea.Model, tea.Cmd) {
 		m.statusMsg = "Confirmation cancelled (press Ctrl-C again to quit)"
 		return m, nil
 	}
-	hadActive := m.aiStreaming || m.tier0Loading
+	hadActive := m.aiStreaming || m.tier0Loading || m.logFollowing
 	if !hadActive {
 		m.cancelBothLanes(false)
 		return m, tea.Quit
 	}
 	wasAI := m.aiStreaming
 	wasT0 := m.tier0Loading
+	wasLog := m.logFollowing
 	m.cancelBothLanes(wasAI)
-	if wasAI {
+	switch {
+	case wasAI:
 		m.statusMsg = "AI stream cancelled"
-	} else if wasT0 {
+	case wasT0:
 		m.statusMsg = "Tier-0 request cancelled"
+	case wasLog:
+		m.statusMsg = "Log stream cancelled"
 	}
 	return m, nil
 }
@@ -981,6 +1074,10 @@ func (m *Model) cancelBothLanes(appendChatCancel bool) {
 	m.cancelTier0()
 	m.cancelEnrich()
 	m.cancelSessionLoad()
+	m.stopLogStream()
+	m.stopWatchSubscription()
+	m.cancelRemotePrep()
+	m.wipeAndCloseSecretOverlay("")
 	m.sel.cancelCopy()
 }
 
@@ -1079,7 +1176,7 @@ func (m *Model) dispatchTier0Internal(act engine.Action, originCmd string, origi
 	if m.disp == nil {
 		return m, nil
 	}
-	if m.aiStreaming {
+	if m.aiStreaming && isStateMutatingTier0Command(act.Input) {
 		m.statusMsg = "AI stream active — press Ctrl-C to cancel first"
 		return m, nil
 	}
@@ -1093,7 +1190,9 @@ func (m *Model) dispatchTier0Internal(act engine.Action, originCmd string, origi
 	reqCtx, cancel := context.WithTimeout(m.baseCtx, m.tier0Timeout)
 	m.tier0Cancel = cancel
 	prevCluster := m.disp.Workspace().ClusterContext
-	m.statusMsg = "Running " + SanitizeInline(originCmd) + "..."
+	if !isLiveRefresh || !m.aiStreaming {
+		m.statusMsg = "Running " + SanitizeInline(originCmd) + "..."
+	}
 
 	return m, runTier0Cmd(reqCtx, cancel, reqID, m.disp, act, originCmd, originTarget, pushHistory, prevCluster, isLiveRefresh)
 }
@@ -1147,7 +1246,7 @@ func (m *Model) View() tea.View {
 	} else {
 		v.MouseMode = tea.MouseModeNone
 	}
-	v.ReportFocus = m.mouseEnabled
+	v.ReportFocus = m.mouseEnabled || m.overlays.kind == OverlaySecretDecode
 
 	if m.width <= 0 || m.height <= 0 {
 		v.SetContent("")
@@ -1294,6 +1393,72 @@ func (m *Model) now() time.Time {
 		return m.nowFunc()
 	}
 	return time.Now()
+}
+
+func (m *Model) remoteExecutor() engine.RemoteExecutor {
+	if m.remoteExecOpt != nil {
+		return m.remoteExecOpt
+	}
+	if p, ok := m.disp.(RemoteExecutorProvider); ok && p != nil {
+		return p.RemoteExecutor()
+	}
+	return nil
+}
+
+func (m *Model) portForwardManager() engine.PortForwardManager {
+	if m.pfMgrOpt != nil {
+		return m.pfMgrOpt
+	}
+	if p, ok := m.disp.(PortForwardProvider); ok && p != nil {
+		return p.PortForwardManager()
+	}
+	return nil
+}
+
+func (m *Model) watchNotifier() engine.WatchChangeNotifier {
+	if m.watchNotifierOpt != nil {
+		return m.watchNotifierOpt
+	}
+	if m.ctxMgr != nil {
+		if r, err := m.ctxMgr.CurrentReader(); err == nil && r != nil {
+			if wn, ok := r.(engine.WatchChangeNotifier); ok {
+				return wn
+			}
+		}
+	}
+	if wn, ok := m.disp.(engine.WatchChangeNotifier); ok {
+		return wn
+	}
+	return nil
+}
+
+func (m *Model) effectiveSecretIdleTTL() time.Duration {
+	if m.secretIdleTTL > 0 {
+		return m.secretIdleTTL
+	}
+	return DefaultSecretOverlayIdleTTL
+}
+
+func (m *Model) effectiveWatchDebounce() time.Duration {
+	if m.watchDebounce > 0 {
+		return m.watchDebounce
+	}
+	return DefaultWatchDebounce
+}
+
+func (m *Model) countActivePortForwards(ctxName string) int {
+	pfMgr := m.portForwardManager()
+	if pfMgr == nil {
+		return 0
+	}
+	count := 0
+	for _, info := range pfMgr.List(ctxName) {
+		if info.Internal || strings.EqualFold(strings.TrimSpace(info.Status), "stopped") {
+			continue
+		}
+		count++
+	}
+	return count
 }
 
 func (m *Model) renderChipsBar(chips []engine.ActionChip) string {

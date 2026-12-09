@@ -104,15 +104,109 @@ type ListOptions struct {
 	Namespace     string `json:"namespace,omitempty"`
 	LabelSelector string `json:"labelSelector,omitempty"`
 	FieldSelector string `json:"fieldSelector,omitempty"`
-	Limit         int64  `json:"limit,omitempty"`
+	Limit         int64  `json:"limit,omitempty"`    // per-page chunk size (default 500)
+	MaxItems      int64  `json:"maxItems,omitempty"` // total item ceiling (0 -> default 5000, max 20000)
 }
 
-// LogOptions configures container log retrieval.
+// ListMeta reports bounded-list pagination metadata such as truncation at MaxItems.
+type ListMeta struct {
+	Truncated bool `json:"truncated,omitempty"`
+	ItemCount int  `json:"itemCount"`
+}
+
+// BoundedListReader is optionally implemented by ClusterReaders supporting explicit pagination ceilings.
+type BoundedListReader interface {
+	ListBounded(ctx context.Context, gvr GVR, opts ListOptions) ([]ResourceDoc, ListMeta, error)
+}
+
+// WatchChangeNotifier is optionally implemented by watch-backed readers (InformerReader) to emit
+// debounced resource-change notifications without polling the Kubernetes API server.
+type WatchChangeNotifier interface {
+	WatchVersion(gvr GVR, ns string) uint64
+	Subscribe(ctx context.Context, gvr GVR, ns string) <-chan struct{}
+}
+
+// LogOptions configures container log retrieval and optional live follow streaming.
 type LogOptions struct {
-	Container    string `json:"container,omitempty"`
-	TailLines    int64  `json:"tailLines,omitempty"`
-	SinceSeconds int64  `json:"sinceSeconds,omitempty"`
-	Previous     bool   `json:"previous,omitempty"`
+	Container     string `json:"container,omitempty"`
+	TailLines     int64  `json:"tailLines,omitempty"`
+	SinceSeconds  int64  `json:"sinceSeconds,omitempty"`
+	Previous      bool   `json:"previous,omitempty"`
+	Follow        bool   `json:"follow,omitempty"`
+	Timestamps    bool   `json:"timestamps,omitempty"`
+	AllContainers bool   `json:"allContainers,omitempty"`
+}
+
+// LogStreamOptions configures single-pod or bounded multi-pod live log streaming.
+type LogStreamOptions struct {
+	Target        ResourceRef `json:"target"`
+	Container     string      `json:"container,omitempty"`
+	TailLines     int64       `json:"tailLines,omitempty"`
+	SinceSeconds  int64       `json:"sinceSeconds,omitempty"`
+	Previous      bool        `json:"previous,omitempty"`
+	Follow        bool        `json:"follow,omitempty"`
+	Timestamps    bool        `json:"timestamps,omitempty"`
+	AllContainers bool        `json:"allContainers,omitempty"`
+	MaxPods       int         `json:"maxPods,omitempty"`
+}
+
+// LogStreamChunk carries one scrubbed log line or terminal stream event.
+type LogStreamChunk struct {
+	Pod       string    `json:"pod"`
+	Container string    `json:"container"`
+	Line      string    `json:"line"` // ALWAYS scrubbed via redact.Scrubber before emission
+	Timestamp time.Time `json:"timestamp,omitempty"`
+	EOF       bool      `json:"eof,omitempty"`
+	Err       error     `json:"-"`
+}
+
+// LogStreamReader is optionally implemented by orchestrators supporting live multi-pod log fan-in.
+type LogStreamReader interface {
+	StreamLogs(ctx context.Context, opts LogStreamOptions) (<-chan LogStreamChunk, error)
+}
+
+// DeleteOptions configures guarded Tier-0 resource deletion.
+type DeleteOptions struct {
+	DryRun             bool
+	GracePeriodSeconds *int64
+	PropagationPolicy  string // "Background" | "Foreground" | "Orphan"
+}
+
+// DrainOptions configures guarded Tier-0 node drain execution.
+type DrainOptions struct {
+	DryRun             bool
+	IgnoreDaemonSets   bool
+	DeleteEmptyDirData bool
+	Force              bool
+	GracePeriodSeconds *int64
+	Timeout            time.Duration
+}
+
+// DrainResult summarizes node cordon and pod eviction outcomes.
+type DrainResult struct {
+	Node        string   `json:"node"`
+	Cordoned    bool     `json:"cordoned"`
+	EvictedPods []string `json:"evictedPods,omitempty"`
+	SkippedPods []string `json:"skippedPods,omitempty"`
+	BlockedPods []string `json:"blockedPods,omitempty"`
+	DryRun      bool     `json:"dryRun"`
+}
+
+// ClusterMutator is optionally implemented by ClusterReaders supporting delete, create, and pod eviction.
+type ClusterMutator interface {
+	Delete(ctx context.Context, gvr GVR, ns, name string, opts DeleteOptions) error
+	Create(ctx context.Context, gvr GVR, ns string, obj map[string]any, dryRun bool) (*ResourceDoc, error)
+	EvictPod(ctx context.Context, ns, pod string, gracePeriodSeconds *int64, dryRun bool) error
+}
+
+// PDBEvaluator is optionally implemented by ClusterReaders supporting PodDisruptionBudget pre-flight checks.
+type PDBEvaluator interface {
+	EvaluatePDBBlockers(ctx context.Context, gvr GVR, ns, name, postApplyYAML string) ([]string, bool)
+}
+
+// RolloutWatcher is optionally implemented by ClusterReaders supporting bounded post-apply rollout readiness checks.
+type RolloutWatcher interface {
+	WatchRollout(ctx context.Context, gvr GVR, ns, name string, minGen int64, onProgress func(RolloutStatus)) *RolloutStatus
 }
 
 // PatchType selects Kubernetes patch semantics.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
+	"github.com/cc4i/kais/kaiscore/pkg/remote"
 )
 
 var version = tui.DefaultVersion
@@ -30,16 +32,29 @@ type readerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.Clus
 
 type contextManagerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.ContextManager, error)
 
+type contextManagerWithOptionsFactoryFunc func(kubeconfigPath, contextOverride string, opts k8s.KubeContextOptions) (engine.ContextManager, error)
+
+type remoteLifecycle interface {
+	DialHook() func(ctxName string) (func(context.Context, string, string) (net.Conn, error), io.Closer, error)
+	RemoteExecutor() engine.RemoteExecutor
+	PortForwardManager() engine.PortForwardManager
+	CloseAll()
+}
+
+type remoteManagerFactoryFunc func(kubeconfigPath string, cfg config.RemoteConfig, airgapped bool, gate *policy.Gate, scrubber *redact.Scrubber) remoteLifecycle
+
 type tuiDeps struct {
-	stdout                io.Writer
-	stderr                io.Writer
-	auditPath             string
-	sessionDir            string
-	readerFactory         readerFactoryFunc
-	contextManagerFactory contextManagerFactoryFunc
-	ollamaProbe           func(context.Context) (string, bool)
-	httpClient            *http.Client
-	runProgram            func(model tea.Model) error
+	stdout                           io.Writer
+	stderr                           io.Writer
+	auditPath                        string
+	sessionDir                       string
+	readerFactory                    readerFactoryFunc
+	contextManagerFactory            contextManagerFactoryFunc
+	contextManagerWithOptionsFactory contextManagerWithOptionsFactoryFunc
+	remoteManagerFactory             remoteManagerFactoryFunc
+	ollamaProbe                      func(context.Context) (string, bool)
+	httpClient                       *http.Client
+	runProgram                       func(model tea.Model) error
 }
 
 type tuiFlags struct {
@@ -190,7 +205,38 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		return err
 	}
 
-	mgr, reader, ctxName, cleanup, err := resolveTUICluster(deps, flags)
+	auditPath := deps.auditPath
+	if auditPath == "" {
+		auditPath = policy.DefaultAuditPath()
+	}
+	gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath)).WithScrubber(scrubber)
+
+	var remoteMgr remoteLifecycle
+	if deps.remoteManagerFactory != nil {
+		remoteMgr = deps.remoteManagerFactory(flags.kubeconfig, cfg.Remote, cfg.Airgapped, gate, scrubber)
+	} else {
+		remoteMgr = remote.NewManager(flags.kubeconfig, cfg.Remote, cfg.Airgapped, gate, scrubber)
+	}
+	if remoteMgr != nil {
+		defer remoteMgr.CloseAll()
+	}
+
+	var (
+		remoteExec engine.RemoteExecutor
+		pfMgr      engine.PortForwardManager
+	)
+	ctxOpts := k8s.KubeContextOptions{
+		UseInformers: true,
+		HubbleConfig: &cfg.Remote.Hubble,
+	}
+	if remoteMgr != nil {
+		remoteExec = remoteMgr.RemoteExecutor()
+		pfMgr = remoteMgr.PortForwardManager()
+		ctxOpts.DialHook = remoteMgr.DialHook()
+		ctxOpts.PortForwardManager = pfMgr
+	}
+
+	mgr, reader, ctxName, cleanup, err := resolveTUICluster(deps, flags, ctxOpts)
 	if err != nil {
 		return err
 	}
@@ -201,12 +247,6 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	if ac, ok := reader.(engine.AirgapConfigurable); ok {
 		ac.SetAirgapped(cfg.Airgapped)
 	}
-
-	auditPath := deps.auditPath
-	if auditPath == "" {
-		auditPath = policy.DefaultAuditPath()
-	}
-	gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath)).WithScrubber(scrubber)
 
 	sessDir := deps.sessionDir
 	if sessDir == "" {
@@ -283,16 +323,19 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	}
 
 	orch := orchestrator.New(orchestrator.Dependencies{
-		ContextManager: mgr,
-		Reader:         reader,
-		ModelManager:   modelMgr,
-		PolicyGate:     gate,
-		Scrubber:       scrubber,
-		ClusterContext: ctxName,
-		Namespace:      flags.namespace,
-		ViewsConfig:    kaisViews,
-		K9sViews:       k9sViews,
-		ViewsDir:       cfg.ConfigDir,
+		ContextManager:     mgr,
+		Reader:             reader,
+		ModelManager:       modelMgr,
+		PolicyGate:         gate,
+		Scrubber:           scrubber,
+		ClusterContext:     ctxName,
+		Namespace:          flags.namespace,
+		ViewsConfig:        kaisViews,
+		K9sViews:           k9sViews,
+		ViewsDir:           cfg.ConfigDir,
+		RemoteExecutor:     remoteExec,
+		PortForwardManager: pfMgr,
+		DefaultDebugImage:  cfg.Remote.DefaultDebugImage,
 	})
 
 	initialView := strings.TrimSpace(flags.view)
@@ -366,6 +409,10 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		InitialSessionID:      initSessionID,
 		InitialSessionHistory: initSessionHistory,
 		InitialSessionResumed: initSessionResumed,
+		RemoteExecutor:        remoteExec,
+		PortForwardManager:    pfMgr,
+		ContextManager:        mgr,
+		DefaultDebugImage:     cfg.Remote.DefaultDebugImage,
 	})
 
 	runFn := deps.runProgram
@@ -404,8 +451,20 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	return nil
 }
 
-func resolveTUICluster(deps tuiDeps, flags tuiFlags) (engine.ContextManager, engine.ClusterReader, string, func(), error) {
-	if deps.contextManagerFactory != nil {
+func resolveTUICluster(deps tuiDeps, flags tuiFlags, ctxOpts k8s.KubeContextOptions) (engine.ContextManager, engine.ClusterReader, string, func(), error) {
+	if deps.contextManagerWithOptionsFactory != nil {
+		mgr, err := deps.contextManagerWithOptionsFactory(flags.kubeconfig, flags.context, ctxOpts)
+		if err == nil {
+			return mgr, nil, mgr.CurrentContext(), mgr.Close, nil
+		}
+		fallback := deps.readerFactory != nil &&
+			errors.Is(err, k8s.ErrNoLocalContexts) &&
+			flags.kubeconfig == "" &&
+			flags.context == ""
+		if !fallback {
+			return nil, nil, "", nil, err
+		}
+	} else if deps.contextManagerFactory != nil {
 		mgr, err := deps.contextManagerFactory(flags.kubeconfig, flags.context)
 		if err == nil {
 			return mgr, nil, mgr.CurrentContext(), mgr.Close, nil

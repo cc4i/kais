@@ -28,6 +28,14 @@ const (
 	TableSubModeSessionList
 	// TableSubModeDetailYAML represents Tier-0 describe summary rows plus YAML or pure YAML output.
 	TableSubModeDetailYAML
+	// TableSubModeContainerList represents the Pod -> Containers drill-down table.
+	TableSubModeContainerList
+	// TableSubModeHelmList represents the pure-stdlib :helm releases table.
+	TableSubModeHelmList
+	// TableSubModeHelmHistory represents a Helm release revision history & manifest inventory view.
+	TableSubModeHelmHistory
+	// TableSubModePortForwardList represents the supervised loopback :pf port-forwards table.
+	TableSubModePortForwardList
 )
 
 // CanvasState captures transient viewport state passed into RenderCanvas.
@@ -35,11 +43,15 @@ type CanvasState struct {
 	Cursor            int
 	ScrollOffset      int
 	Filter            string
+	SearchQuery       string
+	ActiveMatchIndex  int
 	PolicyMode        engine.PolicyMode
 	Framed            bool
 	NoWrap            bool
 	GraphExpanded     bool
 	GraphShowAllEdges bool
+	Truncated         bool
+	TruncatedCount    int
 }
 
 // RenderResult carries bounded ANSI-safe canvas or overlay content plus total scrollable lines.
@@ -50,6 +62,8 @@ type RenderResult struct {
 	HasSelectedRow bool
 	SelectedRowTop int
 	SelectedRowBot int
+	SearchMatches  []int
+	SearchError    string
 }
 
 // ClassifyDynamicTable determines the interaction sub-mode of view using typed ViewSpec.SubMode
@@ -73,6 +87,14 @@ func ClassifyDynamicTable(view *engine.ViewSpec) TableSubMode {
 			return TableSubModeSessionList
 		case engine.ViewSubModeDetailYAML, engine.ViewSubModeDescribe:
 			return TableSubModeDetailYAML
+		case engine.ViewSubModeContainerList:
+			return TableSubModeContainerList
+		case engine.ViewSubModeHelmList:
+			return TableSubModeHelmList
+		case engine.ViewSubModeHelmHistory:
+			return TableSubModeHelmHistory
+		case engine.ViewSubModePortForwardList:
+			return TableSubModePortForwardList
 		default:
 			return TableSubModeResourceList
 		}
@@ -133,36 +155,22 @@ func matchExactColumnNames(cols []engine.TableColumn, want ...string) bool {
 	return true
 }
 
-// FilterTableRows returns rows matching filter case-insensitively across ID and cell values.
+// FilterTableRows returns rows matching filter using universal "/" search semantics
+// (plain substring, inverse !pat, and bounded RE2 /re/ or ~re). Use FilterTableRowsWithColumns
+// when table column headers are available for column predicates (col=val, col!=val, col~re).
 func FilterTableRows(rows []engine.TableRow, filter string) []engine.TableRow {
-	q := strings.ToLower(strings.TrimSpace(filter))
-	if q == "" {
-		return rows
-	}
-	out := make([]engine.TableRow, 0, len(rows))
-	for _, row := range rows {
-		if rowMatchesFilter(row, q) {
-			out = append(out, row)
-		}
-	}
-	return out
+	filtered, _ := FilterTableRowsWithColumns(nil, rows, filter)
+	return filtered
 }
 
-func rowMatchesFilter(row engine.TableRow, lowerQuery string) bool {
-	if strings.Contains(strings.ToLower(SanitizeInline(row.ID)), lowerQuery) {
-		return true
-	}
-	for _, cell := range row.Cells {
-		if strings.Contains(strings.ToLower(SanitizeInline(cell)), lowerQuery) {
-			return true
-		}
-	}
-	return false
-}
-
-// TableRowRef returns the ResourceRef at cursor when view is a non-empty resource-list table.
+// TableRowRef returns the ResourceRef at cursor when view is a non-empty resource or drill-down table.
 func TableRowRef(view *engine.ViewSpec, filtered []engine.TableRow, cursor int) *engine.ResourceRef {
-	if view == nil || ClassifyDynamicTable(view) != TableSubModeResourceList {
+	if view == nil {
+		return nil
+	}
+	switch ClassifyDynamicTable(view) {
+	case TableSubModeResourceList, TableSubModeContainerList, TableSubModeHelmList, TableSubModeHelmHistory:
+	default:
 		return nil
 	}
 	if cursor < 0 || cursor >= len(filtered) {
@@ -224,7 +232,8 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 	if ClassifyDynamicTable(view) == TableSubModeDetailYAML {
 		return renderDetailYAML(view, state, theme, width, height)
 	}
-	return renderDynamicTableWithFiltered(view, FilterTableRows(view.Rows, state.Filter), state, theme, width, height)
+	filtered, _ := FilterTableRowsWithColumns(view.Columns, view.Rows, state.Filter)
+	return renderDynamicTableWithFiltered(view, filtered, state, theme, width, height)
 }
 
 func renderDynamicTableWithFiltered(view *engine.ViewSpec, filtered []engine.TableRow, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
@@ -234,14 +243,24 @@ func renderDynamicTableWithFiltered(view *engine.ViewSpec, filtered []engine.Tab
 
 	pal := theme.Palette()
 	// DynamicTableView in resource-list and context-list modes never renders System 2 Narrative on the canvas.
-	headerLines := renderViewHeader(view, state.Framed, theme, width)
+	headerLines := renderViewHeaderWithState(view, state, theme, width)
+	sq := ParseSearchQuery(state.Filter)
 	if filterText := strings.TrimSpace(state.Filter); filterText != "" {
-		headerLines = append(headerLines, SelectableLine{
-			Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
-				fitPlainCell("Filter (/): "+filterText+"  [Esc clears filter]", width),
-			),
-			WrapJoin: WrapJoinNewline,
-		})
+		if sq.Err != nil {
+			headerLines = append(headerLines, SelectableLine{
+				Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(
+					fitPlainCell("Filter (/): "+SanitizeInline(filterText)+"  [invalid: "+sq.ErrorMessage()+" — Esc clears]", width),
+				),
+				WrapJoin: WrapJoinNewline,
+			})
+		} else {
+			headerLines = append(headerLines, SelectableLine{
+				Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
+					fitPlainCell("Filter (/): "+SanitizeInline(filterText)+"  [Esc clears filter]", width),
+				),
+				WrapJoin: WrapJoinNewline,
+			})
+		}
 	}
 	if view.Cockpit != nil && len(view.Cockpit.DegradedSources) > 0 && height >= len(headerLines)+6 {
 		headerLines = append(headerLines, renderDegradedBanner(view.Cockpit.DegradedSources, theme, width, true)...)
@@ -269,12 +288,41 @@ func renderDynamicTableWithFiltered(view *engine.ViewSpec, filtered []engine.Tab
 	if len(headerLines)+colHeaderCount >= height && height > 0 {
 		sel, content := clipSelectableLines(headerLines, width, height)
 		return sel, RenderResult{
-			Content:    content,
-			TotalLines: len(filtered),
+			Content:     content,
+			TotalLines:  len(filtered),
+			SearchError: sq.ErrorMessage(),
 		}
 	}
 
-	bodyH := max(height-len(headerLines)-colHeaderCount-dividerCount, 1)
+	// Optional Helm release revision manifest inventory section (pure-stdlib, zero values/config).
+	var helmInvLines []SelectableLine
+	if view.SubMode == engine.ViewSubModeHelmHistory && view.Tier == engine.TierLocalFast && strings.TrimSpace(view.Narrative) != "" {
+		rawInv := strings.Split(strings.TrimRight(SanitizeMultiline(view.Narrative), "\n"), "\n")
+		headStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true)
+		fgStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg))
+		hlStyle := SearchHighlightStyle(theme)
+		helmInvLines = append(helmInvLines, SelectableLine{Styled: "", WrapJoin: WrapJoinNewline})
+		for i, line := range rawInv {
+			styled := line
+			if i == 0 {
+				styled = headStyle.Render(line)
+			} else {
+				styled = fgStyle.Render(line)
+			}
+			if !sq.IsEmpty() && sq.Valid() && !sq.Invert {
+				styled = sq.HighlightLine(styled, hlStyle)
+			}
+			helmInvLines = append(helmInvLines, SelectableLine{Styled: styled, WrapJoin: WrapJoinNewline})
+		}
+	}
+
+	availBodyH := max(height-len(headerLines)-colHeaderCount-dividerCount, 1)
+	invReserve := 0
+	if len(helmInvLines) > 0 && availBodyH > 3 {
+		minTableRows := min(max(len(filtered), 1), max(availBodyH/2, 2))
+		invReserve = min(len(helmInvLines), max(availBodyH-minTableRows, 0))
+	}
+	bodyH := max(availBodyH-invReserve, 1)
 	cursor := clampIndex(state.Cursor, len(filtered))
 	start := tableWindowStart(cursor, len(filtered), bodyH)
 	end := min(start+bodyH, len(filtered))
@@ -284,7 +332,7 @@ func renderDynamicTableWithFiltered(view *engine.ViewSpec, filtered []engine.Tab
 		sortSpec = view.TableMeta.Sort
 	}
 	colWidths, gapStr, hasAccent := computeTableLayout(cols, sortSpec, filtered, start, end, width)
-	allLines := make([]SelectableLine, 0, len(headerLines)+colHeaderCount+dividerCount+max(end-start, 1))
+	allLines := make([]SelectableLine, 0, len(headerLines)+colHeaderCount+dividerCount+max(end-start, 1)+invReserve)
 	allLines = append(allLines, headerLines...)
 
 	if len(cols) > 0 {
@@ -331,23 +379,33 @@ func renderDynamicTableWithFiltered(view *engine.ViewSpec, filtered []engine.Tab
 				Render(fitPlainCell(msg, width)),
 			WrapJoin: WrapJoinNewline,
 		})
+		if invReserve > 0 {
+			allLines = append(allLines, helmInvLines[:invReserve]...)
+		}
 		sel, content := clipSelectableLines(allLines, width, height)
 		return sel, RenderResult{
-			Content:    content,
-			TotalLines: 1,
+			Content:     content,
+			TotalLines:  1,
+			SearchError: sq.ErrorMessage(),
 		}
 	}
 
 	styles := newTableStyles(theme, pal)
+	hlStyle := SearchHighlightStyle(theme)
+	matchColIdx := sq.ResolveColumnIndex(cols)
 	for idx := start; idx < end; idx++ {
-		line := formatStyledTableRow(filtered[idx], cols, colWidths, gapStr, hasAccent, idx == cursor, width, styles)
+		line := formatStyledTableRow(filtered[idx], cols, colWidths, gapStr, hasAccent, idx == cursor, width, styles, sq, matchColIdx, hlStyle)
 		allLines = append(allLines, SelectableLine{Styled: line, WrapJoin: WrapJoinNewline})
+	}
+	if invReserve > 0 {
+		allLines = append(allLines, helmInvLines[:invReserve]...)
 	}
 
 	sel, content := clipSelectableLines(allLines, width, height)
 	return sel, RenderResult{
-		Content:    content,
-		TotalLines: len(filtered),
+		Content:     content,
+		TotalLines:  len(filtered),
+		SearchError: sq.ErrorMessage(),
 	}
 }
 
@@ -370,21 +428,22 @@ const (
 	roleAllowLog
 	roleDenyLog
 	roleVerdict
+	roleLocalAddr
 )
 
 func classifyColRole(name string) tableColRole {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
-	case "NAMESPACE", "NS", "NODE", "AGE", "VERSION", "UPDATED":
+	case "NAMESPACE", "NS", "NODE", "AGE", "VERSION", "UPDATED", "REVISION", "APP VERSION":
 		return roleMuted
-	case "NAME", "CONTEXT", "SKILL", "SESSION":
+	case "NAME", "CONTEXT", "SKILL", "SESSION", "TARGET":
 		return roleName
 	case "ACTIVE":
 		return roleActive
 	case "READY":
 		return roleReady
-	case "STATUS", "PHASE":
+	case "STATUS", "PHASE", "STATE":
 		return roleStatus
-	case "RESTARTS":
+	case "RESTARTS", "RECONNECTS":
 		return roleRestarts
 	case "SEV", "SEVERITY":
 		return roleSeverity
@@ -404,6 +463,8 @@ func classifyColRole(name string) tableColRole {
 		return roleDenyLog
 	case "VERDICT":
 		return roleVerdict
+	case "LOCAL":
+		return roleLocalAddr
 	default:
 		return roleFlex
 	}
@@ -482,18 +543,27 @@ func computeTableLayout(cols []engine.TableColumn, sortSpec *engine.SortSpec, ro
 		case upper == "READY":
 			floors[i] = min(natural[i], max(hw, 5))
 			weights[i] = 1
-		case upper == "RESTARTS":
+		case upper == "RESTARTS" || upper == "RECONNECTS":
 			floors[i] = min(natural[i], max(hw, 8))
 			weights[i] = 1
-		case upper == "STATUS" || upper == "PHASE":
+		case upper == "STATUS" || upper == "PHASE" || upper == "STATE":
 			floors[i] = min(natural[i], max(hw, 11))
 			weights[i] = 2
 		case upper == "ACTIVE":
 			floors[i] = min(natural[i], max(hw, 6))
 			weights[i] = 1
-		case upper == "AGE":
+		case upper == "AGE" || upper == "REVISION" || upper == "REMOTE":
 			floors[i] = min(natural[i], max(hw, 6))
 			weights[i] = 1
+		case upper == "LOCAL":
+			floors[i] = min(natural[i], max(hw, 14))
+			weights[i] = 2
+		case upper == "CHART" || upper == "APP VERSION":
+			floors[i] = min(natural[i], max(hw, 8))
+			weights[i] = 2
+		case upper == "IMAGE" || upper == "DESCRIPTION":
+			floors[i] = min(natural[i], max(hw, 10))
+			weights[i] = 3
 		case upper == "SEV" || upper == "SEVERITY" || upper == "ANALYZER" || upper == "POLICY" ||
 			upper == "TYPE" || upper == "COUNT" || upper == "QOS" || upper == "PCT" ||
 			upper == "P95" || upper == "NS" || upper == "FIELD" ||
@@ -655,7 +725,7 @@ func newTableStyles(theme Theme, pal Palette) tableStyles {
 	}
 }
 
-func formatStyledTableRow(row engine.TableRow, cols []engine.TableColumn, widths []int, gapStr string, hasAccent, selected bool, totalWidth int, st tableStyles) string {
+func formatStyledTableRow(row engine.TableRow, cols []engine.TableColumn, widths []int, gapStr string, hasAccent, selected bool, totalWidth int, st tableStyles, sq SearchQuery, matchColIdx int, hlStyle lipgloss.Style) string {
 	var b strings.Builder
 	b.Grow(totalWidth + 64)
 	if hasAccent {
@@ -671,6 +741,7 @@ func formatStyledTableRow(row engine.TableRow, cols []engine.TableColumn, widths
 		gapRendered = st.selGap.Render(gapStr)
 	}
 
+	doHighlight := !sq.IsEmpty() && sq.Valid() && !sq.Invert && sq.Kind != SearchKindColumnNeq
 	for i, col := range cols {
 		if i > 0 {
 			b.WriteString(gapRendered)
@@ -686,7 +757,11 @@ func formatStyledTableRow(row engine.TableRow, cols []engine.TableColumn, widths
 			cellText = fitPlainCell(raw, widths[i])
 		}
 		style := styleForCell(classifyColRole(col.Name), raw, row.Severity, selected, st)
-		b.WriteString(style.Render(cellText))
+		if doHighlight {
+			b.WriteString(sq.HighlightTableCell(cellText, style, hlStyle, i, matchColIdx))
+		} else {
+			b.WriteString(style.Render(cellText))
+		}
 	}
 
 	if selected {
@@ -728,6 +803,12 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		}
 		return pick(st.muted, st.selMuted)
 	case roleReady:
+		if lower == "true" {
+			return pick(st.ok, st.selOK)
+		}
+		if lower == "false" {
+			return pick(st.crit, st.selCrit)
+		}
 		if a, b, ok := parseReadyPair(trim); ok && b > 0 {
 			switch a {
 			case b:
@@ -751,16 +832,26 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		}
 	case roleStatus:
 		switch lower {
-		case "running", "active", "ready", "bound", "succeeded", "healthy", "ok":
+		case "running", "active", "ready", "bound", "succeeded", "healthy", "ok", "deployed":
 			return pick(st.ok, st.selOK)
 		case "completed":
 			return pick(st.cyan, st.selCyan)
-		case "disabled":
+		case "disabled", "stopped", "uninstalled":
 			return pick(st.muted, st.selMuted)
-		case "pending", "terminating", "containercreating", "podinitializing", "unknown", "init:0/1":
+		case "pending", "terminating", "containercreating", "podinitializing", "unknown", "init:0/1",
+			"reconnecting", "superseded", "uninstalling", "waiting":
 			return pick(st.warn, st.selWarn)
-		case "crashloopbackoff", "oomkilled", "imagepullbackoff", "errimagepull", "error", "failed", "evicted", "notready", "createcontainerconfigerror", "backoff", "missing key", "airgap-blocked":
+		case "crashloopbackoff", "oomkilled", "imagepullbackoff", "errimagepull", "error", "failed",
+			"evicted", "notready", "createcontainerconfigerror", "backoff", "missing key", "airgap-blocked":
 			return pick(st.crit, st.selCrit)
+		default:
+			switch {
+			case strings.HasPrefix(lower, "pending-") || strings.Contains(lower, "crashloop") ||
+				strings.Contains(lower, "oom") || strings.Contains(lower, "backoff") || strings.Contains(lower, "error"):
+				return pick(st.crit, st.selCrit)
+			case strings.HasPrefix(lower, "waiting"):
+				return pick(st.warn, st.selWarn)
+			}
 		}
 	case roleSeverity:
 		switch lower {
@@ -805,9 +896,11 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		}
 	case roleType:
 		switch lower {
-		case "warning", "warn":
+		case "warning", "warn", "init":
 			return pick(st.warn, st.selWarn)
-		case "normal":
+		case "ephemeral":
+			return pick(st.cyan, st.selCyan)
+		case "normal", "container":
 			return pick(st.muted, st.selMuted)
 		}
 	case roleCondition:
@@ -842,6 +935,8 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		case "audit":
 			return pick(st.warn, st.selWarn)
 		}
+	case roleLocalAddr:
+		return pick(st.cyan, st.selCyan)
 	}
 
 	switch sev {
@@ -870,13 +965,15 @@ func parseReadyPair(s string) (int, int, bool) {
 }
 
 type preparedScrollCanvas struct {
-	header    []SelectableLine
-	body      []SelectableLine
-	bodyH     int
-	maxScroll int
-	hasSel    bool
-	selTop    int
-	selBot    int
+	header        []SelectableLine
+	body          []SelectableLine
+	bodyH         int
+	maxScroll     int
+	hasSel        bool
+	selTop        int
+	selBot        int
+	searchMatches []int
+	searchError   string
 }
 
 func makePreparedScrollCanvas(header, body []SelectableLine, height int, hasSel bool, selTop, selBot int) preparedScrollCanvas {
@@ -896,11 +993,31 @@ func makePreparedScrollCanvas(header, body []SelectableLine, height int, hasSel 
 	}
 }
 
+func prepareWithCanvasSearch(header, body []SelectableLine, state CanvasState, theme Theme, width, height int, hasSel bool, selTop, selBot int) preparedScrollCanvas {
+	qStr := strings.TrimSpace(state.SearchQuery)
+	if qStr == "" {
+		qStr = strings.TrimSpace(state.Filter)
+	}
+	if qStr == "" {
+		return makePreparedScrollCanvas(header, body, height, hasSel, selTop, selBot)
+	}
+	hlBody, idx := ApplySearchToSelectableLines(body, qStr, state.ActiveMatchIndex, theme)
+	if bar := FormatSearchStatusBar(qStr, idx, theme, width); bar != "" {
+		header = append(slices.Clone(header), SelectableLine{Styled: bar, WrapJoin: WrapJoinNewline})
+	}
+	prep := makePreparedScrollCanvas(header, hlBody, height, hasSel, selTop, selBot)
+	prep.searchMatches = idx.Matches
+	prep.searchError = idx.Query.ErrorMessage()
+	return prep
+}
+
 func slicePreparedCanvas(prep preparedScrollCanvas, scrollOffset int, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	selLines, res := renderScrollableCanvas(prep.header, prep.body, scrollOffset, theme, width, height)
 	res.HasSelectedRow = prep.hasSel
 	res.SelectedRowTop = prep.selTop
 	res.SelectedRowBot = prep.selBot
+	res.SearchMatches = prep.searchMatches
+	res.SearchError = prep.searchError
 	return selLines, res
 }
 
@@ -962,7 +1079,7 @@ func prepareDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, wi
 		body = append(body, wrapOrSplitLinesWithMeta(narr, width, state.NoWrap)...)
 	}
 
-	return makePreparedScrollCanvas(headerLines, body, height, false, 0, 0)
+	return prepareWithCanvasSearch(headerLines, body, state, theme, width, height, false, 0, 0)
 }
 
 func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
@@ -1112,7 +1229,7 @@ func preparePerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme Th
 		}
 	}
 
-	return makePreparedScrollCanvas(headerLines, body, height, false, 0, 0)
+	return prepareWithCanvasSearch(headerLines, body, state, theme, width, height, false, 0, 0)
 }
 
 func thresholdHighColor(val, warnAt, critAt float64, theme Theme) string {
@@ -1224,7 +1341,7 @@ func prepareTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme,
 		}
 	}
 
-	return makePreparedScrollCanvas(headerLines, canvasNewlineSelectableLines(body), height, false, 0, 0)
+	return prepareWithCanvasSearch(headerLines, canvasNewlineSelectableLines(body), state, theme, width, height, false, 0, 0)
 }
 
 func prepareLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, headerLines []SelectableLine, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
@@ -1335,7 +1452,7 @@ func prepareLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, h
 		body = append(body, canvasNewlineSelectableLines(findingLines)...)
 	}
 
-	return makePreparedScrollCanvas(headerLines, body, height, hasSelRow, selRowTop, selRowBot)
+	return prepareWithCanvasSearch(headerLines, body, state, theme, width, height, hasSelRow, selRowTop, selRowBot)
 }
 
 type graphTierGroup struct {
@@ -1768,6 +1885,24 @@ func shortGraphKind(resource string) string {
 		return "sts"
 	case "daemonsets":
 		return "ds"
+	case "replicasets":
+		return "rs"
+	case "jobs":
+		return "job"
+	case "cronjobs":
+		return "cj"
+	case "helmreleases":
+		return "helm"
+	case "secrets":
+		return "sec"
+	case "configmaps":
+		return "cm"
+	case "persistentvolumeclaims":
+		return "pvc"
+	case "persistentvolumes":
+		return "pv"
+	case "endpointslices":
+		return "eps"
 	case "pods":
 		return "pod"
 	case "nodes", "":
@@ -2167,7 +2302,7 @@ func prepareLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, wi
 		body = append(body, wrapOrSplitLinesWithMeta(tail, width, state.NoWrap)...)
 	}
 
-	return makePreparedScrollCanvas(headerLines, body, height, false, 0, 0)
+	return prepareWithCanvasSearch(headerLines, body, state, theme, width, height, false, 0, 0)
 }
 
 func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
@@ -2263,7 +2398,7 @@ func prepareDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme The
 		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(footer))
 	}
 
-	return makePreparedScrollCanvas(headerLines, canvasNewlineSelectableLines(body), height, false, 0, 0)
+	return prepareWithCanvasSearch(headerLines, canvasNewlineSelectableLines(body), state, theme, width, height, false, 0, 0)
 }
 
 func diffPDBWarnings(view *engine.ViewSpec) []string {
@@ -2732,6 +2867,30 @@ func formatTypedPaneTitle(v *engine.ViewSpec, raw, fallbackNS string) (string, b
 			return raw, true
 		}
 		return "kais AI Response", true
+	case engine.ViewSubModeContainerList:
+		if v.Target != nil && strings.TrimSpace(v.Target.Name) != "" {
+			return formatScopedTargetPaneTitle("Containers", "", v.Target, fallbackNS), true
+		}
+		if _, after, found := strings.Cut(raw, ":"); found {
+			return formatScopedTargetPaneTitle("Containers", strings.TrimSpace(after), nil, fallbackNS), true
+		}
+		return fmt.Sprintf("Containers (%s)", scope), true
+	case engine.ViewSubModeHelmList:
+		return fmt.Sprintf("Helm Releases (%s)", scope), true
+	case engine.ViewSubModeHelmHistory:
+		if v.Target != nil && strings.TrimSpace(v.Target.Name) != "" {
+			name := SanitizeInline(v.Target.Name)
+			if ns := strings.TrimSpace(SanitizeInline(v.Target.Namespace)); ns != "" {
+				return fmt.Sprintf("Helm History · %s (%s)", name, ns), true
+			}
+			return fmt.Sprintf("Helm History · %s (%s)", name, scope), true
+		}
+		if _, after, found := strings.Cut(raw, ":"); found {
+			return fmt.Sprintf("Helm History · %s", strings.TrimSpace(after)), true
+		}
+		return fmt.Sprintf("Helm History (%s)", scope), true
+	case engine.ViewSubModePortForwardList:
+		return "Port Forwards", true
 	case engine.ViewSubModeResourceList:
 		if v.TableMeta != nil && v.TableMeta.GVR.Valid() {
 			name := SanitizeInline(engine.ResourceDisplayName(v.TableMeta.GVR))
@@ -2890,9 +3049,28 @@ func normalizeResourceTitleBase(base string) (normalized string, clusterScoped b
 	return strings.TrimSpace(base), false, false
 }
 
+// FormatTruncationSubtitle builds the standard bounded-list truncation disclosure hint.
+func FormatTruncationSubtitle(itemCount int) string {
+	if itemCount > 0 {
+		return fmt.Sprintf("showing %d+ items — narrow namespace or filter", itemCount)
+	}
+	return "showing truncated items — narrow namespace or filter"
+}
+
+func viewHasTruncationNotice(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "narrow namespace") ||
+		strings.Contains(lower, "truncated") ||
+		(strings.Contains(lower, "showing ") && strings.Contains(lower, "+ items"))
+}
+
 func renderViewHeader(view *engine.ViewSpec, framed bool, theme Theme, width int) []SelectableLine {
+	return renderViewHeaderWithState(view, CanvasState{Framed: framed}, theme, width)
+}
+
+func renderViewHeaderWithState(view *engine.ViewSpec, state CanvasState, theme Theme, width int) []SelectableLine {
 	var lines []SelectableLine
-	if !framed {
+	if !state.Framed {
 		title := SanitizeInline(view.Title)
 		if title == "" {
 			title = "kais view"
@@ -2902,9 +3080,37 @@ func renderViewHeader(view *engine.ViewSpec, framed bool, theme Theme, width int
 			WrapJoin: WrapJoinNewline,
 		})
 	}
-	if sub := strings.TrimSpace(SanitizeInline(view.Subtitle)); sub != "" {
+	sub := strings.TrimSpace(SanitizeInline(view.Subtitle))
+	truncHint := ""
+	if state.Truncated && !viewHasTruncationNotice(sub) {
+		count := state.TruncatedCount
+		if count <= 0 {
+			count = len(view.Rows)
+		}
+		truncHint = FormatTruncationSubtitle(count)
+	} else if !viewHasTruncationNotice(sub) {
+		for _, w := range view.Warnings {
+			cleanW := strings.TrimSpace(SanitizeInline(w))
+			if viewHasTruncationNotice(cleanW) {
+				truncHint = cleanW
+				break
+			}
+		}
+	}
+	if truncHint != "" {
+		if sub != "" {
+			sub = sub + " | " + truncHint
+		} else {
+			sub = truncHint
+		}
+	}
+	if sub != "" {
+		subStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().MutedFg))
+		if state.Truncated || truncHint != "" || viewHasTruncationNotice(sub) {
+			subStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true)
+		}
 		lines = append(lines, SelectableLine{
-			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().MutedFg)).Render(fitPlainCell(sub, width)),
+			Styled:   subStyle.Render(fitPlainCell(sub, width)),
 			WrapJoin: WrapJoinNewline,
 		})
 	}
@@ -3295,7 +3501,7 @@ func extractCanvasDefaultCopy(view *engine.ViewSpec, cursor int, filter string) 
 			}
 			return "", "Nothing to copy"
 		}
-		filtered := FilterTableRows(view.Rows, filter)
+		filtered, _ := FilterTableRowsWithColumns(view.Columns, view.Rows, filter)
 		if len(filtered) == 0 {
 			return "", "No table row selected to copy"
 		}
@@ -3453,6 +3659,35 @@ func extractTableRowDefaultID(cols []engine.TableColumn, row engine.TableRow, su
 				return v
 			}
 		}
+	case TableSubModeContainerList:
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+		for i, col := range cols {
+			if strings.EqualFold(strings.TrimSpace(col.Name), "NAME") && i < len(row.Cells) {
+				if v := cleanVal(row.Cells[i]); v != "" {
+					return v
+				}
+			}
+		}
+	case TableSubModePortForwardList:
+		for i, col := range cols {
+			if strings.EqualFold(strings.TrimSpace(col.Name), "LOCAL") && i < len(row.Cells) {
+				if v := cleanVal(row.Cells[i]); v != "" {
+					return v
+				}
+			}
+		}
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+	case TableSubModeHelmList, TableSubModeHelmHistory:
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+		if row.Ref != nil && strings.TrimSpace(row.Ref.Name) != "" {
+			return cleanVal(row.Ref.FQN())
+		}
 	default:
 		// Guard non-nil Ref with empty Name (e.g. FormatHealthView cluster findings, I-7a).
 		if row.Ref != nil && strings.TrimSpace(row.Ref.Name) != "" {
@@ -3516,7 +3751,7 @@ func extractDetailYAMLCopy(view *engine.ViewSpec) string {
 }
 
 func extractDynamicTableViewCopy(view *engine.ViewSpec, filter string) string {
-	filtered := FilterTableRows(view.Rows, filter)
+	filtered, _ := FilterTableRowsWithColumns(view.Columns, view.Rows, filter)
 	cols := view.Columns
 	if len(cols) == 0 && len(filtered) > 0 {
 		cols = make([]engine.TableColumn, len(filtered[0].Cells))

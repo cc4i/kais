@@ -78,6 +78,20 @@ func keyMsg(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: 's', Mod: tea.ModShift}
 	case "shift+r":
 		return tea.KeyPressMsg{Code: 'r', Mod: tea.ModShift}
+	case "shift+n":
+		return tea.KeyPressMsg{Code: 'n', Mod: tea.ModShift}
+	case "shift+b":
+		return tea.KeyPressMsg{Code: 'b', Mod: tea.ModShift}
+	case "shift+f":
+		return tea.KeyPressMsg{Code: 'f', Mod: tea.ModShift}
+	case "shift+d":
+		return tea.KeyPressMsg{Code: 'd', Mod: tea.ModShift}
+	case "shift+c":
+		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModShift}
+	case "shift+u":
+		return tea.KeyPressMsg{Code: 'u', Mod: tea.ModShift}
+	case "shift+t":
+		return tea.KeyPressMsg{Code: 't', Mod: tea.ModShift}
 	default:
 		r := []rune(s)[0]
 		return tea.KeyPressMsg{Code: r, Text: s}
@@ -364,8 +378,8 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 	}
 
 	sections := tui.HelpSections(km)
-	if len(sections) != 4 {
-		t.Errorf("HelpSections count = %d, want 4 (Navigation, Inspection, Kopilot, Overlays)", len(sections))
+	if len(sections) != 5 {
+		t.Errorf("HelpSections count = %d, want 5 (Navigation, Inspection & Topology, Kopilot, Operations & Remote, Overlays)", len(sections))
 	}
 }
 
@@ -1445,6 +1459,192 @@ func TestRenderHelpOverlayUncappedScrollableProgressAndDegenerateBounds(t *testi
 		lines := strings.Split(res.Content, "\n")
 		if len(lines) > tc.h {
 			t.Errorf("%dx%d lines = %d > %d", tc.w, tc.h, len(lines), tc.h)
+		}
+	}
+}
+
+// TestOverlayHelpAndPayloadSearchKeyRoutingAndEscPrecedence verifies CO-6:
+// OverlayHelp and OverlayPayload route "/" and "n"/"N" cleanly, delegate typing while
+// search input is active, and clear active search on Esc before closing the overlay.
+func TestOverlayHelpAndPayloadSearchKeyRoutingAndEscPrecedence(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+
+	for _, ov := range []tui.OverlayKind{tui.OverlayHelp, tui.OverlayPayload} {
+		// Base ResolveKey routes "/", "n", "N", "shift+n" inside OverlayHelp and OverlayPayload.
+		for k, want := range map[string]tui.KeyAction{
+			"/":       tui.ActionOpenFilter,
+			"n":       tui.ActionSearchNext,
+			"N":       tui.ActionSearchPrev,
+			"shift+n": tui.ActionSearchPrev,
+		} {
+			if got := tui.ResolveKey(ov, tui.FocusCanvas, keyMsg(k), km); got != want {
+				t.Errorf("ResolveKey(%v, FocusCanvas, %q) = %v, want %v", ov, k, got, want)
+			}
+		}
+
+		// Opening OverlayPayload/OverlayHelp from canvas FocusFilter must NOT break overlay Esc/q/scroll.
+		if got := tui.ResolveKey(ov, tui.FocusFilter, keyMsg("esc"), km); got != tui.ActionOverlayClose {
+			t.Errorf("ResolveKey(%v, FocusFilter, esc) = %v, want ActionOverlayClose", ov, got)
+		}
+		if got := tui.ResolveKey(ov, tui.FocusFilter, keyMsg("j"), km); got != tui.ActionScrollDown {
+			t.Errorf("ResolveKey(%v, FocusFilter, j) = %v, want ActionScrollDown", ov, got)
+		}
+
+		// While typing inside overlay "/" search bar (searchInputActive=true):
+		// printable keys delegate to input, Enter submits, Esc cancels input without closing overlay.
+		for k, want := range map[string]tui.KeyAction{
+			"ctrl+c": tui.ActionCtrlC,
+			"esc":    tui.ActionCancelInput,
+			"enter":  tui.ActionSubmit,
+			"q":      tui.ActionDelegateInput,
+			"?":      tui.ActionDelegateInput,
+			"j":      tui.ActionDelegateInput,
+			"n":      tui.ActionDelegateInput,
+			"N":      tui.ActionDelegateInput,
+			"/":      tui.ActionDelegateInput,
+		} {
+			if got := tui.ResolveOverlayKeyWithSearch(ov, keyMsg(k), km, true, false); got != want {
+				t.Errorf("ResolveOverlayKeyWithSearch(%v, %q, inputActive=true) = %v, want %v", ov, k, got, want)
+			}
+		}
+
+		// With an active committed search query (searchInputActive=false, searchQueryActive=true):
+		// 1st Esc clears search (ActionOverlayClearSearch) instead of closing the overlay.
+		if got := tui.ResolveOverlayKeyWithSearch(ov, keyMsg("esc"), km, false, true); got != tui.ActionOverlayClearSearch {
+			t.Errorf("ResolveOverlayKeyWithSearch(%v, esc, queryActive=true) = %v, want ActionOverlayClearSearch", ov, got)
+		}
+		if got := tui.ResolveOverlayKeyWithSearch(ov, keyMsg("n"), km, false, true); got != tui.ActionSearchNext {
+			t.Errorf("ResolveOverlayKeyWithSearch(%v, n, queryActive=true) = %v, want ActionSearchNext", ov, got)
+		}
+		if got := tui.ResolveOverlayKeyWithSearch(ov, keyMsg("N"), km, false, true); got != tui.ActionSearchPrev {
+			t.Errorf("ResolveOverlayKeyWithSearch(%v, N, queryActive=true) = %v, want ActionSearchPrev", ov, got)
+		}
+
+		// After search is cleared (searchInputActive=false, searchQueryActive=false):
+		// 2nd Esc closes the overlay.
+		if got := tui.ResolveOverlayKeyWithSearch(ov, keyMsg("esc"), km, false, false); got != tui.ActionOverlayClose {
+			t.Errorf("ResolveOverlayKeyWithSearch(%v, esc, queryActive=false) = %v, want ActionOverlayClose", ov, got)
+		}
+	}
+
+	// OverlayColumns and OverlaySecretDecode do NOT intercept "/" or "n"/"N".
+	for _, ov := range []tui.OverlayKind{tui.OverlayColumns, tui.OverlaySecretDecode} {
+		for _, k := range []string{"/", "n", "N", "shift+n"} {
+			if got := tui.ResolveKey(ov, tui.FocusCanvas, keyMsg(k), km); got != tui.ActionIgnore {
+				t.Errorf("ResolveKey(%v, FocusCanvas, %q) = %v, want ActionIgnore", ov, k, got)
+			}
+		}
+	}
+}
+
+func TestKeyMapS3BindingsZeroCollisionAndSecretOverlayMatrix(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+
+	// Assert zero duplicate keys across ALL FocusCanvas bindings including S3 additions.
+	allCanvasBindings := []key.Binding{
+		km.CtrlC, km.OverlayPayload, km.ToggleDrawer, km.CanvasEsc, km.Enter,
+		km.SwitchFocus, km.PageUp, km.PageDown, km.ScrollDown, km.ScrollUp,
+		km.ScrollTop, km.ScrollBottom, km.Logs, km.LogFollow, km.Describe, km.YAML,
+		km.SecretDecode, km.Diagnose, km.ToggleTopo, km.ToggleGraphExpand, km.ToggleGraphEdges,
+		km.ToggleWrap, km.OpenColumns, km.ToggleWide, km.CycleSort, km.AllNamespaces,
+		km.ToggleLive, km.Refresh, km.Chip1, km.Chip2, km.Chip3,
+		km.Chip4, km.OpenCommand, km.OpenFilter, km.SearchNext, km.SearchPrev,
+		km.FocusChat, km.OverlayHelp, km.Quit,
+		km.ResizeLeft, km.ResizeRight, km.CanvasResizeLeft, km.CanvasResizeRight, km.ResizeReset,
+		km.Copy,
+		km.ExecShell, km.DebugPod, km.PortForward,
+		km.RolloutRestart, km.DeleteResource, km.CordonNode, km.UncordonNode, km.TriggerCronJob,
+	}
+	seen := make(map[string]string, len(allCanvasBindings)*2)
+	for _, b := range allCanvasBindings {
+		desc := b.Help().Key + " " + b.Help().Desc
+		for _, k := range b.Keys() {
+			if prev, dup := seen[k]; dup {
+				t.Errorf("FocusCanvas duplicate key %q across %q and %q", k, prev, desc)
+			}
+			seen[k] = desc
+		}
+	}
+
+	// Verify every S3 FocusCanvas key resolves to its expected KeyAction.
+	s3Canvas := map[string]tui.KeyAction{
+		"n":       tui.ActionSearchNext,
+		"N":       tui.ActionSearchPrev,
+		"shift+n": tui.ActionSearchPrev,
+		"f":       tui.ActionToggleLogFollow,
+		"x":       tui.ActionSecretDecode,
+		"S":       tui.ActionExecShell,
+		"shift+s": tui.ActionExecShell,
+		"B":       tui.ActionDebugPod,
+		"shift+b": tui.ActionDebugPod,
+		"F":       tui.ActionPortForward,
+		"shift+f": tui.ActionPortForward,
+		"R":       tui.ActionRolloutRestart,
+		"shift+r": tui.ActionRolloutRestart,
+		"D":       tui.ActionDeleteResource,
+		"shift+d": tui.ActionDeleteResource,
+		"C":       tui.ActionCordonNode,
+		"shift+c": tui.ActionCordonNode,
+		"U":       tui.ActionUncordonNode,
+		"shift+u": tui.ActionUncordonNode,
+		"T":       tui.ActionTriggerCronJob,
+		"shift+t": tui.ActionTriggerCronJob,
+	}
+	for k, want := range s3Canvas {
+		if got := tui.ResolveKey(tui.OverlayNone, tui.FocusCanvas, keyMsg(k), km); got != want {
+			t.Errorf("FocusCanvas %q = %v, want %v", k, got, want)
+		}
+		// Never hijack input typing modes.
+		for _, focus := range []tui.FocusMode{tui.FocusCommand, tui.FocusFilter, tui.FocusChat} {
+			if got := tui.ResolveKey(tui.OverlayNone, focus, keyMsg(k), km); got != tui.ActionDelegateInput {
+				t.Errorf("focus %v key %q = %v, want ActionDelegateInput", focus, k, got)
+			}
+		}
+	}
+
+	// OverlaySecretDecode modal key matrix (zero ctrl+y copy egress).
+	secretCases := map[string]tui.KeyAction{
+		"ctrl+c": tui.ActionCtrlC,
+		"esc":    tui.ActionOverlayClose,
+		"q":      tui.ActionOverlayClose,
+		"x":      tui.ActionOverlayClose,
+		"space":  tui.ActionSecretToggleReveal,
+		"r":      tui.ActionSecretToggleReveal,
+		"j":      tui.ActionScrollDown,
+		"k":      tui.ActionScrollUp,
+		"pgup":   tui.ActionPageUp,
+		"pgdown": tui.ActionPageDown,
+		"g":      tui.ActionScrollTop,
+		"G":      tui.ActionScrollBottom,
+		"ctrl+y": tui.ActionIgnore,
+		"ctrl+v": tui.ActionIgnore,
+		"S":      tui.ActionIgnore,
+		"B":      tui.ActionIgnore,
+		"F":      tui.ActionIgnore,
+		"D":      tui.ActionIgnore,
+	}
+	for k, want := range secretCases {
+		if got := tui.ResolveKey(tui.OverlaySecretDecode, tui.FocusCanvas, keyMsg(k), km); got != want {
+			t.Errorf("OverlaySecretDecode %q = %v, want %v", k, got, want)
+		}
+	}
+
+	// Verify HelpSections documents S3 keys clearly.
+	var helpJoined strings.Builder
+	for _, sec := range tui.HelpSections(km) {
+		for _, b := range sec.Bindings {
+			h := b.Help()
+			helpJoined.WriteString(h.Key + " " + h.Desc + "\n")
+		}
+	}
+	helpText := helpJoined.String()
+	for _, want := range []string{"n/N", "decode secret", "log follow", "exec", "debug", "port-forward"} {
+		if !strings.Contains(strings.ToLower(helpText), strings.ToLower(want)) {
+			t.Errorf("HelpSections missing %q in:\n%s", want, helpText)
 		}
 	}
 }

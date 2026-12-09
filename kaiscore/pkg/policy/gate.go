@@ -449,6 +449,155 @@ func (g *Gate) RecordDecision(
 	return &rec, nil
 }
 
+// IsProtectedDeleteTarget reports whether deleting (gvr, ns, name) is blocked fail-closed.
+// It blocks v1/secrets, protected Namespace objects (default, kube-system, kube-public,
+// kube-node-lease), and any resource inside system namespaces (kube-system, kube-public,
+// kube-node-lease), while permitting normal workloads/pods inside the "default" namespace.
+func IsProtectedDeleteTarget(gvr engine.GVR, ns, name string) (bool, string) {
+	if IsSecretGVR(gvr) {
+		return true, "direct deletions of v1/secrets are blocked"
+	}
+	normNS := strings.ToLower(strings.TrimSpace(ns))
+	normName := strings.ToLower(strings.TrimSpace(name))
+	if gvr.Group == "" && strings.EqualFold(strings.TrimSpace(gvr.Resource), "namespaces") {
+		switch normName {
+		case "default", "kube-system", "kube-public", "kube-node-lease":
+			return true, fmt.Sprintf("deletion of protected namespace %q is blocked", normName)
+		}
+	}
+	switch normNS {
+	case "kube-system", "kube-public", "kube-node-lease":
+		return true, fmt.Sprintf("deletion of resources inside protected system namespace %q is blocked", normNS)
+	}
+	return false, ""
+}
+
+// ExecuteTier0Operation enforces CheckMutation (fail-closed in observe/--readonly), blocks
+// v1/secrets and protected-namespace deletions, verifies live RBAC CanI for k8sVerb, executes fn,
+// and writes a scrubbed tier0-local audit record.
+func (g *Gate) ExecuteTier0Operation(
+	ctx context.Context,
+	reader engine.ClusterReader,
+	clusterContext, action string,
+	gvr engine.GVR,
+	ns, name, k8sVerb string,
+	fn func(context.Context) error,
+) (*AuditRecord, error) {
+	scrubber := g.activeScrubber()
+	act := strings.TrimSpace(action)
+	if act == "" {
+		return nil, errors.New("tier-0 operation action must not be empty")
+	}
+	verb := strings.ToLower(strings.TrimSpace(k8sVerb))
+	if verb == "" {
+		return nil, errors.New("tier-0 operation k8sVerb must not be empty")
+	}
+	if fn == nil {
+		return nil, errors.New("tier-0 operation callback is nil")
+	}
+	if IsSecretGVR(gvr) {
+		return nil, &DeniedError{
+			Context: clusterContext,
+			Mode:    g.EffectiveMode(clusterContext),
+			Action:  act,
+			Reason:  "direct mutations to v1/secrets are blocked",
+		}
+	}
+	if verb == "delete" || verb == "deletecollection" || strings.EqualFold(act, "delete") || strings.EqualFold(act, "tier0:delete") {
+		if blocked, reason := IsProtectedDeleteTarget(gvr, ns, name); blocked {
+			return nil, &DeniedError{
+				Context: clusterContext,
+				Mode:    g.EffectiveMode(clusterContext),
+				Action:  act,
+				Reason:  reason,
+			}
+		}
+	}
+	if err := g.CheckMutation(clusterContext, act); err != nil {
+		return nil, err
+	}
+	if reader == nil {
+		return nil, errors.New("cluster reader is nil")
+	}
+	allowed, err := reader.CanI(ctx, ns, gvr, name, verb)
+	if err != nil {
+		return nil, scrubPolicyError(fmt.Errorf("rbac CanI check failed: %w", err), scrubber)
+	}
+	if !allowed {
+		return nil, &DeniedError{
+			Context: clusterContext,
+			Mode:    g.EffectiveMode(clusterContext),
+			Action:  act,
+			Reason:  fmt.Sprintf("RBAC denied %s on %s %s/%s", verb, gvr.String(), ns, name),
+		}
+	}
+	if err := fn(ctx); err != nil {
+		return nil, scrubPolicyError(err, scrubber)
+	}
+
+	rec := AuditRecord{
+		APIVersion:   AuditAPIVersion,
+		ID:           newAuditID(),
+		Timestamp:    time.Now().UTC(),
+		Context:      clusterContext,
+		PolicyMode:   g.EffectiveMode(clusterContext),
+		Action:       act,
+		Target:       engine.ResourceRef{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource, Namespace: ns, Name: name},
+		Model:        "tier0-local",
+		Decision:     "applied",
+		Approved:     true,
+		DryRunPassed: true,
+	}
+	if err := g.store.Append(rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// RecordSessionAudit records a scrubbed non-patch audit event ("exec", "attach", "debug",
+// "port-forward", or "secret-decode-local") using an explicit decision allowlist
+// ("session-started", "local-read", "denied"). Zero TTY transcripts or Secret key names/values
+// are persisted.
+func (g *Gate) RecordSessionAudit(
+	clusterContext, action, decision string,
+	target engine.ResourceRef,
+	detail string,
+) (*AuditRecord, error) {
+	act := strings.TrimSpace(action)
+	if act == "" {
+		return nil, errors.New("session audit action must not be empty")
+	}
+	switch decision {
+	case "session-started", "local-read", "denied":
+	default:
+		return nil, fmt.Errorf("unsupported session audit decision %q", decision)
+	}
+	scrubber := g.activeScrubber()
+	cleanDetail := ""
+	targetGVR := engine.GVR{Group: target.Group, Version: target.Version, Resource: target.Resource}
+	if decision != "local-read" && !IsSecretGVR(targetGVR) && !strings.EqualFold(act, "secret-decode-local") {
+		cleanDetail = scrubber.ScrubText(scrubber.ScrubInlineKV(strings.TrimSpace(detail)))
+	}
+	rec := AuditRecord{
+		APIVersion:   AuditAPIVersion,
+		ID:           newAuditID(),
+		Timestamp:    time.Now().UTC(),
+		Context:      clusterContext,
+		PolicyMode:   g.EffectiveMode(clusterContext),
+		Action:       act,
+		Target:       target,
+		Model:        "tier0-local",
+		Decision:     decision,
+		Approved:     decision == "session-started",
+		DryRunPassed: false,
+		Error:        cleanDetail,
+	}
+	if err := g.store.Append(rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
 // ListUndoable inspects audit.jsonl via ListWithWarnings, excludes non-mutation noise
 // before applying the newest-first limit (default/max 50), and evaluates rollbackability
 // against activeContext using the same preconditions as UndoForContext.
@@ -477,7 +626,7 @@ func (g *Gate) ListUndoable(activeContext string, limit int) ([]engine.AuditSumm
 	for i := len(records) - 1; i >= 0 && len(rows) < limit; i-- {
 		rec := records[i]
 		switch rec.Decision {
-		case "tool-read", "tool-error", "proposed":
+		case "tool-read", "tool-error", "proposed", "local-read", "session-started":
 			continue
 		}
 		rollbackable, reason := evaluateUndoEligibility(rec, active, rolledBack, scrubber)

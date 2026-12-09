@@ -1,8 +1,11 @@
 package k8s
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sort"
 	"strings"
 	"sync"
@@ -11,8 +14,19 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
+
+// KubeContextOptions configures optional watch-backed caching, custom private-transport
+// Dial hooks, supervised port-forwarding, and Hubble Relay TLS/auto-PF behavior.
+type KubeContextOptions struct {
+	UseInformers       bool
+	InformerOptions    InformerOptions
+	DialHook           func(ctxName string) (func(context.Context, string, string) (net.Conn, error), io.Closer, error)
+	PortForwardManager engine.PortForwardManager
+	HubbleConfig       *config.HubbleRemoteConfig
+}
 
 // ErrNoLocalContexts is returned when the local kubeconfig defines zero contexts
 // (for example inside a pod without ~/.kube/config), letting callers fall back to
@@ -34,6 +48,7 @@ type KubeContextManager struct {
 	current   string
 	reader    engine.ClusterReader
 	build     readerBuildFunc
+	opts      KubeContextOptions
 	closed    bool
 	airgapped bool
 	epoch     atomic.Uint64
@@ -48,6 +63,12 @@ var (
 // A non-empty initialContext must exist in kubeconfig; an empty one defaults to current-context,
 // which may itself be unset (listing still works, Current() then returns a clear error).
 func NewKubeContextManager(kubeconfigPath, initialContext string) (*KubeContextManager, error) {
+	return NewKubeContextManagerWithOptions(kubeconfigPath, initialContext, KubeContextOptions{})
+}
+
+// NewKubeContextManagerWithOptions snapshots local kubeconfig with optional InformerReader mode,
+// private-transport DialHook, PortForwardManager, and Hubble Relay TLS/auto-PF configuration.
+func NewKubeContextManagerWithOptions(kubeconfigPath, initialContext string, opts KubeContextOptions) (*KubeContextManager, error) {
 	rules := clientcmd.NewDefaultClientConfigLoadingRules()
 	if kubeconfigPath != "" {
 		rules.ExplicitPath = kubeconfigPath
@@ -73,11 +94,19 @@ func NewKubeContextManager(kubeconfigPath, initialContext string) (*KubeContextM
 	} else if _, ok := cfg.Contexts[cfg.CurrentContext]; ok {
 		current = cfg.CurrentContext
 	}
+	optsCopy := opts
+	if opts.HubbleConfig != nil {
+		hc := *opts.HubbleConfig
+		optsCopy.HubbleConfig = &hc
+	}
 	return &KubeContextManager{
 		raw:     *cfg,
 		names:   names,
 		current: current,
-		build:   buildDirectReaderForContext,
+		opts:    optsCopy,
+		build: func(raw kubeRawConfig, name string) (engine.ClusterReader, error) {
+			return buildReaderForContext(raw, name, optsCopy)
+		},
 	}, nil
 }
 
@@ -171,6 +200,7 @@ func (m *KubeContextManager) SwitchContext(name string) (engine.ClusterReader, e
 	}
 	propagateAirgap(next, m.airgapped)
 	changed := name != m.current
+	prevCtx := m.current
 	prev := m.reader
 	m.reader = next
 	m.current = name
@@ -180,10 +210,13 @@ func (m *KubeContextManager) SwitchContext(name string) (engine.ClusterReader, e
 	if prev != nil {
 		prev.Close()
 	}
+	if changed && m.opts.PortForwardManager != nil && prevCtx != "" {
+		m.opts.PortForwardManager.CloseContext(prevCtx)
+	}
 	return next, nil
 }
 
-// Close releases the active reader. It is idempotent.
+// Close releases the active reader and closes active port-forwards for the active context. It is idempotent.
 func (m *KubeContextManager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -195,15 +228,29 @@ func (m *KubeContextManager) Close() {
 		m.reader.Close()
 		m.reader = nil
 	}
+	if m.opts.PortForwardManager != nil && m.current != "" {
+		m.opts.PortForwardManager.CloseContext(m.current)
+	}
 }
 
-func buildDirectReaderForContext(raw kubeRawConfig, name string) (engine.ClusterReader, error) {
+func buildReaderForContext(raw kubeRawConfig, name string, opts KubeContextOptions) (engine.ClusterReader, error) {
 	cc := clientcmd.NewNonInteractiveClientConfig(raw, name, &clientcmd.ConfigOverrides{}, nil)
 	restCfg, err := cc.ClientConfig()
 	if err != nil {
 		return nil, err
 	}
-	return newDirectReaderFromRESTConfig(restCfg, name)
+	dr, err := newDirectReaderFromRESTConfigWithOptions(restCfg, name, readerBuildOptions{
+		DialHook:           opts.DialHook,
+		PortForwardManager: opts.PortForwardManager,
+		HubbleConfig:       opts.HubbleConfig,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if opts.UseInformers {
+		return NewInformerReaderFromDirect(dr, opts.InformerOptions), nil
+	}
+	return dr, nil
 }
 
 func unknownContextError(name string, allowed []string) error {

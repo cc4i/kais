@@ -1687,3 +1687,61 @@ func TestPickTargetContainerPriorityAndCollectorLogSelection(t *testing.T) {
 		t.Fatalf("expected Collector to fetch logs for failing non-sidecar container 'payments-api', got %+v", reader.logCalls)
 	}
 }
+
+func TestCollectorUnwrapsOptionalProvidersThroughSnapshotCacheReader(t *testing.T) {
+	t.Parallel()
+
+	pods := map[engine.GVR][]engine.ResourceDoc{
+		engine.GVRPods: {
+			{
+				APIVersion: "v1", Kind: "Pod",
+				Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-0"},
+				Labels: map[string]string{"app": "api"},
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"nodeName": "node-a",
+						"containers": []any{
+							map[string]any{"name": "app"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// 1. Reader supporting NodeStatsProvider wrapped in SnapshotCacheReader MUST still populate CFS via AsNodeStatsProvider.
+	withStats := &nodeStatsFakeReader{
+		fakeClusterReader: &fakeClusterReader{
+			docs:    pods,
+			metrics: &engine.MetricsSnapshot{Available: true},
+		},
+		snap: &engine.NodeStatsSnapshot{
+			Available:    true,
+			ScrapedNodes: 1,
+			Containers: []engine.ContainerStatsSample{
+				{Namespace: "prod", Pod: "api-0", Container: "app", Node: "node-a", CFSPeriods: 100, CFSThrottled: 25, CFSThrottlePct: 25.0, WorkingSetBytes: 128 << 20, MemoryLimitBytes: 512 << 20},
+			},
+		},
+	}
+	wrapped := engine.NewSnapshotCacheReader(withStats)
+	rep, err := signals.NewCollector(wrapped, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload wrapped NodeStatsProvider failed: %v", err)
+	}
+	if rep.CFSDataUnavailable || math.Abs(rep.CFSThrottlePct-25.0) > 0.01 {
+		t.Fatalf("expected unwrapped CFSThrottlePct=25.0%% through SnapshotCacheReader, got unavail=%v pct=%.2f", rep.CFSDataUnavailable, rep.CFSThrottlePct)
+	}
+
+	// 2. Plain stub wrapped in SnapshotCacheReader must preserve zero spurious kubelet DegradedSources.
+	plainWrapped := engine.NewSnapshotCacheReader(&fakeClusterReader{
+		docs:    pods,
+		metrics: &engine.MetricsSnapshot{Available: true},
+	})
+	plainRep, err := signals.NewCollector(plainWrapped, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload plain wrapped failed: %v", err)
+	}
+	if len(plainRep.DegradedSources) != 0 {
+		t.Fatalf("expected zero DegradedSources for plain stub wrapped in SnapshotCacheReader, got %v", plainRep.DegradedSources)
+	}
+}
