@@ -182,6 +182,7 @@ No design spec (`parent: none`).
 | [2026-12-09-release-pipeline-docs-audit-tidy-ci-lint-flake-plan.md](plans/2026-12-09-release-pipeline-docs-audit-tidy-ci-lint-flake-plan.md) | plan | shipped | 626be0d |
 | [2026-12-09-release-pipeline-docs-audit-tidy-merge-head-reachability-plan.md](plans/2026-12-09-release-pipeline-docs-audit-tidy-merge-head-reachability-plan.md) | plan | shipped | cb2b56f |
 | [2026-12-09-release-pipeline-docs-audit-tidy-release-notes-plan.md](plans/2026-12-09-release-pipeline-docs-audit-tidy-release-notes-plan.md) | plan | shipped | 3a5e694 |
+| [2026-12-10-release-pipeline-docs-audit-tidy-gemini-release-notes-plan.md](plans/2026-12-10-release-pipeline-docs-audit-tidy-gemini-release-notes-plan.md) | plan | in-progress | - |
 
 ## tui-log-wrap-mouse-resize-chat-scroll
 

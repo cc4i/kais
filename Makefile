@@ -12,7 +12,7 @@ GO_TAGS         ?= netgo
 CGO_ENABLED     ?= 0
 GIT_REV         ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 
-.PHONY: default all help init install-hooks verify test lint format build build-cli cover eval check-bands new-intent docs-index audit release release-push release-snapshot clean
+.PHONY: default all help init install-hooks verify test lint format build build-cli cover eval check-bands new-intent docs-index audit release release-push release-snapshot release-notes clean
 
 default: help
 
@@ -38,6 +38,7 @@ help:
 	@echo "  make release        - Cut and tag a semantic release locally (VERSION=vX.Y.Z)"
 	@echo "  make release-push   - Cut, tag, and push release tag (VERSION=vX.Y.Z)"
 	@echo "  make release-snapshot - Build local GoReleaser snapshot (requires goreleaser >= v2.19; skips SBOM if syft absent)"
+	@echo "  make release-notes TAG=vX.Y.Z - Dry-run release notes (Gemini if GEMINI_API_KEY is set, else fallback)"
 	@echo "  make clean          - Remove build outputs and temporary caches"
 
 init: install-hooks
@@ -164,6 +165,13 @@ release-push:
 		exit 1; \
 	fi
 	@bash ./scripts/release.sh "$(VERSION)" --push
+
+release-notes:
+	@if [ -z "$(TAG)" ]; then \
+		echo "Usage: make release-notes TAG=v0.7.0"; \
+		exit 1; \
+	fi
+	@python3 ./scripts/release_notes.py --tag "$(TAG)" --dry-run
 
 release-snapshot:
 	@if ! command -v goreleaser >/dev/null 2>&1; then \

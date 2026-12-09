@@ -1,0 +1,37 @@
+name: Regenerate Release Notes
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to regenerate notes for (e.g. v0.7.0)"
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  release-notes:
+    name: Regenerate Release Notes (${{ inputs.tag }})
+    if: github.repository == 'cc4i/kais'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Tag with Full History
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Write Release Notes (Gemini, deterministic fallback)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          KAIS_RELEASE_NOTES_MODEL: ${{ vars.KAIS_RELEASE_NOTES_MODEL }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::invalid tag $TAG"; exit 1 ;; esac
+          python3 scripts/release_notes.py --tag "$TAG" --repo "$REPO" --publish
