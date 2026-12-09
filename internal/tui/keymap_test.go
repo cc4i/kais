@@ -30,6 +30,8 @@ func keyMsg(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: 'j', Mod: tea.ModCtrl}
 	case "ctrl+y":
 		return tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl}
+	case "ctrl+l":
+		return tea.KeyPressMsg{Code: 'l', Mod: tea.ModCtrl}
 	case "esc":
 		return tea.KeyPressMsg{Code: tea.KeyEscape}
 	case "enter":
@@ -1642,9 +1644,39 @@ func TestKeyMapS3BindingsZeroCollisionAndSecretOverlayMatrix(t *testing.T) {
 		}
 	}
 	helpText := helpJoined.String()
-	for _, want := range []string{"n/N", "decode secret", "log follow", "exec", "debug", "port-forward"} {
+	for _, want := range []string{"n/N", "decode secret", "log follow", "exec", "debug", "port-forward", "ctrl+l", "redraw screen"} {
 		if !strings.Contains(strings.ToLower(helpText), strings.ToLower(want)) {
 			t.Errorf("HelpSections missing %q in:\n%s", want, helpText)
 		}
+	}
+}
+
+func TestCtrlLRedrawKeyMatrixAndModelClearScreen(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+	for _, overlay := range []tui.OverlayKind{tui.OverlayNone, tui.OverlayHelp, tui.OverlayPayload, tui.OverlayColumns, tui.OverlaySecretDecode} {
+		for _, focus := range []tui.FocusMode{tui.FocusCanvas, tui.FocusChat, tui.FocusCommand, tui.FocusFilter} {
+			if got := tui.ResolveKey(overlay, focus, keyMsg("ctrl+l"), km); got != tui.ActionRedraw {
+				t.Errorf("ResolveKey(overlay=%v, focus=%v, ctrl+l) = %v, want ActionRedraw", overlay, focus, got)
+			}
+		}
+	}
+	if got := tui.ResolveOverlayKeyWithSearch(tui.OverlayHelp, keyMsg("ctrl+l"), km, true, true); got != tui.ActionRedraw {
+		t.Errorf("ResolveOverlayKeyWithSearch(ctrl+l) = %v, want ActionRedraw", got)
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:  newFakeDispatcher("gke-test", "prod"),
+		InitialView: ":po",
+	})
+	initAndResize(t, m, 120, 36)
+	_, cmd := m.Update(keyMsg("ctrl+l"))
+	if cmd == nil {
+		t.Fatal("expected Ctrl+L to return non-nil Bubble Tea redraw command")
+	}
+	msgs := execCmd(t, cmd)
+	if len(msgs) < 2 {
+		t.Fatalf("expected Ctrl+L redraw batch to emit ClearScreen + RequestWindowSize messages, got %d (%#v)", len(msgs), msgs)
 	}
 }

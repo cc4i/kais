@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/cobra"
@@ -176,7 +178,30 @@ func validateDoctorFormat(format string) error {
 	}
 }
 
+var stdLogSilenceMu sync.Mutex
+
+func silenceStdLog() func() {
+	stdLogSilenceMu.Lock()
+	prev := log.Writer()
+	log.SetOutput(io.Discard)
+	stdLogSilenceMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			stdLogSilenceMu.Lock()
+			log.SetOutput(prev)
+			stdLogSilenceMu.Unlock()
+		})
+	}
+}
+
 func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
+	restoreK8sLogs := k8s.SilenceClientGoLogs()
+	defer restoreK8sLogs()
+	restoreStdLog := silenceStdLog()
+	defer restoreStdLog()
+
 	reqSession := strings.TrimSpace(flags.session)
 	wantLast := strings.EqualFold(reqSession, "last") || strings.EqualFold(reqSession, "latest")
 	if reqSession != "" && !wantLast {

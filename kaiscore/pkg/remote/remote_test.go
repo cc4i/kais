@@ -1934,3 +1934,79 @@ func TestTunneledExecAndPortForwardRouteThroughDialHook(t *testing.T) {
 		t.Fatal("expected tunneled PortForward to traverse restCfg.Dial")
 	}
 }
+
+func TestRemoteManagerSuppressesClientGoWarningHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Add("Warning", `299 - "Warning: deprecated API version"`)
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pods/api-0") {
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"api-0","namespace":"prod"},"spec":{"containers":[{"name":"app","image":"busybox"}]}}`))
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403,"message":"denied"}`))
+	}))
+	defer srv.Close()
+
+	kc := filepath.Join(t.TempDir(), "kubeconfig")
+	kubeYAML := fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: test
+clusters:
+- name: test
+  cluster:
+    server: %s
+contexts:
+- name: test
+  context:
+    cluster: test
+    user: test
+users:
+- name: test
+  user:
+    token: test-token
+`, srv.URL)
+	if err := os.WriteFile(kc, []byte(kubeYAML), 0o600); err != nil {
+		t.Fatalf("write kubeconfig: %v", err)
+	}
+
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stderr = w
+	var errBuf bytes.Buffer
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = io.Copy(&errBuf, r)
+	}()
+	t.Cleanup(func() {
+		os.Stderr = origStderr
+		_ = w.Close()
+		<-done
+		_ = r.Close()
+	})
+
+	mgr := remote.NewManager(kc, config.RemoteConfig{}, false, nil, redact.DefaultScrubber())
+	defer mgr.CloseAll()
+
+	// Exercise Manager's restConfigForStreaming (Debug dynamic client GET + PATCH ephemeralcontainers)
+	// against an endpoint emitting Warning: 299 headers.
+	_, _ = mgr.Debug(context.Background(), engine.DebugRequest{
+		ContextName: "test",
+		Namespace:   "prod",
+		Pod:         "api-0",
+		Image:       "busybox:1.36",
+	}, engine.TTYStreams{Stdout: io.Discard, Stderr: io.Discard})
+
+	os.Stderr = origStderr
+	_ = w.Close()
+	<-done
+	_ = r.Close()
+
+	if leaked := errBuf.String(); leaked != "" {
+		t.Fatalf("remote.Manager leaked client-go Warning headers to os.Stderr:\n%s", leaked)
+	}
+}

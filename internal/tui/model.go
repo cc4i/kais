@@ -915,6 +915,11 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.sel.clearSelection()
 		m.sel.resetClickStreak()
 		return m.handleCtrlC()
+	case ActionRedraw:
+		m.layoutValid = false
+		m.canvas.invalidatePrepared()
+		m.overlays.preparedValid = false
+		return m, tea.Batch(tea.ClearScreen, tea.RequestWindowSize)
 	case ActionOverlayPayload:
 		m.openOverlay(OverlayPayload)
 		return m, nil

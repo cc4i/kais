@@ -479,6 +479,11 @@ func TestAccelUtilizationSchedulingRuntimeAndCorrelate(t *testing.T) {
 					},
 				},
 			},
+			missingGVRs: map[engine.GVR]bool{
+				engine.GVRClusterQueuesV1Beta2:   true,
+				engine.GVRKueueWorkloadsV1Beta2:  true,
+				engine.GVRProvisioningRequestsV1: true,
+			},
 		},
 		// Tier-C UtilizationAvailable=false -> NO stranded-utilization false warnings, but Inference KV-cache >= 90% still fires!
 		sig: &engine.AcceleratorSignals{
@@ -611,5 +616,72 @@ func TestAccelTierBStrandedUtilizationAndLWSCorrelate(t *testing.T) {
 	}
 	if !foundStranded {
 		t.Fatalf("expected Tier-B stranded posture warning, got findings=%+v", rep.Findings)
+	}
+}
+
+type gvrRecordingAccelReader struct {
+	*accelTestReader
+	listed []engine.GVR
+}
+
+func (r *gvrRecordingAccelReader) PreferredGVR(_ context.Context, candidates ...engine.GVR) (engine.GVR, bool, error) {
+	for _, c := range candidates {
+		if _, ok := r.docs[c]; ok {
+			return c, true, nil
+		}
+	}
+	return engine.GVR{}, false, nil
+}
+
+func (r *gvrRecordingAccelReader) List(ctx context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, error) {
+	r.listed = append(r.listed, gvr)
+	return r.accelTestReader.List(ctx, gvr, opts)
+}
+
+func TestAccelSchedulingQueuePrefersNonDeprecatedGVRs(t *testing.T) {
+	t.Parallel()
+
+	provV1 := engine.GVR{Group: "autoscaling.x-k8s.io", Version: "v1", Resource: "provisioningrequests"}
+	reader := &gvrRecordingAccelReader{
+		accelTestReader: &accelTestReader{
+			caps: engine.ServerCapabilities{Kueue: true, ProvisioningRequest: true},
+			healthFakeReader: &healthFakeReader{
+				docs: map[engine.GVR][]engine.ResourceDoc{
+					engine.GVRNodes:                 {},
+					engine.GVRPods:                  {},
+					engine.GVRClusterQueues:         {{Kind: "ClusterQueue", Ref: engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "clusterqueues", Name: "cq-legacy"}}},
+					engine.GVRClusterQueuesV1Beta2:  {{Kind: "ClusterQueue", Ref: engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "clusterqueues", Name: "cq-v1beta2"}}},
+					engine.GVRKueueWorkloads:        {{Kind: "Workload", Ref: engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "workloads", Namespace: "ml", Name: "wl-legacy"}}},
+					engine.GVRKueueWorkloadsV1Beta2: {{Kind: "Workload", Ref: engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloads", Namespace: "ml", Name: "wl-v1beta2"}}},
+					engine.GVRProvisioningRequests:  {{Kind: "ProvisioningRequest", Ref: engine.ResourceRef{Group: "autoscaling.x-k8s.io", Version: "v1beta1", Resource: "provisioningrequests", Namespace: "ml", Name: "pr-legacy"}}},
+					provV1:                          {{Kind: "ProvisioningRequest", Ref: engine.ResourceRef{Group: "autoscaling.x-k8s.io", Version: "v1", Resource: "provisioningrequests", Namespace: "ml", Name: "pr-v1"}}},
+				},
+			},
+		},
+	}
+
+	if _, err := health.NewRunner(reader, "gke-ai").RunAnalyzers(context.Background(), "ml", "accel_scheduling_queue"); err != nil {
+		t.Fatalf("RunAnalyzers failed: %v", err)
+	}
+
+	for _, gvr := range reader.listed {
+		if gvr == engine.GVRClusterQueues || gvr == engine.GVRKueueWorkloads || gvr == engine.GVRProvisioningRequests {
+			t.Errorf("accel_scheduling_queue listed deprecated GVR %s when newer API version was available", gvr)
+		}
+	}
+	wantListed := map[engine.GVR]bool{
+		engine.GVRClusterQueuesV1Beta2:  false,
+		engine.GVRKueueWorkloadsV1Beta2: false,
+		provV1:                          false,
+	}
+	for _, gvr := range reader.listed {
+		if _, ok := wantListed[gvr]; ok {
+			wantListed[gvr] = true
+		}
+	}
+	for gvr, seen := range wantListed {
+		if !seen {
+			t.Errorf("expected accel_scheduling_queue to list non-deprecated %s, listed=%v", gvr, reader.listed)
+		}
 	}
 }

@@ -353,3 +353,51 @@ func TestGraphAcceleratorEdgesAndOverview(t *testing.T) {
 		t.Fatalf("AcceleratorOverview unexpectedly empty: %+v", ov)
 	}
 }
+
+func TestBuildGraphPrefersNonDeprecatedAIAPIVersions(t *testing.T) {
+	t.Parallel()
+
+	provV1 := engine.GVR{Group: "autoscaling.x-k8s.io", Version: "v1", Resource: "provisioningrequests"}
+	reader := &trackingAccelGraphReader{
+		graphFakeReader: graphFakeReader{
+			docs: map[engine.GVR][]engine.ResourceDoc{
+				engine.GVRPods:                  {},
+				engine.GVRClusterQueues:         {{Kind: "ClusterQueue", Ref: engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "clusterqueues", Name: "cq-legacy"}}},
+				engine.GVRClusterQueuesV1Beta2:  {{Kind: "ClusterQueue", Ref: engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "clusterqueues", Name: "cq-v1beta2"}}},
+				engine.GVRLocalQueues:           {{Kind: "LocalQueue", Ref: engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "localqueues", Namespace: "ml", Name: "lq-legacy"}}},
+				engine.GVRLocalQueuesV1Beta2:    {{Kind: "LocalQueue", Ref: engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "localqueues", Namespace: "ml", Name: "lq-v1beta2"}}},
+				engine.GVRKueueWorkloads:        {{Kind: "Workload", Ref: engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "workloads", Namespace: "ml", Name: "wl-legacy"}}},
+				engine.GVRKueueWorkloadsV1Beta2: {{Kind: "Workload", Ref: engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloads", Namespace: "ml", Name: "wl-v1beta2"}}},
+				engine.GVRProvisioningRequests:  {{Kind: "ProvisioningRequest", Ref: engine.ResourceRef{Group: "autoscaling.x-k8s.io", Version: "v1beta1", Resource: "provisioningrequests", Namespace: "ml", Name: "pr-legacy"}}},
+				provV1:                          {{Kind: "ProvisioningRequest", Ref: engine.ResourceRef{Group: "autoscaling.x-k8s.io", Version: "v1", Resource: "provisioningrequests", Namespace: "ml", Name: "pr-v1"}}},
+			},
+		},
+		caps: engine.ServerCapabilities{Kueue: true, ProvisioningRequest: true},
+	}
+
+	if _, err := graph.NewBuilder(reader).Build(context.Background(), "ml"); err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	for _, gvr := range reader.listedGVRs {
+		if gvr == engine.GVRClusterQueues || gvr == engine.GVRLocalQueues || gvr == engine.GVRKueueWorkloads || gvr == engine.GVRProvisioningRequests {
+			t.Errorf("graph.Builder listed deprecated GVR %s when newer API version was available", gvr)
+		}
+	}
+	wantListed := map[engine.GVR]bool{
+		engine.GVRClusterQueuesV1Beta2:  false,
+		engine.GVRLocalQueuesV1Beta2:    false,
+		engine.GVRKueueWorkloadsV1Beta2: false,
+		provV1:                          false,
+	}
+	for _, gvr := range reader.listedGVRs {
+		if _, ok := wantListed[gvr]; ok {
+			wantListed[gvr] = true
+		}
+	}
+	for gvr, seen := range wantListed {
+		if !seen {
+			t.Errorf("expected graph.Builder to list non-deprecated %s, listed=%v", gvr, reader.listedGVRs)
+		}
+	}
+}

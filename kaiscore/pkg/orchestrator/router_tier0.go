@@ -656,7 +656,7 @@ func aiCRDVerbCandidates(verb string) ([]engine.GVR, bool) {
 	case "wl", "wls", "kueueworkload", "kueueworkloads", "workload", "workloads":
 		return []engine.GVR{engine.GVRKueueWorkloadsV1Beta2, engine.GVRKueueWorkloads}, true
 	case "provreq", "provreqs", "provisioningrequest", "provisioningrequests":
-		return []engine.GVR{engine.GVRProvisioningRequests, engine.GVRProvisioningRequestsV1Alpha1}, true
+		return []engine.GVR{engine.GVRProvisioningRequestsV1, engine.GVRProvisioningRequests, engine.GVRProvisioningRequestsV1Alpha1}, true
 	case "jobset", "jobsets":
 		return []engine.GVR{engine.GVRJobSets}, true
 	case "lws", "leaderworkerset", "leaderworkersets":

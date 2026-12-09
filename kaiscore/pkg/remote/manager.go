@@ -268,6 +268,8 @@ func (m *Manager) restConfigForContext(ctxName string) (*rest.Config, error) {
 		return nil, err
 	}
 	cfg := rest.CopyConfig(raw)
+	cfg.WarningHandler = rest.NoWarnings{}
+	cfg.WarningHandlerWithContext = rest.NoWarnings{}
 	pt, err := m.getOrCreateTransport(name)
 	if err != nil {
 		return nil, err
@@ -291,6 +293,8 @@ func (m *Manager) restConfigForStreaming(ctx context.Context, ctxName string) (*
 		return nil, err
 	}
 	cfg := rest.CopyConfig(raw)
+	cfg.WarningHandler = rest.NoWarnings{}
+	cfg.WarningHandlerWithContext = rest.NoWarnings{}
 	pt, err := m.getOrCreateTransport(name)
 	if err != nil {
 		return nil, err

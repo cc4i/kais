@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/klog/v2"
 
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -39,7 +41,32 @@ const (
 var (
 	reRFC1123Label    = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 	rePodProxySubPath = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`)
+	klogSilenceMu     sync.Mutex
 )
+
+// SilenceClientGoLogs suppresses Kubernetes client-go HTTP Warning header logs and
+// klog/v2 stderr output so background API warnings, informer reflector retries, and
+// utilruntime errors cannot corrupt interactive terminal UIs or machine-readable output.
+// The returned restore callback is idempotent and restores the prior klog state.
+func SilenceClientGoLogs() func() {
+	klogSilenceMu.Lock()
+	state := klog.CaptureState()
+	klog.LogToStderr(false)
+	klog.SetOutput(io.Discard)
+	klog.SetSlogLogger(slog.New(slog.DiscardHandler))
+	rest.SetDefaultWarningHandler(rest.NoWarnings{})
+	rest.SetDefaultWarningHandlerWithContext(rest.NoWarnings{})
+	klogSilenceMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			klogSilenceMu.Lock()
+			state.Restore()
+			klogSilenceMu.Unlock()
+		})
+	}
+}
 
 type readerBuildOptions struct {
 	DialHook           func(ctxName string) (func(context.Context, string, string) (net.Conn, error), io.Closer, error)
@@ -95,6 +122,8 @@ func newDirectReaderFromRESTConfigWithOptions(restCfg *rest.Config, ctxName stri
 	cfg := rest.CopyConfig(restCfg)
 	cfg.QPS = defaultClientQPS
 	cfg.Burst = defaultClientBurst
+	cfg.WarningHandler = rest.NoWarnings{}
+	cfg.WarningHandlerWithContext = rest.NoWarnings{}
 
 	var dialCloser io.Closer
 	if opts.DialHook != nil {

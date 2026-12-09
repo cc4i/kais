@@ -95,6 +95,7 @@ var (
 	GVRLeaderWorkerSets         = GVR{Group: "leaderworkerset.x-k8s.io", Version: "v1", Resource: "leaderworkersets"}
 	GVRLeaderWorkerSetsV1Alpha1 = GVR{Group: "leaderworkerset.x-k8s.io", Version: "v1alpha1", Resource: "leaderworkersets"}
 	// GKE Dynamic Workload Scheduler (DWS)
+	GVRProvisioningRequestsV1       = GVR{Group: "autoscaling.x-k8s.io", Version: "v1", Resource: "provisioningrequests"}
 	GVRProvisioningRequests         = GVR{Group: "autoscaling.x-k8s.io", Version: "v1beta1", Resource: "provisioningrequests"}
 	GVRProvisioningRequestsV1Alpha1 = GVR{Group: "autoscaling.x-k8s.io", Version: "v1alpha1", Resource: "provisioningrequests"}
 	// Gateway API Inference Extension

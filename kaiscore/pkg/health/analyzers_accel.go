@@ -351,11 +351,11 @@ func (accelSchedulingQueueAnalyzer) Analyze(ctx context.Context, r engine.Cluste
 		dClasses, hasDClasses = listOptionalCRD(ctx, r, engine.ListOptions{}, engine.GVRDeviceClasses, engine.GVRDeviceClassesV1Beta2, engine.GVRDeviceClassesV1Beta1)
 	}
 	if caps != nil && caps.Kueue {
-		cQueues, hasCQueues = listOptionalCRD(ctx, r, engine.ListOptions{}, engine.GVRClusterQueues, engine.GVRClusterQueuesV1Beta2)
-		kWorkloads, hasWorkloads = listOptionalCRD(ctx, r, engine.ListOptions{Namespace: ns}, engine.GVRKueueWorkloads, engine.GVRKueueWorkloadsV1Beta2)
+		cQueues, hasCQueues = listOptionalCRD(ctx, r, engine.ListOptions{}, engine.GVRClusterQueuesV1Beta2, engine.GVRClusterQueues)
+		kWorkloads, hasWorkloads = listOptionalCRD(ctx, r, engine.ListOptions{Namespace: ns}, engine.GVRKueueWorkloadsV1Beta2, engine.GVRKueueWorkloads)
 	}
 	if caps != nil && caps.ProvisioningRequest {
-		provReqs, hasPRs = listOptionalCRD(ctx, r, engine.ListOptions{Namespace: ns}, engine.GVRProvisioningRequests, engine.GVRProvisioningRequestsV1Alpha1)
+		provReqs, hasPRs = listOptionalCRD(ctx, r, engine.ListOptions{Namespace: ns}, engine.GVRProvisioningRequestsV1, engine.GVRProvisioningRequests, engine.GVRProvisioningRequestsV1Alpha1)
 	}
 
 	if len(accelNodes) == 0 && len(accelPods) == 0 && !hasRClaims && !hasDClasses && !hasCQueues && !hasWorkloads && !hasPRs {

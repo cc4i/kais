@@ -177,6 +177,8 @@ const (
 	ActionUncordonNode
 	// ActionTriggerCronJob previews a manual Job trigger from a CronJob ("T" / "shift+t").
 	ActionTriggerCronJob
+	// ActionRedraw clears the terminal buffer and forces a full-screen repaint ("ctrl+l").
+	ActionRedraw
 )
 
 // KeyMap holds the collision-free keybindings across all canvas, input, and overlay modes.
@@ -240,6 +242,7 @@ type KeyMap struct {
 	CordonNode        key.Binding
 	UncordonNode      key.Binding
 	TriggerCronJob    key.Binding
+	Redraw            key.Binding
 }
 
 // DefaultKeyMap returns the canonical k9s-compatible keybindings with zero intra-mode collisions.
@@ -304,6 +307,7 @@ func DefaultKeyMap() KeyMap {
 		CordonNode:        key.NewBinding(key.WithKeys("C", "shift+c"), key.WithHelp("C", "cordon node")),
 		UncordonNode:      key.NewBinding(key.WithKeys("U", "shift+u"), key.WithHelp("U", "uncordon node")),
 		TriggerCronJob:    key.NewBinding(key.WithKeys("T", "shift+t"), key.WithHelp("T", "trigger cronjob")),
+		Redraw:            key.NewBinding(key.WithKeys("ctrl+l"), key.WithHelp("ctrl+l", "redraw screen")),
 	}
 }
 
@@ -311,6 +315,9 @@ func DefaultKeyMap() KeyMap {
 func ResolveKey(overlay OverlayKind, focus FocusMode, msg tea.KeyPressMsg, km KeyMap) KeyAction {
 	if key.Matches(msg, km.CtrlC) {
 		return ActionCtrlC
+	}
+	if key.Matches(msg, km.Redraw) {
+		return ActionRedraw
 	}
 
 	switch overlay {
@@ -350,6 +357,9 @@ func ResolveKey(overlay OverlayKind, focus FocusMode, msg tea.KeyPressMsg, km Ke
 func ResolveOverlayKeyWithSearch(overlay OverlayKind, msg tea.KeyPressMsg, km KeyMap, searchInputActive, searchQueryActive bool) KeyAction {
 	if key.Matches(msg, km.CtrlC) {
 		return ActionCtrlC
+	}
+	if key.Matches(msg, km.Redraw) {
+		return ActionRedraw
 	}
 	switch overlay {
 	case OverlayPayload, OverlayHelp:
@@ -563,7 +573,9 @@ func HelpSections(km KeyMap) []HelpSection {
 			Bindings: []key.Binding{
 				km.Logs, km.Describe, km.YAML, km.Diagnose,
 				km.ToggleTopo, km.ToggleGraphExpand, km.ToggleGraphEdges,
-				km.ToggleWrap, km.Refresh, km.ToggleLive,
+				km.ToggleWrap,
+				key.NewBinding(key.WithKeys("r", "ctrl+l"), key.WithHelp("r/ctrl+l", "refresh view / redraw screen")),
+				km.ToggleLive,
 				km.OpenColumns, km.ToggleWide, km.CycleSort,
 				km.AllNamespaces,
 				key.NewBinding(key.WithKeys("1", "2", "3", "4"), key.WithHelp("1-4", "action chips 1-4")),

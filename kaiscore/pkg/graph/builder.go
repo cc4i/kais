@@ -116,12 +116,12 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 			dClasses = listPreferred(engine.ListOptions{}, engine.GVRDeviceClasses, engine.GVRDeviceClassesV1Beta2, engine.GVRDeviceClassesV1Beta1)
 		}
 		if caps.Kueue {
-			kWorkloads = listPreferred(opts, engine.GVRKueueWorkloads, engine.GVRKueueWorkloadsV1Beta2)
-			localQueues = listPreferred(opts, engine.GVRLocalQueues, engine.GVRLocalQueuesV1Beta2)
-			clusterQueues = listPreferred(engine.ListOptions{}, engine.GVRClusterQueues, engine.GVRClusterQueuesV1Beta2)
+			kWorkloads = listPreferred(opts, engine.GVRKueueWorkloadsV1Beta2, engine.GVRKueueWorkloads)
+			localQueues = listPreferred(opts, engine.GVRLocalQueuesV1Beta2, engine.GVRLocalQueues)
+			clusterQueues = listPreferred(engine.ListOptions{}, engine.GVRClusterQueuesV1Beta2, engine.GVRClusterQueues)
 		}
 		if caps.ProvisioningRequest {
-			provReqs = listPreferred(opts, engine.GVRProvisioningRequests, engine.GVRProvisioningRequestsV1Alpha1)
+			provReqs = listPreferred(opts, engine.GVRProvisioningRequestsV1, engine.GVRProvisioningRequests, engine.GVRProvisioningRequestsV1Alpha1)
 		}
 		if caps.InferenceExtension {
 			infPools = listPreferred(opts, engine.GVRInferencePools, engine.GVRInferencePoolsV1Alpha2)
