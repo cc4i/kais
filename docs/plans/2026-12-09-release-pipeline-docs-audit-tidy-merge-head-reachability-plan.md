@@ -1,7 +1,8 @@
 ---
 slug: release-pipeline-docs-audit-tidy
 kind: plan
-status: in-progress
+status: shipped
+shipped: cb2b56f
 parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 ---
 
@@ -9,7 +10,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 
 **Linked Spec**: [`docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md`](../specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md)  
 **Date**: 2026-12-09  
-**Status**: In Progress (approved 2026-12-09)
+**Status**: Shipped (`cb2b56f`, 2026-12-09)
 
 ## 1. Problem
 
@@ -41,7 +42,7 @@ While a merge is in progress, the incoming side's commits are reachable from `ME
 ## 4. Execution Groups (TDD: Red -> Green -> Refactor)
 
 - [x] **Group 1 (Red -> Green -> Refactor)**: Write `test_merge_head_reachability.py` (Red against current scripts), implement `MERGE_HEAD` reachability in both scripts (Green), share naming/messages (Refactor). Run `python3 -m unittest discover -s .sdlc/tests` and `make verify`.
-- [ ] **Group 2 (Proof & Ship)**: commit; `git merge origin/main` resolving the stamp line; `make verify && make eval`; push the branch; `gh pr create`; wait for CI; `gh pr merge --merge`; merge the release-please PR to cut the release.
+- [x] **Group 2 (Proof & Ship)**: commit; `git merge origin/main` resolving the stamp line; `make verify && make eval`; push the branch; `gh pr create`; wait for CI; `gh pr merge --merge`; merge the release-please PR to cut the release.
 
 ## 5. Risks & Mitigations
 

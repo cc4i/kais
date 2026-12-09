@@ -179,7 +179,7 @@ No design spec (`parent: none`).
 | [2026-12-04-release-pipeline-docs-audit-tidy-readme-plan.md](plans/2026-12-04-release-pipeline-docs-audit-tidy-readme-plan.md) | plan | shipped | e40dab8 |
 | [2026-12-05-release-pipeline-docs-audit-tidy-dependabot-actions-plan.md](plans/2026-12-05-release-pipeline-docs-audit-tidy-dependabot-actions-plan.md) | plan | shipped | c79bbea |
 | [2026-12-05-release-pipeline-docs-audit-tidy-lint-plan.md](plans/2026-12-05-release-pipeline-docs-audit-tidy-lint-plan.md) | plan | shipped | 2de8794 |
-| [2026-12-09-release-pipeline-docs-audit-tidy-merge-head-reachability-plan.md](plans/2026-12-09-release-pipeline-docs-audit-tidy-merge-head-reachability-plan.md) | plan | in-progress | - |
+| [2026-12-09-release-pipeline-docs-audit-tidy-merge-head-reachability-plan.md](plans/2026-12-09-release-pipeline-docs-audit-tidy-merge-head-reachability-plan.md) | plan | shipped | cb2b56f |
 | [2026-12-09-release-pipeline-docs-audit-tidy-release-notes-plan.md](plans/2026-12-09-release-pipeline-docs-audit-tidy-release-notes-plan.md) | plan | shipped | 3a5e694 |
 
 ## tui-log-wrap-mouse-resize-chat-scroll
