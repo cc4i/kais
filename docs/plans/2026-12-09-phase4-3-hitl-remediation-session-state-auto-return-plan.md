@@ -1,7 +1,8 @@
 ---
 slug: phase4-3-hitl-remediation
 kind: plan
-status: in-progress
+status: shipped
+shipped: 08f35e9
 parent: docs/specs/2026-12-04-phase4-3-hitl-remediation-design.md
 ---
 
@@ -9,7 +10,7 @@ parent: docs/specs/2026-12-04-phase4-3-hitl-remediation-design.md
 
 **Linked Spec**: [`docs/specs/2026-12-04-phase4-3-hitl-remediation-design.md`](../specs/2026-12-04-phase4-3-hitl-remediation-design.md)  
 **Date**: 2026-12-09  
-**Status**: In Progress (approved 2026-12-09)
+**Status**: Shipped (`08f35e9`, 2026-12-09)
 
 ## 1. Problems
 
@@ -83,7 +84,7 @@ parent: docs/specs/2026-12-04-phase4-3-hitl-remediation-design.md
 - [x] **Group 2 (Red -> Green -> Refactor)**: Orchestrator recording (policy, ctx, namespace, view, models) + `:ctx` namespace restore + tests. Run `make verify`.
 - [x] **Group 3 (Red -> Green -> Refactor)**: `cmd/kais-tui/root.go` restore precedence, `--no-restore`, startup notice + tests. Run `make verify`.
 - [x] **Group 4 (Red -> Green -> Refactor)**: TUI timed success return + sticky failure (`confirm_return.go`, `kopilot_model.go`, `model.go`) + tests with millisecond delays. Run `make verify`.
-- [ ] **Group 5 (Proof)**: `make format && make docs-index && make verify && make eval && make check-bands && make build && make build-cli`; commit; stamp `shipped`.
+- [x] **Group 5 (Proof)**: `make format && make docs-index && make verify && make eval && make check-bands && make build && make build-cli`; commit; stamp `shipped`.
 
 ## 5. Risks & Mitigations
 

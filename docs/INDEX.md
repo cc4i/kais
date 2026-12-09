@@ -151,7 +151,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-03-phase4-3-hitl-remediation-intent.md](intent/2026-12-03-phase4-3-hitl-remediation-intent.md) | intent | accepted | - |
 | [2026-12-04-phase4-3-hitl-remediation-design.md](specs/2026-12-04-phase4-3-hitl-remediation-design.md) | spec | approved | - |
 | [2026-12-04-phase4-3-hitl-remediation-plan.md](plans/2026-12-04-phase4-3-hitl-remediation-plan.md) | plan | shipped | 6b7e876 |
-| [2026-12-09-phase4-3-hitl-remediation-session-state-auto-return-plan.md](plans/2026-12-09-phase4-3-hitl-remediation-session-state-auto-return-plan.md) | plan | in-progress | - |
+| [2026-12-09-phase4-3-hitl-remediation-session-state-auto-return-plan.md](plans/2026-12-09-phase4-3-hitl-remediation-session-state-auto-return-plan.md) | plan | shipped | 08f35e9 |
 
 ## phase4-hitl-remediation-mcp
 
