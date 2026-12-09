@@ -383,10 +383,11 @@ func TestReleaseWorkflowTokensForkGuardAndSyftPath(t *testing.T) {
 		}
 	}
 
-	// 2. release-please-config.json contract.
+	// 2. release-please-config.json contract (PR-based GitHub release notes prevent merge-commit duplicates).
 	var rpCfg struct {
 		Schema            string `json:"$schema"`
 		ReleaseType       string `json:"release-type"`
+		ChangelogType     string `json:"changelog-type"`
 		IncludeVInTag     bool   `json:"include-v-in-tag"`
 		BumpMinorPreMajor bool   `json:"bump-minor-pre-major"`
 		ExtraFiles        []any  `json:"extra-files"`
@@ -394,11 +395,7 @@ func TestReleaseWorkflowTokensForkGuardAndSyftPath(t *testing.T) {
 			ChangelogPath string `json:"changelog-path"`
 			ExtraFiles    []any  `json:"extra-files"`
 		} `json:"packages"`
-		ChangelogSections []struct {
-			Type    string `json:"type"`
-			Section string `json:"section"`
-			Hidden  bool   `json:"hidden"`
-		} `json:"changelog-sections"`
+		ChangelogSections []any `json:"changelog-sections"`
 	}
 	if err := json.Unmarshal([]byte(readRepoFile(t, "release-please-config.json")), &rpCfg); err != nil {
 		t.Fatalf("parse release-please-config.json: %v", err)
@@ -406,8 +403,11 @@ func TestReleaseWorkflowTokensForkGuardAndSyftPath(t *testing.T) {
 	if !strings.Contains(rpCfg.Schema, "release-please") {
 		t.Errorf("release-please-config.json missing $schema URL")
 	}
-	if rpCfg.ReleaseType != "go" || !rpCfg.IncludeVInTag || !rpCfg.BumpMinorPreMajor {
-		t.Errorf("unexpected release-please flags: type=%q include-v=%v bump-minor=%v", rpCfg.ReleaseType, rpCfg.IncludeVInTag, rpCfg.BumpMinorPreMajor)
+	if rpCfg.ReleaseType != "go" || rpCfg.ChangelogType != "github" || !rpCfg.IncludeVInTag || !rpCfg.BumpMinorPreMajor {
+		t.Errorf("unexpected release-please flags: type=%q changelog-type=%q include-v=%v bump-minor=%v", rpCfg.ReleaseType, rpCfg.ChangelogType, rpCfg.IncludeVInTag, rpCfg.BumpMinorPreMajor)
+	}
+	if len(rpCfg.ChangelogSections) != 0 {
+		t.Errorf("release-please-config.json must not define changelog-sections when changelog-type is github")
 	}
 	if len(rpCfg.ExtraFiles) != 0 {
 		t.Errorf("release-please-config.json must not declare top-level extra-files")
@@ -416,23 +416,43 @@ func TestReleaseWorkflowTokensForkGuardAndSyftPath(t *testing.T) {
 	if !ok || rootPkg.ChangelogPath != "CHANGELOG.md" || len(rootPkg.ExtraFiles) != 0 {
 		t.Errorf("release-please-config.json packages['.'] invalid: %+v", rootPkg)
 	}
-	secByType := make(map[string]bool)
-	for _, s := range rpCfg.ChangelogSections {
-		if strings.TrimSpace(s.Section) == "" {
-			t.Errorf("changelog-sections entry for %q missing section title", s.Type)
-		}
-		secByType[s.Type] = s.Hidden
+
+	// 2b. .github/release.yml GitHub native release-notes categories and exclusions.
+	var ghRelCfg struct {
+		Changelog struct {
+			Exclude struct {
+				Labels  []string `yaml:"labels"`
+				Authors []string `yaml:"authors"`
+			} `yaml:"exclude"`
+			Categories []struct {
+				Title  string   `yaml:"title"`
+				Labels []string `yaml:"labels"`
+			} `yaml:"categories"`
+		} `yaml:"changelog"`
 	}
-	for _, visible := range []string{"feat", "fix", "perf", "revert"} {
-		hidden, exists := secByType[visible]
-		if !exists || hidden {
-			t.Errorf("changelog-sections must expose %q visibly (exists=%v hidden=%v)", visible, exists, hidden)
+	if err := yaml.Unmarshal([]byte(readRepoFile(t, ".github/release.yml")), &ghRelCfg); err != nil {
+		t.Fatalf("parse .github/release.yml: %v", err)
+	}
+	for _, wantLabel := range []string{"skip-changelog", "autorelease: pending", "autorelease: tagged"} {
+		if !slices.Contains(ghRelCfg.Changelog.Exclude.Labels, wantLabel) {
+			t.Errorf(".github/release.yml changelog.exclude.labels missing %q", wantLabel)
 		}
 	}
-	for _, hiddenType := range []string{"docs", "chore", "ci", "test", "refactor", "style", "build"} {
-		hidden, exists := secByType[hiddenType]
-		if !exists || !hidden {
-			t.Errorf("changelog-sections must hide %q (exists=%v hidden=%v)", hiddenType, exists, hidden)
+	for _, wantAuthor := range []string{"dependabot[bot]", "kais-app[bot]"} {
+		if !slices.Contains(ghRelCfg.Changelog.Exclude.Authors, wantAuthor) {
+			t.Errorf(".github/release.yml changelog.exclude.authors missing %q", wantAuthor)
+		}
+	}
+	var catLabels []string
+	for _, cat := range ghRelCfg.Changelog.Categories {
+		if strings.TrimSpace(cat.Title) == "" {
+			t.Errorf(".github/release.yml category missing title")
+		}
+		catLabels = append(catLabels, cat.Labels...)
+	}
+	for _, wantCatLabel := range []string{"enhancement", "bug", "perf", "documentation", "*"} {
+		if !slices.Contains(catLabels, wantCatLabel) {
+			t.Errorf(".github/release.yml categories missing label %q", wantCatLabel)
 		}
 	}
 
@@ -523,6 +543,10 @@ func TestReleaseWorkflowTokensForkGuardAndSyftPath(t *testing.T) {
 		"actions/attest-build-provenance@v",
 		"dist/*.tar.gz",
 		"dist/checksums.txt",
+		"<!-- kais-release-footer -->",
+		`"gh", "release", "edit"`,
+		"brew upgrade --cask cc4i/tap/kais",
+		"gh attestation verify",
 		"macos-latest",
 		"ubuntu-latest",
 		"brew shellenv",
@@ -841,10 +865,46 @@ func TestAllWorkflowsLeastPrivilegeGolangciV9AndPaths(t *testing.T) {
 					t.Errorf("%s missing %q", rel, want)
 				}
 			}
+		case "pr-labeler.yml":
+			if len(perms.Content) != 0 {
+				t.Errorf("%s must declare empty top-level permissions: {}", rel)
+			}
+			onNode := yamlMapVal(&doc, "on")
+			if yamlMapVal(onNode, "pull_request") == nil {
+				t.Errorf("%s must trigger on pull_request", rel)
+			}
+			jobs := yamlMapVal(&doc, "jobs")
+			labelJob := yamlMapVal(jobs, "label-pr")
+			if labelJob == nil {
+				t.Fatalf("%s missing label-pr job", rel)
+			}
+			if ifNode := yamlMapVal(labelJob, "if"); ifNode == nil || !strings.Contains(ifNode.Value, "github.event.pull_request.head.repo.full_name == github.repository") {
+				t.Errorf("%s label-pr missing fork guard", rel)
+			}
+			jobPerms := yamlMapVal(labelJob, "permissions")
+			if v := yamlMapVal(jobPerms, "pull-requests"); v == nil || v.Value != "write" {
+				t.Errorf("%s label-pr missing permissions.pull-requests: write", rel)
+			}
+			if v := yamlMapVal(jobPerms, "issues"); v == nil || v.Value != "write" {
+				t.Errorf("%s label-pr missing permissions.issues: write", rel)
+			}
+			steps := yamlMapVal(labelJob, "steps")
+			if steps == nil || len(steps.Content) == 0 {
+				t.Fatalf("%s label-pr missing steps", rel)
+			}
+			envNode := yamlMapVal(steps.Content[0], "env")
+			prTitleEnv := yamlMapVal(envNode, "PR_TITLE")
+			if prTitleEnv == nil || prTitleEnv.Value != "${{ github.event.pull_request.title }}" {
+				t.Errorf("%s must pass PR_TITLE via env", rel)
+			}
+			runNode := yamlMapVal(steps.Content[0], "run")
+			if runNode == nil || strings.Contains(runNode.Value, "github.event.pull_request.title") {
+				t.Errorf("%s run script must not interpolate github.event.pull_request.title directly", rel)
+			}
 		}
 	}
 
-	for _, req := range []string{"artifact-integrity.yml", "ai-pr-review.yml", "ai-evals.yml", "commit-lint.yml", "release.yml"} {
+	for _, req := range []string{"artifact-integrity.yml", "ai-pr-review.yml", "ai-evals.yml", "commit-lint.yml", "pr-labeler.yml", "release.yml"} {
 		if !found[req] {
 			t.Errorf("missing required workflow .github/workflows/%s", req)
 		}

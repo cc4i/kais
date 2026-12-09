@@ -1,0 +1,77 @@
+name: PR Labeler
+
+on:
+  pull_request:
+    types: [opened, edited, reopened]
+
+permissions: {}
+
+jobs:
+  label-pr:
+    name: Label PR from Conventional Title
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Label PR from Conventional Title
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          pr_number = os.environ["PR_NUMBER"]
+          pr_title = os.environ["PR_TITLE"]
+          repo = os.environ["REPO"]
+
+          mapping = {
+              "feat": "enhancement",
+              "fix": "bug",
+              "revert": "bug",
+              "perf": "perf",
+              "docs": "documentation",
+              "chore": "skip-changelog",
+              "ci": "skip-changelog",
+              "test": "skip-changelog",
+              "refactor": "skip-changelog",
+              "style": "skip-changelog",
+              "build": "skip-changelog",
+          }
+          managed = set(mapping.values())
+
+          m = re.match(r"^([a-z]+)(?:\([^)]+\))?!?:", pr_title.strip())
+          if not m or m.group(1) not in mapping:
+              print(f"PR title does not match a mapped conventional prefix; skipping auto-label: {pr_title!r}")
+              raise SystemExit(0)
+
+          target = mapping[m.group(1)]
+          cur_res = subprocess.run(
+              ["gh", "pr", "view", pr_number, "--repo", repo, "--json", "labels", "--jq", ".labels[].name"],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+          current = {line.strip() for line in cur_res.stdout.splitlines() if line.strip()}
+          stale = sorted((managed - {target}) & current)
+
+          if stale:
+              cmd = ["gh", "pr", "edit", pr_number, "--repo", repo]
+              for lbl in stale:
+                  cmd.extend(["--remove-label", lbl])
+              subprocess.run(cmd, check=True)
+
+          if target not in current:
+              subprocess.run(
+                  ["gh", "pr", "edit", pr_number, "--repo", repo, "--add-label", target],
+                  check=True,
+              )
+          print(f"Applied label {target!r} (removed stale: {stale}) on PR #{pr_number}.")
+          PY

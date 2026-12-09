@@ -5,57 +5,50 @@
 
 ### Features
 
-* **kopilot,tui:** overhaul Kopilot precision/skills/sessions and add pane-scoped clipboard copy ([5c6a859](https://github.com/cc4i/kais/commit/5c6a859c9340f5b24ed6575af5c5c8e3c3d370f0))
-* **kopilot,tui:** overhaul Kopilot precision/skills/sessions and add pane-scoped clipboard copy ([16b9ac9](https://github.com/cc4i/kais/commit/16b9ac9d71d741f8b7cd5d55607f440541778d0b))
+* **kopilot,tui:** overhaul Kopilot precision/skills/sessions and add pane-scoped clipboard copy ([#21](https://github.com/cc4i/kais/pull/21)) ([16b9ac9](https://github.com/cc4i/kais/commit/16b9ac9d71d741f8b7cd5d55607f440541778d0b))
 
 ## [0.5.1](https://github.com/cc4i/kais/compare/v0.5.0...v0.5.1) (2026-12-07)
 
 
 ### Bug Fixes
 
-* **tui:** accept palette hints on Enter, alias :hubble, and add all-namespaces picker/hotkey ([c45df16](https://github.com/cc4i/kais/commit/c45df1618cab52525aabd1290efd397f977d88e9))
-* **tui:** accept palette hints on Enter, alias :hubble, and add all-namespaces picker/hotkey ([72e3cb0](https://github.com/cc4i/kais/commit/72e3cb0999cabf6c1953200e8615c164f193279e))
+* **tui:** accept palette hints on Enter, alias :hubble, and add all-namespaces picker/hotkey ([#19](https://github.com/cc4i/kais/pull/19)) ([72e3cb0](https://github.com/cc4i/kais/commit/72e3cb0999cabf6c1953200e8615c164f193279e))
 
 ## [0.5.0](https://github.com/cc4i/kais/compare/v0.4.1...v0.5.0) (2026-12-07)
 
 
 ### Features
 
-* **dpv2:** GKE Dataplane V2 eBPF/Hubble observability and network telemetry ([25905a0](https://github.com/cc4i/kais/commit/25905a0ac6deed7be95c0363a87f3ab4b0ce2f83))
-* **dpv2:** GKE Dataplane V2 eBPF/Hubble observability and network telemetry ([c8bcce3](https://github.com/cc4i/kais/commit/c8bcce3e701935a32ed7968aa2f7e8373ed98894))
+* **dpv2:** GKE Dataplane V2 eBPF/Hubble observability and network telemetry ([#17](https://github.com/cc4i/kais/pull/17)) ([c8bcce3](https://github.com/cc4i/kais/commit/c8bcce3e701935a32ed7968aa2f7e8373ed98894))
 
 ## [0.4.1](https://github.com/cc4i/kais/compare/v0.4.0...v0.4.1) (2026-12-06)
 
 
 ### Features
 
-* **tables:** prebaked Gateway API views and env-safe test isolation ([2dd409e](https://github.com/cc4i/kais/commit/2dd409e5206038fad3ba08216c7b1d40ac112780))
-* **tables:** prebaked Gateway API views and env-safe test isolation ([163db8d](https://github.com/cc4i/kais/commit/163db8dba97dbcd8b63beb590c4cfc101a0bcfd5))
+* **tables:** prebaked Gateway API views and env-safe test isolation ([#15](https://github.com/cc4i/kais/pull/15)) ([163db8d](https://github.com/cc4i/kais/commit/163db8dba97dbcd8b63beb590c4cfc101a0bcfd5))
 
 ## [0.4.0](https://github.com/cc4i/kais/compare/v0.3.0...v0.4.0) (2026-12-06)
 
 
 ### Features
 
-* **tables:** customizable resource table columns, prebaked views and views.yaml ([5d5ba05](https://github.com/cc4i/kais/commit/5d5ba059b7c494780e373caf3bfe94cbb2cbf259))
+* **tables:** customizable resource table columns, prebaked views and views.yaml ([#13](https://github.com/cc4i/kais/pull/13)) ([6cc87a7](https://github.com/cc4i/kais/commit/6cc87a7072f8896700d3c52e549e0921c775e341))
 
 ## [0.3.0](https://github.com/cc4i/kais/compare/v0.2.1...v0.3.0) (2026-12-06)
 
 
 ### Features
 
-* **agent:** embed conditional retrieving-developer-knowledge skill and fallback API key ([8dd160a](https://github.com/cc4i/kais/commit/8dd160a0ca7ef8000548e8b11e35669b2efa6432))
-* **agent:** embed conditional retrieving-developer-knowledge skill and fallback API key ([ca7bb01](https://github.com/cc4i/kais/commit/ca7bb01f2f0a36295291b745882d23addcce4387))
-* **tui:** add log/YAML line wrapping, default mouse controls, and clamped Kopilot scroll ([5734ef2](https://github.com/cc4i/kais/commit/5734ef266f1f7deb39d5d50ef0395fa9f4f0e5f2))
-* **tui:** add log/YAML line wrapping, default mouse controls, and clamped Kopilot scroll ([5b37fd4](https://github.com/cc4i/kais/commit/5b37fd4a4b4ed3089ce9fd9f47c18669d609d40f))
+* **agent:** embed conditional retrieving-developer-knowledge skill and fallback API key ([#12](https://github.com/cc4i/kais/pull/12)) ([ca7bb01](https://github.com/cc4i/kais/commit/ca7bb01f2f0a36295291b745882d23addcce4387))
+* **tui:** add log/YAML line wrapping, default mouse controls, and clamped Kopilot scroll ([#10](https://github.com/cc4i/kais/pull/10)) ([5b37fd4](https://github.com/cc4i/kais/commit/5b37fd4a4b4ed3089ce9fd9f47c18669d609d40f))
 
 ## [0.2.1](https://github.com/cc4i/kais/compare/v0.2.0...v0.2.1) (2026-12-05)
 
 
 ### Bug Fixes
 
-* **ci:** allow major action upgrades in release eval and test assertions ([3c30440](https://github.com/cc4i/kais/commit/3c30440f990bef9a2ca4fee36132fa0ff6f8408a))
-* **ci:** allow major action upgrades in release eval and test assertions ([c79bbea](https://github.com/cc4i/kais/commit/c79bbea284bed239b792e12f17c62211d5be1795))
+* **ci:** allow major action upgrades in release eval and test assertions ([#8](https://github.com/cc4i/kais/pull/8)) ([c79bbea](https://github.com/cc4i/kais/commit/c79bbea284bed239b792e12f17c62211d5be1795))
 
 ## [0.2.0](https://github.com/cc4i/kais/compare/v0.1.0...v0.2.0) (2026-12-04)
 
@@ -71,7 +64,7 @@
 * **phase2:** implement Bubble Tea v2 TUI shell (cmd/kais-tui, internal/tui) and kaiscore seams ([bee4425](https://github.com/cc4i/kais/commit/bee442505dea3bdc87fcdca2ef7bc2f7bfb63372))
 * **phase3:** add async System-1 enrichment, 4 :dash SRE cockpits, live 2D graph, KAIS logo, and Kopilot branding ([557e3a5](https://github.com/cc4i/kais/commit/557e3a569ca57b747d873c9026b3d6337a9a8907))
 * **phase4.1:** add structural audit sanitization, :audit, and safe RFC 7396 kais undo ([a6f13b5](https://github.com/cc4i/kais/commit/a6f13b544d0d864e6dc67d27e017436adc0a86de))
-* **phase4.2:** add optional read-only ADK MCP connectors and pure-Go stdio transport ([cce86ed](https://github.com/cc4i/kais/commit/cce86edba9a31f91197df0d7059c7ee4d10f3549))
+* **phase4.2:** add optional read-only ADK MCP connectors and pure-Go stdio transport ([cce86ed](https://github.com/cc4i/kais/commit/cce86edba979b86c7ee4d10f3549))
 * **phase4.3:** add ADK HITL dry-run remediation, PDB guards, and 60s rollout watch ([6b7e876](https://github.com/cc4i/kais/commit/6b7e876ef0c4c4ced8ff5f9084b8b14b77fb48b1))
 * **phase4b:** add dynamic TUI resize, tidy 3-row header, live model/policy switching, and : command palette ([872c1c0](https://github.com/cc4i/kais/commit/872c1c056368ee2568c501e46f845cf6410a0be2))
 * **release:** add release-please, GoReleaser v2 Homebrew Cask, SLSA, version wiring, and docs audit ([5d2b42a](https://github.com/cc4i/kais/commit/5d2b42a39d6ee73d507a2abfaba1826593129552))
@@ -82,4 +75,4 @@
 
 * **ci:** resolve golangci-lint findings and track Milestone 009 intent ([62efc13](https://github.com/cc4i/kais/commit/62efc136ee572f7abfa62714dd26eca54f68d7ff))
 * **lint:** resolve all golangci-lint v2 findings across kaiscore and root ([2de8794](https://github.com/cc4i/kais/commit/2de8794393466833cf7f19f0001e35eed3038ef1))
-* **phase1:** wire ask --session, models --check, undo --yes, and remove dead latencies slice ([7b541a8](https://github.com/cc4i/kais/commit/7b541a887d9050a8943d86c1ec8d383719380eb0))
+* **phase1:** wire ask --session, models --check, undo --yes, and remove dead latencies slice ([7b541a8](https://github.com/cc4i/kais/commit/7b541a887d9050a3943d86c1ec8d383719380eb0))
