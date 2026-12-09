@@ -1,7 +1,8 @@
 ---
 slug: daily-driver-scale-remote-accelerators
 kind: plan
-status: in-progress
+status: shipped
+shipped: 358710a
 parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md
 ---
 
@@ -9,7 +10,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refa
 
 **Linked Spec**: [`docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md`](../specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md)  
 **Date**: 2026-12-09  
-**Status**: In Progress (approved 2026-12-09)
+**Status**: Shipped (`358710a`, 2026-12-09)
 
 ## 1. Problem
 
@@ -35,7 +36,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refa
 ## 4. Execution Groups (TDD: Red -> Green -> Refactor)
 
 - [x] **Group 1 (Red -> Green -> Refactor)**: Add the no-logo assertion (Red), remove the logo and move version/credit to the subtitle (Green), delete `renderKaisLogo` (Refactor). Run `make verify`.
-- [ ] **Group 2 (Proof)**: `make format && make docs-index && make verify && make eval && make build`; commit; stamp `shipped`.
+- [x] **Group 2 (Proof)**: `make format && make docs-index && make verify && make eval && make build`; commit; stamp `shipped`.
 
 ## 5. Risks & Mitigations
 
