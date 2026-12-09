@@ -18,10 +18,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Checkout Tag with Full History
+      # Check out the default branch (current scripts/release_notes.py) with full history and tags;
+      # the script reads commits for the requested tag, which may predate the script itself.
+      - name: Checkout Default Branch with Full History
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag }}
           fetch-depth: 0
 
       - name: Write Release Notes (Gemini, deterministic fallback)
