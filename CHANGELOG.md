@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.0 (2026-12-09)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🚀 Features
+* feat: daily-driver P0-P1.6, M020 local CLI + GCP MCPs, session restore, and HITL UX by @cc4i in https://github.com/cc4i/kais/pull/26
+
+
+**Full Changelog**: https://github.com/cc4i/kais/compare/v0.6.1...v0.7.0
+
 ## 0.6.1 (2026-12-09)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
