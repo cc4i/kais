@@ -1,7 +1,8 @@
 ---
 slug: daily-driver-scale-remote-accelerators
 kind: plan
-status: in-progress
+status: shipped
+shipped: 0a1c43d
 parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refa
 **Linked Spec**: [`docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md`](../specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md)  
 **Author**: @s2-architect  
 **Date**: 2026-12-09  
-**Status**: In Progress (Spec S2 Approved — 0 Blocker / 0 Important / 0 Nit)  
+**Status**: Shipped (`0a1c43d`) — Independently Verified (0 Blocker / 0 Important)  
 
 ---
 
@@ -181,7 +182,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refa
   - `make check-bands`
   - `make build-cli && make build` (confirm `bin/kais-cli` `CGO_ENABLED=0` and `< 35 MiB`)
   - `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`
-- [ ] **Step 4.3**: Independent read-only verifier review (`.agents/agents/verifier.md`) confirming zero blockers, zero race warnings, zero firewall violations, and all §6 Validation Carry-Over tests passing.
+- [x] **Step 4.3**: Independent read-only verifier review (`.agents/agents/verifier.md`) confirming zero blockers, zero race warnings, zero firewall violations, and all §6 Validation Carry-Over tests passing (`@spec-validator` #51: `0 Blocker, 0 Important, 2 Nit`).
 
 ---
 
