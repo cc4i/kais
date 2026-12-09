@@ -293,6 +293,15 @@ def _git(repo: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], capture_output=True, text=True, cwd=repo)
 
 
+def _reachable(repo: pathlib.Path, sha: str) -> bool:
+    """Ancestor of HEAD, or of MERGE_HEAD while a merge is in progress (incoming side's commits)."""
+    if _git(repo, "merge-base", "--is-ancestor", sha, "HEAD").returncode == 0:
+        return True
+    if _git(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode != 0:
+        return False
+    return _git(repo, "merge-base", "--is-ancestor", sha, "MERGE_HEAD").returncode == 0
+
+
 def _resolve_base(repo: pathlib.Path, explicit: str | None) -> str | None:
     candidates = (explicit,) if explicit else BASE_CANDIDATES
     for ref in candidates:
@@ -425,7 +434,7 @@ def check_shipped_commits(
             verdicts[sha] = "is not a commit SHA (branches, tags, or HEAD move)"
         elif _git(repo, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
             verdicts[sha] = "is not a commit in this repository"
-        elif _git(repo, "merge-base", "--is-ancestor", sha, "HEAD").returncode != 0:
+        elif not _reachable(repo, sha):
             verdicts[sha] = "is a commit, but is not reachable from HEAD"
         else:
             verdicts[sha] = None

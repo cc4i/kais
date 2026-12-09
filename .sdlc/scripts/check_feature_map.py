@@ -198,6 +198,9 @@ def check_stamp(repo: pathlib.Path, map_rel: str, problems: list[str]) -> str:
         problems.append(f"{map_rel}: stamped `{sha}`, which is not a commit in this repository")
         return ""
     if git("merge-base", "--is-ancestor", sha, "HEAD", repo=repo).returncode != 0:
+        merging = git("rev-parse", "-q", "--verify", "MERGE_HEAD", repo=repo).returncode == 0
+        if merging and git("merge-base", "--is-ancestor", sha, "MERGE_HEAD", repo=repo).returncode == 0:
+            return f"stamped {sha} ({date}), reachable via in-progress merge"
         problems.append(f"{map_rel}: stamped `{sha}`, which is not reachable from HEAD")
         return ""
     behind = git("rev-list", "--count", f"{sha}..HEAD", repo=repo).stdout.strip() or "0"
