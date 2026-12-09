@@ -1,7 +1,8 @@
 ---
 slug: release-pipeline-docs-audit-tidy
 kind: plan
-status: in-progress
+status: shipped
+shipped: 3a5e694
 parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 **Linked Spec**: [`docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md`](../specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-09  
-**Status**: In Progress
+**Status**: Shipped
 
 ---
 
@@ -43,4 +44,4 @@ Merging PRs with `gh pr merge --merge` preserves `shipped: <sha>` ancestry on `m
 - [x] Switch `release-please-config.json` to `"changelog-type": "github"` and add `.github/release.yml` + `.github/workflows/pr-labeler.yml`
 - [x] Add idempotent Install/Upgrade & SLSA verification footer step to `.github/workflows/release.yml` and deduplicate `CHANGELOG.md`
 - [x] Update `cmd/kais-tui/release_pipeline_test.go` and `docs/FEATURE-MAP.md` + `docs/INDEX.md`
-- [ ] Run `GOPROXY=off make verify && GOPROXY=off make eval && make check-bands`, ship Two-Commit PR to `main` (`--merge`), verify `PR Labeler`, and polish live releases `v0.2.1`–`v0.6.0`
+- [x] Run `GOPROXY=off make verify && GOPROXY=off make eval && make check-bands`, ship Two-Commit PR to `main` (`--merge`), verify `PR Labeler`, and polish live releases `v0.2.1`–`v0.6.0`
