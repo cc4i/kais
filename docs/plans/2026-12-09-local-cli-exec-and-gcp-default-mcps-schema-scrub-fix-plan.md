@@ -1,7 +1,8 @@
 ---
 slug: local-cli-exec-and-gcp-default-mcps
 kind: plan
-status: in-progress
+status: shipped
+shipped: d5df8d4
 parent: docs/specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md
 ---
 
@@ -9,7 +10,7 @@ parent: docs/specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md
 
 **Linked Spec**: [`docs/specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md`](../specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md)  
 **Date**: 2026-12-09  
-**Status**: In Progress (Approved by @chuancc on 2026-12-09)
+**Status**: Shipped (`d5df8d4`, 2026-12-09)
 
 ## 1. Root Causes Surfaced in Live GKE Session (`e36d6e`)
 
@@ -39,4 +40,4 @@ parent: docs/specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md
 - [x] **Group 2 (Red -> Green -> Refactor)**: Fix `DiscoveryRegistry` core `v1`/built-in precedence, `metrics.k8s.io` protection, and `v1/<res>`/`<group>/<version>/<res>` resolution with tests (`scale_s3_test.go`).
 - [x] **Group 3 (Red -> Green -> Refactor)**: Replace multiset diff with ordered LCS diff (`policy/sanitize.go` & `k8s/direct.go`) and add `strategic`/`json` `patchType` support across `policy/gate.go` & `agent/hitl.go` with tests (`sanitize_test.go`, `hitl_test.go`).
 - [x] **Group 4 (Red -> Green -> Refactor)**: Raise `maxLLMCallsPerTurn` to `16`, fix `limitHit && text == ""` fallback, add single-confirmation multi-step guidance in `runtime.go`, and set Hubble auto-PF default `ServerName` with tests (`scale_s3_test.go`).
-- [ ] **Final Proof & Ship**: Run `make format && make docs-index && make verify && make eval && make check-bands && make build-cli && make build` + cross-arch `linux/amd64` budget check (`< 35 MiB`), commit locally, and stamp plan `shipped`.
+- [x] **Final Proof & Ship**: Run `make format && make docs-index && make verify && make eval && make check-bands && make build-cli && make build` + cross-arch `linux/amd64` budget check (`31.65 MiB` `darwin/arm64`, `33.30 MiB` `linux/amd64`), commit locally (`d5df8d4`), and stamp plan `shipped`.
