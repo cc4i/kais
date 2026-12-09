@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/graph"
 )
 
 // EnrichView performs non-blocking System-1 (gemini-decision-1) anomaly triage and [1..4]
@@ -91,20 +92,26 @@ func hasAuditUndoChips(view *engine.ViewSpec) bool {
 func candidateChipsForView(view *engine.ViewSpec, ws engine.WorkspaceState) []engine.ActionChip {
 	var out []engine.ActionChip
 	if ws.ActiveResource != nil && ws.ActiveResource.Name != "" {
-		out = append(out,
-			engine.ActionChip{
-				Hotkey:  "1",
-				Label:   "Deep RCA",
-				Command: fmt.Sprintf("Explain issues for %s", ws.ActiveResource.FQN()),
-				Tier:    engine.TierSystem2Deep,
-			},
-			engine.ActionChip{
+		// Live-target commands: resolved at click time against Action.Target (the cursor row),
+		// so the chips never pin row 0 or emit kind-less "<namespace>/<name>" targets.
+		out = append(out, engine.ActionChip{
+			Hotkey:  "1",
+			Label:   "Deep RCA",
+			Command: engine.ChipCommandDeepRCASelected,
+			Tier:    engine.TierSystem2Deep,
+		})
+		if view.Kind != engine.ViewTopologyGraph && graph.SupportsRef(*ws.ActiveResource) {
+			topoCmd := ":topo"
+			if graph.DefaultBottomUp(*ws.ActiveResource) {
+				topoCmd = ":topo --bottom-up"
+			}
+			out = append(out, engine.ActionChip{
 				Hotkey:  "2",
 				Label:   "Blast Radius",
-				Command: fmt.Sprintf(":dash topo %s", ws.ActiveResource.FQN()),
+				Command: topoCmd,
 				Tier:    engine.TierLocalFast,
-			},
-		)
+			})
+		}
 	}
 	if view.Cockpit == nil || view.Cockpit.Kind != "sre" {
 		out = append(out, engine.ActionChip{Hotkey: "3", Label: "SRE Dash", Command: ":dash sre", Tier: engine.TierLocalFast})

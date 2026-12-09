@@ -190,6 +190,23 @@ type ActionChip struct {
 	Tier    RoutingTier `json:"tier" yaml:"tier"`
 }
 
+// ChipCommandDeepRCASelected is a live-target Deep RCA chip command expanded at click time against
+// the currently selected resource (Action.Target or WorkspaceState.ActiveResource).
+const ChipCommandDeepRCASelected = "Explain issues for selected resource"
+
+// ExpandSelectedTargetCommand rewrites ChipCommandDeepRCASelected into a concrete query for target
+// ("Explain issues for <resource>/<namespace>/<name>"); any other command is returned unchanged.
+func ExpandSelectedTargetCommand(cmd string, target *ResourceRef) string {
+	if strings.TrimSpace(cmd) != ChipCommandDeepRCASelected || target == nil || strings.TrimSpace(target.Name) == "" {
+		return cmd
+	}
+	id := target.FQN()
+	if res := strings.TrimSpace(target.Resource); res != "" {
+		id = res + "/" + id
+	}
+	return "Explain issues for " + id
+}
+
 // Validate checks that required fields on ActionChip are populated and valid.
 func (c ActionChip) Validate() error {
 	if strings.TrimSpace(c.Label) == "" {

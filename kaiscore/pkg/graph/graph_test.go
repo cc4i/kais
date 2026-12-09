@@ -731,3 +731,41 @@ func TestBlastRadiusGraphRuntimeFlowAndFQDNOverlayBounded(t *testing.T) {
 		t.Fatalf("Build with failing NetworkFlowProvider should degrade gracefully, got: %v", err)
 	}
 }
+
+func TestSupportsRefAndDefaultBottomUp(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		ref      engine.ResourceRef
+		supports bool
+		bottomUp bool
+	}{
+		{"core pod", engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "chaos-boss", Name: "checkout-edge-1"}, true, false},
+		{"apps deployment", engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "ns", Name: "api"}, true, false},
+		{"service", engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "ns", Name: "api"}, true, false},
+		{"ingress", engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses", Namespace: "ns", Name: "web"}, true, false},
+		{"httproute", engine.ResourceRef{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes", Namespace: "ns", Name: "r"}, true, false},
+		{"jobset", engine.ResourceRef{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets", Namespace: "ns", Name: "train"}, true, false},
+		{"node leaf", engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "gke-node-1"}, true, true},
+		{"secret leaf", engine.ResourceRef{Version: "v1", Resource: "secrets", Namespace: "ns", Name: "tls"}, true, true},
+		{"configmap leaf", engine.ResourceRef{Version: "v1", Resource: "configmaps", Namespace: "ns", Name: "cfg"}, true, true},
+		{"pvc leaf", engine.ResourceRef{Version: "v1", Resource: "persistentvolumeclaims", Namespace: "ns", Name: "data"}, true, true},
+		{"pdb leaf", engine.ResourceRef{Group: "policy", Version: "v1", Resource: "poddisruptionbudgets", Namespace: "ns", Name: "pdb"}, true, true},
+		{"clusterqueue leaf", engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "clusterqueues", Name: "cq"}, true, true},
+		{"kueue workloads", engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "workloads", Namespace: "ns", Name: "w"}, true, false},
+		{"events unsupported", engine.ResourceRef{Version: "v1", Resource: "events", Namespace: "ns", Name: "e1"}, false, false},
+		{"namespaces unsupported", engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "ns"}, false, false},
+		{"serviceaccounts unsupported", engine.ResourceRef{Version: "v1", Resource: "serviceaccounts", Namespace: "ns", Name: "default"}, false, false},
+		{"pod metrics group collision", engine.ResourceRef{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "pods", Namespace: "ns", Name: "p"}, false, false},
+		{"third-party workloads collision", engine.ResourceRef{Group: "example.com", Version: "v1", Resource: "workloads", Namespace: "ns", Name: "w"}, false, false},
+		{"empty resource", engine.ResourceRef{Name: "x"}, false, false},
+	}
+	for _, tc := range cases {
+		if got := graph.SupportsRef(tc.ref); got != tc.supports {
+			t.Errorf("%s: SupportsRef(%+v) = %v, want %v", tc.name, tc.ref, got, tc.supports)
+		}
+		if got := graph.DefaultBottomUp(tc.ref); got != tc.bottomUp {
+			t.Errorf("%s: DefaultBottomUp(%+v) = %v, want %v", tc.name, tc.ref, got, tc.bottomUp)
+		}
+	}
+}

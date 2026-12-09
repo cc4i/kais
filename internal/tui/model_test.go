@@ -7173,3 +7173,54 @@ func TestConfirmKindAwareTitlesNarrativesAndTUIStatusStrings(t *testing.T) {
 		t.Fatalf("mcp-call error outcome missing error narrative/footer or leaked :undo:\n%s", mcpErr)
 	}
 }
+
+func TestBlastRadiusAndDeepRCAChipsTargetLiveCursorRow(t *testing.T) {
+	t.Parallel()
+
+	pod := func(name string) engine.TableRow {
+		ref := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "chaos-boss", Name: name}
+		return engine.TableRow{ID: name, Cells: []string{name, "1/1", "Running"}, Ref: &ref}
+	}
+	disp := newFakeDispatcher("dev-gke", "chaos-boss")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind == engine.ActionChipClick {
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "chip result", Tier: engine.TierLocalFast}, nil
+		}
+		return &engine.ViewSpec{
+			Kind:      engine.ViewDynamicTable,
+			SubMode:   engine.ViewSubModeResourceList,
+			Title:     "Pods (chaos-boss)",
+			Tier:      engine.TierLocalFast,
+			Columns:   []engine.TableColumn{{Name: "NAME", Key: "name"}, {Name: "READY", Key: "ready"}, {Name: "STATUS", Key: "status"}},
+			Rows:      []engine.TableRow{pod("checkout-edge-a"), pod("checkout-edge-b")},
+			TableMeta: &engine.TableMetadata{GVR: engine.GVRPods, Namespace: "chaos-boss"},
+			Chips: []engine.ActionChip{
+				{Hotkey: "1", Label: "Run Health Scan", Command: "health", Tier: engine.TierLocalFast},
+				{Hotkey: "2", Label: "Upgrade Check", Command: "upgrade-check", Tier: engine.TierLocalFast},
+				{Hotkey: "3", Label: "Deep RCA", Command: engine.ChipCommandDeepRCASelected, Tier: engine.TierSystem2Deep},
+				{Hotkey: "4", Label: "Blast Radius", Command: ":topo", Tier: engine.TierLocalFast},
+			},
+		}, nil
+	}
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 120, 36)
+
+	// Move cursor to row 2, then press [4] Blast Radius: Target must be the moved row.
+	sendAndDrain(t, m, keyMsg("j"))
+	sendAndDrain(t, m, keyMsg("4"))
+	dispatches := disp.snapshotDispatches()
+	last := dispatches[len(dispatches)-1]
+	if last.act.Kind != engine.ActionChipClick || last.act.Input != ":topo" || last.act.Target == nil || last.act.Target.Name != "checkout-edge-b" {
+		t.Fatalf("[4] Blast Radius dispatched %+v target=%+v, want :topo on checkout-edge-b", last.act, last.act.Target)
+	}
+
+	// Reload the table, move to row 2, press [3] Deep RCA: query expands against the cursor row.
+	sendAndDrain(t, m, keyMsg("esc"))
+	sendAndDrain(t, m, keyMsg("j"))
+	sendAndDrain(t, m, keyMsg("3"))
+	dispatches = disp.snapshotDispatches()
+	last = dispatches[len(dispatches)-1]
+	if !last.act.Deep || last.act.Input != "Explain issues for pods/chaos-boss/checkout-edge-b" {
+		t.Fatalf("[3] Deep RCA dispatched Input=%q Deep=%v, want expanded cursor-row query", last.act.Input, last.act.Deep)
+	}
+}

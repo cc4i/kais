@@ -1333,7 +1333,11 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 }
 
 func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Action, ns string, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
-	query := o.deps.Scrubber.ScrubText(act.Input)
+	selected := act.Target
+	if selected == nil {
+		selected = o.Workspace().ActiveResource
+	}
+	query := o.deps.Scrubber.ScrubText(engine.ExpandSelectedTargetCommand(act.Input, selected))
 	da := o.deepAgent()
 	if da == nil {
 		return nil, &AINotConfiguredError{Query: query}
@@ -1345,6 +1349,10 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 	ws := o.Workspace()
 	if ns != "" {
 		ws.Namespace = ns
+	}
+	if act.Kind == engine.ActionChipClick && act.Target != nil && strings.TrimSpace(act.Target.Name) != "" {
+		cp := *act.Target
+		ws.ActiveResource = &cp
 	}
 	sessID := strings.TrimSpace(act.SessionID)
 	if sessID == "" {

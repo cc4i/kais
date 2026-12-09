@@ -1147,6 +1147,8 @@ func (m *Model) handleChip(idx int) (tea.Model, tea.Cmd) {
 	}
 	chip := chips[idx]
 	target := m.snapshotActiveResource()
+	// Live-target chips (Deep RCA) resolve against the current cursor row at click time.
+	chip.Command = engine.ExpandSelectedTargetCommand(chip.Command, target)
 	if chip.Tier == engine.TierLocalFast {
 		return m.dispatchTier0(
 			engine.Action{

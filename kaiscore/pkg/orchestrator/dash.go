@@ -167,14 +167,16 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		return view, nil
 
 	case "topo":
-		g, err := graph.NewBuilder(reader).Build(ctx, ns)
-		if err != nil {
-			return nil, err
-		}
 		var bv *engine.BlastRadiusView
 		var targetRef *engine.ResourceRef
 		if len(cmd.extraTargets) > 0 {
-			subCmd := parsedCommand{verb: "topo", target: cmd.extraTargets[0], bottomUp: cmd.bottomUp}
+			subCmd := parsedCommand{
+				verb:         "topo",
+				target:       cmd.extraTargets[0],
+				bottomUp:     cmd.bottomUp,
+				namespace:    cmd.namespace,
+				hasNamespace: cmd.hasNamespace,
+			}
 			resolved, rawTarget, err := o.resolveTarget(ctx, reader, act, subCmd, ns, "deployments", false)
 			if err != nil {
 				return nil, err
@@ -182,12 +184,21 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 			bareDefault := rawTarget != "" && !strings.Contains(rawTarget, "/")
 			resolved = resolveNamespacedRefIfEmpty(ctx, reader, resolved, bareDefault)
 			targetRef = &resolved
+			// Build the graph in the resolved target's namespace (not the workspace namespace).
+			g, err := graph.NewBuilder(reader).Build(ctx, resolved.Namespace)
+			if err != nil {
+				return nil, err
+			}
 			if cmd.bottomUp {
 				bv = g.BottomUp(resolved)
 			} else {
 				bv = g.TopDown(resolved)
 			}
 		} else {
+			g, err := graph.NewBuilder(reader).Build(ctx, ns)
+			if err != nil {
+				return nil, err
+			}
 			bv = g.Overview(ns)
 			if cmd.bottomUp {
 				bv = g.BottomUp(bv.Root)

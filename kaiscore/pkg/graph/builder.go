@@ -33,6 +33,58 @@ func NodeID(ref engine.ResourceRef) string {
 	return res + "/" + ref.Namespace + "/" + ref.Name
 }
 
+// graphIndexedGroups maps every resource plural indexed by Builder.Build to its allowed API groups.
+var graphIndexedGroups = func() map[string]map[string]bool {
+	out := make(map[string]map[string]bool)
+	add := func(gvrs ...engine.GVR) {
+		for _, g := range gvrs {
+			if out[g.Resource] == nil {
+				out[g.Resource] = make(map[string]bool)
+			}
+			out[g.Resource][g.Group] = true
+		}
+	}
+	add(
+		engine.GVRIngresses, engine.GVRHTTPRoutes, engine.GVRServices, engine.GVREndpointSlices,
+		engine.GVRNetworkPolicies, engine.GVRFQDNNetworkPolicies, engine.GVRFQDNNetworkPoliciesV1Alpha1,
+		engine.GVRDeployments, engine.GVRStatefulSets, engine.GVRDaemonSets, engine.GVRReplicaSets,
+		engine.GVRCronJobs, engine.GVRJobs, engine.GVRPods, engine.GVRNodes,
+		engine.GVRPersistentVolumeClaims, engine.GVRSecrets, engine.GVRConfigMaps,
+		engine.GVRHorizontalPodAutoscalers, engine.GVRPodDisruptionBudgets,
+		engine.GVRJobSets, engine.GVRLeaderWorkerSets, engine.GVRLeaderWorkerSetsV1Alpha1,
+		engine.GVRResourceClaims, engine.GVRResourceSlices, engine.GVRDeviceClasses,
+		engine.GVRKueueWorkloads, engine.GVRLocalQueues, engine.GVRClusterQueues,
+		engine.GVRProvisioningRequests, engine.GVRInferencePools, engine.GVRInferencePoolsV1Alpha2,
+		engine.GVRInferenceModelsV1Alpha2,
+	)
+	return out
+}()
+
+// graphLeafResources have exclusively inbound edges, so blast radius defaults to bottom-up traversal.
+var graphLeafResources = map[string]bool{
+	"nodes": true, "secrets": true, "configmaps": true, "persistentvolumeclaims": true,
+	"poddisruptionbudgets": true, "deviceclasses": true, "resourceslices": true,
+	"clusterqueues": true, "localqueues": true,
+}
+
+// SupportsRef reports whether ref is a resource kind indexed by Builder.Build. A non-empty
+// ref.Group must match an indexed group, so colliding third-party plurals are rejected.
+func SupportsRef(ref engine.ResourceRef) bool {
+	groups, ok := graphIndexedGroups[strings.ToLower(strings.TrimSpace(ref.Resource))]
+	if !ok {
+		return false
+	}
+	if ref.Group == "" {
+		return true
+	}
+	return groups[ref.Group]
+}
+
+// DefaultBottomUp reports whether blast-radius traversal for ref should default to bottom-up.
+func DefaultBottomUp(ref engine.ResourceRef) bool {
+	return SupportsRef(ref) && graphLeafResources[strings.ToLower(strings.TrimSpace(ref.Resource))]
+}
+
 // Builder constructs a Graph from an engine.ClusterReader.
 type Builder struct {
 	reader engine.ClusterReader
