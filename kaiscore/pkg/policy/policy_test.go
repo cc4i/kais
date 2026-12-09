@@ -841,7 +841,7 @@ func TestPolicyGateRecordActionDecisionAuditVisibilityUndoRefusalAndTokenScrubbi
 	}
 
 	// Raw audit.jsonl must never contain the Bearer token or raw ANSI escape codes.
-	rawBytes, err := os.ReadFile(storePath)
+	rawBytes, err := os.ReadFile(storePath) //nolint:gosec // test fixture in t.TempDir
 	if err != nil {
 		t.Fatalf("read audit.jsonl: %v", err)
 	}

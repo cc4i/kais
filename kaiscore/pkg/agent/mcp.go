@@ -1334,10 +1334,10 @@ func ProbeDeveloperKnowledgeMCP(ctx context.Context, dk config.DeveloperKnowledg
 		return errors.New(scrubMCPProbeError(err.Error(), newMCPSecretRedactor(redact.DefaultScrubber(), []string{apiKey})))
 	}
 	if strings.TrimSpace(apiKey) == "" {
-		return errors.New("Developer Knowledge API key is not set")
+		return errors.New("developer Knowledge API key is not set")
 	}
 	if hasCRLFNUL(apiKey) {
-		return errors.New("Developer Knowledge API key contains CR/LF/NUL")
+		return errors.New("developer Knowledge API key contains CR/LF/NUL")
 	}
 	ts := newStreamableMCPToolset(streamableMCPConfig{
 		name:           devKnowledgeName,

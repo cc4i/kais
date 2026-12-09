@@ -3959,7 +3959,7 @@ func TestDashSREAndHealthScrubFindingMessagesURLsAndNeverLeakCABundlePEM(t *test
 		APIVersion: "admissionregistration.k8s.io/v1", Kind: "ValidatingWebhookConfiguration",
 		Ref: engine.ResourceRef{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingwebhookconfigurations", Name: "cert-hook"},
 		Raw: map[string]any{
-			"webhooks": []any{map[string]any{
+			"webhooks": []any{map[string]any{ //nolint:gosec // redaction fixture with fake secrets
 				"name":          "https://hookUser:hookPass55@hook.internal/validate?token=hookTok55",
 				"failurePolicy": "Fail",
 				"rules":         []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"pods"}}},

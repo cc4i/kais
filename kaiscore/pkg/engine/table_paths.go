@@ -619,8 +619,8 @@ func formatMilliCPU(m int64, ok bool) string {
 	return fmt.Sprintf("%dm", m)
 }
 
-func formatBytesCompact(b int64, ok bool) string {
-	if !ok || b < 0 {
+func formatBytesCompact(b int64) string {
+	if b < 0 {
 		return "-"
 	}
 	const (

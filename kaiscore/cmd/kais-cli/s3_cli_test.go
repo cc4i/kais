@@ -177,7 +177,7 @@ func (r *s3CLIFakeReader) ApplyPatch(_ context.Context, gvr engine.GVR, ns, name
 	}, nil
 }
 
-func (r *s3CLIFakeReader) Delete(_ context.Context, _ engine.GVR, _, _ string, opts engine.DeleteOptions) error {
+func (r *s3CLIFakeReader) Delete(_ context.Context, _ engine.GVR, _, _ string, opts engine.DeleteOptions) error { //nolint:unparam // implements engine.ClusterMutator
 	if opts.DryRun {
 		return nil
 	}
@@ -187,7 +187,7 @@ func (r *s3CLIFakeReader) Delete(_ context.Context, _ engine.GVR, _, _ string, o
 	return nil
 }
 
-func (r *s3CLIFakeReader) Create(_ context.Context, gvr engine.GVR, ns string, obj map[string]any, dryRun bool) (*engine.ResourceDoc, error) {
+func (r *s3CLIFakeReader) Create(_ context.Context, gvr engine.GVR, ns string, obj map[string]any, dryRun bool) (*engine.ResourceDoc, error) { //nolint:unparam // implements engine.ClusterMutator
 	if !dryRun {
 		r.mu.Lock()
 		r.createCalls++
@@ -199,7 +199,7 @@ func (r *s3CLIFakeReader) Create(_ context.Context, gvr engine.GVR, ns string, o
 	}, nil
 }
 
-func (r *s3CLIFakeReader) EvictPod(_ context.Context, _, _ string, _ *int64, dryRun bool) error {
+func (r *s3CLIFakeReader) EvictPod(_ context.Context, _, _ string, _ *int64, dryRun bool) error { //nolint:unparam // implements engine.ClusterMutator
 	if !dryRun {
 		r.mu.Lock()
 		r.evictCalls++

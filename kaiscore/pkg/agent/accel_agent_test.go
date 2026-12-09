@@ -85,7 +85,7 @@ func TestGetAcceleratorSignalsToolBoundsScrubAndFallbacks(t *testing.T) {
 			IncompleteSlices:     1,
 		},
 		AILogSignals: []engine.AILogSignal{
-			{
+			{ //nolint:gosec // redaction fixture with fake secrets
 				Category: "cuda_oom",
 				Severity: engine.SeverityCritical,
 				Count:    3,

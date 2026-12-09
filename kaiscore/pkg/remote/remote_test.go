@@ -42,7 +42,7 @@ import (
 
 // TestCloudTunnelHelperProcess serves as a hermetic pure-Go fake gcloud/aws CLI
 // subprocess spawned by TestCloudTunnelAdaptersGCPAWSTailscale.
-func TestCloudTunnelHelperProcess(t *testing.T) {
+func TestCloudTunnelHelperProcess(_ *testing.T) {
 	if os.Getenv("KAIS_TEST_CLOUD_TUNNEL_HELPER") != "1" {
 		return
 	}
@@ -68,7 +68,7 @@ func TestCloudTunnelHelperProcess(t *testing.T) {
 			Env:  os.Environ(),
 		}
 		raw, _ := json.Marshal(payload)
-		_ = os.WriteFile(recordPath, raw, 0o600)
+		_ = os.WriteFile(recordPath, raw, 0o600) //nolint:gosec // helper-process record path inside t.TempDir
 	}
 
 	if mode == "hang" {
@@ -99,7 +99,7 @@ func TestCloudTunnelHelperProcess(t *testing.T) {
 		}
 		go func(c net.Conn) {
 			defer func() { _ = c.Close() }()
-			up, err := net.DialTimeout("tcp", backendAddr, 2*time.Second)
+			up, err := net.DialTimeout("tcp", backendAddr, 2*time.Second) //nolint:gosec // dials the local httptest backend
 			if err != nil {
 				return
 			}
@@ -558,8 +558,8 @@ func TestSSHDialerProxyJumpKnownHostsAndRedial(t *testing.T) {
 		}
 
 		looseKey := filepath.Join(t.TempDir(), "loose_id")
-		raw, _ := os.ReadFile(keyPath)
-		_ = os.WriteFile(looseKey, raw, 0o644)
+		raw, _ := os.ReadFile(keyPath)         //nolint:gosec // test fixture in t.TempDir
+		_ = os.WriteFile(looseKey, raw, 0o644) //nolint:gosec // deliberately loose key permissions under test
 		_, err = remote.NewSSHDialer(remote.SSHDialerOptions{
 			ContextName: "loose-key",
 			Config: config.SSHTransportConfig{
@@ -716,7 +716,7 @@ func TestSOCKS5DialerEnvAuthAndGuards(t *testing.T) {
 
 	d, err := remote.NewSOCKS5Dialer(remote.SOCKS5DialerOptions{
 		ContextName: "socks-ctx",
-		Config: config.SOCKS5TransportConfig{
+		Config: config.SOCKS5TransportConfig{ //nolint:gosec // fake SOCKS5 test credentials
 			Address:     socksAddr,
 			UsernameEnv: "CORP_SOCKS_USER",
 			PasswordEnv: "CORP_SOCKS_PASS",
@@ -754,7 +754,7 @@ func TestSOCKS5DialerEnvAuthAndGuards(t *testing.T) {
 
 	_, err = remote.NewSOCKS5Dialer(remote.SOCKS5DialerOptions{
 		ContextName: "forbidden-env",
-		Config: config.SOCKS5TransportConfig{
+		Config: config.SOCKS5TransportConfig{ //nolint:gosec // fake SOCKS5 test credentials
 			Address:     socksAddr,
 			PasswordEnv: "GEMINI_API_KEY",
 		},
@@ -825,7 +825,7 @@ func TestCloudTunnelAdaptersGCPAWSTailscale(t *testing.T) {
 			t.Fatalf("got body %q, want cloud-tunnel-ok", string(body))
 		}
 
-		rawRec, err := os.ReadFile(recFile)
+		rawRec, err := os.ReadFile(recFile) //nolint:gosec // test fixture in t.TempDir
 		if err != nil {
 			t.Fatalf("read helper record: %v", err)
 		}
@@ -902,7 +902,7 @@ func TestCloudTunnelAdaptersGCPAWSTailscale(t *testing.T) {
 			t.Fatalf("got body %q, want cloud-tunnel-ok", string(body))
 		}
 
-		rawRec, err := os.ReadFile(recFile)
+		rawRec, err := os.ReadFile(recFile) //nolint:gosec // test fixture in t.TempDir
 		if err != nil {
 			t.Fatalf("read helper record: %v", err)
 		}
@@ -1334,8 +1334,8 @@ func TestRemoteExecutorDebugEphemeralContainer(t *testing.T) {
 		t.Parallel()
 		var ecName string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == http.MethodPatch:
+			switch r.Method {
+			case http.MethodPatch:
 				var body struct {
 					Spec struct {
 						EphemeralContainers []corev1.EphemeralContainer `json:"ephemeralContainers"`
@@ -1344,7 +1344,7 @@ func TestRemoteExecutorDebugEphemeralContainer(t *testing.T) {
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				ecName = body.Spec.EphemeralContainers[0].Name
 				_, _ = w.Write([]byte(`{}`))
-			case r.Method == http.MethodGet:
+			case http.MethodGet:
 				pod := corev1.Pod{
 					Status: corev1.PodStatus{
 						EphemeralContainerStatuses: []corev1.ContainerStatus{
@@ -1776,8 +1776,9 @@ contexts:
 	defer mgr.CloseAll()
 
 	// Interface assertions via getters as documented in Spec S3.
-	var _ engine.RemoteExecutor = mgr.RemoteExecutor()
-	var _ engine.PortForwardManager = mgr.PortForwardManager()
+	if mgr.RemoteExecutor() == nil || mgr.PortForwardManager() == nil {
+		t.Fatal("manager getters must return non-nil interfaces")
+	}
 
 	hook := mgr.DialHook()
 	dialFn, closer, err := hook("ctx-socks")
@@ -2282,7 +2283,7 @@ func TestRemoteWireEarlyStdoutErrorAndSPDYDialCancel(t *testing.T) {
 		t.Parallel()
 		unblock := make(chan struct{})
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			select {
 			case <-r.Context().Done():
 			case <-unblock:

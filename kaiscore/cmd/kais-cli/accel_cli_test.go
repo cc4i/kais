@@ -18,7 +18,7 @@ type accelCLIFakeReader struct {
 	sig *engine.AcceleratorSignals
 }
 
-func (r *accelCLIFakeReader) AcceleratorSignals(_ context.Context, _ engine.AcceleratorSignalsQuery) (*engine.AcceleratorSignals, error) {
+func (r *accelCLIFakeReader) AcceleratorSignals(_ context.Context, _ engine.AcceleratorSignalsQuery) (*engine.AcceleratorSignals, error) { //nolint:unparam // implements engine.AcceleratorTelemetryProvider
 	if r.sig == nil {
 		return &engine.AcceleratorSignals{Detected: false}, nil
 	}

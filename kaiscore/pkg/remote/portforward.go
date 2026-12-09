@@ -178,7 +178,7 @@ func (s *PortForwardSupervisor) Start(ctx context.Context, req engine.PortForwar
 	s.entries[id] = tunnel
 	s.mu.Unlock()
 
-	go s.supervise(tunnel, attemptStop, attemptErrCh)
+	go s.supervise(tunnel, attemptStop, attemptErrCh) //nolint:gosec // supervisor intentionally outlives the request; stopped via stopCh/Close
 
 	return tunnel.snapshot(), nil
 }

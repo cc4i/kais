@@ -737,14 +737,15 @@ func extractAccelNodes(nodes []engine.ResourceDoc) []engine.AcceleratorNodeSumma
 				TPUUnhealthy:   tpuUnhealthy,
 				SpotPreempting: preempting,
 			}
-			if kind == engine.AccelGoogleTPU {
+			switch kind {
+			case engine.AccelGoogleTPU:
 				an.Model = n.Labels["cloud.google.com/gke-tpu-accelerator"]
 				an.TPUSlice = n.Labels["cloud.google.com/gke-tpu-slice"]
 				an.TPUTopology = n.Labels["cloud.google.com/gke-tpu-topology"]
 				an.DynamicPartitions = parts
-			} else if kind == engine.AccelNVIDIAGPU || kind == engine.AccelNVIDIAMIG {
+			case engine.AccelNVIDIAGPU, engine.AccelNVIDIAMIG:
 				an.Model = n.Labels["nvidia.com/gpu.product"]
-			} else if kind == engine.AccelAMDGPU {
+			case engine.AccelAMDGPU:
 				an.Model = n.Labels["amd.com/gpu.product-name"]
 			}
 			out = append(out, an)

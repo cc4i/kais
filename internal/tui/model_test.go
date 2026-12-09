@@ -6663,8 +6663,14 @@ func TestModel5000RowFilteredCursorAndScrollPerformance(t *testing.T) {
 	if f1 != f0 {
 		t.Errorf("FilterTableRows re-ran during 50 cursor steps + renders on unchanged 5k-row table: before=%d after=%d", f0, f1)
 	}
-	if stepElapsed > 100*time.Millisecond {
-		t.Errorf("50 cursor steps on 5,000-row filtered table took %v (want < 100ms)", stepElapsed)
+	// The cache-stat assertion above is the real regression guard; the wall-clock budget is a
+	// coarse backstop, widened under -race and parallel package load to avoid timing flakes.
+	budget := 100 * time.Millisecond
+	if raceEnabled {
+		budget = 400 * time.Millisecond
+	}
+	if stepElapsed > budget {
+		t.Errorf("50 cursor steps on 5,000-row filtered table took %v (want < %v)", stepElapsed, budget)
 	}
 
 	// Verify Scenario 1.3 boundary: degenerate terminal dimensions clamp LayoutMetrics safely (>= 0, no panic).

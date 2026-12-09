@@ -175,12 +175,6 @@ func IsUnsafeMCPToolForPreset(remoteName, preset string) bool {
 	return isUnsafeMCPToolForPreset(remoteName, nil, preset)
 }
 
-// isUnsafeMCPTool reports whether a remote MCP tool must be blocked under unconditional
-// read-only enforcement using the conservative MCPPresetCustom preset.
-func isUnsafeMCPTool(remoteName string, ann *mcpToolAnnotations) bool {
-	return isUnsafeMCPToolForPreset(remoteName, ann, config.MCPPresetCustom)
-}
-
 // isUnsafeMCPToolForPreset evaluates ASCII hygiene, explicit ToolAnnotations, the full
 // 98-token unsafeMCPToolTokens denylist, and the two closed read-only exemptions
 // (non-leading sync read-noun patterns and PromQL/LogQL/preset-scoped query compounds).

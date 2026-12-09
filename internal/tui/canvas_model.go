@@ -446,7 +446,7 @@ func (c *CanvasModel) autoFollowSelectedGraphRow(policyMode engine.PolicyMode, f
 
 // renderSelectableReadOnly slices the prepared canvas cache (or filtered table rows) without mutating
 // CanvasModel, guaranteeing strictly pure zero-mutation Model.View().
-func (c *CanvasModel) renderSelectableReadOnly(policyMode engine.PolicyMode, framed, wrapLines bool, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+func (c *CanvasModel) renderSelectableReadOnly(policyMode engine.PolicyMode, framed, wrapLines bool, theme Theme, width, height int) ([]SelectableLine, RenderResult) { //nolint:unparam // RenderResult kept for parity with the mutating render path
 	if width <= 0 || height <= 0 {
 		return nil, RenderResult{}
 	}
@@ -514,9 +514,8 @@ func (m *Model) armLiveRefreshCmd(preserveMatchingWatch bool) tea.Cmd {
 			defaultNS = m.disp.Workspace().Namespace
 		}
 		if gvr, ns, ok := m.canvas.watchTarget(defaultNS); ok {
-			if preserveMatchingWatch && m.watchCancel != nil && m.watchGVR == gvr && m.watchNS == ns {
-				// Keep existing watch subscription active without recreating it on in-place refresh.
-			} else {
+			// Keep an existing matching watch subscription active on in-place refresh.
+			if !preserveMatchingWatch || m.watchCancel == nil || m.watchGVR != gvr || m.watchNS != ns {
 				m.stopWatchSubscription()
 				wCtx, cancel := context.WithCancel(m.baseCtx)
 				ch := wn.Subscribe(wCtx, gvr, ns)

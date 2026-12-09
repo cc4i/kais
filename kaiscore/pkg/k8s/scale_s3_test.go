@@ -489,7 +489,9 @@ func TestInformerReaderInitialListCapAbortsAndFallsBack(t *testing.T) {
 	}
 	inf := k8s.NewInformerReaderFromDirect(direct, k8s.InformerOptions{
 		MaxNamespaces: 8,
-		SyncTimeout:   3 * time.Second,
+		// Generous timeout: the 10,000-item cap (not the sync timeout) must end the initial list,
+		// even on slow, contended CI runners.
+		SyncTimeout: 30 * time.Second,
 	})
 	defer inf.Close()
 
@@ -1667,7 +1669,7 @@ func TestHubbleFlowsTLSAndLazyAutoPortForward(t *testing.T) {
 
 		// Permissive 0644 key file must fail closed.
 		badKey := filepath.Join(tmp, "bad.key")
-		_ = os.WriteFile(badKey, bundle.clientKeyPEM, 0o644)
+		_ = os.WriteFile(badKey, bundle.clientKeyPEM, 0o644) //nolint:gosec // deliberately loose key permissions under test
 		reader.SetHubbleConfig(config.HubbleRemoteConfig{TLS: true, CAFile: caPath, CertFile: certPath, KeyFile: badKey})
 		permSnap, _ := reader.GetFlows(ctx, engine.FlowQuery{Namespace: "prod", Limit: 10})
 		if permSnap.Available {

@@ -382,9 +382,9 @@ func (d *CloudTunnelDialer) startSubprocess(ctx context.Context) (string, error)
 			waitErrMu.Unlock()
 			detail := scrubText(d.scrubber, strings.TrimSpace(stderrBuf.String()))
 			if detail != "" {
-				return "", fmt.Errorf("%s tunnel exited before binding %s (%v): %s", d.provider, localAddr, we, detail)
+				return "", fmt.Errorf("%s tunnel exited before binding %s (%w): %s", d.provider, localAddr, we, detail)
 			}
-			return "", fmt.Errorf("%s tunnel exited before binding %s: %v", d.provider, localAddr, we)
+			return "", fmt.Errorf("%s tunnel exited before binding %s: %w", d.provider, localAddr, we)
 		case <-ctx.Done():
 			terminate()
 			return "", fmt.Errorf("%s tunnel startup canceled while waiting for %s: %w", d.provider, localAddr, ctx.Err())

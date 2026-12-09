@@ -476,7 +476,7 @@ func TestClassifyAILogSignalsAllSixCategoriesAndSecretScrubbing(t *testing.T) {
 		wantCategory string
 		wantSeverity engine.Severity
 	}{
-		{
+		{ //nolint:gosec // redaction fixture with fake secrets
 			name:         "cuda_oom_pytorch_with_secrets",
 			line:         "torch.cuda.OutOfMemoryError: CUDA out of memory. Tried to allocate 4.00 GiB token=sk-live-secret1234567890 https://user:pass@storage.example.com/ckpt?sig=topsecret99",
 			exitCode:     1,
@@ -518,7 +518,7 @@ func TestClassifyAILogSignalsAllSixCategoriesAndSecretScrubbing(t *testing.T) {
 			wantCategory: signals.AILogCategoryICIMegascaleTimeout,
 			wantSeverity: engine.SeverityCritical,
 		},
-		{
+		{ //nolint:gosec // redaction fixture with fake secrets
 			name:         "orbax_checkpoint_stall",
 			line:         "WARNING orbax AsyncCheckpointer wait_until_finished timed out saving step 4000 to https://admin:secretpw@bucket.internal/ckpt?auth=leak",
 			exitCode:     0,
@@ -728,7 +728,7 @@ func TestAnalyzeWorkloadAcceleratorSignalsEnrichmentAndScrubbing(t *testing.T) {
 			},
 		},
 		Nodes: []engine.AcceleratorNodeSummary{
-			{
+			{ //nolint:gosec // redaction fixture with fake secrets
 				Name:                 "gpu-node-1",
 				Kind:                 engine.AccelNVIDIAGPU,
 				Model:                "NVIDIA-H100-80GB-HBM3",
@@ -846,7 +846,7 @@ func TestAnalyzeWorkloadAcceleratorSignalsEnrichmentAndScrubbing(t *testing.T) {
 			},
 		},
 		metrics: &engine.MetricsSnapshot{Available: true},
-		logs: map[string]string{
+		logs: map[string]string{ //nolint:gosec // redaction fixture with fake secrets
 			"serve/vllm-llama-0": "torch.cuda.OutOfMemoryError: CUDA out of memory token=sk-live-secret1234567890 https://user:pass@storage.example.com/ckpt\n",
 		},
 	}

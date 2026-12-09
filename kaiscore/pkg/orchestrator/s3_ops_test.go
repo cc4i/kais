@@ -272,9 +272,10 @@ func (r *s3FullReader) CanI(_ context.Context, ns string, gvr engine.GVR, name, 
 
 func (r *s3FullReader) DryRunPatch(_ context.Context, gvr engine.GVR, ns, name string, patch []byte, patchType engine.PatchType) (*engine.PatchPreview, error) {
 	pre := fmt.Sprintf("apiVersion: %s\nkind: Deployment\nmetadata:\n  name: %s\n  namespace: %s\nspec:\n  replicas: 3\n", gvr.Version, name, ns)
-	if gvr == engine.GVRDeployments {
+	switch gvr {
+	case engine.GVRDeployments:
 		pre = fmt.Sprintf("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: %s\n  namespace: %s\nspec:\n  replicas: 3\n", name, ns)
-	} else if gvr == engine.GVRNodes {
+	case engine.GVRNodes:
 		pre = fmt.Sprintf("apiVersion: v1\nkind: Node\nmetadata:\n  name: %s\nspec:\n  unschedulable: false\n", name)
 	}
 	post := pre + "# patched\n"
@@ -966,7 +967,7 @@ func TestOrchestratorDecodeSecretLocalCanaryIsolation(t *testing.T) {
 	wsBytes, _ := json.Marshal(orch.Workspace())
 	palBytes, _ := json.Marshal(orch.CachedPaletteData())
 	enrichBytes, _ := json.Marshal(enrichRes)
-	auditBytes, err := os.ReadFile(auditPath)
+	auditBytes, err := os.ReadFile(auditPath) //nolint:gosec // test fixture in t.TempDir
 	if err != nil {
 		t.Fatalf("read audit.jsonl: %v", err)
 	}

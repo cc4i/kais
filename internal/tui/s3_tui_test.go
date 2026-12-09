@@ -133,12 +133,6 @@ func (d *s3Dispatcher) PortForwardManager() engine.PortForwardManager {
 	return d.pfMgr
 }
 
-func (d *s3Dispatcher) snapshotDrillCalls() []engine.ResourceRef {
-	d.s3Mu.Lock()
-	defer d.s3Mu.Unlock()
-	return append([]engine.ResourceRef(nil), d.drillCalls...)
-}
-
 type fakeWatchNotifier struct {
 	mu      sync.Mutex
 	subCnt  int
@@ -450,7 +444,7 @@ func TestS3LiveCoreTablesWatchDebouncePauseAndEscReArm(t *testing.T) {
 		}
 	}
 
-	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 		n := deployLoads.Add(1)
 		return makeDeployView(n), nil
 	}
@@ -861,7 +855,7 @@ func TestS3StreamingLogsRingBufferFollowAutoScrollAndCancel(t *testing.T) {
 	sendAndDrain(t, m, keyMsg("G"))
 	streamCh <- engine.LogStreamChunk{Pod: "api-0", Container: "app", Line: "line-05102 after-G"}
 	for _, msg := range execCmd(t, nextCmd) {
-		_, nextCmd = m.Update(msg)
+		_, _ = m.Update(msg)
 	}
 	if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "line-05102") {
 		t.Fatalf("expected 'G' to resume auto-scroll showing line-05102")

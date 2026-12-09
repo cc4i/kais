@@ -158,7 +158,7 @@ func LoadStateStore(dir string) (*StateStore, []string) {
 	if fi.Size() > MaxStateFileBytes {
 		return st, []string{fmt.Sprintf("state.yaml: ignored (exceeds %d bytes)", MaxStateFileBytes)}
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // path is <configDir>/state.yaml, Lstat-checked as a regular file above
 	if err != nil {
 		return st, []string{fmt.Sprintf("state.yaml: %v", err)}
 	}

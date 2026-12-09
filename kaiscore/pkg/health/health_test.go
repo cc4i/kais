@@ -1689,13 +1689,13 @@ func TestUpgradeCheckTargetVersionFailsBeforeClusterNoDoubleSubtitleAndGuardsDow
 					bad, reader.capsCalls, reader.listCalls, reader.preferredCalls, len(reader.canICalls))
 			}
 		}
-		maj, min, norm, err := health.ParseTargetK8sVersion("1.34")
-		if err != nil || maj != 1 || min != 34 || norm != "v1.34" {
-			t.Fatalf("ParseTargetK8sVersion(\"1.34\") = (%d, %d, %q, %v), want (1, 34, \"v1.34\", nil)", maj, min, norm, err)
+		maj, minor, norm, err := health.ParseTargetK8sVersion("1.34")
+		if err != nil || maj != 1 || minor != 34 || norm != "v1.34" {
+			t.Fatalf("ParseTargetK8sVersion(\"1.34\") = (%d, %d, %q, %v), want (1, 34, \"v1.34\", nil)", maj, minor, norm, err)
 		}
-		maj, min, norm, err = health.ParseTargetK8sVersion("v1.34")
-		if err != nil || maj != 1 || min != 34 || norm != "v1.34" {
-			t.Fatalf("ParseTargetK8sVersion(\"v1.34\") = (%d, %d, %q, %v), want (1, 34, \"v1.34\", nil)", maj, min, norm, err)
+		maj, minor, norm, err = health.ParseTargetK8sVersion("v1.34")
+		if err != nil || maj != 1 || minor != 34 || norm != "v1.34" {
+			t.Fatalf("ParseTargetK8sVersion(\"v1.34\") = (%d, %d, %q, %v), want (1, 34, \"v1.34\", nil)", maj, minor, norm, err)
 		}
 	})
 
@@ -1979,9 +1979,10 @@ func TestUpgradeReadinessWebhookUniqueIDAcrossKindsAndServiceNamespaceLookup(t *
 		hooks := []any{}
 		for i := 1; i <= 4; i++ {
 			ca := ""
-			if i == 1 {
+			switch i {
+			case 1:
 				ca = certSoonB64
-			} else if i == 2 {
+			case 2:
 				ca = certUrgentB64
 			}
 			cc := map[string]any{

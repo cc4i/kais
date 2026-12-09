@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -208,7 +209,7 @@ func extractContainerRows(raw map[string]any) []engine.ContainerRowInfo {
 			}
 			if cs, ok := statusMap[name]; ok {
 				row.Ready, _ = cs["ready"].(bool)
-				row.Restarts = int32(anyToInt64(cs["restartCount"]))
+				row.Restarts = clampInt64ToInt32(anyToInt64(cs["restartCount"]))
 				row.State = containerStateString(cs)
 			}
 			rows = append(rows, row)
@@ -826,4 +827,15 @@ func (o *Orchestrator) renderFilteredResourceTable(
 	})
 	o.syncWorkspaceView(view)
 	return view
+}
+
+// clampInt64ToInt32 converts v to int32, saturating at the int32 bounds.
+func clampInt64ToInt32(v int64) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(v)
 }

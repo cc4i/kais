@@ -614,7 +614,7 @@ func runCommandStreams(creator streamCreator, protocol string, opts execStreamOp
 func decodeV4ErrorStatus(msg []byte) error {
 	var status metav1.Status
 	if err := json.Unmarshal(msg, &status); err != nil {
-		return fmt.Errorf("error stream protocol error: %v in %q", err, string(msg))
+		return fmt.Errorf("error stream protocol error: %w in %q", err, string(msg))
 	}
 	switch status.Status {
 	case metav1.StatusSuccess:

@@ -29,7 +29,7 @@ const (
 	defaultHubbleRelayAddr      = "localhost:4245"
 	hubbleRelayEnvVar           = "KAIS_HUBBLE_RELAY_ADDR"
 	hubbleGetFlowsMethod        = "/observer.Observer/GetFlows"
-	hubbleClientCertsSecretName = "hubble-relay-client-certs"
+	hubbleClientCertsSecretName = "hubble-relay-client-certs" //nolint:gosec // Kubernetes Secret resource name, not a credential
 
 	defaultHubbleFlowLimit = 50
 	maxHubbleFlowLimit     = 200
@@ -566,11 +566,11 @@ func (d *DirectReader) buildHubbleTLSCredentials(
 					DNSName:       dnsName,
 					KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 				}
-				if _, err := cs.PeerCertificates[0].Verify(opts); err == nil {
+				_, err := cs.PeerCertificates[0].Verify(opts)
+				if err == nil {
 					return nil
-				} else {
-					lastErr = err
 				}
+				lastErr = err
 			}
 			return lastErr
 		}
@@ -607,7 +607,7 @@ func (d *DirectReader) loadHubbleClientCertsFromSecret(ctx context.Context, rela
 		}
 		data, ok := mapField(doc.Raw, "data")
 		if !ok || len(data) == 0 {
-			lastErr = fmt.Errorf("Secret %s/%s has no data entries", ns, hubbleClientCertsSecretName)
+			lastErr = fmt.Errorf("secret %s/%s has no data entries", ns, hubbleClientCertsSecretName)
 			continue
 		}
 
@@ -621,7 +621,7 @@ func (d *DirectReader) loadHubbleClientCertsFromSecret(ctx context.Context, rela
 			okAppend := p.AppendCertsFromPEM(caPEM)
 			clear(caPEM)
 			if !okAppend {
-				return nil, tls.Certificate{}, false, fmt.Errorf("Secret %s/%s ca.crt contains no valid PEM certificate", ns, hubbleClientCertsSecretName)
+				return nil, tls.Certificate{}, false, fmt.Errorf("secret %s/%s ca.crt contains no valid PEM certificate", ns, hubbleClientCertsSecretName)
 			}
 			pool = p
 		}
@@ -630,7 +630,7 @@ func (d *DirectReader) loadHubbleClientCertsFromSecret(ctx context.Context, rela
 		rawKey := stringField(data, "tls.key")
 		if rawCert != "" || rawKey != "" {
 			if rawCert == "" || rawKey == "" {
-				return nil, tls.Certificate{}, false, fmt.Errorf("Secret %s/%s must contain both tls.crt and tls.key", ns, hubbleClientCertsSecretName)
+				return nil, tls.Certificate{}, false, fmt.Errorf("secret %s/%s must contain both tls.crt and tls.key", ns, hubbleClientCertsSecretName)
 			}
 			certPEM, cErr := base64.StdEncoding.DecodeString(strings.TrimSpace(rawCert))
 			if cErr != nil {
@@ -655,7 +655,7 @@ func (d *DirectReader) loadHubbleClientCertsFromSecret(ctx context.Context, rela
 	if lastErr != nil {
 		return nil, tls.Certificate{}, false, lastErr
 	}
-	return nil, tls.Certificate{}, false, fmt.Errorf("Secret %s not found", hubbleClientCertsSecretName)
+	return nil, tls.Certificate{}, false, fmt.Errorf("secret %s not found", hubbleClientCertsSecretName)
 }
 
 func readHubblePEMFile(rawPath string, requirePrivate0600 bool) ([]byte, error) {

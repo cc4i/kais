@@ -2228,7 +2228,7 @@ func TestCLIAndTUIDoctorInjectFakeFactoriesAndNeverDialRealKubeconfigOrOllama(t 
 	cmd := newRootCmd(tuiDeps{
 		stdout: &out,
 		stderr: io.Discard,
-		contextManagerFactory: func(kc, ctxName string) (engine.ContextManager, error) {
+		contextManagerFactory: func(_, _ string) (engine.ContextManager, error) {
 			factoryCalled.Add(1)
 			return mgr, nil
 		},

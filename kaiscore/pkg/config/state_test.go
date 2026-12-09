@@ -139,7 +139,7 @@ contexts:
 	if err := linked.SetLastContext("ctx"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("symlinked state.yaml must not be overwritten, err=%v", err)
 	}
-	if data, _ := os.ReadFile(target); !strings.Contains(string(data), "evil") {
+	if data, _ := os.ReadFile(target); !strings.Contains(string(data), "evil") { //nolint:gosec // test fixture in t.TempDir
 		t.Fatalf("symlink target was modified: %s", data)
 	}
 

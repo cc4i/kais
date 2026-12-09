@@ -70,7 +70,6 @@ func (o *Orchestrator) StreamLogs(ctx context.Context, opts engine.LogStreamOpti
 	isWorkload := !strings.EqualFold(strings.TrimSpace(target.Resource), "pods")
 	var (
 		selectedDocs []engine.ResourceDoc
-		totalMatched int
 		capWarning   string
 	)
 	if isWorkload {
@@ -78,7 +77,7 @@ func (o *Orchestrator) StreamLogs(ctx context.Context, opts engine.LogStreamOpti
 		if mErr != nil {
 			return nil, mErr
 		}
-		totalMatched = len(matched)
+		totalMatched := len(matched)
 		if len(matched) > maxPods {
 			selectedDocs = matched[:maxPods]
 			capWarning = fmt.Sprintf("streaming %d of %d pods (unhealthy prioritized)", maxPods, totalMatched)
@@ -91,7 +90,6 @@ func (o *Orchestrator) StreamLogs(ctx context.Context, opts engine.LogStreamOpti
 			podDoc = *got
 		}
 		selectedDocs = []engine.ResourceDoc{podDoc}
-		totalMatched = 1
 	}
 
 	var targets []streamTarget

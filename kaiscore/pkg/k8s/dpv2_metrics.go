@@ -664,7 +664,7 @@ func parseHistogramBound(raw string) (float64, bool) {
 	return v, true
 }
 
-func estimateQuantileMs(buckets []histBucket, q float64) float64 {
+func estimateQuantileMs(buckets []histBucket, q float64) float64 { //nolint:unparam // generic histogram quantile helper; p95 is the current caller
 	merged := make(map[float64]float64, len(buckets))
 	for _, b := range buckets {
 		merged[b.le] += b.count

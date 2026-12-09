@@ -463,7 +463,7 @@ func readAndValidateADCJSON(path string) (gcpADCCredType, []byte, error) {
 		return "", nil, errors.New("ADC credentials file exceeds 256 KiB limit")
 	}
 
-	f, err := os.Open(trimmed)
+	f, err := os.Open(trimmed) //nolint:gosec // ADC path from GOOGLE_APPLICATION_CREDENTIALS/well-known location, validated as a non-symlink regular file
 	if err != nil {
 		return "", nil, err
 	}
@@ -671,7 +671,7 @@ func postGoogleOAuthForm(ctx context.Context, client *http.Client, tokenURI stri
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("Google OAuth2 token endpoint HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("google OAuth2 token endpoint HTTP %d", resp.StatusCode)
 	}
 	var out struct {
 		AccessToken string `json:"access_token"`
@@ -682,7 +682,7 @@ func postGoogleOAuthForm(ctx context.Context, client *http.Client, tokenURI stri
 	}
 	tok := strings.TrimSpace(out.AccessToken)
 	if tok == "" || hasCRLFNUL(tok) {
-		return nil, errors.New("Google OAuth2 endpoint returned empty or invalid access_token")
+		return nil, errors.New("google OAuth2 endpoint returned empty or invalid access_token")
 	}
 	ttl := time.Duration(out.ExpiresIn) * time.Second
 	if ttl <= 0 {
@@ -713,7 +713,7 @@ func runGcloudMinimal(ctx context.Context, args ...string) (string, error) {
 	if err != nil {
 		return "", errors.New("gcloud binary not found on PATH")
 	}
-	cmd := exec.CommandContext(ctx, binPath, args...)
+	cmd := exec.CommandContext(ctx, binPath, args...) //nolint:gosec // gcloud resolved via exec.LookPath with fixed, allowlisted args
 	cmd.Stdin = nil
 	cmd.Dir = os.TempDir()
 	cmd.Env = buildMinimalGcloudEnv()

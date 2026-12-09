@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -85,7 +86,7 @@ func newFakeGCPMCPServer(t *testing.T, tools []mcpListedTool) *fakeGCPMCPServer 
 			f.mu.Lock()
 			f.initCount++
 			f.sessCounter++
-			sid := "sess-" + f.lastProject + "-" + string(rune('0'+f.sessCounter))
+			sid := "sess-" + f.lastProject + "-" + strconv.Itoa(f.sessCounter)
 			f.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("MCP-Session-Id", sid)
@@ -253,10 +254,18 @@ func TestGCPAuthADCJSONValidationNewCredentialsAndDialGuard(t *testing.T) {
 	}))
 	defer redirSrv.Close()
 	authClient := buildGCPAuthHTTPClient(nil)
-	if _, err := authClient.Get(redirSrv.URL); err == nil || !strings.Contains(err.Error(), "redirects are disabled") {
+	redirResp, err := authClient.Get(redirSrv.URL)
+	if redirResp != nil {
+		_ = redirResp.Body.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "redirects are disabled") {
 		t.Errorf("expected no-redirect error, got %v", err)
 	}
-	if _, err := authClient.Get("http://169.254.169.254/computeMetadata/v1/"); err == nil || !strings.Contains(strings.ToLower(err.Error()), "metadata") {
+	metaResp, err := authClient.Get("http://169.254.169.254/computeMetadata/v1/")
+	if metaResp != nil {
+		_ = metaResp.Body.Close()
+	}
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "metadata") {
 		t.Errorf("expected cloud metadata dial block, got %v", err)
 	}
 
@@ -473,7 +482,7 @@ func TestGCPMCPAutoSilentSkipNonGKEAndAmbientEnv(t *testing.T) {
 func TestGCPMCPLivePolicySwitchHITLContextReKeyAndDynamicTokenScrubbing(t *testing.T) {
 	t.Parallel()
 
-	liveToken := "opaque-rotated-gcp-bearer-9876543210"
+	liveToken := "opaque-rotated-gcp-bearer-9876543210" //nolint:gosec // redaction fixture with fake secrets
 	gkeRO := newFakeGCPMCPServer(t, []mcpListedTool{
 		{Name: "list_clusters", Description: "List GKE clusters"},
 		{Name: "resize_node_pool", Description: "Should be filtered in observe"},
@@ -666,7 +675,7 @@ func TestGCPMCPLivePolicySwitchHITLContextReKeyAndDynamicTokenScrubbing(t *testi
 	if strings.Contains(rt.LastOutboundPayload(), liveToken) {
 		t.Fatalf("Ctrl-V LastOutboundPayload leaked Bearer token!")
 	}
-	rawAudit, _ := os.ReadFile(auditPath)
+	rawAudit, _ := os.ReadFile(auditPath) //nolint:gosec // test fixture in t.TempDir
 	if strings.Contains(string(rawAudit), liveToken) {
 		t.Fatalf("audit.jsonl leaked Bearer token: %s", string(rawAudit))
 	}
@@ -871,7 +880,7 @@ func TestGCPAuthPureStdlibOAuth2AndRS256JWT(t *testing.T) {
 		{"pkcs8", pkcs8PEM},
 		{"pkcs1", pkcs1PEM},
 	} {
-		saJSON, _ := json.Marshal(map[string]string{
+		saJSON, _ := json.Marshal(map[string]string{ //nolint:gosec // redaction fixture with fake secrets
 			"type":           "service_account",
 			"client_email":   "bot@proj.iam.gserviceaccount.com",
 			"private_key":    tc.pem,

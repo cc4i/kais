@@ -362,7 +362,7 @@ func TestAccelUtilizationSchedulingRuntimeAndCorrelate(t *testing.T) {
 		name := fmt.Sprintf("fail-ai-%d", i)
 		resKey := "nvidia.com/gpu"
 		exitCode := int64(1)
-		logLine := "torch.cuda.OutOfMemoryError: CUDA out of memory token=sk-live-secret1234567890 https://admin:supersecret@ckpt.internal/run\nNCCL WARN Watchdog caught collective operation timeout"
+		logLine := "torch.cuda.OutOfMemoryError: CUDA out of memory token=sk-live-secret1234567890 https://admin:supersecret@ckpt.internal/run\nNCCL WARN Watchdog caught collective operation timeout" //nolint:gosec // redaction fixture with fake secrets
 		if i == 1 {
 			resKey = "google.com/tpu"
 			exitCode = 134

@@ -305,11 +305,9 @@ func renderDynamicTableWithFiltered(view *engine.ViewSpec, filtered []engine.Tab
 		hlStyle := SearchHighlightStyle(theme)
 		helmInvLines = append(helmInvLines, SelectableLine{Styled: "", WrapJoin: WrapJoinNewline})
 		for i, line := range rawInv {
-			styled := line
+			styled := fgStyle.Render(line)
 			if i == 0 {
 				styled = headStyle.Render(line)
-			} else {
-				styled = fgStyle.Render(line)
 			}
 			if !sq.IsEmpty() && sq.Valid() && !sq.Invert {
 				styled = sq.HighlightLine(styled, hlStyle)
@@ -1709,11 +1707,6 @@ func renderWireFlowLines(g *engine.BlastRadiusView, selIdx int, theme Theme, opt
 	return lines
 }
 
-func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Theme, width int) []string {
-	lines, _, _, _ := renderLayeredGraphDiagramWithOptions(g, cursor, theme, width, graphDiagramOptions{})
-	return lines
-}
-
 func renderLayeredGraphDiagramWithOptions(g *engine.BlastRadiusView, cursor int, theme Theme, width int, opts graphDiagramOptions) (lines []string, selRowTop, selRowBot int, hasSel bool) {
 	if g == nil || len(g.Nodes) == 0 {
 		return nil, 0, 0, false
@@ -3069,14 +3062,6 @@ func fitANSICell(s string, width int) string {
 		return c + strings.Repeat(" ", width-w)
 	}
 	return c
-}
-
-func diffPolicyBanner(mode engine.PolicyMode, outcome string, pending *engine.PendingConfirmation, theme Theme) (string, string) {
-	kind := engine.ConfirmKindPatch
-	if pending != nil {
-		kind = engine.NormalizeConfirmationKind(pending.Kind)
-	}
-	return diffPolicyBannerForKind(mode, outcome, kind, pending, theme)
 }
 
 func diffPolicyBannerForKind(mode engine.PolicyMode, outcome string, kind engine.ConfirmationKind, pending *engine.PendingConfirmation, theme Theme) (string, string) {

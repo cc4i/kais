@@ -504,7 +504,6 @@ func checkMCPServers(ctx context.Context, cfg *config.Config, activeCtx string, 
 		passCount int
 		warnCount int
 		failCount int
-		skipCount int
 		details   []string
 	)
 
@@ -512,10 +511,8 @@ func checkMCPServers(ctx context.Context, cfg *config.Config, activeCtx string, 
 	dk := cfg.MCP.DeveloperKnowledge
 	if dk.Enabled {
 		if airgapped {
-			skipCount++
 			details = append(details, "devknowledge: skip (airgapped)")
 		} else if dkKey := resolveDoctorDKKey(dk.APIKeyEnv, opts.APIKeys); dkKey == "" {
-			skipCount++
 			details = append(details, "devknowledge: skip (API key unset)")
 		} else if err := agent.ProbeDeveloperKnowledgeMCP(ctx, dk, dkKey, airgapped, opts.HTTPClient); err != nil {
 			failCount++
@@ -539,7 +536,6 @@ func checkMCPServers(ctx context.Context, cfg *config.Config, activeCtx string, 
 		switch transport {
 		case config.MCPTransportHTTP:
 			if airgapped && !isAirgappedAllowedHTTPURL(srv.URL) {
-				skipCount++
 				details = append(details, fmt.Sprintf("%s: skip (airgapped)", name))
 				continue
 			}
@@ -582,7 +578,6 @@ func checkMCPServers(ctx context.Context, cfg *config.Config, activeCtx string, 
 	gcpHint := ""
 	gcpRep := agent.CheckGCPMCPReadiness(ctx, activeCtx, cfg.MCP.GCP, airgapped, scrubber)
 	if !gcpRep.Active {
-		skipCount++
 		details = append(details, fmt.Sprintf("gcp-mcp: skip (%s)", gcpRep.SkippedReason))
 	} else if gcpRep.Project == "" {
 		warnCount++

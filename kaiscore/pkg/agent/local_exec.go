@@ -1606,7 +1606,7 @@ func (ts *localExecToolset) executeValidated(ctx context.Context, v *validatedLo
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(v.timeoutSeconds)*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, binPath, v.pinnedArgs...)
+	cmd := exec.CommandContext(runCtx, binPath, v.pinnedArgs...) //nolint:gosec // binary allowlisted + LookPath-resolved; args validated and pinned (direct argv, no shell)
 	cmd.Stdin = nil
 	cmd.Dir = os.TempDir()
 	cmd.Env = buildMinimalLocalExecEnv(v.binary, ts.kubeconfigPath)

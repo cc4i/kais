@@ -870,7 +870,7 @@ func TestDashAccelAndAccelListsLiveRefreshAndPureViewUnderRace(t *testing.T) {
 
 		disp := newS3Dispatcher("prod-gke", "ml-train")
 		wn := newAccelWatchNotifier()
-		disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 			return engine.FormatDashAccelView(sampleSig(false), "ml-train", "tier0-local"), nil
 		}
 
@@ -972,7 +972,7 @@ func TestDashAccelAndAccelListsLiveRefreshAndPureViewUnderRace(t *testing.T) {
 				disp := newS3Dispatcher("prod-gke", "ml-train")
 				wn := newAccelWatchNotifier()
 				var loads atomic.Int32
-				disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+				disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 					n := loads.Add(1)
 					return tc.builder(n >= 2), nil
 				}
@@ -1098,7 +1098,7 @@ func TestDashAccelAndAccelListsLiveRefreshAndPureViewUnderRace(t *testing.T) {
 		t.Parallel()
 
 		disp := newFakeDispatcher("prod-gke", "serve")
-		disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 			return &engine.ViewSpec{
 				Kind:    engine.ViewPerformanceCanvas,
 				SubMode: engine.ViewSubModePerf,

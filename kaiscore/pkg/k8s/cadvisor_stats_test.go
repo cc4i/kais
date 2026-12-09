@@ -90,7 +90,7 @@ func TestDirectReaderNodeStatsBoundsMaxNodesRejectsRedirectsAndScrubsErrors(t *t
 				mu.Unlock()
 
 				w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-				_, _ = fmt.Fprintf(w,
+				_, _ = fmt.Fprintf(w, //nolint:gosec // httptest fixture writes static Prometheus text
 					"container_cpu_cfs_periods_total{namespace=\"prod\",pod=\"web-%s\",container=\"app\"} 100\n"+
 						"container_cpu_cfs_throttled_periods_total{namespace=\"prod\",pod=\"web-%s\",container=\"app\"} 20\n",
 					node, node,

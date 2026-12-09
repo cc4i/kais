@@ -94,7 +94,7 @@ func (t Theme) Palette() Palette {
 	}
 
 	selSource := accent
-	if t.TableCursorBg != "" && !(light && t.TableCursorBg == def.TableCursorBg) {
+	if t.TableCursorBg != "" && (!light || t.TableCursorBg != def.TableCursorBg) {
 		selSource = t.TableCursorBg
 	}
 

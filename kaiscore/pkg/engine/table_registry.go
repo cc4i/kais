@@ -775,7 +775,7 @@ func podsViewDef() resourceViewDef {
 						return "-", sortValue{}
 					}
 					_, mem := podUsageTotals(pm)
-					return formatBytesCompact(mem, true), sortValue{valid: true, kind: sortKindInt, num: mem}
+					return formatBytesCompact(mem), sortValue{valid: true, kind: sortKindInt, num: mem}
 				},
 			},
 			colAge(),
@@ -862,7 +862,7 @@ func nodesViewDef() resourceViewDef {
 					if !ok {
 						return "-", sortValue{}
 					}
-					return formatBytesCompact(nm.MemoryBytes, true), sortValue{valid: true, kind: sortKindInt, num: nm.MemoryBytes}
+					return formatBytesCompact(nm.MemoryBytes), sortValue{valid: true, kind: sortKindInt, num: nm.MemoryBytes}
 				},
 			},
 			strCol("VERSION", "version", true, false, func(d ResourceDoc) string { return stringAt(d.Raw, "status", "nodeInfo", "kubeletVersion") }),

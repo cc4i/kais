@@ -1602,7 +1602,7 @@ func TestProbeHTTPMCPServerEnforcesSecurityRedactionAndSessionCleanup(t *testing
 
 	// 1. Env denylist rejects KUBECONFIG and GEMINI_API_KEY with zero HTTP dials.
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))

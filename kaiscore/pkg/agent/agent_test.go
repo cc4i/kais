@@ -4128,7 +4128,7 @@ func TestRuntimeCheckModelsHonorsAPIKeyOverridesAndGoogleAPIKeyFallback(t *testi
 		System2Profile: "override-anth",
 		Profiles: map[string]engine.ModelProfile{
 			"override-anth": {Name: "override-anth", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", BaseURL: srv.URL + "/anth"},
-			"gem-fallback":  {Name: "gem-fallback", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", APIKeyEnv: "GEMINI_API_KEY", BaseURL: srv.URL + "/gem"},
+			"gem-fallback":  {Name: "gem-fallback", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", APIKeyEnv: "GEMINI_API_KEY", BaseURL: srv.URL + "/gem"},                            //nolint:gosec // env var name only, no credential value
 			"gem-custom":    {Name: "gem-custom", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", APIKeyEnv: "CUSTOM_UNSET_KEY", BaseURL: "https://generativelanguage.googleapis.com"}, //nolint:gosec // env var name fixture
 		},
 	}

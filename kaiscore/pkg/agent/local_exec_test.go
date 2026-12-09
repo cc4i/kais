@@ -24,13 +24,13 @@ import (
 func writeFakeCLIScript(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil { //nolint:gosec // fake CLI must be executable inside t.TempDir
 		t.Fatalf("write fake CLI %s: %v", name, err)
 	}
 	return p
 }
 
-func oaLocalExecCall(id, bin string, args []string, timeout int) map[string]any {
+func oaLocalExecCall(id, bin string, args []string, timeout int) map[string]any { //nolint:unparam // keeps call sites explicit about the binary under test
 	payload := map[string]any{"binary": bin, "args": args}
 	if timeout > 0 {
 		payload["timeoutSeconds"] = timeout

@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -409,7 +410,7 @@ func worsePartitionState(a, b string) string {
 // FormatAccelListView formats the unified `:accel` fleet table (NVIDIA GPU/MIG, AMD ROCm, GKE TPU, Gaudi).
 func FormatAccelListView(sig *AcceleratorSignals, ns, routerMode string) *ViewSpec {
 	rows := buildAccelNodeRows(sig)
-	sub := fmt.Sprintf("%d accelerator node(s)", len(rows))
+	var sub string
 	if sig == nil || !sig.Detected {
 		sub = "No AI accelerators detected (NVIDIA GPU/MIG, AMD ROCm, GKE TPU)"
 	} else {
@@ -608,7 +609,7 @@ func FormatDashAccelView(sig *AcceleratorSignals, ns, routerMode string) *ViewSp
 		utilKPI.HasBar = true
 	}
 
-	faults := sum.ActiveXIDErrors + int(sum.ECCDoubleBitErrors) + sum.ThermalThrottleCount
+	faults := sum.ActiveXIDErrors + clampUint64ToInt(sum.ECCDoubleBitErrors) + sum.ThermalThrottleCount
 	badSlices := sum.DegradedSlices + sum.IncompleteSlices
 	hwSev := SeverityInfo
 	if faults > 0 || badSlices > 0 || sum.UnhealthyCapacity > 0 {
@@ -843,7 +844,7 @@ func summarizeNodeGPUDevices(n AcceleratorNodeSummary, devs []AcceleratorDeviceT
 		}
 	}
 	if totB > 0 {
-		memStr = formatBytesCompact(usedB, true) + "/" + formatBytesCompact(totB, true)
+		memStr = formatBytesCompact(usedB) + "/" + formatBytesCompact(totB)
 	} else {
 		memStr = "n/a"
 	}
@@ -916,4 +917,12 @@ func severityRank(s Severity) int {
 	default:
 		return 3
 	}
+}
+
+// clampUint64ToInt converts v to int, saturating at math.MaxInt.
+func clampUint64ToInt(v uint64) int {
+	if v > uint64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(v)
 }

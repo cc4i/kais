@@ -749,7 +749,7 @@ func applyAutoBootstrap(cfg *Config, probe func(context.Context) (string, bool))
 	}
 	if !cfg.Airgapped {
 		if strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" {
-			setAutoProfile(cfg, engine.ModelProfile{
+			setAutoProfile(cfg, engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
 				Name:      "auto-gemini",
 				Provider:  engine.ProviderGemini,
 				Model:     DefaultAutoGeminiModel,
@@ -758,7 +758,7 @@ func applyAutoBootstrap(cfg *Config, probe func(context.Context) (string, bool))
 			return
 		}
 		if strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != "" {
-			setAutoProfile(cfg, engine.ModelProfile{
+			setAutoProfile(cfg, engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
 				Name:      "auto-gemini",
 				Provider:  engine.ProviderGemini,
 				Model:     DefaultAutoGeminiModel,
@@ -767,7 +767,7 @@ func applyAutoBootstrap(cfg *Config, probe func(context.Context) (string, bool))
 			return
 		}
 		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
-			setAutoProfile(cfg, engine.ModelProfile{
+			setAutoProfile(cfg, engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
 				Name:      "auto-anthropic",
 				Provider:  engine.ProviderAnthropic,
 				Model:     DefaultAutoAnthropicModel,

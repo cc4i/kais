@@ -108,7 +108,7 @@ func TestTier0AccelGPUTPUViewsProviderFallbackSortAndScrubbing(t *testing.T) {
 			},
 		},
 		TPUSlices: []engine.TPUSliceSummary{
-			{
+			{ //nolint:gosec // redaction fixture with fake secrets
 				Slice:              "slice-a",
 				Accelerator:        "tpu-v6e-slice https://admin:pw@tpu.internal/info?key=slice_leak",
 				Topology:           "2x4",
