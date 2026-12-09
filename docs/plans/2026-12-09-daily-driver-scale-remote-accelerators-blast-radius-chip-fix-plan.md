@@ -1,7 +1,8 @@
 ---
 slug: daily-driver-scale-remote-accelerators
 kind: plan
-status: in-progress
+status: shipped
+shipped: 6b1bbe0
 parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md
 ---
 
@@ -9,7 +10,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refa
 
 **Linked Spec**: [`docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md`](../specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md)  
 **Date**: 2026-12-09  
-**Status**: In Progress (approved 2026-12-09)
+**Status**: Shipped (`6b1bbe0`, 2026-12-09)
 
 ## 1. Root Causes
 
@@ -48,7 +49,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refa
 - [x] **Group 1 (Red -> Green -> Refactor)**: Add `graph.SupportsRef` and `graph.DefaultBottomUp` with unit tests in `kaiscore/pkg/graph/graph_test.go` and `kaiscore/pkg/graph/builder.go`. Run `make verify`.
 - [x] **Group 2 (Red -> Green -> Refactor)**: Update `candidateChipsForView` (`enrich.go`), `handleDash` `case "topo"` (`dash.go`), and live-target `Deep RCA` expansion (`orchestrator.go`) with regression tests in `orchestrator_test.go`. Run `make verify`.
 - [x] **Group 3 (Red -> Green -> Refactor)**: Update `handleChip` (`internal/tui/model.go`) for live cursor expansion and add cursor-movement chip dispatch tests in `internal/tui/model_test.go`. Run `make verify`.
-- [ ] **Group 4 (Proof & Rebuild)**: Update `docs/FEATURE-MAP.md`, run `make format && make docs-index && make verify && make eval && make check-bands && make build && make build-cli`, verify clean `git status`, and stamp plan `shipped` on commit.
+- [x] **Group 4 (Proof & Rebuild)**: Update `docs/FEATURE-MAP.md`, run `make format && make docs-index && make verify && make eval && make check-bands && make build && make build-cli`, verify clean `git status`, and stamp plan `shipped` on commit.
 
 ## 5. Risks & Mitigations
 
