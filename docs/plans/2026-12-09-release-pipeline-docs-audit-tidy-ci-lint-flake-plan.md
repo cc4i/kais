@@ -1,7 +1,8 @@
 ---
 slug: release-pipeline-docs-audit-tidy
 kind: plan
-status: in-progress
+status: shipped
+shipped: 626be0d
 parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 ---
 
@@ -9,7 +10,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 
 **Linked Spec**: [`docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md`](../specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md)  
 **Date**: 2026-12-09  
-**Status**: In Progress (approved 2026-12-09)
+**Status**: Shipped (`626be0d`, 2026-12-09)
 
 ## 1. Problems (PR #26, runs `48326276474`, `48326276365`)
 
@@ -61,7 +62,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 
 - [x] **Group 1 (Red -> Green -> Refactor)**: Red = `cd kaiscore && golangci-lint run` reproduces the 52 findings; Green = fix per Section 2 until `0 issues`; Refactor = keep suppressions minimal with reasons. Run `make verify` (now including lint).
 - [x] **Group 2 (Red -> Green -> Refactor)**: Red = run the informer test under CPU contention (`-cpu 1 -count 3`) to show timeout sensitivity; Green = `SyncTimeout: 30s`; Refactor = none. Run `make verify`.
-- [ ] **Group 3 (Proof & Ship)**: `make verify && make eval`; commit; push; wait for PR #26 CI green; `gh pr merge --merge`; merge the release-please PR.
+- [x] **Group 3 (Proof & Ship)**: `make verify && make eval`; commit; push; wait for PR #26 CI green; `gh pr merge --merge`; merge the release-please PR.
 
 ## 5. Risks & Mitigations
 
