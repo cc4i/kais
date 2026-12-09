@@ -43,9 +43,9 @@ type Options struct {
 	Timeout               time.Duration
 }
 
-// Run executes the 8 canonical bounded read-only pre-flight checks in order
+// Run executes the 9 canonical bounded read-only pre-flight checks in order
 // (config, kubeconfig, cluster-access, metrics-server, kubelet-proxy, ai-profiles,
-// mcp-servers, skills) and scrubs every summary and hint against secrets and URL credentials.
+// mcp-servers, skills, accelerators) and scrubs every summary and hint against secrets and URL credentials.
 func Run(ctx context.Context, opts Options) *engine.DoctorReport {
 	if ctx == nil {
 		ctx = context.Background()
@@ -59,7 +59,7 @@ func Run(ctx context.Context, opts Options) *engine.DoctorReport {
 
 	rep := &engine.DoctorReport{
 		GeneratedAt: time.Now().UTC(),
-		Checks:      make([]engine.DoctorCheck, 0, 8),
+		Checks:      make([]engine.DoctorCheck, 0, 9),
 	}
 
 	// 1. config
@@ -97,6 +97,9 @@ func Run(ctx context.Context, opts Options) *engine.DoctorReport {
 
 	// 8. skills
 	rep.Checks = append(rep.Checks, checkSkills(cfg, opts.ConfigDir))
+
+	// 9. accelerators
+	rep.Checks = append(rep.Checks, checkAccelerators(runCtx, reader, caps, cfg))
 
 	// Final scrubbing pass across every check summary and hint.
 	for i := range rep.Checks {
@@ -712,6 +715,140 @@ func checkSkills(cfg *config.Config, configDir string) engine.DoctorCheck {
 		Status:  engine.DoctorStatusPass,
 		Summary: fmt.Sprintf("%d user skill(s) validated (os.Root safe)", len(loaded)),
 	}
+}
+
+func checkAccelerators(ctx context.Context, reader engine.ClusterReader, caps *engine.ServerCapabilities, cfg *config.Config) engine.DoctorCheck {
+	if reader == nil || caps == nil {
+		return engine.DoctorCheck{
+			Name:    "accelerators",
+			Status:  engine.DoctorStatusSkip,
+			Summary: "skipped (cluster unreachable)",
+		}
+	}
+
+	var sig *engine.AcceleratorSignals
+	if prov, ok := engine.AsAcceleratorTelemetryProvider(reader); ok {
+		if s, err := prov.AcceleratorSignals(ctx, engine.AcceleratorSignalsQuery{IncludeTierB: false}); err == nil {
+			sig = s
+		}
+	}
+
+	var detected []string
+	seen := make(map[string]bool)
+	addDet := func(label string) {
+		if label != "" && !seen[label] {
+			seen[label] = true
+			detected = append(detected, label)
+		}
+	}
+
+	if sig != nil && sig.Detected {
+		kindOrder := []struct {
+			kind  engine.AcceleratorKind
+			label string
+		}{
+			{engine.AccelNVIDIAGPU, "NVIDIA GPU"},
+			{engine.AccelNVIDIAMIG, "NVIDIA MIG"},
+			{engine.AccelGoogleTPU, "GKE TPU"},
+			{engine.AccelAMDGPU, "AMD ROCm"},
+			{engine.AccelGaudi, "Intel Gaudi"},
+		}
+		for _, k := range kindOrder {
+			if tot, ok := sig.Summary.ByKind[k.kind]; ok && (tot.Capacity > 0 || tot.Requested > 0) {
+				addDet(fmt.Sprintf("%s (%d cap)", k.label, tot.Capacity))
+			}
+		}
+		if len(detected) == 0 && sig.Summary.TotalCapacity > 0 {
+			addDet(fmt.Sprintf("accelerators (%d cap)", sig.Summary.TotalCapacity))
+		}
+	}
+
+	if caps.NVIDIAGPU && !hasDetectedPrefix(detected, "NVIDIA") {
+		addDet("NVIDIA GPU")
+	}
+	if caps.GoogleTPU && !hasDetectedPrefix(detected, "GKE TPU") {
+		addDet("GKE TPU")
+	}
+	if caps.AMDGPU && !hasDetectedPrefix(detected, "AMD") {
+		addDet("AMD ROCm")
+	}
+	if caps.DCGMExporter {
+		addDet("DCGM")
+	}
+	if caps.DRA {
+		addDet("DRA")
+	}
+	if caps.Kueue {
+		addDet("Kueue")
+	}
+	if caps.JobSet {
+		addDet("JobSet")
+	}
+	if caps.LeaderWorkerSet {
+		addDet("LWS")
+	}
+	if caps.ProvisioningRequest {
+		addDet("DWS-ProvReq")
+	}
+	if caps.InferenceExtension {
+		addDet("InferencePool")
+	}
+
+	if (sig == nil || !sig.Detected) && len(detected) == 0 {
+		return engine.DoctorCheck{
+			Name:    "accelerators",
+			Status:  engine.DoctorStatusSkip,
+			Summary: "no GPU/TPU accelerators detected",
+		}
+	}
+
+	hasPromMCP := false
+	if cfg != nil {
+		for _, srv := range cfg.MCP.Servers {
+			if strings.EqualFold(strings.TrimSpace(srv.Preset), config.MCPPresetPrometheus) {
+				hasPromMCP = true
+				break
+			}
+		}
+	}
+
+	canProxy, proxyErr := reader.CanI(ctx, "", engine.GVR{Version: "v1", Resource: "pods/proxy"}, "", "get")
+	summaryPrefix := "detected " + strings.Join(detected, ", ")
+	if proxyErr == nil && canProxy {
+		summary := summaryPrefix + "; pods/proxy get allowed (Tier-B DCGM/ROCm/libtpu/LLM scraping enabled)"
+		if hasPromMCP {
+			summary += "; Prometheus MCP configured"
+		}
+		return engine.DoctorCheck{
+			Name:    "accelerators",
+			Status:  engine.DoctorStatusPass,
+			Summary: summary,
+		}
+	}
+
+	reason := "pods/proxy get denied (typical on GKE Autopilot — Tier-A active, utilization renders 'n/a')"
+	if proxyErr != nil {
+		reason = "pods/proxy RBAC check failed (" + proxyErr.Error() + "; Tier-A active, utilization renders 'n/a')"
+	}
+	hint := "configure MCPPresetPrometheus for GMP PromQL (kubernetes.io/container/accelerator/*, kubernetes.io/node/accelerator/duty_cycle, DCGM_FI_DEV_*)"
+	if hasPromMCP {
+		hint = "Tier-C MCPPresetPrometheus configured for GMP PromQL (kubernetes.io/container/accelerator/*, kubernetes.io/node/accelerator/duty_cycle, DCGM_FI_DEV_*)"
+	}
+	return engine.DoctorCheck{
+		Name:    "accelerators",
+		Status:  engine.DoctorStatusWarn,
+		Summary: summaryPrefix + "; " + reason,
+		Hint:    hint,
+	}
+}
+
+func hasDetectedPrefix(items []string, prefix string) bool {
+	for _, it := range items {
+		if strings.HasPrefix(it, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildDoctorScrubber(cfg *config.Config) *redact.Scrubber {

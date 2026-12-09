@@ -191,8 +191,8 @@ func TestDoctorEnforcesAirgapSkipsStdioExecAndRedactsAllSecrets(t *testing.T) {
 		Timeout:    5 * time.Second,
 	})
 
-	// 1. Canonical 8 checks in exact order.
-	wantOrder := []string{"config", "kubeconfig", "cluster-access", "metrics-server", "kubelet-proxy", "ai-profiles", "mcp-servers", "skills"}
+	// 1. Canonical 9 checks in exact order.
+	wantOrder := []string{"config", "kubeconfig", "cluster-access", "metrics-server", "kubelet-proxy", "ai-profiles", "mcp-servers", "skills", "accelerators"}
 	if len(rep.Checks) != len(wantOrder) {
 		t.Fatalf("got %d checks (%+v), want %d", len(rep.Checks), rep.Checks, len(wantOrder))
 	}
@@ -406,3 +406,153 @@ func TestDoctorFormatReportTableJSONMarkdownAndRejectsInvalid(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type accelDoctorReader struct {
+	fakeDoctorReader
+	sig        *engine.AcceleratorSignals
+	seenTierB  atomic.Bool
+	accelCalls atomic.Int32
+}
+
+func (r *accelDoctorReader) AcceleratorSignals(_ context.Context, q engine.AcceleratorSignalsQuery) (*engine.AcceleratorSignals, error) {
+	r.accelCalls.Add(1)
+	if q.IncludeTierB {
+		r.seenTierB.Store(true)
+	}
+	if r.sig == nil {
+		return &engine.AcceleratorSignals{Detected: false}, nil
+	}
+	return engine.CloneAcceleratorSignals(r.sig), nil
+}
+
+func TestDoctorAcceleratorsCheckSkipPassWarnAndAirgap(t *testing.T) {
+	t.Parallel()
+
+	// 1. CPU-only cluster reports skip with zero failures.
+	cpuReader := &accelDoctorReader{
+		fakeDoctorReader: fakeDoctorReader{
+			caps: &engine.ServerCapabilities{ServerVersion: "v1.34.0", Major: 1, Minor: 34, MetricsServer: true},
+		},
+		sig: &engine.AcceleratorSignals{Detected: false},
+	}
+	cpuRep := doctor.Run(context.Background(), doctor.Options{
+		ConfigDir: t.TempDir(),
+		ReaderFactory: func(_, _ string) (engine.ClusterReader, error) {
+			return cpuReader, nil
+		},
+	})
+	cpuCheck := findCheck(t, cpuRep, "accelerators")
+	if cpuCheck.Status != engine.DoctorStatusSkip {
+		t.Fatalf("CPU-only accelerators status = %q (%s), want skip", cpuCheck.Status, cpuCheck.Summary)
+	}
+	if cpuRep.HasFailures() {
+		t.Fatalf("CPU-only doctor unexpectedly failed: %+v", cpuRep.Checks)
+	}
+	if cpuReader.seenTierB.Load() {
+		t.Fatalf("doctor must query AcceleratorSignals with IncludeTierB=false")
+	}
+
+	// 2. GPU/TPU Standard cluster with pods/proxy allowed -> pass.
+	stdReader := &accelDoctorReader{
+		fakeDoctorReader: fakeDoctorReader{
+			caps: &engine.ServerCapabilities{
+				ServerVersion:      "v1.34.0-gke.100",
+				Major:              1,
+				Minor:              34,
+				MetricsServer:      true,
+				NVIDIAGPU:          true,
+				GoogleTPU:          true,
+				DRA:                true,
+				Kueue:              true,
+				InferenceExtension: true,
+			},
+			canIMap: map[string]bool{"pods:list": true, "nodes/proxy:get": true, "pods/proxy:get": true},
+		},
+		sig: &engine.AcceleratorSignals{
+			Detected: true,
+			Summary: engine.AcceleratorFleetSummary{
+				TotalCapacity:    16,
+				TotalAllocatable: 16,
+				ByKind: map[engine.AcceleratorKind]engine.AcceleratorKindTotals{
+					engine.AccelNVIDIAGPU: {Capacity: 8, Allocatable: 8},
+					engine.AccelGoogleTPU: {Capacity: 8, Allocatable: 8},
+				},
+			},
+		},
+	}
+	stdRep := doctor.Run(context.Background(), doctor.Options{
+		ConfigDir: t.TempDir(),
+		ReaderFactory: func(_, _ string) (engine.ClusterReader, error) {
+			return stdReader, nil
+		},
+	})
+	stdCheck := findCheck(t, stdRep, "accelerators")
+	if stdCheck.Status != engine.DoctorStatusPass {
+		t.Fatalf("Standard GPU/TPU accelerators status = %q (%s), want pass", stdCheck.Status, stdCheck.Summary)
+	}
+	for _, want := range []string{"NVIDIA", "TPU", "DRA", "Kueue", "InferencePool"} {
+		if !strings.Contains(stdCheck.Summary, want) {
+			t.Errorf("accelerators pass summary missing %q: %s", want, stdCheck.Summary)
+		}
+	}
+	if stdReader.seenTierB.Load() {
+		t.Fatalf("doctor must NOT trigger Tier-B scraping (IncludeTierB must be false)")
+	}
+
+	// 3. GKE Autopilot cluster with pods/proxy denied + secret/URL in error under airgap -> warn with GMP hint, 0 leaks, 0 dials.
+	var dialed atomic.Int32
+	guardedHTTP := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			dialed.Add(1)
+			return nil, errors.New("unexpected dial")
+		}),
+	}
+	autoReader := &accelDoctorReader{
+		fakeDoctorReader: fakeDoctorReader{
+			caps: &engine.ServerCapabilities{
+				ServerVersion:       "v1.34.0-gke.200",
+				Major:               1,
+				Minor:               34,
+				MetricsServer:       true,
+				GoogleTPU:           true,
+				ProvisioningRequest: true,
+			},
+			canIMap: map[string]bool{"pods:list": true, "nodes/proxy:get": false},
+			canIErr: map[string]error{"pods/proxy:get": errors.New("403 forbidden at https://u:pw_leak@api.gke.internal?token=secret_tok_99")},
+		},
+		sig: &engine.AcceleratorSignals{
+			Detected: true,
+			Summary: engine.AcceleratorFleetSummary{
+				TotalCapacity:    8,
+				TotalAllocatable: 8,
+				ByKind: map[engine.AcceleratorKind]engine.AcceleratorKindTotals{
+					engine.AccelGoogleTPU: {Capacity: 8, Allocatable: 8},
+				},
+			},
+		},
+	}
+	autoRep := doctor.Run(context.Background(), doctor.Options{
+		ConfigDir:  t.TempDir(),
+		Airgapped:  true,
+		HTTPClient: guardedHTTP,
+		ReaderFactory: func(_, _ string) (engine.ClusterReader, error) {
+			return autoReader, nil
+		},
+	})
+	autoCheck := findCheck(t, autoRep, "accelerators")
+	if autoCheck.Status != engine.DoctorStatusWarn {
+		t.Fatalf("Autopilot accelerators status = %q (%s), want warn", autoCheck.Status, autoCheck.Summary)
+	}
+	if !strings.Contains(autoCheck.Hint, "MCPPresetPrometheus") {
+		t.Errorf("Autopilot accelerators hint missing MCPPresetPrometheus: %q", autoCheck.Hint)
+	}
+	combined := autoCheck.Summary + " " + autoCheck.Hint
+	for _, leak := range []string{"u:pw_leak", "secret_tok_99"} {
+		if strings.Contains(combined, leak) {
+			t.Errorf("accelerators check leaked %q: %s", leak, combined)
+		}
+	}
+	if dialed.Load() != 0 {
+		t.Errorf("airgapped doctor dialed network %d times, want 0", dialed.Load())
+	}
+}

@@ -124,6 +124,21 @@ func (o *Orchestrator) drillDownWithReader(ctx context.Context, target engine.Re
 	case "helmreleases":
 		return o.renderHelmHistory(ctx, target.Name, target.Namespace, reader)
 
+	case "jobsets":
+		return o.drillJobSet(ctx, target, ctxName, reader)
+
+	case "leaderworkersets":
+		return o.drillLeaderWorkerSet(ctx, target, ctxName, reader)
+
+	case "inferencepools":
+		return o.drillInferencePool(ctx, target, ctxName, reader)
+
+	case "clusterqueues":
+		return o.drillClusterQueue(ctx, target, ctxName, reader)
+
+	case "resourceslices":
+		return o.drillResourceSlice(ctx, target, ctxName, reader)
+
 	default:
 		return o.handleDescribeOrYAML(ctx, engine.Action{
 			Kind:   engine.ActionCLI,
@@ -560,6 +575,216 @@ func (o *Orchestrator) drillEventInvolvedObject(ctx context.Context, evRef engin
 		return nil, dErr
 	}
 	return view, nil
+}
+
+func (o *Orchestrator) drillJobSet(ctx context.Context, target engine.ResourceRef, ctxName string, reader engine.ClusterReader) (*engine.ViewSpec, error) {
+	if jobs, err := reader.List(ctx, engine.GVRJobs, engine.ListOptions{Namespace: target.Namespace}); err == nil {
+		var owned []engine.ResourceDoc
+		for _, j := range jobs {
+			if j.Ref.Namespace != "" && target.Namespace != "" && j.Ref.Namespace != target.Namespace {
+				continue
+			}
+			if j.Labels["jobset.sigs.k8s.io/jobset-name"] == target.Name || hasOwnerNameKind(j, "JobSet", target.Name) {
+				owned = append(owned, j)
+			}
+		}
+		if len(owned) > 0 {
+			sortResourceDocs(owned)
+			return o.renderFilteredResourceTable(
+				fmt.Sprintf("Jobs (jobsets/%s)", target.FQN()),
+				engine.GVRJobs, target.Namespace, false, ctxName, owned, &target,
+			), nil
+		}
+	}
+
+	pods, err := reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: target.Namespace})
+	if err != nil {
+		return nil, err
+	}
+	var matched []engine.ResourceDoc
+	for _, p := range pods {
+		if p.Ref.Namespace != "" && target.Namespace != "" && p.Ref.Namespace != target.Namespace {
+			continue
+		}
+		if p.Labels["jobset.sigs.k8s.io/jobset-name"] == target.Name || hasOwnerNameKind(p, "JobSet", target.Name) {
+			matched = append(matched, p)
+		}
+	}
+	sortResourceDocs(matched)
+	return o.renderFilteredResourceTable(
+		fmt.Sprintf("Pods (jobsets/%s)", target.FQN()),
+		engine.GVRPods, target.Namespace, false, ctxName, matched, &target,
+	), nil
+}
+
+func (o *Orchestrator) drillLeaderWorkerSet(ctx context.Context, target engine.ResourceRef, ctxName string, reader engine.ClusterReader) (*engine.ViewSpec, error) {
+	pods, err := reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: target.Namespace})
+	if err != nil {
+		return nil, err
+	}
+	var matched []engine.ResourceDoc
+	for _, p := range pods {
+		if p.Ref.Namespace != "" && target.Namespace != "" && p.Ref.Namespace != target.Namespace {
+			continue
+		}
+		if p.Labels["leaderworkerset.sigs.k8s.io/name"] == target.Name || hasOwnerNameKind(p, "LeaderWorkerSet", target.Name) {
+			matched = append(matched, p)
+		}
+	}
+	sortResourceDocs(matched)
+	return o.renderFilteredResourceTable(
+		fmt.Sprintf("Pods (leaderworkersets/%s)", target.FQN()),
+		engine.GVRPods, target.Namespace, false, ctxName, matched, &target,
+	), nil
+}
+
+func (o *Orchestrator) drillInferencePool(ctx context.Context, target engine.ResourceRef, ctxName string, reader engine.ClusterReader) (*engine.ViewSpec, error) {
+	poolGVR := gvrOf(target)
+	if poolGVR.Group == "" {
+		if pref, ok, err := reader.PreferredGVR(ctx, engine.GVRInferencePools, engine.GVRInferencePoolsV1Alpha2); err == nil && ok {
+			poolGVR = pref
+		} else {
+			poolGVR = engine.GVRInferencePools
+		}
+	}
+	doc, err := reader.Get(ctx, poolGVR, target.Namespace, target.Name)
+	if err != nil {
+		return nil, err
+	}
+	if doc == nil {
+		return nil, fmt.Errorf("%w: inferencepool %s", engine.ErrNotFound, target.FQN())
+	}
+	selector := extractInferencePoolSelector(doc.Raw)
+
+	pods, err := reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: target.Namespace})
+	if err != nil {
+		return nil, err
+	}
+	var matched []engine.ResourceDoc
+	for _, p := range pods {
+		if p.Ref.Namespace != "" && target.Namespace != "" && p.Ref.Namespace != target.Namespace {
+			continue
+		}
+		if len(selector) > 0 && docLabelsMatch(p.Labels, selector) {
+			matched = append(matched, p)
+		}
+	}
+	sortResourceDocs(matched)
+	return o.renderFilteredResourceTable(
+		fmt.Sprintf("Pods (inferencepools/%s)", target.FQN()),
+		engine.GVRPods, target.Namespace, false, ctxName, matched, &target,
+	), nil
+}
+
+func extractInferencePoolSelector(raw map[string]any) map[string]string {
+	spec, _ := raw["spec"].(map[string]any)
+	sel, _ := spec["selector"].(map[string]any)
+	if len(sel) == 0 {
+		return nil
+	}
+	if ml, ok := sel["matchLabels"].(map[string]any); ok && len(ml) > 0 {
+		out := make(map[string]string, len(ml))
+		for k, v := range ml {
+			out[k] = fmt.Sprint(v)
+		}
+		return out
+	}
+	out := make(map[string]string, len(sel))
+	for k, v := range sel {
+		if k == "matchExpressions" {
+			continue
+		}
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (o *Orchestrator) drillClusterQueue(ctx context.Context, target engine.ResourceRef, ctxName string, reader engine.ClusterReader) (*engine.ViewSpec, error) {
+	lqGVR := engine.GVRLocalQueues
+	if pref, ok, err := reader.PreferredGVR(ctx, engine.GVRLocalQueuesV1Beta2, engine.GVRLocalQueues); err == nil && ok {
+		lqGVR = pref
+	}
+	if lqs, err := reader.List(ctx, lqGVR, engine.ListOptions{}); err == nil {
+		var matched []engine.ResourceDoc
+		for _, lq := range lqs {
+			spec, _ := lq.Raw["spec"].(map[string]any)
+			if strings.TrimSpace(stringField(spec, "clusterQueue")) == target.Name {
+				matched = append(matched, lq)
+			}
+		}
+		if len(matched) > 0 {
+			sortResourceDocs(matched)
+			return o.renderFilteredResourceTable(
+				fmt.Sprintf("LocalQueues (clusterqueues/%s)", target.Name),
+				lqGVR, "", true, ctxName, matched, &target,
+			), nil
+		}
+	}
+
+	wlGVR := engine.GVRKueueWorkloads
+	if pref, ok, err := reader.PreferredGVR(ctx, engine.GVRKueueWorkloadsV1Beta2, engine.GVRKueueWorkloads); err == nil && ok {
+		wlGVR = pref
+	}
+	wls, err := reader.List(ctx, wlGVR, engine.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var matched []engine.ResourceDoc
+	for _, wl := range wls {
+		status, _ := wl.Raw["status"].(map[string]any)
+		adm, _ := status["admission"].(map[string]any)
+		if strings.TrimSpace(stringField(adm, "clusterQueue")) == target.Name ||
+			wl.Labels["kueue.x-k8s.io/cluster-queue"] == target.Name {
+			matched = append(matched, wl)
+		}
+	}
+	sortResourceDocs(matched)
+	return o.renderFilteredResourceTable(
+		fmt.Sprintf("Workloads (clusterqueues/%s)", target.Name),
+		wlGVR, "", true, ctxName, matched, &target,
+	), nil
+}
+
+func (o *Orchestrator) drillResourceSlice(ctx context.Context, target engine.ResourceRef, ctxName string, reader engine.ClusterReader) (*engine.ViewSpec, error) {
+	rsGVR := gvrOf(target)
+	if rsGVR.Group == "" {
+		if pref, ok, err := reader.PreferredGVR(ctx, engine.GVRResourceSlices, engine.GVRResourceSlicesV1Beta2, engine.GVRResourceSlicesV1Beta1); err == nil && ok {
+			rsGVR = pref
+		} else {
+			rsGVR = engine.GVRResourceSlices
+		}
+	}
+	doc, err := reader.Get(ctx, rsGVR, "", target.Name)
+	if err != nil {
+		return nil, err
+	}
+	if doc == nil {
+		return nil, fmt.Errorf("%w: resourceslice %s", engine.ErrNotFound, target.Name)
+	}
+	spec, _ := doc.Raw["spec"].(map[string]any)
+	nodeName := strings.TrimSpace(stringField(spec, "nodeName"))
+	if nodeName == "" {
+		return o.handleDescribeOrYAML(ctx, engine.Action{
+			Kind:   engine.ActionCLI,
+			Target: &target,
+		}, parsedCommand{verb: "describe"}, "", reader)
+	}
+	nodeDoc, err := reader.Get(ctx, engine.GVRNodes, "", nodeName)
+	if err != nil {
+		return nil, err
+	}
+	if nodeDoc == nil {
+		return nil, fmt.Errorf("%w: node %s", engine.ErrNotFound, nodeName)
+	}
+	return o.renderFilteredResourceTable(
+		fmt.Sprintf("Node (resourceslices/%s)", target.Name),
+		engine.GVRNodes, "", false, ctxName, []engine.ResourceDoc{*nodeDoc}, &target,
+	), nil
 }
 
 func (o *Orchestrator) renderFilteredResourceTable(

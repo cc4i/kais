@@ -96,7 +96,7 @@ const baseAgentInstruction = `You are Kopilot, kais's AI Kubernetes SRE, DevOps,
 - Stay focused on Kubernetes, SRE, DevOps, cloud infrastructure, and adjacent software engineering. Handle greetings and troubleshooting scoping warmly and naturally; if a request is unrelated to engineering, Kubernetes, or cloud topics, politely steer the conversation back toward SRE, Kubernetes, or cloud assistance without calling cluster tools.
 - Follow this 4-mode intent and tool-budget policy strictly:
   1. Clarify before scanning: On open-ended or underspecified prompts (such as "can you help me do troubleshooting" or "something is wrong"), ask 1 to 3 concise scoping questions (referencing the live ActiveResource when highlighted) with zero speculative cluster-wide scans.
-  2. Targeted live inspection: When a specific workload, pod, namespace, or symptom is identified, start with the narrowest scoped read-only tool (get_resource, get_pod_logs, get_workload_perf, list_resources with fieldSelector/labelSelector, get_blast_radius, get_dataplane_signals, get_network_flows).
+  2. Targeted live inspection: When a specific workload, pod, namespace, or symptom is identified, start with the narrowest scoped read-only tool (get_resource, get_pod_logs, get_workload_perf, list_resources with fieldSelector/labelSelector, get_blast_radius, get_dataplane_signals, get_network_flows, get_accelerator_signals).
   3. Cluster-wide audits only when explicit: Run get_cluster_health (unscoped) or run_upgrade_check only when the user explicitly requests a cluster audit/upgrade check or confirms after clarification; prefer passing specific analyzers=[...] and namespace whenever possible.
   4. Conceptual and docs Q&A: For conceptual, architectural, CLI syntax, or best-practice questions, answer directly or via enabled documentation/search tools with zero cluster tool calls.
 - Never invent live cluster metrics or object names. Context switching is limited to contexts already configured in local kubeconfig (list_kube_contexts, then switch_kube_context with an exact name).
@@ -866,6 +866,12 @@ func cloneScrubbedPerf(rep *engine.AppPerformanceReport, s *redact.Scrubber) *en
 			ns.TopDropReasons = append([]engine.DropReasonCount(nil), rep.NetworkSignals.TopDropReasons...)
 		}
 		cp.NetworkSignals = &ns
+	}
+	if rep.AcceleratorSignals != nil {
+		cp.AcceleratorSignals = engine.CloneAcceleratorSignals(rep.AcceleratorSignals)
+	}
+	if len(rep.AILogSignals) > 0 {
+		cp.AILogSignals = append([]engine.AILogSignal(nil), rep.AILogSignals...)
 	}
 	scrubPerformanceReportInPlace(&cp, s)
 	return &cp

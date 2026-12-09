@@ -149,17 +149,18 @@ type InformerReader struct {
 }
 
 var (
-	_ engine.ClusterReader              = (*InformerReader)(nil)
-	_ engine.BoundedListReader          = (*InformerReader)(nil)
-	_ engine.WatchChangeNotifier        = (*InformerReader)(nil)
-	_ engine.ClusterMutator             = (*InformerReader)(nil)
-	_ engine.PDBEvaluator               = (*InformerReader)(nil)
-	_ engine.RolloutWatcher             = (*InformerReader)(nil)
-	_ engine.NodeStatsProvider          = (*InformerReader)(nil)
-	_ engine.DiscoveredResourceProvider = (*InformerReader)(nil)
-	_ engine.NetworkTelemetryProvider   = (*InformerReader)(nil)
-	_ engine.NetworkFlowProvider        = (*InformerReader)(nil)
-	_ engine.HubbleProbeProvider        = (*InformerReader)(nil)
+	_ engine.ClusterReader                = (*InformerReader)(nil)
+	_ engine.BoundedListReader            = (*InformerReader)(nil)
+	_ engine.WatchChangeNotifier          = (*InformerReader)(nil)
+	_ engine.ClusterMutator               = (*InformerReader)(nil)
+	_ engine.PDBEvaluator                 = (*InformerReader)(nil)
+	_ engine.RolloutWatcher               = (*InformerReader)(nil)
+	_ engine.NodeStatsProvider            = (*InformerReader)(nil)
+	_ engine.DiscoveredResourceProvider   = (*InformerReader)(nil)
+	_ engine.NetworkTelemetryProvider     = (*InformerReader)(nil)
+	_ engine.NetworkFlowProvider          = (*InformerReader)(nil)
+	_ engine.HubbleProbeProvider          = (*InformerReader)(nil)
+	_ engine.AcceleratorTelemetryProvider = (*InformerReader)(nil)
 )
 
 // NewInformerReader creates an LRU-bounded InformerReader backed by dynamic client & ClusterHelper.

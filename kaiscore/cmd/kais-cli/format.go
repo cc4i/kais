@@ -142,6 +142,9 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		for _, row := range networkSignalRows(p) {
 			ew.printfTo(tw, "%s\t%s\n", row[0], row[1])
 		}
+		for _, row := range acceleratorSignalRows(p) {
+			ew.printfTo(tw, "%s\t%s\n", row[0], row[1])
+		}
 		ew.flush(tw)
 	}
 
@@ -290,6 +293,59 @@ func networkSignalRows(p *engine.AppPerformanceReport) [][2]string {
 	return rows
 }
 
+func acceleratorSignalRows(p *engine.AppPerformanceReport) [][2]string {
+	if p == nil {
+		return nil
+	}
+	var rows [][2]string
+	if sig := p.AcceleratorSignals; sig != nil && sig.Detected {
+		s := sig.Summary
+		fleetVal := fmt.Sprintf("%d/%d requested (cap=%d)", s.TotalRequested, s.TotalAllocatable, s.TotalCapacity)
+		if totalSlices := s.HealthySlices + s.DegradedSlices + s.IncompleteSlices; totalSlices > 0 {
+			fleetVal += fmt.Sprintf(", %d TPU slice(s)", totalSlices)
+			if s.DegradedSlices+s.IncompleteSlices > 0 {
+				fleetVal += fmt.Sprintf(" (%d degraded/inc)", s.DegradedSlices+s.IncompleteSlices)
+			}
+		}
+		rows = append(rows, [2]string{"AI Accelerators", fleetVal})
+
+		utilVal := "n/a"
+		if s.UtilizationAvailable {
+			utilVal = fmt.Sprintf("%.1f%% / %.1f%%", s.AvgComputeUtilPct, s.AvgMemoryUtilPct)
+		}
+		rows = append(rows, [2]string{"Accel Compute / HBM", utilVal})
+
+		if s.ActiveXIDErrors > 0 || s.ECCDoubleBitErrors > 0 || s.ThermalThrottleCount > 0 || s.IncompleteSlices > 0 || s.GangLockWastedDevices > 0 {
+			rows = append(rows, [2]string{"Accel Faults / Waste", fmt.Sprintf("XID=%d ECC=%d Throttle=%d IncSlices=%d GangLock=%d",
+				s.ActiveXIDErrors, s.ECCDoubleBitErrors, s.ThermalThrottleCount, s.IncompleteSlices, s.GangLockWastedDevices)})
+		}
+		var infParts []string
+		for _, inf := range sig.Inference {
+			if !inf.Available {
+				continue
+			}
+			infParts = append(infParts, fmt.Sprintf("%s kv=%.1f%% wait=%d ttft=%.0fms", inf.Runtime, inf.KVCacheUsagePct, inf.RequestsWaiting, inf.TTFTP95Ms))
+			if len(infParts) >= 3 {
+				break
+			}
+		}
+		if len(infParts) > 0 {
+			rows = append(rows, [2]string{"LLM Inference", strings.Join(infParts, "; ")})
+		}
+		if len(sig.DegradedSources) > 0 {
+			rows = append(rows, [2]string{"Accel Degraded", strings.Join(sig.DegradedSources, "; ")})
+		}
+	}
+	if len(p.AILogSignals) > 0 {
+		parts := make([]string, 0, len(p.AILogSignals))
+		for _, ls := range p.AILogSignals {
+			parts = append(parts, fmt.Sprintf("%s(%d)", ls.Category, ls.Count))
+		}
+		rows = append(rows, [2]string{"AI Fault Signatures", strings.Join(parts, ", ")})
+	}
+	return rows
+}
+
 func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 	ew := &errWriter{w: w}
 	ew.printf("# %s\n\n", view.Title)
@@ -328,6 +384,9 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 		ew.printf("| Probe Failures | readiness=%d, liveness=%d |\n", p.ReadinessFailures, p.LivenessFailures)
 		ew.printf("| Log Error Rate / p95 | %.2f/min / %.1fms |\n", p.LogErrorRatePerMin, p.LatencyP95Ms)
 		for _, row := range networkSignalRows(p) {
+			ew.printf("| %s | %s |\n", row[0], row[1])
+		}
+		for _, row := range acceleratorSignalRows(p) {
 			ew.printf("| %s | %s |\n", row[0], row[1])
 		}
 		ew.println()

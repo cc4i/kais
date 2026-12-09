@@ -73,6 +73,34 @@ var (
 	GVRCertManagerCerts                    = GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}
 	GVRArgoApplications                    = GVR{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"}
 	GVRFluxKustomizations                  = GVR{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
+	// DRA (Dynamic Resource Allocation — K8s 1.32–1.35+)
+	GVRDeviceClasses         = GVR{Group: "resource.k8s.io", Version: "v1", Resource: "deviceclasses"}
+	GVRDeviceClassesV1Beta2  = GVR{Group: "resource.k8s.io", Version: "v1beta2", Resource: "deviceclasses"}
+	GVRDeviceClassesV1Beta1  = GVR{Group: "resource.k8s.io", Version: "v1beta1", Resource: "deviceclasses"}
+	GVRResourceSlices        = GVR{Group: "resource.k8s.io", Version: "v1", Resource: "resourceslices"}
+	GVRResourceSlicesV1Beta2 = GVR{Group: "resource.k8s.io", Version: "v1beta2", Resource: "resourceslices"}
+	GVRResourceSlicesV1Beta1 = GVR{Group: "resource.k8s.io", Version: "v1beta1", Resource: "resourceslices"}
+	GVRResourceClaims        = GVR{Group: "resource.k8s.io", Version: "v1", Resource: "resourceclaims"}
+	GVRResourceClaimsV1Beta2 = GVR{Group: "resource.k8s.io", Version: "v1beta2", Resource: "resourceclaims"}
+	GVRResourceClaimsV1Beta1 = GVR{Group: "resource.k8s.io", Version: "v1beta1", Resource: "resourceclaims"}
+	// Kueue
+	GVRClusterQueues         = GVR{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "clusterqueues"}
+	GVRClusterQueuesV1Beta2  = GVR{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "clusterqueues"}
+	GVRLocalQueues           = GVR{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "localqueues"}
+	GVRLocalQueuesV1Beta2    = GVR{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "localqueues"}
+	GVRKueueWorkloads        = GVR{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "workloads"}
+	GVRKueueWorkloadsV1Beta2 = GVR{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloads"}
+	// AI Gang & Multi-Node Serving Controllers
+	GVRJobSets                  = GVR{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"}
+	GVRLeaderWorkerSets         = GVR{Group: "leaderworkerset.x-k8s.io", Version: "v1", Resource: "leaderworkersets"}
+	GVRLeaderWorkerSetsV1Alpha1 = GVR{Group: "leaderworkerset.x-k8s.io", Version: "v1alpha1", Resource: "leaderworkersets"}
+	// GKE Dynamic Workload Scheduler (DWS)
+	GVRProvisioningRequests         = GVR{Group: "autoscaling.x-k8s.io", Version: "v1beta1", Resource: "provisioningrequests"}
+	GVRProvisioningRequestsV1Alpha1 = GVR{Group: "autoscaling.x-k8s.io", Version: "v1alpha1", Resource: "provisioningrequests"}
+	// Gateway API Inference Extension
+	GVRInferencePools          = GVR{Group: "inference.networking.k8s.io", Version: "v1", Resource: "inferencepools"}
+	GVRInferencePoolsV1Alpha2  = GVR{Group: "inference.networking.x-k8s.io", Version: "v1alpha2", Resource: "inferencepools"}
+	GVRInferenceModelsV1Alpha2 = GVR{Group: "inference.networking.x-k8s.io", Version: "v1alpha2", Resource: "inferencemodels"}
 )
 
 // OwnerRef mirrors Kubernetes metadata.ownerReferences without k8s.io imports.
@@ -251,6 +279,16 @@ type ServerCapabilities struct {
 	FQDNNetworkPolicy   bool   `json:"fqdnNetworkPolicy"`
 	NetworkLogging      bool   `json:"networkLogging"`
 	HubbleRelay         bool   `json:"hubbleRelay"`
+	NVIDIAGPU           bool   `json:"nvidiaGPU"`
+	GoogleTPU           bool   `json:"googleTPU"`
+	AMDGPU              bool   `json:"amdGPU"`
+	DCGMExporter        bool   `json:"dcgmExporter"`
+	DRA                 bool   `json:"dra"`
+	Kueue               bool   `json:"kueue"`
+	JobSet              bool   `json:"jobSet"`
+	LeaderWorkerSet     bool   `json:"leaderWorkerSet"`
+	ProvisioningRequest bool   `json:"provisioningRequest"`
+	InferenceExtension  bool   `json:"inferenceExtension"`
 }
 
 // ContainerMetrics holds per-container runtime CPU, memory, and cAdvisor/CFS counters.
@@ -506,33 +544,35 @@ type LogAnomalyReport struct {
 
 // AppPerformanceReport captures K8s-native deep application performance beyond CPU/Mem.
 type AppPerformanceReport struct {
-	Target                    ResourceRef     `json:"target"`
-	GeneratedAt               time.Time       `json:"generatedAt"`
-	CFSThrottlePct            float64         `json:"cfsThrottlePct"`
-	CFSDataUnavailable        bool            `json:"cfsDataUnavailable,omitempty"`
-	MemoryHeadroomPct         float64         `json:"memoryHeadroomPct"`
-	MemoryHeadroomUnavailable bool            `json:"memoryHeadroomUnavailable,omitempty"`
-	OOMCount24h               int             `json:"oomCount24h"`
-	RestartVelocityPerHr      float64         `json:"restartVelocityPerHr"`
-	ExitCodes                 map[int32]int   `json:"exitCodes,omitempty"`
-	HPACurrentReplicas        int32           `json:"hpaCurrentReplicas"`
-	HPAMaxReplicas            int32           `json:"hpaMaxReplicas"`
-	HPASaturationPct          float64         `json:"hpaSaturationPct"`
-	PDBDisruptionsAllowed     int32           `json:"pdbDisruptionsAllowed"`
-	HasPDB                    bool            `json:"hasPDB"`
-	ReadinessFailures         int             `json:"readinessFailures"`
-	LivenessFailures          int             `json:"livenessFailures"`
-	ReadyEndpoints            int             `json:"readyEndpoints"`
-	TotalEndpoints            int             `json:"totalEndpoints"`
-	IngressBackendsHealthy    bool            `json:"ingressBackendsHealthy"`
-	LogErrorRatePerMin        float64         `json:"logErrorRatePerMin"`
-	LatencyP50Ms              float64         `json:"latencyP50Ms"`
-	LatencyP95Ms              float64         `json:"latencyP95Ms"`
-	LatencyP99Ms              float64         `json:"latencyP99Ms"`
-	LogSamples                []string        `json:"logSamples,omitempty"`
-	NetworkSignals            *NetworkSignals `json:"networkSignals,omitempty"`
-	DegradedSources           []string        `json:"degradedSources,omitempty"`
-	Summary                   string          `json:"summary"`
+	Target                    ResourceRef         `json:"target"`
+	GeneratedAt               time.Time           `json:"generatedAt"`
+	CFSThrottlePct            float64             `json:"cfsThrottlePct"`
+	CFSDataUnavailable        bool                `json:"cfsDataUnavailable,omitempty"`
+	MemoryHeadroomPct         float64             `json:"memoryHeadroomPct"`
+	MemoryHeadroomUnavailable bool                `json:"memoryHeadroomUnavailable,omitempty"`
+	OOMCount24h               int                 `json:"oomCount24h"`
+	RestartVelocityPerHr      float64             `json:"restartVelocityPerHr"`
+	ExitCodes                 map[int32]int       `json:"exitCodes,omitempty"`
+	HPACurrentReplicas        int32               `json:"hpaCurrentReplicas"`
+	HPAMaxReplicas            int32               `json:"hpaMaxReplicas"`
+	HPASaturationPct          float64             `json:"hpaSaturationPct"`
+	PDBDisruptionsAllowed     int32               `json:"pdbDisruptionsAllowed"`
+	HasPDB                    bool                `json:"hasPDB"`
+	ReadinessFailures         int                 `json:"readinessFailures"`
+	LivenessFailures          int                 `json:"livenessFailures"`
+	ReadyEndpoints            int                 `json:"readyEndpoints"`
+	TotalEndpoints            int                 `json:"totalEndpoints"`
+	IngressBackendsHealthy    bool                `json:"ingressBackendsHealthy"`
+	LogErrorRatePerMin        float64             `json:"logErrorRatePerMin"`
+	LatencyP50Ms              float64             `json:"latencyP50Ms"`
+	LatencyP95Ms              float64             `json:"latencyP95Ms"`
+	LatencyP99Ms              float64             `json:"latencyP99Ms"`
+	LogSamples                []string            `json:"logSamples,omitempty"`
+	NetworkSignals            *NetworkSignals     `json:"networkSignals,omitempty"`
+	AcceleratorSignals        *AcceleratorSignals `json:"acceleratorSignals,omitempty"`
+	AILogSignals              []AILogSignal       `json:"aiLogSignals,omitempty"`
+	DegradedSources           []string            `json:"degradedSources,omitempty"`
+	Summary                   string              `json:"summary"`
 }
 
 // ActionKind categorizes unified inputs dispatched into the centralized Orchestrator.
@@ -685,9 +725,9 @@ type CockpitKPI struct {
 	Severity Severity `json:"severity,omitempty"`
 }
 
-// CockpitSummary carries header KPI cards and banner metadata for the 4 built-in :dash cockpits.
+// CockpitSummary carries header KPI cards and banner metadata for the 5 built-in :dash cockpits.
 type CockpitSummary struct {
-	Kind            string       `json:"kind"` // sre | compute | topo | net
+	Kind            string       `json:"kind"` // sre | compute | topo | net | accel
 	KPIs            []CockpitKPI `json:"kpis,omitempty"`
 	Banner          string       `json:"banner,omitempty"`
 	DegradedSources []string     `json:"degradedSources,omitempty"`
@@ -1097,6 +1137,194 @@ type NetworkSignals struct {
 // NetworkTelemetryProvider is optionally implemented by ClusterReaders supporting node-scoped DPv2 metrics.
 type NetworkTelemetryProvider interface {
 	NetworkSignals(ctx context.Context, q NetworkSignalsQuery) (*NetworkSignals, error)
+}
+
+// AcceleratorKind identifies a supported AI-accelerator hardware family.
+type AcceleratorKind string
+
+// Canonical AI-accelerator kinds recognized across Tier A, Tier B, and views.
+const (
+	AccelNVIDIAGPU AcceleratorKind = "nvidia-gpu"
+	AccelNVIDIAMIG AcceleratorKind = "nvidia-mig"
+	AccelGoogleTPU AcceleratorKind = "google-tpu"
+	AccelAMDGPU    AcceleratorKind = "amd-gpu"
+	AccelGaudi     AcceleratorKind = "habana-gaudi"
+)
+
+// Valid reports whether k is one of the supported AcceleratorKind constants.
+func (k AcceleratorKind) Valid() bool {
+	switch k {
+	case AccelNVIDIAGPU, AccelNVIDIAMIG, AccelGoogleTPU, AccelAMDGPU, AccelGaudi:
+		return true
+	default:
+		return false
+	}
+}
+
+// AcceleratorSignalsQuery scopes Tier-A inventory and optional bounded Tier-B metrics collection.
+type AcceleratorSignalsQuery struct {
+	Namespace    string          `json:"namespace,omitempty"`
+	Kind         AcceleratorKind `json:"kind,omitempty"`
+	Workload     string          `json:"workload,omitempty"`
+	NodeNames    []string        `json:"nodeNames,omitempty"`
+	PodNames     []string        `json:"podNames,omitempty"`
+	IncludeTierB bool            `json:"includeTierB,omitempty"`
+}
+
+// AcceleratorKindTotals summarizes Tier-A capacity, allocatable, requested, and pending totals for one accelerator family.
+type AcceleratorKindTotals struct {
+	Capacity    int64    `json:"capacity"`
+	Allocatable int64    `json:"allocatable"`
+	Requested   int64    `json:"requested"`
+	Pending     int64    `json:"pending"`
+	Unhealthy   int64    `json:"unhealthy,omitempty"`
+	Models      []string `json:"models,omitempty"`
+}
+
+// AcceleratorFleetSummary aggregates fleet-wide accelerator capacity, TPU slice health, hardware faults, and optional Tier-B utilization.
+type AcceleratorFleetSummary struct {
+	TotalCapacity         int64                                     `json:"totalCapacity"`
+	TotalAllocatable      int64                                     `json:"totalAllocatable"`
+	TotalRequested        int64                                     `json:"totalRequested"`
+	PendingRequested      int64                                     `json:"pendingRequested"`
+	IdleAllocatable       int64                                     `json:"idleAllocatable"`
+	UnhealthyCapacity     int64                                     `json:"unhealthyCapacity,omitempty"`
+	ByKind                map[AcceleratorKind]AcceleratorKindTotals `json:"byKind,omitempty"`
+	HealthySlices         int                                       `json:"healthySlices,omitempty"`
+	DegradedSlices        int                                       `json:"degradedSlices,omitempty"`
+	IncompleteSlices      int                                       `json:"incompleteSlices,omitempty"`
+	ActiveXIDErrors       int                                       `json:"activeXidErrors,omitempty"`
+	ECCDoubleBitErrors    uint64                                    `json:"eccDoubleBitErrors,omitempty"`
+	ThermalThrottleCount  int                                       `json:"thermalThrottleCount,omitempty"`
+	UtilizationAvailable  bool                                      `json:"utilizationAvailable"`
+	AvgComputeUtilPct     float64                                   `json:"avgComputeUtilPct,omitempty"`
+	AvgMemoryUtilPct      float64                                   `json:"avgMemoryUtilPct,omitempty"`
+	StrandedDeviceCount   int                                       `json:"strandedDeviceCount,omitempty"`
+	GangLockWastedDevices int64                                     `json:"gangLockWastedDevices,omitempty"`
+}
+
+// TPUDynamicPartition describes one GKE TPU Dynamic Slicing partition extracted from node labels.
+type TPUDynamicPartition struct {
+	Shape       string   `json:"shape"`
+	PartitionID string   `json:"partitionId,omitempty"`
+	State       string   `json:"state"` // HEALTHY | DEGRADED | UNKNOWN
+	Nodes       []string `json:"nodes,omitempty"`
+}
+
+// TPUSliceSummary aggregates host readiness, topology expectations, Dynamic Slicing state, and optional libtpu telemetry for one GKE TPU slice.
+type TPUSliceSummary struct {
+	Slice               string                `json:"slice"`
+	Accelerator         string                `json:"accelerator"`
+	Topology            string                `json:"topology,omitempty"`
+	ExpectedHosts       int                   `json:"expectedHosts"` // 0 = unknown future/unparseable shape
+	ReadyHosts          int                   `json:"readyHosts"`
+	UnhealthyHosts      int                   `json:"unhealthyHosts,omitempty"`
+	PreemptingHosts     int                   `json:"preemptingHosts,omitempty"`
+	TotalChips          int64                 `json:"totalChips"`
+	DynamicPartitions   []TPUDynamicPartition `json:"dynamicPartitions,omitempty"`
+	ProvisioningRequest string                `json:"provisioningRequest,omitempty"`
+	DutyCycleAvailable  bool                  `json:"dutyCycleAvailable"`
+	AvgDutyCyclePct     float64               `json:"avgDutyCyclePct,omitempty"`
+	AvgHBMUtilPct       float64               `json:"avgHbmUtilPct,omitempty"`
+	Status              string                `json:"status"` // HEALTHY | DEGRADED | INCOMPLETE | TPU_UNHEALTHY | PREEMPTING
+}
+
+// AcceleratorNodeSummary captures per-node Tier-A inventory and optional Tier-B utilization/health rollups.
+type AcceleratorNodeSummary struct {
+	Name                 string                `json:"name"`
+	Zone                 string                `json:"zone,omitempty"`
+	Kind                 AcceleratorKind       `json:"kind"`
+	Model                string                `json:"model,omitempty"`
+	MachineType          string                `json:"machineType,omitempty"`
+	ProvisioningRequest  string                `json:"provisioningRequest,omitempty"`
+	MIGProfiles          map[string]int64      `json:"migProfiles,omitempty"`
+	TPUSlice             string                `json:"tpuSlice,omitempty"`
+	TPUTopology          string                `json:"tpuTopology,omitempty"`
+	TPUWorkerID          string                `json:"tpuWorkerId,omitempty"`
+	DynamicPartitions    []TPUDynamicPartition `json:"dynamicPartitions,omitempty"`
+	Capacity             int64                 `json:"capacity"`
+	Allocatable          int64                 `json:"allocatable"`
+	Requested            int64                 `json:"requested"`
+	TPUUnhealthy         bool                  `json:"tpuUnhealthy,omitempty"`
+	SpotPreempting       bool                  `json:"spotPreempting,omitempty"`
+	Ready                bool                  `json:"ready"`
+	UtilizationAvailable bool                  `json:"utilizationAvailable"`
+	ComputeUtilPct       float64               `json:"computeUtilPct,omitempty"`
+	MemoryUtilPct        float64               `json:"memoryUtilPct,omitempty"`
+	TempC                float64               `json:"tempC,omitempty"`
+	PowerWatts           float64               `json:"powerWatts,omitempty"`
+	HealthSummary        string                `json:"healthSummary,omitempty"`
+}
+
+// AcceleratorDeviceTelemetry captures one per-device or per-chip Tier-B scraped sample (DCGM, ROCm, or libtpu).
+type AcceleratorDeviceTelemetry struct {
+	Node                string          `json:"node,omitempty"`
+	Namespace           string          `json:"namespace,omitempty"`
+	Pod                 string          `json:"pod,omitempty"`
+	Container           string          `json:"container,omitempty"`
+	Kind                AcceleratorKind `json:"kind"`
+	DeviceID            string          `json:"deviceId,omitempty"`
+	MIGProfile          string          `json:"migProfile,omitempty"`
+	ComputeUtilPct      float64         `json:"computeUtilPct,omitempty"`
+	TensorActivePct     float64         `json:"tensorActivePct,omitempty"`
+	SMOccupancyPct      float64         `json:"smOccupancyPct,omitempty"`
+	DutyCyclePct        float64         `json:"dutyCyclePct,omitempty"`
+	MemUsedBytes        int64           `json:"memUsedBytes,omitempty"`
+	MemTotalBytes       int64           `json:"memTotalBytes,omitempty"`
+	MemBandwidthUtilPct float64         `json:"memBandwidthUtilPct,omitempty"`
+	TempC               float64         `json:"tempC,omitempty"`
+	PowerWatts          float64         `json:"powerWatts,omitempty"`
+	ThrottleReasons     []string        `json:"throttleReasons,omitempty"`
+	XIDError            int             `json:"xidError,omitempty"`
+	ECCDBECount         uint64          `json:"eccDbeCount,omitempty"`
+	RowRemapFailure     bool            `json:"rowRemapFailure,omitempty"`
+	NVLinkCRCErrors     uint64          `json:"nvlinkCrcErrors,omitempty"`
+	Source              string          `json:"source"` // dcgm-proxy | rocm-proxy | libtpu-proxy
+}
+
+// InferenceServingMetrics holds bounded LLM serving telemetry scraped from vLLM, SGLang, JetStream, Triton, or NIM.
+type InferenceServingMetrics struct {
+	Namespace        string  `json:"namespace"`
+	Pod              string  `json:"pod"`
+	Runtime          string  `json:"runtime"` // vllm | vllm-tpu | sglang | jetstream | triton | nim
+	Available        bool    `json:"available"`
+	KVCacheUsagePct  float64 `json:"kvCacheUsagePct,omitempty"`
+	RequestsRunning  int     `json:"requestsRunning,omitempty"`
+	RequestsWaiting  int     `json:"requestsWaiting,omitempty"`
+	PreemptionsTotal uint64  `json:"preemptionsTotal,omitempty"`
+	TTFTP95Ms        float64 `json:"ttftP95Ms,omitempty"`
+	TPOTP95Ms        float64 `json:"tpotP95Ms,omitempty"`
+	ITLP95Ms         float64 `json:"itlP95Ms,omitempty"`
+}
+
+// AILogSignal records one post-scrub deterministic AI workload failure signature from logs or events.
+type AILogSignal struct {
+	Category string   `json:"category"` // cuda_oom | nccl_timeout | xla_hbm_oom | libtpu_init_crash | ici_megascale_timeout | orbax_checkpoint_stall
+	Severity Severity `json:"severity"`
+	Count    int      `json:"count"`
+	ExitCode int32    `json:"exitCode,omitempty"`
+	Sample   string   `json:"sample,omitempty"`
+}
+
+// AcceleratorSignals aggregates Tier-A control-plane inventory, TPU slice/Dynamic Slicing status,
+// optional bounded Tier-B device/inference telemetry, AI log faults, and honest Tier-C degradation notes.
+type AcceleratorSignals struct {
+	Detected        bool                         `json:"detected"`
+	Timestamp       time.Time                    `json:"timestamp"`
+	Namespace       string                       `json:"namespace,omitempty"`
+	Source          string                       `json:"source,omitempty"` // control-plane-only | dcgm-proxy | rocm-proxy | libtpu-proxy | mixed-proxy | gmp-mcp-recommended
+	Summary         AcceleratorFleetSummary      `json:"summary"`
+	Nodes           []AcceleratorNodeSummary     `json:"nodes,omitempty"`
+	TPUSlices       []TPUSliceSummary            `json:"tpuSlices,omitempty"`
+	Devices         []AcceleratorDeviceTelemetry `json:"devices,omitempty"`
+	Inference       []InferenceServingMetrics    `json:"inference,omitempty"`
+	AILogSignals    []AILogSignal                `json:"aiLogSignals,omitempty"`
+	DegradedSources []string                     `json:"degradedSources,omitempty"`
+}
+
+// AcceleratorTelemetryProvider is optionally implemented by ClusterReaders supporting Tier-A/B AI-accelerator signals.
+type AcceleratorTelemetryProvider interface {
+	AcceleratorSignals(ctx context.Context, q AcceleratorSignalsQuery) (*AcceleratorSignals, error)
 }
 
 // FlowQuery filters bounded live Hubble flow retrieval.

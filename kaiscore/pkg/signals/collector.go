@@ -157,13 +157,16 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 		}
 	}
 
-	// 8. Readiness & Liveness probe failure events.
+	// 8. Readiness & Liveness probe failure events + post-scrub AI fault event classification.
+	var aiSignalGroups [][]engine.AILogSignal
 	if events, evErr := c.reader.List(ctx, engine.GVREvents, engine.ListOptions{Namespace: ns}); evErr == nil {
+		var matchedEvents []engine.ResourceDoc
 		for _, ev := range events {
 			inv, _ := ev.Raw["involvedObject"].(map[string]any)
 			if !podNames[fmt.Sprint(inv["name"])] {
 				continue
 			}
+			matchedEvents = append(matchedEvents, ev)
 			reason := strings.ToLower(fmt.Sprint(ev.Raw["reason"]))
 			msg := strings.ToLower(fmt.Sprint(ev.Raw["message"]))
 			count := toInt(ev.Raw["count"])
@@ -178,6 +181,9 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 					rep.LivenessFailures += count
 				}
 			}
+		}
+		if evAI := ClassifyAIEvents(matchedEvents, c.effectiveScrubber()); len(evAI) > 0 {
+			aiSignalGroups = append(aiSignalGroups, evAI)
 		}
 	}
 
@@ -195,10 +201,13 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 		if lErr != nil || rc == nil {
 			continue
 		}
-		lRep, samples, parseErr := ExtractLogMetrics(rc, c.effectiveScrubber(), p.Ref, 5.0)
+		lRep, samples, podAI, parseErr := ExtractLogMetricsWithAI(rc, c.effectiveScrubber(), p.Ref, 5.0, podPrimaryExitCode(p))
 		_ = rc.Close()
 		if parseErr != nil {
 			continue
+		}
+		if len(podAI) > 0 {
+			aiSignalGroups = append(aiSignalGroups, podAI)
 		}
 		totalErrLines += lRep.ErrorLines
 		for _, s := range samples {
@@ -217,9 +226,13 @@ func (c *Collector) AnalyzeWorkload(ctx context.Context, ns, workload string) (*
 		}
 	}
 	rep.LogErrorRatePerMin = math.Round((float64(totalErrLines)/5.0)*100) / 100
+	rep.AILogSignals = MergeAILogSignals(aiSignalGroups...)
 
 	// 10. Optional Dataplane V2 / Cilium eBPF network signals (node-scoped).
 	c.collectNetworkSignals(ctx, ns, matchedPods, rep)
+
+	// 11. Optional AI-accelerator telemetry (workload-scoped; silent no-op when unimplemented or CPU-only).
+	c.collectAcceleratorSignals(ctx, ns, workload, matchedPods, rep)
 
 	sort.Strings(rep.DegradedSources)
 	rep.Summary = buildPerformanceSummary(rep)
@@ -263,7 +276,14 @@ func filterPodsForWorkload(pods []engine.ResourceDoc, selector map[string]string
 			matched = append(matched, p)
 			continue
 		}
-		if p.Ref.Name == workload || strings.HasPrefix(p.Ref.Name, workload+"-") || p.Labels["app"] == workload {
+		if p.Ref.Name == workload ||
+			strings.HasPrefix(p.Ref.Name, workload+"-") ||
+			p.Labels["app"] == workload ||
+			p.Labels["app.kubernetes.io/name"] == workload ||
+			p.Labels["jobset.sigs.k8s.io/jobset-name"] == workload ||
+			p.Labels["leaderworkerset.sigs.k8s.io/name"] == workload ||
+			p.Labels["batch.kubernetes.io/job-name"] == workload ||
+			p.Labels["job-name"] == workload {
 			matched = append(matched, p)
 		}
 	}
@@ -359,6 +379,42 @@ func buildPerformanceSummary(r *engine.AppPerformanceReport) string {
 		}
 		if ns.HTTPL7Available && (ns.HTTP5xxRatePerS > 0 || ns.HTTPP95Ms >= 250) {
 			parts = append(parts, fmt.Sprintf("HTTP L7 %.1f 5xx/s, p95=%.0fms", ns.HTTP5xxRatePerS, ns.HTTPP95Ms))
+		}
+	}
+	if len(r.AILogSignals) > 0 {
+		aiTags := make([]string, 0, min(len(r.AILogSignals), 4))
+		for i, sig := range r.AILogSignals {
+			if i >= 4 {
+				break
+			}
+			aiTags = append(aiTags, fmt.Sprintf("%s(%d)", sig.Category, sig.Count))
+		}
+		parts = append(parts, "AI faults "+strings.Join(aiTags, ", "))
+	}
+	if as := r.AcceleratorSignals; as != nil && as.Detected {
+		if as.Summary.ActiveXIDErrors > 0 {
+			parts = append(parts, fmt.Sprintf("%d GPU XID error(s)", as.Summary.ActiveXIDErrors))
+		}
+		if as.Summary.ECCDoubleBitErrors > 0 {
+			parts = append(parts, fmt.Sprintf("%d ECC DBE", as.Summary.ECCDoubleBitErrors))
+		}
+		if as.Summary.ThermalThrottleCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d thermal throttled", as.Summary.ThermalThrottleCount))
+		}
+		if as.Summary.IncompleteSlices > 0 || as.Summary.DegradedSlices > 0 {
+			parts = append(parts, fmt.Sprintf("TPU slices degraded=%d incomplete=%d", as.Summary.DegradedSlices, as.Summary.IncompleteSlices))
+		}
+		if as.Summary.GangLockWastedDevices > 0 {
+			parts = append(parts, fmt.Sprintf("%d gang-locked device(s)", as.Summary.GangLockWastedDevices))
+		}
+		var maxKV float64
+		for _, inf := range as.Inference {
+			if inf.Available && inf.KVCacheUsagePct > maxKV {
+				maxKV = inf.KVCacheUsagePct
+			}
+		}
+		if maxKV >= 80 {
+			parts = append(parts, fmt.Sprintf("LLM KV-cache %.0f%%", maxKV))
 		}
 	}
 	if len(parts) == 0 {
@@ -720,6 +776,234 @@ func (c *Collector) sanitizeNetworkSignals(sig *engine.NetworkSignals) *engine.N
 		}
 	}
 	return &cp
+}
+
+func (c *Collector) collectAcceleratorSignals(
+	ctx context.Context,
+	ns, workload string,
+	matchedPods []engine.ResourceDoc,
+	rep *engine.AppPerformanceReport,
+) {
+	atp, ok := engine.AsAcceleratorTelemetryProvider(c.reader)
+	if !ok {
+		return
+	}
+	nodeNames, podNames := extractWorkloadNodeAndPodNames(matchedPods)
+	sig, err := atp.AcceleratorSignals(ctx, engine.AcceleratorSignalsQuery{
+		Namespace:    ns,
+		Workload:     workload,
+		NodeNames:    nodeNames,
+		PodNames:     podNames,
+		IncludeTierB: true,
+	})
+	if err != nil && sig == nil {
+		if !anyAcceleratorPods(matchedPods) {
+			return
+		}
+		reason := c.scrubTelemetry(fmt.Sprintf("accelerator signals unavailable: %v", err))
+		rep.AcceleratorSignals = &engine.AcceleratorSignals{
+			Detected:        true,
+			Timestamp:       rep.GeneratedAt,
+			Namespace:       ns,
+			Source:          "unavailable",
+			DegradedSources: []string{reason},
+		}
+		rep.DegradedSources = appendUniqueString(rep.DegradedSources, reason)
+		return
+	}
+	if sig == nil || !sig.Detected {
+		return
+	}
+
+	cp := c.sanitizeAcceleratorSignals(sig)
+	if err != nil {
+		reason := c.scrubTelemetry(fmt.Sprintf("accelerator signals degraded: %v", err))
+		cp.DegradedSources = appendUniqueString(cp.DegradedSources, reason)
+	}
+	if len(cp.AILogSignals) > 0 || len(rep.AILogSignals) > 0 {
+		merged := MergeAILogSignals(rep.AILogSignals, cp.AILogSignals)
+		rep.AILogSignals = merged
+		cp.AILogSignals = merged
+	}
+	sort.Strings(cp.DegradedSources)
+	rep.AcceleratorSignals = cp
+	for _, reason := range cp.DegradedSources {
+		rep.DegradedSources = appendUniqueString(rep.DegradedSources, reason)
+	}
+}
+
+func (c *Collector) sanitizeAcceleratorSignals(sig *engine.AcceleratorSignals) *engine.AcceleratorSignals {
+	cp := engine.CloneAcceleratorSignals(sig)
+	if cp == nil {
+		return nil
+	}
+	cp.Namespace = c.scrubTelemetry(cp.Namespace)
+	cp.Source = c.scrubTelemetry(cp.Source)
+
+	if cp.Summary.UtilizationAvailable {
+		cp.Summary.AvgComputeUtilPct = clampPct(cp.Summary.AvgComputeUtilPct)
+		cp.Summary.AvgMemoryUtilPct = clampPct(cp.Summary.AvgMemoryUtilPct)
+	} else {
+		cp.Summary.AvgComputeUtilPct = 0
+		cp.Summary.AvgMemoryUtilPct = 0
+	}
+	for k, t := range cp.Summary.ByKind {
+		for i, m := range t.Models {
+			t.Models[i] = c.scrubTelemetry(m)
+		}
+		cp.Summary.ByKind[k] = t
+	}
+
+	for i := range cp.Nodes {
+		n := &cp.Nodes[i]
+		n.Name = c.scrubTelemetry(n.Name)
+		n.Zone = c.scrubTelemetry(n.Zone)
+		n.Model = c.scrubTelemetry(n.Model)
+		n.MachineType = c.scrubTelemetry(n.MachineType)
+		n.ProvisioningRequest = c.scrubTelemetry(n.ProvisioningRequest)
+		n.TPUSlice = c.scrubTelemetry(n.TPUSlice)
+		n.TPUTopology = c.scrubTelemetry(n.TPUTopology)
+		n.TPUWorkerID = c.scrubTelemetry(n.TPUWorkerID)
+		n.HealthSummary = c.scrubTelemetry(n.HealthSummary)
+		if len(n.MIGProfiles) > 0 {
+			scrubbedMIG := make(map[string]int64, len(n.MIGProfiles))
+			for k, v := range n.MIGProfiles {
+				scrubbedMIG[c.scrubTelemetry(k)] = v
+			}
+			n.MIGProfiles = scrubbedMIG
+		}
+		c.sanitizeTPUDynamicPartitions(n.DynamicPartitions)
+		if n.UtilizationAvailable {
+			n.ComputeUtilPct = clampPct(n.ComputeUtilPct)
+			n.MemoryUtilPct = clampPct(n.MemoryUtilPct)
+		} else {
+			n.ComputeUtilPct = 0
+			n.MemoryUtilPct = 0
+		}
+		n.TempC = sanitizeNonNegativeFloat(n.TempC)
+		n.PowerWatts = sanitizeNonNegativeFloat(n.PowerWatts)
+	}
+
+	for i := range cp.TPUSlices {
+		s := &cp.TPUSlices[i]
+		s.Slice = c.scrubTelemetry(s.Slice)
+		s.Accelerator = c.scrubTelemetry(s.Accelerator)
+		s.Topology = c.scrubTelemetry(s.Topology)
+		s.ProvisioningRequest = c.scrubTelemetry(s.ProvisioningRequest)
+		s.Status = c.scrubTelemetry(s.Status)
+		c.sanitizeTPUDynamicPartitions(s.DynamicPartitions)
+		if s.DutyCycleAvailable {
+			s.AvgDutyCyclePct = clampPct(s.AvgDutyCyclePct)
+			s.AvgHBMUtilPct = clampPct(s.AvgHBMUtilPct)
+		} else {
+			s.AvgDutyCyclePct = 0
+			s.AvgHBMUtilPct = 0
+		}
+	}
+
+	for i := range cp.Devices {
+		d := &cp.Devices[i]
+		d.Node = c.scrubTelemetry(d.Node)
+		d.Namespace = c.scrubTelemetry(d.Namespace)
+		d.Pod = c.scrubTelemetry(d.Pod)
+		d.Container = c.scrubTelemetry(d.Container)
+		d.DeviceID = c.scrubTelemetry(d.DeviceID)
+		d.MIGProfile = c.scrubTelemetry(d.MIGProfile)
+		d.Source = c.scrubTelemetry(d.Source)
+		for j, tr := range d.ThrottleReasons {
+			d.ThrottleReasons[j] = c.scrubTelemetry(tr)
+		}
+		d.ComputeUtilPct = clampPct(d.ComputeUtilPct)
+		d.TensorActivePct = clampPct(d.TensorActivePct)
+		d.SMOccupancyPct = clampPct(d.SMOccupancyPct)
+		d.DutyCyclePct = clampPct(d.DutyCyclePct)
+		d.MemBandwidthUtilPct = clampPct(d.MemBandwidthUtilPct)
+		d.TempC = sanitizeNonNegativeFloat(d.TempC)
+		d.PowerWatts = sanitizeNonNegativeFloat(d.PowerWatts)
+	}
+
+	for i := range cp.Inference {
+		inf := &cp.Inference[i]
+		inf.Namespace = c.scrubTelemetry(inf.Namespace)
+		inf.Pod = c.scrubTelemetry(inf.Pod)
+		inf.Runtime = c.scrubTelemetry(inf.Runtime)
+		if inf.Available {
+			inf.KVCacheUsagePct = clampPct(inf.KVCacheUsagePct)
+			inf.TTFTP95Ms = sanitizeNonNegativeFloat(inf.TTFTP95Ms)
+			inf.TPOTP95Ms = sanitizeNonNegativeFloat(inf.TPOTP95Ms)
+			inf.ITLP95Ms = sanitizeNonNegativeFloat(inf.ITLP95Ms)
+		} else {
+			inf.KVCacheUsagePct = 0
+			inf.TTFTP95Ms = 0
+			inf.TPOTP95Ms = 0
+			inf.ITLP95Ms = 0
+		}
+	}
+
+	for i := range cp.AILogSignals {
+		cp.AILogSignals[i].Category = c.scrubTelemetry(cp.AILogSignals[i].Category)
+		cp.AILogSignals[i].Sample = c.scrubTelemetry(cp.AILogSignals[i].Sample)
+	}
+
+	var scrubbedDegraded []string
+	for _, ds := range cp.DegradedSources {
+		scrubbedDegraded = appendUniqueString(scrubbedDegraded, c.scrubTelemetry(ds))
+	}
+	cp.DegradedSources = scrubbedDegraded
+	return cp
+}
+
+func (c *Collector) sanitizeTPUDynamicPartitions(parts []engine.TPUDynamicPartition) {
+	for i := range parts {
+		parts[i].Shape = c.scrubTelemetry(parts[i].Shape)
+		parts[i].PartitionID = c.scrubTelemetry(parts[i].PartitionID)
+		parts[i].State = c.scrubTelemetry(parts[i].State)
+		for j, nodeName := range parts[i].Nodes {
+			parts[i].Nodes[j] = c.scrubTelemetry(nodeName)
+		}
+	}
+}
+
+func anyAcceleratorPods(pods []engine.ResourceDoc) bool {
+	for _, p := range pods {
+		if IsAcceleratorPod(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func podPrimaryExitCode(pod engine.ResourceDoc) int32 {
+	status, ok := pod.Raw["status"].(map[string]any)
+	if !ok {
+		return 0
+	}
+	for _, field := range []string{"containerStatuses", "initContainerStatuses"} {
+		list, ok := status[field].([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range list {
+			cs, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, stateKey := range []string{"lastState", "state"} {
+				st, ok := cs[stateKey].(map[string]any)
+				if !ok {
+					continue
+				}
+				term, ok := st["terminated"].(map[string]any)
+				if !ok {
+					continue
+				}
+				if code := clampInt32(toInt(term["exitCode"])); code != 0 {
+					return code
+				}
+			}
+		}
+	}
+	return 0
 }
 
 func extractWorkloadNodeAndPodNames(pods []engine.ResourceDoc) (nodeNames, podNames []string) {

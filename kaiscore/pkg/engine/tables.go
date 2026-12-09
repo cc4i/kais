@@ -115,6 +115,38 @@ var canonicalResourceDisplayNames = map[string]string{
 	"resourcequotas":               "ResourceQuotas",
 	"limitrange":                   "LimitRanges",
 	"limitranges":                  "LimitRanges",
+	"rclaim":                       "ResourceClaims",
+	"resourceclaim":                "ResourceClaims",
+	"resourceclaims":               "ResourceClaims",
+	"rslice":                       "ResourceSlices",
+	"resourceslice":                "ResourceSlices",
+	"resourceslices":               "ResourceSlices",
+	"dclass":                       "DeviceClasses",
+	"deviceclass":                  "DeviceClasses",
+	"deviceclasses":                "DeviceClasses",
+	"cq":                           "ClusterQueues",
+	"clusterqueue":                 "ClusterQueues",
+	"clusterqueues":                "ClusterQueues",
+	"lq":                           "LocalQueues",
+	"localqueue":                   "LocalQueues",
+	"localqueues":                  "LocalQueues",
+	"wl":                           "Workloads",
+	"workload":                     "Workloads",
+	"workloads":                    "Workloads",
+	"provreq":                      "ProvisioningRequests",
+	"provisioningrequest":          "ProvisioningRequests",
+	"provisioningrequests":         "ProvisioningRequests",
+	"jobset":                       "JobSets",
+	"jobsets":                      "JobSets",
+	"lws":                          "LeaderWorkerSets",
+	"leaderworkerset":              "LeaderWorkerSets",
+	"leaderworkersets":             "LeaderWorkerSets",
+	"infpool":                      "InferencePools",
+	"inferencepool":                "InferencePools",
+	"inferencepools":               "InferencePools",
+	"infmodel":                     "InferenceModels",
+	"inferencemodel":               "InferenceModels",
+	"inferencemodels":              "InferenceModels",
 }
 
 // ResourceDisplayName returns the canonical sanitized human-readable display name for gvr
@@ -198,6 +230,9 @@ var clusterScopedResources = map[string]bool{
 	"csinodes":                        true,
 	"runtimeclasses":                  true,
 	"volumeattachments":               true,
+	"deviceclasses":                   true,
+	"resourceslices":                  true,
+	"clusterqueues":                   true,
 }
 
 // IsClusterScopedGVR reports whether gvr names a cluster-scoped Kubernetes resource,
@@ -206,7 +241,7 @@ func IsClusterScopedGVR(gvr GVR) bool {
 	return clusterScopedResources[strings.ToLower(strings.TrimSpace(gvr.Resource))]
 }
 
-// FormatResourceTable renders a resource-aware DynamicTableView using the prebaked 29-kind registry
+// FormatResourceTable renders a resource-aware DynamicTableView using the prebaked 40-kind registry
 // and auto-hides NAMESPACE when all rows share a single namespace or the GVR is cluster-scoped.
 func FormatResourceTable(title string, gvr GVR, docs []ResourceDoc, tier RoutingTier) *ViewSpec {
 	return FormatResourceTableWithOptions(title, gvr, docs, ResourceTableOptions{

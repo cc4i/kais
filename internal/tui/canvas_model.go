@@ -194,11 +194,17 @@ func (c *CanvasModel) isLiveCoreTableView() bool {
 	default:
 		return false
 	}
+	if c.currentView.SubMode == engine.ViewSubModeAccelList ||
+		c.currentView.SubMode == engine.ViewSubModeGPUList ||
+		c.currentView.SubMode == engine.ViewSubModeTPUList {
+		return true
+	}
 	if c.currentView.TableMeta != nil {
 		if c.currentView.TableMeta.IsAudit {
 			return false
 		}
-		if strings.EqualFold(c.currentView.TableMeta.ViewKey, "flows") {
+		switch strings.ToLower(strings.TrimSpace(c.currentView.TableMeta.ViewKey)) {
+		case "flows", "accel", "gpu", "tpu":
 			return true
 		}
 		if c.currentView.TableMeta.GVR.Valid() {
@@ -226,7 +232,8 @@ func isCoreLiveTableCmd(cmd string) bool {
 		"svc", "service", "services",
 		"eps", "endpointslices",
 		"pvc", "persistentvolumeclaims",
-		"flows", "helm", "pf", "port-forward", "portforward":
+		"flows", "helm", "pf", "port-forward", "portforward",
+		"accel", "accelerators", "gpu", "gpus", "tpu", "tpus":
 		return true
 	default:
 		return false
@@ -236,6 +243,10 @@ func isCoreLiveTableCmd(cmd string) bool {
 func (c *CanvasModel) watchTarget(defaultNS string) (engine.GVR, string, bool) {
 	if c.currentView == nil || c.currentView.Kind != engine.ViewDynamicTable {
 		return engine.GVR{}, "", false
+	}
+	switch c.currentView.SubMode {
+	case engine.ViewSubModeAccelList, engine.ViewSubModeGPUList, engine.ViewSubModeTPUList:
+		return engine.GVRNodes, "", true
 	}
 	if c.currentView.TableMeta != nil && c.currentView.TableMeta.GVR.Valid() {
 		ns := strings.TrimSpace(c.currentView.TableMeta.Namespace)
@@ -278,6 +289,8 @@ func (c *CanvasModel) watchTarget(defaultNS string) (engine.GVR, string, bool) {
 		gvr = engine.GVRPersistentVolumeClaims
 	case "helm":
 		gvr = engine.GVRSecrets
+	case "accel", "accelerators", "gpu", "gpus", "tpu", "tpus":
+		return engine.GVRNodes, "", true
 	default:
 		return engine.GVR{}, "", false
 	}

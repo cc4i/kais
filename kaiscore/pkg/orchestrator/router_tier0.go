@@ -638,3 +638,34 @@ func splitColumnsCSV(csv string) []string {
 	}
 	return out
 }
+
+// aiCRDVerbCandidates returns preferred multi-version GVRs for the 11 prebaked AI ecosystem
+// CRD verbs when ResolveGVR does not recognize a short alias directly.
+func aiCRDVerbCandidates(verb string) ([]engine.GVR, bool) {
+	switch strings.ToLower(strings.TrimSpace(strings.TrimPrefix(verb, ":"))) {
+	case "rclaim", "rclaims", "resourceclaim", "resourceclaims":
+		return []engine.GVR{engine.GVRResourceClaims, engine.GVRResourceClaimsV1Beta2, engine.GVRResourceClaimsV1Beta1}, true
+	case "rslice", "rslices", "resourceslice", "resourceslices":
+		return []engine.GVR{engine.GVRResourceSlices, engine.GVRResourceSlicesV1Beta2, engine.GVRResourceSlicesV1Beta1}, true
+	case "dclass", "dclasses", "deviceclass", "deviceclasses":
+		return []engine.GVR{engine.GVRDeviceClasses, engine.GVRDeviceClassesV1Beta2, engine.GVRDeviceClassesV1Beta1}, true
+	case "cq", "cqs", "clusterqueue", "clusterqueues":
+		return []engine.GVR{engine.GVRClusterQueuesV1Beta2, engine.GVRClusterQueues}, true
+	case "lq", "lqs", "localqueue", "localqueues":
+		return []engine.GVR{engine.GVRLocalQueuesV1Beta2, engine.GVRLocalQueues}, true
+	case "wl", "wls", "kueueworkload", "kueueworkloads", "workload", "workloads":
+		return []engine.GVR{engine.GVRKueueWorkloadsV1Beta2, engine.GVRKueueWorkloads}, true
+	case "provreq", "provreqs", "provisioningrequest", "provisioningrequests":
+		return []engine.GVR{engine.GVRProvisioningRequests, engine.GVRProvisioningRequestsV1Alpha1}, true
+	case "jobset", "jobsets":
+		return []engine.GVR{engine.GVRJobSets}, true
+	case "lws", "leaderworkerset", "leaderworkersets":
+		return []engine.GVR{engine.GVRLeaderWorkerSets, engine.GVRLeaderWorkerSetsV1Alpha1}, true
+	case "infpool", "infpools", "inferencepool", "inferencepools":
+		return []engine.GVR{engine.GVRInferencePools, engine.GVRInferencePoolsV1Alpha2}, true
+	case "infmodel", "infmodels", "inferencemodel", "inferencemodels":
+		return []engine.GVR{engine.GVRInferenceModelsV1Alpha2}, true
+	default:
+		return nil, false
+	}
+}

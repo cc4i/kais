@@ -3778,8 +3778,8 @@ func TestDashSREDefaultRecomputesRuntimeScoreAndCountsHiddenMixedPostureAdvisori
 	if defView.Health == nil {
 		t.Fatalf("expected HealthReport on :dash sre")
 	}
-	if len(defView.Health.Analyzers) != 14 {
-		t.Errorf("default :dash sre analyzer count = %d, want 14 (RunRuntime skipping upgrade/security_posture/dpv2_obs)", len(defView.Health.Analyzers))
+	if len(defView.Health.Analyzers) != 18 {
+		t.Errorf("default :dash sre analyzer count = %d, want 18 (RunRuntime skipping upgrade/security_posture/dpv2_obs)", len(defView.Health.Analyzers))
 	}
 	for _, f := range defView.Health.Findings {
 		if engine.EffectiveFindingCategory(f) != engine.FindingCategoryRuntime {
@@ -3797,13 +3797,13 @@ func TestDashSREDefaultRecomputesRuntimeScoreAndCountsHiddenMixedPostureAdvisori
 		t.Errorf("default :dash sre Subtitle = %q, want \"4 advisory(ies) hidden (--all to show)\"", defView.Subtitle)
 	}
 
-	// :dash sre --all runs full Run (17 analyzers) and displays posture & upgrade findings without hidden-advisory suffix.
+	// :dash sre --all runs full Run (21 analyzers) and displays posture & upgrade findings without hidden-advisory suffix.
 	allView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash sre --all -n prod"}, nil)
 	if err != nil {
 		t.Fatalf(":dash sre --all: %v", err)
 	}
-	if allView.Health == nil || len(allView.Health.Analyzers) != 17 {
-		t.Fatalf(":dash sre --all analyzer count = %d, want 17", len(allView.Health.Analyzers))
+	if allView.Health == nil || len(allView.Health.Analyzers) != 21 {
+		t.Fatalf(":dash sre --all analyzer count = %d, want 21", len(allView.Health.Analyzers))
 	}
 	titles := map[string]bool{}
 	for _, f := range allView.Health.Findings {
@@ -3846,8 +3846,8 @@ func TestDashSRESubtitleIndicatesRuntimeScopeEvenWhenHiddenAdvisoriesZero(t *tes
 		if err != nil {
 			t.Fatalf("%s: %v", cmd, err)
 		}
-		if v.Health == nil || len(v.Health.Analyzers) != 14 {
-			t.Errorf("%s analyzer count = %d, want 14 (RunRuntime)", cmd, len(v.Health.Analyzers))
+		if v.Health == nil || len(v.Health.Analyzers) != 18 {
+			t.Errorf("%s analyzer count = %d, want 18 (RunRuntime)", cmd, len(v.Health.Analyzers))
 		}
 		if !strings.Contains(v.Subtitle, "runtime scope (--all for posture/upgrade)") {
 			t.Errorf("%s Subtitle = %q, want \"runtime scope (--all for posture/upgrade)\"", cmd, v.Subtitle)
@@ -3861,8 +3861,8 @@ func TestDashSRESubtitleIndicatesRuntimeScopeEvenWhenHiddenAdvisoriesZero(t *tes
 	if err != nil {
 		t.Fatalf(":dash sre --all -n prod: %v", err)
 	}
-	if allV.Health == nil || len(allV.Health.Analyzers) != 17 {
-		t.Errorf(":dash sre --all analyzer count = %d, want 17", len(allV.Health.Analyzers))
+	if allV.Health == nil || len(allV.Health.Analyzers) != 21 {
+		t.Errorf(":dash sre --all analyzer count = %d, want 21", len(allV.Health.Analyzers))
 	}
 	if strings.Contains(allV.Subtitle, "runtime scope") || strings.Contains(allV.Subtitle, "advisory(ies) hidden") {
 		t.Errorf(":dash sre --all Subtitle should omit runtime-scope suffix: %q", allV.Subtitle)
@@ -4072,7 +4072,7 @@ func TestDashAllFlagScopedStrictlyToDashSREWithZeroClusterCallsOnCLIMismatchAndO
 		if err != nil {
 			t.Fatalf("%q failed unexpectedly: %v", okCmd, err)
 		}
-		if v.Cockpit == nil || v.Cockpit.Kind != "sre" || v.Health == nil || len(v.Health.Analyzers) != 17 {
+		if v.Cockpit == nil || v.Cockpit.Kind != "sre" || v.Health == nil || len(v.Health.Analyzers) != 21 {
 			t.Errorf("%q unexpected SRE --all view: cockpit=%+v analyzers=%d", okCmd, v.Cockpit, len(v.Health.Analyzers))
 		}
 	}

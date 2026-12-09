@@ -2210,7 +2210,7 @@ func TestDoctorExitCodeReturnsErrorAfterRenderingCleanJSONStdoutAndValidatesForm
 	if decErr := json.Unmarshal(jsonOut.Bytes(), &rep); decErr != nil {
 		t.Fatalf("doctor JSON stdout must remain pure parseable JSON even on failure: err=%v stdout=%q", decErr, jsonOut.String())
 	}
-	if !rep.HasFailures() || len(rep.Checks) != 8 {
+	if !rep.HasFailures() || len(rep.Checks) != 9 {
 		t.Fatalf("unexpected doctor report: %+v", rep)
 	}
 }

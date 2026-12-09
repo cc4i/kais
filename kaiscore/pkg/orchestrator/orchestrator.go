@@ -33,7 +33,7 @@ type payloadResetter interface {
 var system2ToolNames = []string{
 	"list_kube_contexts", "switch_kube_context", "list_resources", "get_resource", "get_pod_logs",
 	"get_workload_perf", "get_cluster_health", "get_blast_radius", "run_upgrade_check",
-	"get_dataplane_signals", "get_network_flows",
+	"get_dataplane_signals", "get_network_flows", "get_accelerator_signals",
 	"propose_resource_patch", "apply_resource_patch",
 }
 
@@ -850,6 +850,15 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 	case "flows", "hubble":
 		return o.handleFlows(ctx, cmd, ns, ctxName, reader)
 
+	case "accel", "accelerators":
+		return o.handleAccelList(ctx, cmd, ns, ctxName, reader, "")
+
+	case "gpu", "gpus":
+		return o.handleAccelList(ctx, cmd, ns, ctxName, reader, "gpu")
+
+	case "tpu", "tpus":
+		return o.handleAccelList(ctx, cmd, ns, ctxName, reader, "tpu")
+
 	case "helm":
 		return o.handleHelm(ctx, cmd, ns, ctxName, reader)
 
@@ -890,8 +899,16 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 		return o.handleRemoteDebugCommand(ctx, act, cmd, ns, ctxName, reader)
 
 	default:
-		// Tier-0 k9s resource alias fast-path (":po -n prod", ":no", ":deploy", ":svc") with 0 AI calls.
+		// Tier-0 k9s resource alias fast-path (":po -n prod", ":no", ":deploy", ":svc", and AI CRD verbs) with 0 AI calls.
 		gvr, err := reader.ResolveGVR(ctx, cmd.verb)
+		if err != nil {
+			if candidates, isAI := aiCRDVerbCandidates(cmd.verb); isAI {
+				if pref, ok, pErr := reader.PreferredGVR(ctx, candidates...); pErr == nil && ok && pref.Valid() {
+					gvr = pref
+					err = nil
+				}
+			}
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -340,8 +340,8 @@ ai:
 	if err := json.Unmarshal([]byte(outJSON), &healthView); err != nil {
 		t.Fatalf("invalid health JSON: %v\n%s", err, outJSON)
 	}
-	if healthView.Health == nil || len(healthView.Health.Analyzers) != 17 {
-		t.Errorf("expected 17 analyzers in health JSON, got %+v", healthView.Health)
+	if healthView.Health == nil || len(healthView.Health.Analyzers) != 21 {
+		t.Errorf("expected 21 analyzers in health JSON, got %+v", healthView.Health)
 	}
 	if strings.Contains(healthView.Subtitle, "[tier0-local") {
 		t.Errorf("JSON subtitle must not carry rendered routing metadata: %q", healthView.Subtitle)
@@ -1814,7 +1814,7 @@ func (d *dpv2CLIFakeReader) GetFlows(_ context.Context, q engine.FlowQuery) (*en
 	return &engine.FlowSnapshot{Available: false, Source: "unavailable"}, nil
 }
 
-func TestHealthAnalyzers17CountAndCLIJSON(t *testing.T) {
+func TestHealthAnalyzers21CountAndCLIJSON(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
@@ -1839,7 +1839,7 @@ func TestHealthAnalyzers17CountAndCLIJSON(t *testing.T) {
 	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
 		return k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: rd}), nil
 	}
-	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-h17"), "")
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-h21"), "")
 
 	outJSON, err := h.run(cfgDir, "health", "-n", "prod", "--format", "json")
 	if err != nil {
@@ -1849,16 +1849,19 @@ func TestHealthAnalyzers17CountAndCLIJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(outJSON), &hv); err != nil {
 		t.Fatalf("unmarshal health JSON: %v", err)
 	}
-	if hv.Health == nil || len(hv.Health.Analyzers) != 17 {
-		t.Fatalf("expected 17 analyzers in health JSON, got %+v", hv.Health)
+	if hv.Health == nil || len(hv.Health.Analyzers) != 21 {
+		t.Fatalf("expected 21 analyzers in health JSON, got %+v", hv.Health)
 	}
 	seen := make(map[string]bool)
 	for _, a := range hv.Health.Analyzers {
 		seen[a.Name] = true
 	}
-	for _, wantName := range []string{"anetd_datapath_health", "fqdn_network_policy_audit", "dpv2_observability_readiness", "dpv2_drop_anomaly"} {
+	for _, wantName := range []string{
+		"anetd_datapath_health", "fqdn_network_policy_audit", "dpv2_observability_readiness", "dpv2_drop_anomaly",
+		"accel_hardware_health", "accel_utilization_waste", "accel_scheduling_queue", "ai_workload_runtime",
+	} {
 		if !seen[wantName] {
-			t.Errorf("health JSON missing DPv2 analyzer %q: %+v", wantName, hv.Health.Analyzers)
+			t.Errorf("health JSON missing analyzer %q: %+v", wantName, hv.Health.Analyzers)
 		}
 	}
 
@@ -1866,8 +1869,8 @@ func TestHealthAnalyzers17CountAndCLIJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help failed: %v", err)
 	}
-	if !strings.Contains(outHelp, "17") {
-		t.Errorf("CLI help should advertise 17 health analyzers:\n%s", outHelp)
+	if !strings.Contains(outHelp, "21") {
+		t.Errorf("CLI help should advertise 21 health analyzers:\n%s", outHelp)
 	}
 }
 
@@ -2453,7 +2456,7 @@ func TestCLIInitDoctorFlagInheritanceFormattingExitCodeAndFakeFactories(t *testi
 		t.Fatalf("factoryCalls=%d probeCalls=%d, want 1 and 1", factoryCalls.Load(), probeCalls.Load())
 	}
 	var rep engine.DoctorReport
-	if err := json.Unmarshal(docOut.Bytes(), &rep); err != nil || len(rep.Checks) != 8 || rep.HasFailures() {
+	if err := json.Unmarshal(docOut.Bytes(), &rep); err != nil || len(rep.Checks) != 9 || rep.HasFailures() {
 		t.Fatalf("unexpected healthy CLI doctor report: err=%v rep=%+v", err, rep)
 	}
 

@@ -1,4 +1,4 @@
-// Package health executes 17 RBAC/API-isolated deterministic Tier-1 analyzers
+// Package health executes 21 RBAC/API-isolated deterministic Tier-1 analyzers
 // in a bounded worker pool (0 LLM tokens) and correlates cascading incidents.
 package health
 
@@ -61,7 +61,7 @@ type ReasonedAnalyzer interface {
 	AnalyzeWithReason(ctx context.Context, reader engine.ClusterReader, ns string) ([]engine.Finding, string, error)
 }
 
-// Runner executes all 17 built-in analyzers with RBAC and API-availability isolation.
+// Runner executes all 21 built-in analyzers with RBAC and API-availability isolation.
 type Runner struct {
 	reader         engine.ClusterReader
 	clusterContext string
@@ -69,7 +69,7 @@ type Runner struct {
 	analyzers      []Analyzer
 }
 
-// NewRunner constructs a Runner wired with all 17 built-in Tier-1 analyzers.
+// NewRunner constructs a Runner wired with all 21 built-in Tier-1 analyzers.
 func NewRunner(reader engine.ClusterReader, clusterContext string) *Runner {
 	return &Runner{
 		reader:         reader,
@@ -93,6 +93,10 @@ func NewRunner(reader engine.ClusterReader, clusterContext string) *Runner {
 			fqdnNetworkPolicyAuditAnalyzer{},
 			dpv2ObservabilityReadinessAnalyzer{},
 			dpv2DropAnomalyAnalyzer{},
+			accelHardwareHealthAnalyzer{},
+			accelUtilizationWasteAnalyzer{},
+			accelSchedulingQueueAnalyzer{},
+			aiWorkloadRuntimeAnalyzer{},
 		},
 	}
 }
@@ -106,14 +110,14 @@ func (r *Runner) AnalyzerNames() []string {
 	return names
 }
 
-// Run executes all 17 analyzers concurrently (bounded pool), builds BlastRadiusGraph,
+// Run executes all 21 analyzers concurrently (bounded pool), builds BlastRadiusGraph,
 // correlates incidents, and computes a 0-100 cluster health score.
 func (r *Runner) Run(ctx context.Context, ns string) (*engine.HealthReport, error) {
 	rep, _, err := r.RunWithGraph(ctx, ns)
 	return rep, err
 }
 
-// RunWithGraph executes all 17 analyzers concurrently over an ephemeral singleflight
+// RunWithGraph executes all 21 analyzers concurrently over an ephemeral singleflight
 // SnapshotCacheReader and returns both the HealthReport and the single built BlastRadiusGraph.
 func (r *Runner) RunWithGraph(ctx context.Context, ns string) (*engine.HealthReport, *graph.Graph, error) {
 	return r.runSubsetWithGraph(ctx, ns, r.analyzers)

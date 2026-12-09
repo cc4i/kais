@@ -10,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/version"
@@ -29,7 +31,14 @@ const (
 	defaultClientBurst        = 60
 	legacyDiscoveryWorkers    = 8
 	maxDiscoveryResponseBytes = 16 << 20 // 16 MiB defensive cap per discovery response
+	maxPodProxyBodyBytes      = int64(2 << 20)
+	maxPodProxySubPathLen     = 64
 	aggregatedDiscoveryAccept = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,application/json"
+)
+
+var (
+	reRFC1123Label    = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+	rePodProxySubPath = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`)
 )
 
 type readerBuildOptions struct {
@@ -142,7 +151,8 @@ type NodeProxyGetter interface {
 }
 
 // restHelper implements ClusterHelper, DiscoverySource, ContextDiscoverySource, PodProxyGetter,
-// and NodeProxyGetter directly over rest.HTTPClientFor without importing kube-openapi or kubernetes/scheme.
+// PodProxyStreamGetter, and NodeProxyGetter directly over rest.HTTPClientFor without importing
+// kube-openapi or kubernetes/scheme.
 type restHelper struct {
 	baseURL      string
 	client       *http.Client
@@ -150,6 +160,8 @@ type restHelper struct {
 }
 
 var (
+	_ PodProxyGetter         = (*restHelper)(nil)
+	_ PodProxyStreamGetter   = (*restHelper)(nil)
 	_ NodeProxyGetter        = (*restHelper)(nil)
 	_ ContextDiscoverySource = (*restHelper)(nil)
 )
@@ -616,31 +628,144 @@ func (h *restHelper) getJSON(ctx context.Context, path string, dst any) error {
 	return json.Unmarshal(body, dst)
 }
 
-// ProxyGet performs a bounded read-only HTTP GET against a pod's proxy subresource port.
-func (h *restHelper) ProxyGet(ctx context.Context, ns, pod, port, subPath string, maxBytes int64) ([]byte, int, error) {
-	if h == nil || h.client == nil || h.baseURL == "" {
-		return nil, 0, fmt.Errorf("rest helper is not configured")
+type cappedReadCloser struct {
+	rc    io.ReadCloser
+	limit int64
+	read  int64
+}
+
+func (c *cappedReadCloser) Read(p []byte) (int, error) {
+	if c.read > c.limit {
+		return 0, fmt.Errorf("pod proxy response exceeded %d bytes cap", c.limit)
 	}
-	cleanSub := strings.TrimPrefix(strings.TrimSpace(subPath), "/")
+	rem := c.limit - c.read
+	if int64(len(p)) > rem+1 {
+		p = p[:rem+1]
+	}
+	n, err := c.rc.Read(p)
+	c.read += int64(n)
+	if c.read > c.limit {
+		return 0, fmt.Errorf("pod proxy response exceeded %d bytes cap", c.limit)
+	}
+	return n, err
+}
+
+func (c *cappedReadCloser) Close() error {
+	return c.rc.Close()
+}
+
+func isValidDNSLabel(s string) bool {
+	return len(s) >= 1 && len(s) <= 63 && reRFC1123Label.MatchString(s)
+}
+
+func validateProxyPort(port string) (string, error) {
+	if len(port) < 4 || len(port) > 5 || port[0] == '0' {
+		return "", errors.New("invalid pod proxy port")
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return "", errors.New("invalid pod proxy port")
+		}
+	}
+	p, err := strconv.Atoi(port)
+	if err != nil || p < 1024 || p > 65535 {
+		return "", errors.New("pod proxy port out of allowed range [1024..65535]")
+	}
+	return port, nil
+}
+
+func validatePodProxySubPath(subPath string) (string, error) {
+	if subPath == "" {
+		return "", errors.New("unsupported pod proxy subpath")
+	}
+	for _, r := range subPath {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", errors.New("unsupported pod proxy subpath")
+		}
+	}
+	if strings.Contains(subPath, "..") ||
+		strings.Contains(subPath, "//") ||
+		strings.ContainsAny(subPath, "?#\\%") {
+		return "", errors.New("unsupported pod proxy subpath")
+	}
+	clean := strings.TrimPrefix(subPath, "/")
+	if clean == "" || len(clean) > maxPodProxySubPathLen {
+		return "", errors.New("unsupported pod proxy subpath")
+	}
+	if !rePodProxySubPath.MatchString(clean) {
+		return "", errors.New("unsupported pod proxy subpath")
+	}
+	segs := strings.Split(clean, "/")
+	for _, seg := range segs {
+		if seg == "." || seg == ".." || seg == "" {
+			return "", errors.New("unsupported pod proxy subpath")
+		}
+	}
+	if segs[len(segs)-1] != "metrics" {
+		return "", errors.New("unsupported pod proxy subpath")
+	}
+	return clean, nil
+}
+
+// ProxyGetStream performs a hardened, bounded read-only streaming HTTP GET against a pod's proxy
+// subresource port, enforcing RFC 1123 ns/pod, numeric port [1024..65535], metrics-ending relative
+// subPath, 3xx redirect refusal, 2 MiB streaming cap, and scrubbed errors.
+func (h *restHelper) ProxyGetStream(ctx context.Context, ns, pod, port, subPath string) (io.ReadCloser, int, error) {
+	if h == nil || h.client == nil || h.baseURL == "" {
+		return nil, 0, errors.New("rest helper is not configured")
+	}
+	if !isValidDNSLabel(ns) {
+		return nil, 0, errors.New("invalid pod namespace")
+	}
+	if !isValidNodeName(pod) {
+		return nil, 0, errors.New("invalid pod name")
+	}
+	cleanPort, err := validateProxyPort(port)
+	if err != nil {
+		return nil, 0, err
+	}
+	cleanSub, err := validatePodProxySubPath(subPath)
+	if err != nil {
+		return nil, 0, err
+	}
+
 	target := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s:%s/proxy/%s",
 		h.baseURL,
 		url.PathEscape(ns),
 		url.PathEscape(pod),
-		url.PathEscape(port),
+		cleanPort,
 		cleanSub,
 	)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, errors.New(scrubK8sErrorText(err.Error()))
 	}
 	req.Header.Set("Accept", "text/plain; version=0.0.4, text/plain, */*")
-	resp, err := h.client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
 
+	proxyClient := *h.client
+	proxyClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	resp, err := proxyClient.Do(req)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, 0, fmt.Errorf("pod proxy timeout: %w", context.DeadlineExceeded)
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, 0, fmt.Errorf("pod proxy canceled: %w", context.Canceled)
+		}
+		return nil, 0, errors.New(scrubK8sErrorText(err.Error()))
+	}
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, resp.StatusCode, fmt.Errorf("pod proxy redirect refused (HTTP %d)", resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
 		switch resp.StatusCode {
 		case http.StatusForbidden:
 			return nil, resp.StatusCode, fmt.Errorf("%w: pod proxy GET %s HTTP %d", engine.ErrForbidden, cleanSub, resp.StatusCode)
@@ -651,18 +776,32 @@ func (h *restHelper) ProxyGet(ctx context.Context, ns, pod, port, subPath string
 		}
 	}
 
-	var reader io.Reader = resp.Body
-	if maxBytes > 0 {
-		reader = io.LimitReader(resp.Body, maxBytes+1)
-	}
-	body, err := io.ReadAll(reader)
+	return &cappedReadCloser{rc: resp.Body, limit: maxPodProxyBodyBytes}, resp.StatusCode, nil
+}
+
+// ProxyGet performs a hardened, bounded read-only HTTP GET against a pod's proxy subresource port.
+func (h *restHelper) ProxyGet(ctx context.Context, ns, pod, port, subPath string, maxBytes int64) ([]byte, int, error) {
+	rc, status, err := h.ProxyGetStream(ctx, ns, pod, port, subPath)
 	if err != nil {
-		return nil, resp.StatusCode, err
+		return nil, status, err
 	}
-	if maxBytes > 0 && int64(len(body)) > maxBytes {
-		return nil, resp.StatusCode, fmt.Errorf("pod proxy response exceeded %d bytes cap", maxBytes)
+	defer func() { _ = rc.Close() }()
+
+	effCap := maxPodProxyBodyBytes
+	if maxBytes > 0 && maxBytes < effCap {
+		effCap = maxBytes
 	}
-	return body, resp.StatusCode, nil
+	body, err := io.ReadAll(io.LimitReader(rc, effCap+1))
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "exceeded") {
+			return nil, status, err
+		}
+		return nil, status, errors.New(scrubK8sErrorText(err.Error()))
+	}
+	if int64(len(body)) > effCap {
+		return nil, status, fmt.Errorf("pod proxy response exceeded %d bytes cap", effCap)
+	}
+	return body, status, nil
 }
 
 // NodeProxyGet performs a bounded read-only HTTP GET against a node's kubelet proxy

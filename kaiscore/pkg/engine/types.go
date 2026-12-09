@@ -116,6 +116,10 @@ const (
 	ViewSubModeDashCompute     ViewSubMode = "dash-compute"
 	ViewSubModeDashTopo        ViewSubMode = "dash-topo"
 	ViewSubModeDashNet         ViewSubMode = "dash-net"
+	ViewSubModeDashAccel       ViewSubMode = "dash-accel"
+	ViewSubModeAccelList       ViewSubMode = "accel-list"
+	ViewSubModeGPUList         ViewSubMode = "gpu-list"
+	ViewSubModeTPUList         ViewSubMode = "tpu-list"
 	ViewSubModeBlastRadius     ViewSubMode = "blast-radius"
 	ViewSubModePerf            ViewSubMode = "perf"
 	ViewSubModeLogAnomaly      ViewSubMode = "log-anomaly"
@@ -148,6 +152,10 @@ func (s ViewSubMode) Valid() bool {
 		ViewSubModeDashCompute,
 		ViewSubModeDashTopo,
 		ViewSubModeDashNet,
+		ViewSubModeDashAccel,
+		ViewSubModeAccelList,
+		ViewSubModeGPUList,
+		ViewSubModeTPUList,
 		ViewSubModeBlastRadius,
 		ViewSubModePerf,
 		ViewSubModeLogAnomaly,
@@ -164,10 +172,10 @@ func (s ViewSubMode) Valid() bool {
 	}
 }
 
-// IsLiveDash reports whether s identifies one of the four 5s auto-refresh :dash cockpits.
+// IsLiveDash reports whether s identifies one of the five 5s auto-refresh :dash cockpits.
 func (s ViewSubMode) IsLiveDash() bool {
 	switch s {
-	case ViewSubModeDashSRE, ViewSubModeDashCompute, ViewSubModeDashTopo, ViewSubModeDashNet:
+	case ViewSubModeDashSRE, ViewSubModeDashCompute, ViewSubModeDashTopo, ViewSubModeDashNet, ViewSubModeDashAccel:
 		return true
 	default:
 		return false

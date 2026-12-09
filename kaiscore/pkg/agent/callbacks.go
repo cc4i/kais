@@ -656,6 +656,109 @@ func scrubPerformanceReportInPlace(p *engine.AppPerformanceReport, s *redact.Scr
 	if p.NetworkSignals != nil {
 		scrubNetworkSignalsInPlace(p.NetworkSignals, s)
 	}
+	if p.AcceleratorSignals != nil {
+		scrubAcceleratorSignalsInPlace(p.AcceleratorSignals, s)
+	}
+	scrubAILogSignalsInPlace(p.AILogSignals, s)
+}
+
+func scrubAccelStr(v string, s *redact.Scrubber) string {
+	if v == "" || s == nil {
+		return v
+	}
+	return scrubTextFull(redact.SanitizeURLsInText(v), s)
+}
+
+func scrubAILogSignalsInPlace(sigs []engine.AILogSignal, s *redact.Scrubber) {
+	if s == nil {
+		return
+	}
+	for i := range sigs {
+		sigs[i].Category = scrubAccelStr(sigs[i].Category, s)
+		sigs[i].Sample = scrubAccelStr(sigs[i].Sample, s)
+	}
+}
+
+func scrubTPUPartitionsInPlace(parts []engine.TPUDynamicPartition, s *redact.Scrubber) {
+	for i := range parts {
+		parts[i].Shape = scrubAccelStr(parts[i].Shape, s)
+		parts[i].PartitionID = scrubAccelStr(parts[i].PartitionID, s)
+		parts[i].State = scrubAccelStr(parts[i].State, s)
+		for j := range parts[i].Nodes {
+			parts[i].Nodes[j] = scrubAccelStr(parts[i].Nodes[j], s)
+		}
+	}
+}
+
+func scrubAcceleratorSignalsInPlace(as *engine.AcceleratorSignals, s *redact.Scrubber) {
+	if as == nil || s == nil {
+		return
+	}
+	as.Source = scrubAccelStr(as.Source, s)
+	as.Namespace = scrubAccelStr(as.Namespace, s)
+	if !as.Summary.UtilizationAvailable {
+		as.Summary.AvgComputeUtilPct = 0
+		as.Summary.AvgMemoryUtilPct = 0
+	}
+	for k, tot := range as.Summary.ByKind {
+		for i := range tot.Models {
+			tot.Models[i] = scrubAccelStr(tot.Models[i], s)
+		}
+		as.Summary.ByKind[k] = tot
+	}
+	for i := range as.Nodes {
+		n := &as.Nodes[i]
+		n.Name = scrubAccelStr(n.Name, s)
+		n.Zone = scrubAccelStr(n.Zone, s)
+		n.Model = scrubAccelStr(n.Model, s)
+		n.MachineType = scrubAccelStr(n.MachineType, s)
+		n.ProvisioningRequest = scrubAccelStr(n.ProvisioningRequest, s)
+		n.TPUSlice = scrubAccelStr(n.TPUSlice, s)
+		n.TPUTopology = scrubAccelStr(n.TPUTopology, s)
+		n.TPUWorkerID = scrubAccelStr(n.TPUWorkerID, s)
+		n.HealthSummary = scrubAccelStr(n.HealthSummary, s)
+		scrubTPUPartitionsInPlace(n.DynamicPartitions, s)
+		if !n.UtilizationAvailable {
+			n.ComputeUtilPct = 0
+			n.MemoryUtilPct = 0
+		}
+	}
+	for i := range as.TPUSlices {
+		sl := &as.TPUSlices[i]
+		sl.Slice = scrubAccelStr(sl.Slice, s)
+		sl.Accelerator = scrubAccelStr(sl.Accelerator, s)
+		sl.Topology = scrubAccelStr(sl.Topology, s)
+		sl.ProvisioningRequest = scrubAccelStr(sl.ProvisioningRequest, s)
+		sl.Status = scrubAccelStr(sl.Status, s)
+		scrubTPUPartitionsInPlace(sl.DynamicPartitions, s)
+		if !sl.DutyCycleAvailable {
+			sl.AvgDutyCyclePct = 0
+			sl.AvgHBMUtilPct = 0
+		}
+	}
+	for i := range as.Devices {
+		d := &as.Devices[i]
+		d.Node = scrubAccelStr(d.Node, s)
+		d.Namespace = scrubAccelStr(d.Namespace, s)
+		d.Pod = scrubAccelStr(d.Pod, s)
+		d.Container = scrubAccelStr(d.Container, s)
+		d.DeviceID = scrubAccelStr(d.DeviceID, s)
+		d.MIGProfile = scrubAccelStr(d.MIGProfile, s)
+		d.Source = scrubAccelStr(d.Source, s)
+		for j := range d.ThrottleReasons {
+			d.ThrottleReasons[j] = scrubAccelStr(d.ThrottleReasons[j], s)
+		}
+	}
+	for i := range as.Inference {
+		inf := &as.Inference[i]
+		inf.Namespace = scrubAccelStr(inf.Namespace, s)
+		inf.Pod = scrubAccelStr(inf.Pod, s)
+		inf.Runtime = scrubAccelStr(inf.Runtime, s)
+	}
+	scrubAILogSignalsInPlace(as.AILogSignals, s)
+	for i := range as.DegradedSources {
+		as.DegradedSources[i] = scrubAccelStr(as.DegradedSources[i], s)
+	}
 }
 
 func scrubNetworkSignalsInPlace(ns *engine.NetworkSignals, s *redact.Scrubber) {

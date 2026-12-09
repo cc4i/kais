@@ -75,7 +75,9 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		return view, nil
 
 	case "compute":
-		rep, err := signals.NewCollector(reader, o.deps.Scrubber).AnalyzeNamespaceCompute(ctx, ns)
+		snap := engine.NewSnapshotCacheReader(reader)
+		defer snap.Clear()
+		rep, err := signals.NewCollector(snap, o.deps.Scrubber).AnalyzeNamespaceCompute(ctx, ns)
 		if err != nil {
 			return nil, err
 		}
@@ -158,7 +160,9 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 				Severity: computeDashSev(rep.MaxHPASaturationPct >= 95, rep.MaxHPASaturationPct >= 80),
 			},
 		}
-		view := engine.FormatDashComputeView(ns, rows, kpis, rep.DegradedSources, tier0Mode)
+		accelSig := o.collectDashComputeAccelSignals(ctx, snap, ns)
+		view := engine.FormatDashComputeViewWithAccel(ns, rows, kpis, rep.DegradedSources, accelSig, tier0Mode)
+		o.scrubDashNetView(view)
 		o.syncWorkspaceView(view)
 		return view, nil
 
@@ -232,9 +236,51 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		o.syncWorkspaceView(view)
 		return view, nil
 
+	case "accel", "accelerators":
+		if cmd.wide || cmd.hasCols {
+			return nil, fmt.Errorf("dash accel uses fixed columns and does not support --wide or --cols")
+		}
+		snap := engine.NewSnapshotCacheReader(reader)
+		defer snap.Clear()
+		sig, err := o.collectAcceleratorSignals(ctx, snap, engine.AcceleratorSignalsQuery{
+			Namespace:    ns,
+			IncludeTierB: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		scrubbed := o.scrubAcceleratorSignals(sig)
+		view := engine.FormatDashAccelView(scrubbed, ns, tier0Mode)
+		o.scrubDashNetView(view)
+		if cmd.hasSort {
+			view = engine.SortDynamicTableView(view, engine.ParseSortSpec(cmd.sortSpec))
+		}
+		o.cacheFixedSortableView(ctxName, "dash-accel", view)
+		o.syncWorkspaceView(view)
+		return view, nil
+
 	default:
-		return nil, fmt.Errorf("unknown dashboard %q (supported: sre, compute, topo, net)", sub)
+		return nil, fmt.Errorf("unknown dashboard %q (supported: sre, compute, topo, net, accel)", sub)
 	}
+}
+
+func (o *Orchestrator) collectDashComputeAccelSignals(ctx context.Context, reader engine.ClusterReader, ns string) *engine.AcceleratorSignals {
+	q := engine.AcceleratorSignalsQuery{
+		Namespace:    ns,
+		IncludeTierB: false, // CO-2: :dash compute MUST stay strictly Tier-A only (0 pods/proxy calls).
+	}
+	if atp, ok := engine.AsAcceleratorTelemetryProvider(reader); ok {
+		sig, err := atp.AcceleratorSignals(ctx, q)
+		if err != nil || sig == nil || !sig.Detected {
+			return nil
+		}
+		return o.scrubAcceleratorSignals(sig)
+	}
+	sig, err := signals.CollectTierAAcceleratorSignals(ctx, reader, o.deps.Scrubber, q)
+	if err != nil || sig == nil || !sig.Detected {
+		return nil
+	}
+	return o.scrubAcceleratorSignals(sig)
 }
 
 func (o *Orchestrator) collectDashNetSignals(ctx context.Context, reader engine.ClusterReader, ns string) *engine.NetworkSignals {

@@ -56,6 +56,7 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 	}
 
 	opts := engine.ListOptions{Namespace: ns}
+	caps, _ := b.reader.Capabilities(ctx)
 	ingresses, _ := b.reader.List(ctx, engine.GVRIngresses, opts)
 	httpRoutes, _ := b.reader.List(ctx, engine.GVRHTTPRoutes, opts)
 	services, _ := b.reader.List(ctx, engine.GVRServices, opts)
@@ -79,6 +80,54 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 	cms, _ := b.reader.List(ctx, engine.GVRConfigMaps, opts)
 	hpas, _ := b.reader.List(ctx, engine.GVRHorizontalPodAutoscalers, opts)
 	pdbs, _ := b.reader.List(ctx, engine.GVRPodDisruptionBudgets, opts)
+
+	// Capability-gated AI accelerator CRDs (zero extra API calls on CPU-only clusters).
+	listPreferred := func(listOpts engine.ListOptions, candidates ...engine.GVR) []engine.ResourceDoc {
+		gvr, ok, err := b.reader.PreferredGVR(ctx, candidates...)
+		if err != nil || !ok {
+			return nil
+		}
+		docs, _ := b.reader.List(ctx, gvr, listOpts)
+		return docs
+	}
+	var (
+		jobSets       []engine.ResourceDoc
+		lwsList       []engine.ResourceDoc
+		rClaims       []engine.ResourceDoc
+		rSlices       []engine.ResourceDoc
+		dClasses      []engine.ResourceDoc
+		kWorkloads    []engine.ResourceDoc
+		localQueues   []engine.ResourceDoc
+		clusterQueues []engine.ResourceDoc
+		provReqs      []engine.ResourceDoc
+		infPools      []engine.ResourceDoc
+		infModels     []engine.ResourceDoc
+	)
+	if caps != nil {
+		if caps.JobSet {
+			jobSets = listPreferred(opts, engine.GVRJobSets)
+		}
+		if caps.LeaderWorkerSet {
+			lwsList = listPreferred(opts, engine.GVRLeaderWorkerSets, engine.GVRLeaderWorkerSetsV1Alpha1)
+		}
+		if caps.DRA {
+			rClaims = listPreferred(opts, engine.GVRResourceClaims, engine.GVRResourceClaimsV1Beta2, engine.GVRResourceClaimsV1Beta1)
+			rSlices = listPreferred(engine.ListOptions{}, engine.GVRResourceSlices, engine.GVRResourceSlicesV1Beta2, engine.GVRResourceSlicesV1Beta1)
+			dClasses = listPreferred(engine.ListOptions{}, engine.GVRDeviceClasses, engine.GVRDeviceClassesV1Beta2, engine.GVRDeviceClassesV1Beta1)
+		}
+		if caps.Kueue {
+			kWorkloads = listPreferred(opts, engine.GVRKueueWorkloads, engine.GVRKueueWorkloadsV1Beta2)
+			localQueues = listPreferred(opts, engine.GVRLocalQueues, engine.GVRLocalQueuesV1Beta2)
+			clusterQueues = listPreferred(engine.ListOptions{}, engine.GVRClusterQueues, engine.GVRClusterQueuesV1Beta2)
+		}
+		if caps.ProvisioningRequest {
+			provReqs = listPreferred(opts, engine.GVRProvisioningRequests, engine.GVRProvisioningRequestsV1Alpha1)
+		}
+		if caps.InferenceExtension {
+			infPools = listPreferred(opts, engine.GVRInferencePools, engine.GVRInferencePoolsV1Alpha2)
+			infModels = listPreferred(opts, engine.GVRInferenceModelsV1Alpha2)
+		}
+	}
 
 	// Register existing nodes first so missing references are detected accurately.
 	existing := make(map[string]bool)
@@ -109,6 +158,17 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 	register(cms)
 	register(hpas)
 	register(pdbs)
+	register(jobSets)
+	register(lwsList)
+	register(rClaims)
+	register(rSlices)
+	register(dClasses)
+	register(kWorkloads)
+	register(localQueues)
+	register(clusterQueues)
+	register(provReqs)
+	register(infPools)
+	register(infModels)
 
 	// Track ready endpoint counts per Service.
 	svcReadyCount := make(map[string]int)
@@ -201,7 +261,7 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 		}
 	}
 
-	// Gateway API HTTPRoute -> Service backendRefs edges.
+	// Gateway API HTTPRoute -> Service / InferencePool backendRefs edges.
 	for _, hr := range httpRoutes {
 		hrID := NodeID(hr.Ref)
 		spec, _ := hr.Raw["spec"].(map[string]any)
@@ -217,11 +277,29 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 				if !ok {
 					continue
 				}
-				svcName := fmt.Sprint(bm["name"])
-				if svcName == "" || svcName == "<nil>" {
+				targetName := fmt.Sprint(bm["name"])
+				if targetName == "" || targetName == "<nil>" {
 					continue
 				}
-				svcRef := engine.ResourceRef{Version: "v1", Resource: "services", Namespace: hr.Ref.Namespace, Name: svcName}
+				targetNS := hr.Ref.Namespace
+				if bNS, ok := bm["namespace"].(string); ok && strings.TrimSpace(bNS) != "" {
+					targetNS = strings.TrimSpace(bNS)
+				}
+				kind := strings.TrimSpace(fmt.Sprint(bm["kind"]))
+				if strings.EqualFold(kind, "InferencePool") {
+					grp := strings.TrimSpace(fmt.Sprint(bm["group"]))
+					ver := "v1"
+					if grp == "" || grp == "<nil>" {
+						grp = "inference.networking.k8s.io"
+					}
+					if grp == "inference.networking.x-k8s.io" {
+						ver = "v1alpha2"
+					}
+					poolRef := engine.ResourceRef{Group: grp, Version: ver, Resource: "inferencepools", Namespace: targetNS, Name: targetName}
+					g.linkDependency(hrID, poolRef, "routes-to", existing)
+					continue
+				}
+				svcRef := engine.ResourceRef{Version: "v1", Resource: "services", Namespace: targetNS, Name: targetName}
 				g.linkDependency(hrID, svcRef, "routes-to", existing)
 			}
 		}
@@ -479,6 +557,24 @@ func (b *Builder) Build(ctx context.Context, ns string) (*Graph, error) {
 		}
 	}
 
+	// Optional AI-accelerator edges (JobSet/LWS, GKE TPU slices/partitions, DRA, Kueue/DWS, InferencePool).
+	g.addAcceleratorGraphEdges(accelGraphInputs{
+		nodes:        nodes,
+		pods:         pods,
+		jobs:         jobs,
+		statefulSets: statefulSets,
+		jobSets:      jobSets,
+		lwsList:      lwsList,
+		rClaims:      rClaims,
+		rSlices:      rSlices,
+		kWorkloads:   kWorkloads,
+		localQueues:  localQueues,
+		provReqs:     provReqs,
+		infPools:     infPools,
+		infModels:    infModels,
+		existing:     existing,
+	})
+
 	// Optional bounded runtime Hubble flow / FQDN overlay (<= 40 edges).
 	if fp, ok := engine.AsNetworkFlowProvider(b.reader); ok {
 		snap, fErr := fp.GetFlows(ctx, engine.FlowQuery{Namespace: ns, Limit: 200})
@@ -571,6 +667,105 @@ func (g *Graph) Overview(ns string) *engine.BlastRadiusView {
 // NetworkOverview returns a focused L7/L4/NetworkPolicy/Pod reachability subgraph for :dash net.
 func (g *Graph) NetworkOverview(ns string) *engine.BlastRadiusView {
 	return g.filteredOverview(ns, true)
+}
+
+// AcceleratorOverview returns a focused AI-accelerator subgraph (JobSet/LWS, TPU slices/partitions,
+// DRA claims/slices/classes, Kueue/DWS queues, and InferencePool/InferenceModel routing).
+func (g *Graph) AcceleratorOverview(ns string) *engine.BlastRadiusView {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	view := &engine.BlastRadiusView{
+		Root:      engine.ResourceRef{Version: "v1", Resource: "nodes", Namespace: ns, Name: "accelerators"},
+		Direction: "top-down",
+	}
+
+	selectedNodes := make(map[string]bool)
+	for id, n := range g.nodes {
+		if !isAcceleratorGraphNode(n) {
+			continue
+		}
+		selectedNodes[id] = true
+		view.Nodes = append(view.Nodes, n)
+		if blocker, ok := g.pdbBlockers[id]; ok {
+			view.PDBBlockers = append(view.PDBBlockers, blocker)
+		}
+	}
+
+	edgeSeen := make(map[string]bool)
+	brokenByID := make(map[string]int)
+	for from, edges := range g.forward {
+		for _, e := range edges {
+			if !isAcceleratorGraphEdge(e) && !selectedNodes[e.From] && !selectedNodes[e.To] {
+				continue
+			}
+			key := e.From + "|" + e.Relation + "|" + e.To
+			if edgeSeen[key] {
+				continue
+			}
+			edgeSeen[key] = true
+			view.Edges = append(view.Edges, e)
+			if e.Broken {
+				brokenByID[from]++
+			}
+			if !selectedNodes[e.From] {
+				if n, ok := g.nodes[e.From]; ok {
+					view.Nodes = append(view.Nodes, n)
+					selectedNodes[e.From] = true
+				}
+			}
+			if !selectedNodes[e.To] {
+				if n, ok := g.nodes[e.To]; ok {
+					view.Nodes = append(view.Nodes, n)
+					selectedNodes[e.To] = true
+				}
+			}
+		}
+	}
+
+	sort.Slice(view.Nodes, func(i, j int) bool { return view.Nodes[i].ID < view.Nodes[j].ID })
+	sort.Slice(view.Edges, func(i, j int) bool {
+		if view.Edges[i].From != view.Edges[j].From {
+			return view.Edges[i].From < view.Edges[j].From
+		}
+		if view.Edges[i].To != view.Edges[j].To {
+			return view.Edges[i].To < view.Edges[j].To
+		}
+		return view.Edges[i].Relation < view.Edges[j].Relation
+	})
+
+	if len(view.Nodes) > 0 {
+		best := view.Nodes[0]
+		bestScore := -1
+		for _, n := range view.Nodes {
+			score := len(g.forward[n.ID]) + brokenByID[n.ID]*10
+			if n.ZeroEndpoints || n.Missing {
+				score += 20
+			}
+			switch strings.ToLower(n.Ref.Resource) {
+			case "tpuslices", "tpupartitions":
+				score += 12
+			case "jobsets", "leaderworkersets", "inferencepools":
+				score += 8
+			case "workloads", "resourceclaims", "provisioningrequests":
+				score += 6
+			}
+			if score > bestScore {
+				best = n
+				bestScore = score
+			}
+		}
+		view.Root = best.Ref
+	}
+
+	for _, n := range view.Nodes {
+		if NodeID(n.Ref) != NodeID(view.Root) {
+			view.Affected = append(view.Affected, n.Ref)
+		}
+	}
+	sort.Slice(view.Affected, func(i, j int) bool { return NodeID(view.Affected[i]) < NodeID(view.Affected[j]) })
+	sort.Slice(view.PDBBlockers, func(i, j int) bool { return NodeID(view.PDBBlockers[i]) < NodeID(view.PDBBlockers[j]) })
+	return view
 }
 
 func (g *Graph) filteredOverview(ns string, networkOnly bool) *engine.BlastRadiusView {
@@ -1140,4 +1335,405 @@ func (g *Graph) resolveFlowEndpoint(raw, defaultNS string) (engine.GraphNode, bo
 	}
 	epRef := engine.ResourceRef{Version: "v1", Resource: "endpoints", Name: ep}
 	return engine.GraphNode{ID: NodeID(epRef), Ref: epRef}, true
+}
+
+type accelGraphInputs struct {
+	nodes        []engine.ResourceDoc
+	pods         []engine.ResourceDoc
+	jobs         []engine.ResourceDoc
+	statefulSets []engine.ResourceDoc
+	jobSets      []engine.ResourceDoc
+	lwsList      []engine.ResourceDoc
+	rClaims      []engine.ResourceDoc
+	rSlices      []engine.ResourceDoc
+	kWorkloads   []engine.ResourceDoc
+	localQueues  []engine.ResourceDoc
+	provReqs     []engine.ResourceDoc
+	infPools     []engine.ResourceDoc
+	infModels    []engine.ResourceDoc
+	existing     map[string]bool
+}
+
+func (g *Graph) addAcceleratorGraphEdges(in accelGraphInputs) {
+	// 1. JobSet -> Job -> Pod (owns/manages)
+	jobSetsByKey := make(map[string]string, len(in.jobSets))
+	for _, js := range in.jobSets {
+		jobSetsByKey[js.Ref.Namespace+"/"+js.Ref.Name] = NodeID(js.Ref)
+	}
+	jobToJobSet := make(map[string]string)
+	for _, job := range in.jobs {
+		jobID := NodeID(job.Ref)
+		jsName := job.Labels["jobset.sigs.k8s.io/jobset-name"]
+		for _, o := range job.OwnerRefs {
+			if o.Kind == "JobSet" && o.Name != "" {
+				jsName = o.Name
+				break
+			}
+		}
+		if jsName != "" {
+			jsID, ok := jobSetsByKey[job.Ref.Namespace+"/"+jsName]
+			if !ok {
+				jsRef := engine.ResourceRef{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets", Namespace: job.Ref.Namespace, Name: jsName}
+				jsID = NodeID(jsRef)
+				g.upsertNode(engine.GraphNode{ID: jsID, Ref: jsRef})
+			}
+			g.addEdge(jsID, jobID, "owns", false)
+			jobToJobSet[job.Ref.Namespace+"/"+job.Ref.Name] = jsID
+		}
+	}
+
+	// 2. LeaderWorkerSet -> StatefulSet -> Pod (owns/manages)
+	lwsByKey := make(map[string]string, len(in.lwsList))
+	for _, lws := range in.lwsList {
+		lwsByKey[lws.Ref.Namespace+"/"+lws.Ref.Name] = NodeID(lws.Ref)
+	}
+	stsToLWS := make(map[string]string)
+	for _, sts := range in.statefulSets {
+		stsID := NodeID(sts.Ref)
+		lwsName := sts.Labels["leaderworkerset.sigs.k8s.io/name"]
+		for _, o := range sts.OwnerRefs {
+			if o.Kind == "LeaderWorkerSet" && o.Name != "" {
+				lwsName = o.Name
+				break
+			}
+		}
+		if lwsName != "" {
+			lwsID, ok := lwsByKey[sts.Ref.Namespace+"/"+lwsName]
+			if !ok {
+				lwsRef := engine.ResourceRef{Group: "leaderworkerset.x-k8s.io", Version: "v1", Resource: "leaderworkersets", Namespace: sts.Ref.Namespace, Name: lwsName}
+				lwsID = NodeID(lwsRef)
+				g.upsertNode(engine.GraphNode{ID: lwsID, Ref: lwsRef})
+			}
+			g.addEdge(lwsID, stsID, "owns", false)
+			stsToLWS[sts.Ref.Namespace+"/"+sts.Ref.Name] = lwsID
+		}
+	}
+
+	for _, p := range in.pods {
+		pID := NodeID(p.Ref)
+		for _, o := range p.OwnerRefs {
+			switch o.Kind {
+			case "Job":
+				if jsID, ok := jobToJobSet[p.Ref.Namespace+"/"+o.Name]; ok {
+					g.addEdge(jsID, pID, "manages", false)
+				}
+			case "StatefulSet":
+				if lwsID, ok := stsToLWS[p.Ref.Namespace+"/"+o.Name]; ok {
+					g.addEdge(lwsID, pID, "manages", false)
+				}
+			case "LeaderWorkerSet":
+				if lwsID, ok := lwsByKey[p.Ref.Namespace+"/"+o.Name]; ok {
+					g.addEdge(lwsID, pID, "owns", false)
+				}
+			}
+		}
+		if lwsName := p.Labels["leaderworkerset.sigs.k8s.io/name"]; lwsName != "" {
+			if lwsID, ok := lwsByKey[p.Ref.Namespace+"/"+lwsName]; ok {
+				g.addEdge(lwsID, pID, "manages", false)
+			}
+		}
+		if jsName := p.Labels["jobset.sigs.k8s.io/jobset-name"]; jsName != "" {
+			if jsID, ok := jobSetsByKey[p.Ref.Namespace+"/"+jsName]; ok {
+				g.addEdge(jsID, pID, "manages", false)
+			}
+		}
+		// Pod -> DRA ResourceClaim edges
+		spec, _ := p.Raw["spec"].(map[string]any)
+		if rcs, ok := spec["resourceClaims"].([]any); ok {
+			for _, item := range rcs {
+				rm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				cName, _ := rm["resourceClaimName"].(string)
+				if strings.TrimSpace(cName) == "" {
+					continue
+				}
+				ref := engine.ResourceRef{Group: "resource.k8s.io", Version: "v1", Resource: "resourceclaims", Namespace: p.Ref.Namespace, Name: cName}
+				g.linkDependency(pID, ref, "uses-claim", in.existing)
+			}
+		}
+	}
+
+	// 3. GKE TPU Node -> TPUSlice & Node -> TPUPartition edges (0 extra API calls)
+	var tpuNodes []engine.AcceleratorNodeSummary
+	nodeHealth := make(map[string]bool)
+	for _, n := range in.nodes {
+		tpuNode, isTPU := extractGraphTPUNode(n)
+		if !isTPU {
+			continue
+		}
+		tpuNodes = append(tpuNodes, tpuNode)
+		nodeHealth[n.Ref.Name] = !tpuNode.Ready || tpuNode.TPUUnhealthy || tpuNode.SpotPreempting
+		nID := NodeID(n.Ref)
+		for _, part := range tpuNode.DynamicPartitions {
+			pName := part.Shape
+			if part.PartitionID != "" {
+				pName += "/" + part.PartitionID
+			} else {
+				pName = n.Ref.Name + "/" + part.Shape
+			}
+			partRef := engine.ResourceRef{Group: "cloud.google.com", Version: "v1", Resource: "tpupartitions", Name: pName}
+			partID := NodeID(partRef)
+			g.upsertNode(engine.GraphNode{ID: partID, Ref: partRef, Status: strings.ToLower(part.State)})
+			g.addEdge(nID, partID, "tpu-partition", strings.EqualFold(part.State, "DEGRADED"))
+		}
+	}
+	if len(tpuNodes) > 0 {
+		slices := engine.BuildTPUSliceSummaries(tpuNodes)
+		sliceStatus := make(map[string]engine.TPUSliceSummary, len(slices))
+		for _, s := range slices {
+			sliceStatus[s.Slice] = s
+			sRef := engine.ResourceRef{Group: "cloud.google.com", Version: "v1", Resource: "tpuslices", Name: s.Slice}
+			sID := NodeID(sRef)
+			g.upsertNode(engine.GraphNode{ID: sID, Ref: sRef, Status: strings.ToLower(s.Status)})
+		}
+		for _, tn := range tpuNodes {
+			sliceKey := strings.TrimSpace(tn.TPUSlice)
+			if sliceKey == "" {
+				sliceKey = tn.Name
+			}
+			s, ok := sliceStatus[sliceKey]
+			if !ok {
+				continue
+			}
+			nID := NodeID(engine.ResourceRef{Version: "v1", Resource: "nodes", Name: tn.Name})
+			sID := NodeID(engine.ResourceRef{Group: "cloud.google.com", Version: "v1", Resource: "tpuslices", Name: s.Slice})
+			broken := s.Status != "HEALTHY" || nodeHealth[tn.Name]
+			g.addEdge(nID, sID, "member-of-slice", broken)
+		}
+	}
+
+	// 4. DRA ResourceSlice -> Node & ResourceClaim -> DeviceClass / ResourceSlice
+	sliceByDriverPool := make(map[string]string, len(in.rSlices))
+	for _, rs := range in.rSlices {
+		rsID := NodeID(rs.Ref)
+		spec, _ := rs.Raw["spec"].(map[string]any)
+		nodeName, _ := spec["nodeName"].(string)
+		driver, _ := spec["driver"].(string)
+		pool, _ := spec["pool"].(map[string]any)
+		poolName, _ := pool["name"].(string)
+		if driver != "" && poolName != "" {
+			sliceByDriverPool[driver+"|"+poolName] = rsID
+		}
+		devs, _ := spec["devices"].([]any)
+		if nodeName != "" {
+			nRef := engine.ResourceRef{Version: "v1", Resource: "nodes", Name: nodeName}
+			nID := NodeID(nRef)
+			if !in.existing[nID] {
+				g.upsertNode(engine.GraphNode{ID: nID, Ref: nRef})
+			}
+			g.addEdge(rsID, nID, "advertises-on", len(devs) == 0)
+		}
+	}
+	for _, rc := range in.rClaims {
+		rcID := NodeID(rc.Ref)
+		spec, _ := rc.Raw["spec"].(map[string]any)
+		devs, _ := spec["devices"].(map[string]any)
+		reqs, _ := devs["requests"].([]any)
+		for _, item := range reqs {
+			rm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			cls, _ := rm["deviceClassName"].(string)
+			if exact, ok := rm["exact"].(map[string]any); ok {
+				if c, ok := exact["deviceClassName"].(string); ok && c != "" {
+					cls = c
+				}
+			}
+			if cls != "" {
+				dcRef := engine.ResourceRef{Group: "resource.k8s.io", Version: "v1", Resource: "deviceclasses", Name: cls}
+				g.linkDependency(rcID, dcRef, "requests-class", in.existing)
+			}
+		}
+		status, _ := rc.Raw["status"].(map[string]any)
+		if alloc, ok := status["allocation"].(map[string]any); ok {
+			if ad, ok := alloc["devices"].(map[string]any); ok {
+				if results, ok := ad["results"].([]any); ok {
+					for _, item := range results {
+						rm, ok := item.(map[string]any)
+						if !ok {
+							continue
+						}
+						drv, _ := rm["driver"].(string)
+						pool, _ := rm["pool"].(string)
+						if rsID, ok := sliceByDriverPool[drv+"|"+pool]; ok {
+							g.addEdge(rcID, rsID, "allocated-from", false)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 5. Kueue LocalQueue -> ClusterQueue, Workload -> LocalQueue & ProvisioningRequest
+	for _, lq := range in.localQueues {
+		spec, _ := lq.Raw["spec"].(map[string]any)
+		if cqName, ok := spec["clusterQueue"].(string); ok && cqName != "" {
+			cqRef := engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "clusterqueues", Name: cqName}
+			g.linkDependency(NodeID(lq.Ref), cqRef, "queues-to", in.existing)
+		}
+	}
+	provByWL := make(map[string][]engine.ResourceDoc)
+	for _, pr := range in.provReqs {
+		for _, o := range pr.OwnerRefs {
+			if o.Kind == "Workload" && o.Name != "" {
+				provByWL[pr.Ref.Namespace+"/"+o.Name] = append(provByWL[pr.Ref.Namespace+"/"+o.Name], pr)
+			}
+		}
+	}
+	for _, wl := range in.kWorkloads {
+		wlID := NodeID(wl.Ref)
+		spec, _ := wl.Raw["spec"].(map[string]any)
+		if lqName, ok := spec["queueName"].(string); ok && lqName != "" {
+			lqRef := engine.ResourceRef{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "localqueues", Namespace: wl.Ref.Namespace, Name: lqName}
+			g.linkDependency(wlID, lqRef, "queued-in", in.existing)
+		}
+		admitted := docConditionStatus(wl.Raw, "Admitted")
+		evicted := docConditionStatus(wl.Raw, "Evicted")
+		for _, o := range wl.OwnerRefs {
+			ownerRes := strings.ToLower(o.Kind) + "s"
+			if ownerRes == "s" || o.Name == "" {
+				continue
+			}
+			ownerRef := engine.ResourceRef{Resource: ownerRes, Namespace: wl.Ref.Namespace, Name: o.Name}
+			if in.existing[NodeID(ownerRef)] {
+				g.addEdge(NodeID(ownerRef), wlID, "admitted-by", evicted == "True" || admitted == "False")
+			}
+		}
+		for _, pr := range provByWL[wl.Ref.Namespace+"/"+wl.Ref.Name] {
+			failed := docConditionStatus(pr.Raw, "Failed") == "True" ||
+				docConditionStatus(pr.Raw, "CapacityRevoked") == "True" ||
+				docConditionStatus(pr.Raw, "BookingExpired") == "True"
+			g.addEdge(wlID, NodeID(pr.Ref), "requests-capacity", failed)
+		}
+	}
+
+	// 6. InferenceModel -> InferencePool -> Model Pods / EPP Service
+	for _, im := range in.infModels {
+		spec, _ := im.Raw["spec"].(map[string]any)
+		poolRefMap, _ := spec["poolRef"].(map[string]any)
+		if pName, ok := poolRefMap["name"].(string); ok && pName != "" {
+			pRef := engine.ResourceRef{Group: "inference.networking.k8s.io", Version: "v1", Resource: "inferencepools", Namespace: im.Ref.Namespace, Name: pName}
+			g.linkDependency(NodeID(im.Ref), pRef, "served-by", in.existing)
+		}
+	}
+	for _, ip := range in.infPools {
+		ipID := NodeID(ip.Ref)
+		spec, _ := ip.Raw["spec"].(map[string]any)
+		sel := extractML(spec["selector"])
+		if len(sel) == 0 {
+			sel = mapToStrings(spec["selector"])
+		}
+		var matched []engine.ResourceDoc
+		readyCount := 0
+		for _, p := range in.pods {
+			if p.Ref.Namespace == ip.Ref.Namespace && matchSelector(p.Labels, sel) {
+				matched = append(matched, p)
+				if docConditionStatus(p.Raw, "Ready") == "True" {
+					readyCount++
+				}
+			}
+		}
+		if readyCount == 0 {
+			n := g.nodes[ipID]
+			n.ZeroEndpoints = true
+			n.Status = "zero-endpoints"
+			g.nodes[ipID] = n
+		}
+		for _, p := range matched {
+			g.addEdge(ipID, NodeID(p.Ref), "selects-model-pod", readyCount == 0)
+		}
+		eppName := ""
+		if epp, ok := spec["endpointPickerRef"].(map[string]any); ok {
+			eppName, _ = epp["name"].(string)
+		}
+		if eppName == "" {
+			if ext, ok := spec["extensionRef"].(map[string]any); ok {
+				eppName, _ = ext["name"].(string)
+			}
+		}
+		if eppName != "" {
+			svcRef := engine.ResourceRef{Version: "v1", Resource: "services", Namespace: ip.Ref.Namespace, Name: eppName}
+			g.linkDependency(ipID, svcRef, "picks-endpoints-via", in.existing)
+		}
+	}
+}
+
+func extractGraphTPUNode(node engine.ResourceDoc) (engine.AcceleratorNodeSummary, bool) {
+	status, _ := node.Raw["status"].(map[string]any)
+	capMap, _ := status["capacity"].(map[string]any)
+	var tpuCap int64
+	if rawCap, ok := capMap["google.com/tpu"]; ok {
+		if q, qOK := engine.ParseQuantityDecimal(fmt.Sprint(rawCap)); qOK && q > 0 {
+			tpuCap = int64(q)
+		}
+	}
+	acc := node.Labels["cloud.google.com/gke-tpu-accelerator"]
+	slice := node.Labels["cloud.google.com/gke-tpu-slice"]
+	parts := engine.ParseTPUDynamicPartitions(node.Ref.Name, node.Labels)
+	if tpuCap == 0 && acc == "" && slice == "" && len(parts) == 0 {
+		return engine.AcceleratorNodeSummary{}, false
+	}
+	ready := true
+	if st := docConditionStatus(node.Raw, "Ready"); st != "" {
+		ready = st == "True"
+	}
+	tpuUnhealthy := docConditionStatus(node.Raw, "TPUUnhealthy") == "True"
+	preempting := docConditionStatus(node.Raw, "TerminationNotice") == "True"
+	return engine.AcceleratorNodeSummary{
+		Name:              node.Ref.Name,
+		Kind:              engine.AccelGoogleTPU,
+		Model:             acc,
+		MachineType:       node.Labels["node.kubernetes.io/instance-type"],
+		TPUSlice:          slice,
+		TPUTopology:       node.Labels["cloud.google.com/gke-tpu-topology"],
+		DynamicPartitions: parts,
+		Capacity:          tpuCap,
+		Ready:             ready,
+		TPUUnhealthy:      tpuUnhealthy,
+		SpotPreempting:    preempting,
+	}, true
+}
+
+func docConditionStatus(raw map[string]any, condType string) string {
+	status, _ := raw["status"].(map[string]any)
+	conds, _ := status["conditions"].([]any)
+	for _, item := range conds {
+		cm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if t, _ := cm["type"].(string); t == condType {
+			if st, _ := cm["status"].(string); st != "" {
+				return st
+			}
+		}
+	}
+	return ""
+}
+
+func isAcceleratorGraphNode(n engine.GraphNode) bool {
+	switch strings.ToLower(n.Ref.Resource) {
+	case "jobsets", "leaderworkersets", "tpuslices", "tpupartitions",
+		"resourceclaims", "resourceslices", "deviceclasses",
+		"clusterqueues", "localqueues", "workloads",
+		"provisioningrequests", "inferencepools", "inferencemodels":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAcceleratorGraphEdge(e engine.GraphEdge) bool {
+	switch e.Relation {
+	case "member-of-slice", "tpu-partition", "uses-claim", "requests-class",
+		"allocated-from", "advertises-on", "queued-in", "queues-to",
+		"admitted-by", "requests-capacity", "served-by", "selects-model-pod",
+		"picks-endpoints-via":
+		return true
+	default:
+		return false
+	}
 }

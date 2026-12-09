@@ -392,9 +392,9 @@ func TestAll13AnalyzersRBACIsolationAndIncidentCorrelation(t *testing.T) {
 		t.Fatalf("report.Validate: %v", err)
 	}
 
-	// All 17 analyzers must be accounted for
-	if len(report.Analyzers) != 17 {
-		t.Fatalf("expected 17 analyzer summaries, got %d: %+v", len(report.Analyzers), report.Analyzers)
+	// All 21 analyzers must be accounted for
+	if len(report.Analyzers) != 21 {
+		t.Fatalf("expected 21 analyzer summaries, got %d: %+v", len(report.Analyzers), report.Analyzers)
 	}
 
 	statusByName := make(map[string]engine.AnalyzerSummary)
@@ -693,8 +693,8 @@ func TestDPv2AnalyzersCrossNamespaceAndNonDPv2Skip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run: %v", err)
 		}
-		if len(rep.Analyzers) != 17 {
-			t.Fatalf("expected 17 analyzers, got %d", len(rep.Analyzers))
+		if len(rep.Analyzers) != 21 {
+			t.Fatalf("expected 21 analyzers, got %d", len(rep.Analyzers))
 		}
 		byName := make(map[string]engine.AnalyzerSummary, len(rep.Analyzers))
 		for _, a := range rep.Analyzers {
@@ -1261,13 +1261,13 @@ func TestDPv2AnalyzersPositiveFindingsAndCorrelation(t *testing.T) {
 	})
 }
 
-func TestRunnerAnalyzerNamesCanonical17(t *testing.T) {
+func TestRunnerAnalyzerNamesCanonical21(t *testing.T) {
 	t.Parallel()
 
 	r := health.NewRunner(nil, "test")
 	names := r.AnalyzerNames()
-	if len(names) != 17 {
-		t.Fatalf("len(AnalyzerNames()) = %d, want 17 (%v)", len(names), names)
+	if len(names) != 21 {
+		t.Fatalf("len(AnalyzerNames()) = %d, want 21 (%v)", len(names), names)
 	}
 	seen := make(map[string]bool, len(names))
 	for _, n := range names {
@@ -1288,6 +1288,10 @@ func TestRunnerAnalyzerNamesCanonical17(t *testing.T) {
 		"k8s_upgrade_readiness",
 		"anetd_datapath_health",
 		"dpv2_drop_anomaly",
+		"accel_hardware_health",
+		"accel_utilization_waste",
+		"accel_scheduling_queue",
+		"ai_workload_runtime",
 	} {
 		if !seen[required] {
 			t.Errorf("AnalyzerNames() missing canonical %q", required)
@@ -2336,13 +2340,13 @@ func TestComputeScoreMixedAnalyzerCapsAndCombinedPostureCap(t *testing.T) {
 		t.Errorf("upgrade critical capped score = %d, want 80", got)
 	}
 
-	// 5. RunRuntime skips k8s_upgrade_readiness, security_posture, dpv2_observability_readiness (14 analyzers).
+	// 5. RunRuntime skips k8s_upgrade_readiness, security_posture, dpv2_observability_readiness (18 analyzers).
 	rtRep, err := health.NewRunner(&healthFakeReader{}, "prod").RunRuntime(context.Background(), "prod")
 	if err != nil {
 		t.Fatalf("RunRuntime: %v", err)
 	}
-	if len(rtRep.Analyzers) != 14 {
-		t.Fatalf("RunRuntime executed %d analyzers, want 14", len(rtRep.Analyzers))
+	if len(rtRep.Analyzers) != 18 {
+		t.Fatalf("RunRuntime executed %d analyzers, want 18", len(rtRep.Analyzers))
 	}
 	for _, a := range rtRep.Analyzers {
 		if a.Name == "k8s_upgrade_readiness" || a.Name == "security_posture" || a.Name == "dpv2_observability_readiness" {

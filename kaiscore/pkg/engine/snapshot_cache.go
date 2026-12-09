@@ -44,24 +44,25 @@ type canICacheKey struct {
 //
 // It intentionally implements ONLY ClusterReader (not optional provider interfaces) so capability
 // checks against unit-test stubs preserve exact non-satisfaction. Callers unwrap optional
-// providers via AsNodeStatsProvider, AsNetworkTelemetryProvider, AsNetworkFlowProvider, and
-// AsHubbleProbeProvider.
+// providers via AsNodeStatsProvider, AsNetworkTelemetryProvider, AsNetworkFlowProvider,
+// AsHubbleProbeProvider, and AsAcceleratorTelemetryProvider.
 type SnapshotCacheReader struct {
 	base ClusterReader
 
-	mu         sync.Mutex
-	caps       *sfCall[*ServerCapabilities]
-	resolve    map[string]*sfCall[GVR]
-	preferred  map[string]*sfCall[preferredResult]
-	gets       map[getCacheKey]*sfCall[*ResourceDoc]
-	lists      map[listCacheKey]*sfCall[[]ResourceDoc]
-	describes  map[getCacheKey]*sfCall[string]
-	metrics    map[string]*sfCall[*MetricsSnapshot]
-	canIs      map[canICacheKey]*sfCall[bool]
-	nodeStats  map[string]*sfCall[*NodeStatsSnapshot]
-	netSignals map[string]*sfCall[*NetworkSignals]
-	flows      map[FlowQuery]*sfCall[*FlowSnapshot]
-	hubble     *sfCall[bool]
+	mu           sync.Mutex
+	caps         *sfCall[*ServerCapabilities]
+	resolve      map[string]*sfCall[GVR]
+	preferred    map[string]*sfCall[preferredResult]
+	gets         map[getCacheKey]*sfCall[*ResourceDoc]
+	lists        map[listCacheKey]*sfCall[[]ResourceDoc]
+	describes    map[getCacheKey]*sfCall[string]
+	metrics      map[string]*sfCall[*MetricsSnapshot]
+	canIs        map[canICacheKey]*sfCall[bool]
+	nodeStats    map[string]*sfCall[*NodeStatsSnapshot]
+	netSignals   map[string]*sfCall[*NetworkSignals]
+	accelSignals map[string]*sfCall[*AcceleratorSignals]
+	flows        map[FlowQuery]*sfCall[*FlowSnapshot]
+	hubble       *sfCall[bool]
 }
 
 type preferredResult struct {
@@ -109,6 +110,7 @@ func (s *SnapshotCacheReader) Clear() {
 	s.canIs = make(map[canICacheKey]*sfCall[bool])
 	s.nodeStats = make(map[string]*sfCall[*NodeStatsSnapshot])
 	s.netSignals = make(map[string]*sfCall[*NetworkSignals])
+	s.accelSignals = make(map[string]*sfCall[*AcceleratorSignals])
 	s.flows = make(map[FlowQuery]*sfCall[*FlowSnapshot])
 	s.hubble = nil
 	s.mu.Unlock()
@@ -456,6 +458,51 @@ func AsNetworkTelemetryProvider(r ClusterReader) (NetworkTelemetryProvider, bool
 	}
 	if sc != nil {
 		return cachedNetworkTelemetryAdapter{cache: sc, base: prov}, true
+	}
+	return prov, true
+}
+
+type cachedAcceleratorTelemetryAdapter struct {
+	cache *SnapshotCacheReader
+	base  AcceleratorTelemetryProvider
+}
+
+func acceleratorSignalsKey(q AcceleratorSignalsQuery) string {
+	nodes := slices.Clone(q.NodeNames)
+	pods := slices.Clone(q.PodNames)
+	sort.Strings(nodes)
+	sort.Strings(pods)
+	tierB := "0"
+	if q.IncludeTierB {
+		tierB = "1"
+	}
+	return q.Namespace + "|" + string(q.Kind) + "|" + q.Workload + "|" + tierB + "|" + strings.Join(nodes, ",") + "|" + strings.Join(pods, ",")
+}
+
+func (a cachedAcceleratorTelemetryAdapter) AcceleratorSignals(ctx context.Context, q AcceleratorSignalsQuery) (*AcceleratorSignals, error) {
+	key := acceleratorSignalsKey(q)
+	sig, err := doSingleflight(ctx, &a.cache.mu, func() map[string]*sfCall[*AcceleratorSignals] { return a.cache.accelSignals }, key, func(c context.Context) (*AcceleratorSignals, error) {
+		return a.base.AcceleratorSignals(c, q)
+	})
+	if err != nil || sig == nil {
+		return nil, err
+	}
+	return CloneAcceleratorSignals(sig), nil
+}
+
+// AsAcceleratorTelemetryProvider unwraps SnapshotCacheReader safely and returns a singleflight-cached
+// AcceleratorTelemetryProvider only when the underlying reader implements AcceleratorTelemetryProvider.
+func AsAcceleratorTelemetryProvider(r ClusterReader) (AcceleratorTelemetryProvider, bool) {
+	base, sc := unwrapReader(r)
+	if base == nil {
+		return nil, false
+	}
+	prov, ok := base.(AcceleratorTelemetryProvider)
+	if !ok || prov == nil {
+		return nil, false
+	}
+	if sc != nil {
+		return cachedAcceleratorTelemetryAdapter{cache: sc, base: prov}, true
 	}
 	return prov, true
 }

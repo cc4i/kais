@@ -44,6 +44,12 @@ type PodProxyGetter interface {
 	ProxyGet(ctx context.Context, ns, pod, port, subPath string, maxBytes int64) ([]byte, int, error)
 }
 
+// PodProxyStreamGetter is optionally implemented by ClusterHelper backends to execute bounded
+// read-only streaming HTTP GET requests via the Kubernetes API server pod proxy subresource.
+type PodProxyStreamGetter interface {
+	ProxyGetStream(ctx context.Context, ns, pod, port, subPath string) (io.ReadCloser, int, error)
+}
+
 type canICacheEntry struct {
 	allowed bool
 	expires time.Time
@@ -72,6 +78,14 @@ type DirectReader struct {
 	cadvisorMu      sync.Mutex
 	cadvisorSamples map[cadvisorSampleKey]cadvisorCounterSample
 
+	accelCapsMu     sync.RWMutex
+	accelCapsCached accelHardwareCaps
+	accelCapsExpiry time.Time
+
+	accelCacheMu  sync.Mutex
+	accelInflight map[string]*accelSFCall
+	accelCache    map[string]accelCacheEntry
+
 	hubbleMu             sync.Mutex
 	pfManager            engine.PortForwardManager
 	hubbleCfg            config.HubbleRemoteConfig
@@ -83,13 +97,14 @@ type DirectReader struct {
 }
 
 var (
-	_ engine.ClusterReader              = (*DirectReader)(nil)
-	_ engine.BoundedListReader          = (*DirectReader)(nil)
-	_ engine.ClusterMutator             = (*DirectReader)(nil)
-	_ engine.PDBEvaluator               = (*DirectReader)(nil)
-	_ engine.RolloutWatcher             = (*DirectReader)(nil)
-	_ engine.NodeStatsProvider          = (*DirectReader)(nil)
-	_ engine.DiscoveredResourceProvider = (*DirectReader)(nil)
+	_ engine.ClusterReader                = (*DirectReader)(nil)
+	_ engine.BoundedListReader            = (*DirectReader)(nil)
+	_ engine.ClusterMutator               = (*DirectReader)(nil)
+	_ engine.PDBEvaluator                 = (*DirectReader)(nil)
+	_ engine.RolloutWatcher               = (*DirectReader)(nil)
+	_ engine.NodeStatsProvider            = (*DirectReader)(nil)
+	_ engine.DiscoveredResourceProvider   = (*DirectReader)(nil)
+	_ engine.AcceleratorTelemetryProvider = (*DirectReader)(nil)
 )
 
 // NewDirectReader creates a DirectReader over a dynamic client and narrow ClusterHelper.
@@ -109,6 +124,8 @@ func NewDirectReader(helper ClusterHelper, dyn dynamic.Interface, contextName st
 		canICache:       make(map[string]canICacheEntry),
 		anetdSamples:    make(map[string]anetdNodeSample),
 		cadvisorSamples: make(map[cadvisorSampleKey]cadvisorCounterSample),
+		accelInflight:   make(map[string]*accelSFCall),
+		accelCache:      make(map[string]accelCacheEntry),
 		hubbleCfg:       config.HubbleRemoteConfig{AutoPortForward: true},
 	}
 }
@@ -154,9 +171,16 @@ func (d *DirectReader) isAirgapped() bool {
 	return d != nil && d.airgapped.Load()
 }
 
-// Capabilities returns cached server version and API feature availability.
+// Capabilities returns cached server version and API feature availability,
+// merging lazily cached hardware/exporter flags under accelCapsMu onto the returned copy
+// without executing any Node or Pod list API calls.
 func (d *DirectReader) Capabilities(ctx context.Context) (*engine.ServerCapabilities, error) {
-	return d.discovery.Capabilities(ctx)
+	caps, err := d.discovery.Capabilities(ctx)
+	if err != nil || caps == nil {
+		return caps, err
+	}
+	d.mergeAccelCapabilities(caps)
+	return caps, nil
 }
 
 // ResolveGVR resolves a resource kind, plural name, or alias into an engine.GVR.

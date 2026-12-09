@@ -224,7 +224,7 @@ type namespaceArgs struct {
 
 type healthToolArgs struct {
 	Namespace string   `json:"namespace,omitempty" jsonschema:"namespace; defaults to the workspace namespace (empty = all)"`
-	Analyzers []string `json:"analyzers,omitempty" jsonschema:"optional subset of canonical analyzer names to run instead of all 17 analyzers"`
+	Analyzers []string `json:"analyzers,omitempty" jsonschema:"optional subset of canonical analyzer names to run instead of all 21 analyzers"`
 }
 
 type perfToolArgs struct {
@@ -258,6 +258,13 @@ type networkFlowsArgs struct {
 	Pod       string `json:"pod,omitempty" jsonschema:"optional pod name filter"`
 	Verdict   string `json:"verdict,omitempty" jsonschema:"optional verdict filter: DROPPED, FORWARDED, ERROR, or AUDIT"`
 	Limit     int    `json:"limit,omitempty" jsonschema:"maximum flows to return (default 50, max 200)"`
+}
+
+type acceleratorSignalsArgs struct {
+	Namespace string   `json:"namespace,omitempty" jsonschema:"namespace; defaults to the workspace namespace (empty = all)"`
+	Kind      string   `json:"kind,omitempty" jsonschema:"optional accelerator kind filter: nvidia-gpu, nvidia-mig, google-tpu, amd-gpu, or habana-gaudi"`
+	Workload  string   `json:"workload,omitempty" jsonschema:"optional workload name to scope target pods and nodes"`
+	NodeNames []string `json:"nodeNames,omitempty" jsonschema:"optional target node names"`
 }
 
 func truncateUTF8(s string, limit int) (string, bool) {
@@ -625,7 +632,7 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 
 	if err := add(functiontool.New(functiontool.Config{
 		Name:        "get_cluster_health",
-		Description: "Run the 17 deterministic RBAC/API-isolated Kubernetes health analyzers (or a targeted subset via analyzers=[...]) and return correlated findings and incidents. Heavy when unscoped: avoid cluster-wide scans on vague prompts; pass a namespace and specific analyzers whenever possible.",
+		Description: "Run the 21 deterministic RBAC/API-isolated Kubernetes health analyzers (or a targeted subset via analyzers=[...]) and return correlated findings and incidents. Heavy when unscoped: avoid cluster-wide scans on vague prompts; pass a namespace and specific analyzers whenever possible.",
 	}, func(ctx agent.Context, args healthToolArgs) (map[string]any, error) {
 		d.sc.toolMu.Lock()
 		defer d.sc.toolMu.Unlock()
@@ -772,6 +779,15 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		return nil, fmt.Errorf("build get_network_flows tool: %w", err)
 	}
 
+	if err := add(functiontool.New(functiontool.Config{
+		Name:        "get_accelerator_signals",
+		Description: "Inspect read-only AI-accelerator signals across NVIDIA GPU/MIG, AMD ROCm, and GKE TPU slices/Dynamic Slicing plus optional bounded DCGM/ROCm/libtpu/LLM serving metrics (with honest GMP MCP fallback guidance on Autopilot).",
+	}, func(ctx agent.Context, args acceleratorSignalsArgs) (map[string]any, error) {
+		return d.runAcceleratorSignalsTool(ctx, args)
+	})); err != nil {
+		return nil, fmt.Errorf("build get_accelerator_signals tool: %w", err)
+	}
+
 	return tools, nil
 }
 
@@ -859,6 +875,129 @@ func (d toolDeps) runDataplaneSignalsTool(ctx agent.Context, args dataplaneSigna
 		out["degradedReason"] = clean.DegradedReason
 	}
 	return out, nil
+}
+
+const (
+	maxToolAccelSlices    = 20
+	maxToolAccelNodes     = 25
+	maxToolAccelDevices   = 32
+	maxToolAccelInference = 20
+	maxToolAccelLogs      = 20
+	maxToolAccelDegraded  = 10
+)
+
+func (d toolDeps) runAcceleratorSignalsTool(ctx agent.Context, args acceleratorSignalsArgs) (map[string]any, error) {
+	d.sc.toolMu.Lock()
+	defer d.sc.toolMu.Unlock()
+	_, reader, err := d.sc.Current()
+	if err != nil {
+		return nil, err
+	}
+	ns, _ := d.scopedNamespace(engine.GVRPods, args.Namespace, false)
+	kindStr := strings.TrimSpace(args.Kind)
+	var kind engine.AcceleratorKind
+	if kindStr != "" {
+		kind = engine.AcceleratorKind(kindStr)
+		if !kind.Valid() {
+			return nil, fmt.Errorf("invalid accelerator kind %q (supported: nvidia-gpu, nvidia-mig, google-tpu, amd-gpu, habana-gaudi)", args.Kind)
+		}
+	}
+
+	prov, ok := engine.AsAcceleratorTelemetryProvider(reader)
+	if !ok {
+		return map[string]any{
+			"detected":        false,
+			"source":          "unavailable",
+			"namespace":       ns,
+			"degradedSources": []string{"cluster reader does not implement AcceleratorTelemetryProvider (configure MCPPresetPrometheus for GMP PromQL)"},
+		}, nil
+	}
+
+	workload := strings.TrimSpace(args.Workload)
+	nodeNames := normalizeUniqueStrings(args.NodeNames)
+	var podNames []string
+	if len(nodeNames) == 0 && workload != "" {
+		nodeNames, podNames = resolveWorkloadNodeAndPodScope(ctx, reader, ns, workload)
+	}
+
+	sig, err := prov.AcceleratorSignals(ctx, engine.AcceleratorSignalsQuery{
+		Namespace:    ns,
+		Kind:         kind,
+		Workload:     workload,
+		NodeNames:    nodeNames,
+		PodNames:     podNames,
+		IncludeTierB: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if sig == nil {
+		return map[string]any{
+			"detected":  false,
+			"source":    "unavailable",
+			"namespace": ns,
+		}, nil
+	}
+
+	clean := cloneScrubbedAcceleratorSignals(sig, d.effectiveScrubber())
+	dashCmd := ":dash accel"
+	if ns != "" {
+		dashCmd += " -n " + ns
+	}
+	view := engine.FormatDashAccelView(clean, ns, "")
+	d.capture(view, false, &engine.ActionChip{Label: "Dash Accel", Command: dashCmd, Tier: engine.TierLocalFast})
+
+	slicesOut := clean.TPUSlices
+	if len(slicesOut) > maxToolAccelSlices {
+		slicesOut = slicesOut[:maxToolAccelSlices]
+	}
+	nodesOut := clean.Nodes
+	if len(nodesOut) > maxToolAccelNodes {
+		nodesOut = nodesOut[:maxToolAccelNodes]
+	}
+	devsOut := clean.Devices
+	if len(devsOut) > maxToolAccelDevices {
+		devsOut = devsOut[:maxToolAccelDevices]
+	}
+	infOut := clean.Inference
+	if len(infOut) > maxToolAccelInference {
+		infOut = infOut[:maxToolAccelInference]
+	}
+	logsOut := clean.AILogSignals
+	if len(logsOut) > maxToolAccelLogs {
+		logsOut = logsOut[:maxToolAccelLogs]
+	}
+	degOut := clean.DegradedSources
+	if len(degOut) > maxToolAccelDegraded {
+		degOut = degOut[:maxToolAccelDegraded]
+	}
+
+	out := map[string]any{
+		"detected":             clean.Detected,
+		"source":               clean.Source,
+		"namespace":            ns,
+		"summary":              clean.Summary,
+		"utilizationAvailable": clean.Summary.UtilizationAvailable,
+		"tpuSlices":            slicesOut,
+		"nodes":                nodesOut,
+		"devices":              devsOut,
+		"inference":            infOut,
+		"aiLogSignals":         logsOut,
+		"degradedSources":      degOut,
+	}
+	if !clean.Summary.UtilizationAvailable {
+		out["utilizationStatus"] = "n/a"
+	}
+	return out, nil
+}
+
+func cloneScrubbedAcceleratorSignals(sig *engine.AcceleratorSignals, s *redact.Scrubber) *engine.AcceleratorSignals {
+	if sig == nil {
+		return nil
+	}
+	cp := engine.CloneAcceleratorSignals(sig)
+	scrubAcceleratorSignalsInPlace(cp, s)
+	return cp
 }
 
 func (d toolDeps) runNetworkFlowsTool(ctx agent.Context, args networkFlowsArgs) (map[string]any, error) {

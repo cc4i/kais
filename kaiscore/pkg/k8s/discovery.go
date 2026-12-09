@@ -168,6 +168,50 @@ func defaultAliasMap() map[string]engine.GVR {
 		"servicenetworkendpointgroup":           engine.GVRServiceNetworkEndpointGroups,
 		"servicenetworkendpointgroups":          engine.GVRServiceNetworkEndpointGroups,
 		"servicenetworkendpointgroups.networking.gke.io": engine.GVRServiceNetworkEndpointGroups,
+		"rclaim":                         engine.GVRResourceClaims,
+		"resourceclaim":                  engine.GVRResourceClaims,
+		"resourceclaims":                 engine.GVRResourceClaims,
+		"resourceclaims.resource.k8s.io": engine.GVRResourceClaims,
+		"rslice":                         engine.GVRResourceSlices,
+		"resourceslice":                  engine.GVRResourceSlices,
+		"resourceslices":                 engine.GVRResourceSlices,
+		"resourceslices.resource.k8s.io": engine.GVRResourceSlices,
+		"dclass":                         engine.GVRDeviceClasses,
+		"deviceclass":                    engine.GVRDeviceClasses,
+		"deviceclasses":                  engine.GVRDeviceClasses,
+		"deviceclasses.resource.k8s.io":  engine.GVRDeviceClasses,
+		"cq":                             engine.GVRClusterQueues,
+		"clusterqueue":                   engine.GVRClusterQueues,
+		"clusterqueues":                  engine.GVRClusterQueues,
+		"clusterqueues.kueue.x-k8s.io":   engine.GVRClusterQueues,
+		"lq":                             engine.GVRLocalQueues,
+		"localqueue":                     engine.GVRLocalQueues,
+		"localqueues":                    engine.GVRLocalQueues,
+		"localqueues.kueue.x-k8s.io":     engine.GVRLocalQueues,
+		"wl":                             engine.GVRKueueWorkloads,
+		"workload":                       engine.GVRKueueWorkloads,
+		"workloads":                      engine.GVRKueueWorkloads,
+		"workloads.kueue.x-k8s.io":       engine.GVRKueueWorkloads,
+		"provreq":                        engine.GVRProvisioningRequests,
+		"provisioningrequest":            engine.GVRProvisioningRequests,
+		"provisioningrequests":           engine.GVRProvisioningRequests,
+		"provisioningrequests.autoscaling.x-k8s.io": engine.GVRProvisioningRequests,
+		"jobset":                  engine.GVRJobSets,
+		"jobsets":                 engine.GVRJobSets,
+		"jobsets.jobset.x-k8s.io": engine.GVRJobSets,
+		"lws":                     engine.GVRLeaderWorkerSets,
+		"leaderworkerset":         engine.GVRLeaderWorkerSets,
+		"leaderworkersets":        engine.GVRLeaderWorkerSets,
+		"leaderworkersets.leaderworkerset.x-k8s.io": engine.GVRLeaderWorkerSets,
+		"infpool":        engine.GVRInferencePools,
+		"inferencepool":  engine.GVRInferencePools,
+		"inferencepools": engine.GVRInferencePools,
+		"inferencepools.inference.networking.k8s.io":   engine.GVRInferencePools,
+		"inferencepools.inference.networking.x-k8s.io": engine.GVRInferencePoolsV1Alpha2,
+		"infmodel":        engine.GVRInferenceModelsV1Alpha2,
+		"inferencemodel":  engine.GVRInferenceModelsV1Alpha2,
+		"inferencemodels": engine.GVRInferenceModelsV1Alpha2,
+		"inferencemodels.inference.networking.x-k8s.io": engine.GVRInferenceModelsV1Alpha2,
 	}
 }
 
@@ -275,6 +319,22 @@ func (r *DiscoveryRegistry) ensureLoaded(ctx context.Context) error {
 					case "networkloggings":
 						caps.NetworkLogging = true
 					}
+				case gv.Group == "resource.k8s.io":
+					caps.DRA = true
+				case gv.Group == "kueue.x-k8s.io":
+					caps.Kueue = true
+				case gv.Group == "jobset.x-k8s.io":
+					caps.JobSet = true
+				case gv.Group == "leaderworkerset.x-k8s.io":
+					caps.LeaderWorkerSet = true
+				case gv.Group == "autoscaling.x-k8s.io" && res.Name == "provisioningrequests":
+					caps.ProvisioningRequest = true
+				case gv.Group == "inference.networking.k8s.io" || gv.Group == "inference.networking.x-k8s.io":
+					caps.InferenceExtension = true
+				case gv.Group == "nvidia.com" || strings.HasSuffix(gv.Group, ".nvidia.com"):
+					caps.NVIDIAGPU = true
+				case gv.Group == "amd.com" || strings.HasSuffix(gv.Group, ".amd.com"):
+					caps.AMDGPU = true
 				}
 				if strings.Contains(res.Name, "/") {
 					continue
@@ -354,20 +414,29 @@ func (r *DiscoveryRegistry) ensureLoaded(ctx context.Context) error {
 					r.aliases[alias] = entry.gvr
 				}
 			}
+			for _, alias := range aiEcosystemFamilyAliases(grpLower, resLower) {
+				r.aliases[alias] = entry.gvr
+			}
 		}
 
-		// Register non-Gateway-API resources first (preserving Istio gw and Istio-only gateway/gateways),
-		// then register gateway.networking.k8s.io resources so mixed clusters keep Istio on gw and Gateway API on gtw/gateway/gateways.
+		// Register non-GA priority groups first (preserving Istio gw and registering
+		// inference.networking.x-k8s.io before inference.networking.k8s.io), then register
+		// gateway.networking.k8s.io and GA inference.networking.k8s.io so GA unconditionally
+		// owns short aliases (gtw/gateway/gateways, infpool/inferencepool/inferencepools).
+		isPreferredGAGroup := func(group string) bool {
+			return strings.EqualFold(group, "gateway.networking.k8s.io") ||
+				strings.EqualFold(group, "inference.networking.k8s.io")
+		}
 		for _, k := range order {
 			entry := bestByGroupRes[k]
-			if !strings.EqualFold(entry.gvr.Group, "gateway.networking.k8s.io") {
+			if !isPreferredGAGroup(entry.gvr.Group) {
 				registerAliases(entry, false)
 			}
 		}
 		for _, k := range order {
 			entry := bestByGroupRes[k]
-			if strings.EqualFold(entry.gvr.Group, "gateway.networking.k8s.io") {
-				registerAliases(entry, true)
+			if isPreferredGAGroup(entry.gvr.Group) {
+				registerAliases(entry, strings.EqualFold(entry.gvr.Group, "gateway.networking.k8s.io"))
 			}
 		}
 
@@ -517,6 +586,10 @@ func isKnownClusterScopedGVR(gvr engine.GVR) bool {
 		return res == "priorityclasses"
 	case "networking.gke.io":
 		return res == "networkloggings"
+	case "resource.k8s.io":
+		return res == "deviceclasses" || res == "resourceslices"
+	case "kueue.x-k8s.io":
+		return res == "clusterqueues"
 	}
 	return false
 }
@@ -714,6 +787,49 @@ func networkingGKEFamilyAliases(resource string) []string {
 	default:
 		return nil
 	}
+}
+
+func aiEcosystemFamilyAliases(group, resource string) []string {
+	switch group {
+	case "resource.k8s.io":
+		switch resource {
+		case "resourceclaims":
+			return []string{"rclaim", "resourceclaim", "resourceclaims"}
+		case "resourceslices":
+			return []string{"rslice", "resourceslice", "resourceslices"}
+		case "deviceclasses":
+			return []string{"dclass", "deviceclass", "deviceclasses"}
+		}
+	case "kueue.x-k8s.io":
+		switch resource {
+		case "clusterqueues":
+			return []string{"cq", "clusterqueue", "clusterqueues"}
+		case "localqueues":
+			return []string{"lq", "localqueue", "localqueues"}
+		case "workloads":
+			return []string{"wl", "workload", "workloads"}
+		}
+	case "autoscaling.x-k8s.io":
+		if resource == "provisioningrequests" {
+			return []string{"provreq", "provisioningrequest", "provisioningrequests"}
+		}
+	case "jobset.x-k8s.io":
+		if resource == "jobsets" {
+			return []string{"jobset", "jobsets"}
+		}
+	case "leaderworkerset.x-k8s.io":
+		if resource == "leaderworkersets" {
+			return []string{"lws", "leaderworkerset", "leaderworkersets"}
+		}
+	case "inference.networking.k8s.io", "inference.networking.x-k8s.io":
+		switch resource {
+		case "inferencepools":
+			return []string{"infpool", "inferencepool", "inferencepools"}
+		case "inferencemodels":
+			return []string{"infmodel", "inferencemodel", "inferencemodels"}
+		}
+	}
+	return nil
 }
 
 // gvrVersionRank orders Kubernetes API versions deterministically so GA (v1 > v1betaN > v1alphaN) always wins regardless of discovery slice order.

@@ -95,6 +95,8 @@ func ClassifyDynamicTable(view *engine.ViewSpec) TableSubMode {
 			return TableSubModeHelmHistory
 		case engine.ViewSubModePortForwardList:
 			return TableSubModePortForwardList
+		case engine.ViewSubModeDashAccel, engine.ViewSubModeAccelList, engine.ViewSubModeGPUList, engine.ViewSubModeTPUList:
+			return TableSubModeResourceList
 		default:
 			return TableSubModeResourceList
 		}
@@ -429,17 +431,18 @@ const (
 	roleDenyLog
 	roleVerdict
 	roleLocalAddr
+	roleAccelHealth
 )
 
 func classifyColRole(name string) tableColRole {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
-	case "NAMESPACE", "NS", "NODE", "AGE", "VERSION", "UPDATED", "REVISION", "APP VERSION":
+	case "NAMESPACE", "NS", "NODE", "AGE", "VERSION", "UPDATED", "REVISION", "APP VERSION", "ZONE", "WAIT":
 		return roleMuted
-	case "NAME", "CONTEXT", "SKILL", "SESSION", "TARGET":
+	case "NAME", "CONTEXT", "SKILL", "SESSION", "TARGET", "SLICE":
 		return roleName
 	case "ACTIVE":
 		return roleActive
-	case "READY":
+	case "READY", "HOSTS":
 		return roleReady
 	case "STATUS", "PHASE", "STATE":
 		return roleStatus
@@ -449,13 +452,13 @@ func classifyColRole(name string) tableColRole {
 		return roleSeverity
 	case "POLICY", "MODE":
 		return rolePolicy
-	case "%CPU", "%MEM", "%CPU/R", "%CPU/L", "%MEM/R", "%MEM/L":
+	case "%CPU", "%MEM", "%CPU/R", "%CPU/L", "%MEM/R", "%MEM/L", "UTIL%", "MEM%", "DUTY/HBM":
 		return rolePercentUsage
 	case "ALLOWED":
 		return roleAllowed
 	case "TYPE":
 		return roleType
-	case "PROGRAMMED", "ACCEPTED", "RESOLVED-REFS", "CONDITION", "SYNCED":
+	case "PROGRAMMED", "ACCEPTED", "RESOLVED-REFS", "CONDITION", "SYNCED", "ADMITTED", "PROVISIONED":
 		return roleCondition
 	case "ALLOW-LOG":
 		return roleAllowLog
@@ -465,6 +468,8 @@ func classifyColRole(name string) tableColRole {
 		return roleVerdict
 	case "LOCAL":
 		return roleLocalAddr
+	case "HEALTH/SLICE", "XID/ECC/THROTTLE", "PARTITIONS":
+		return roleAccelHealth
 	default:
 		return roleFlex
 	}
@@ -564,18 +569,27 @@ func computeTableLayout(cols []engine.TableColumn, sortSpec *engine.SortSpec, ro
 		case upper == "IMAGE" || upper == "DESCRIPTION":
 			floors[i] = min(natural[i], max(hw, 10))
 			weights[i] = 3
+		case upper == "MODEL/TOPOLOGY" || upper == "MODEL/MIG" || upper == "ACCELERATOR" ||
+			upper == "PARTITIONS" || upper == "HEALTH/SLICE" || upper == "XID/ECC/THROTTLE" ||
+			upper == "RESERVED-BY" || upper == "SELECTORS" || upper == "SELECTOR" ||
+			upper == "DRIVER" || upper == "CLUSTER-QUEUE" || upper == "MODEL":
+			floors[i] = min(natural[i], max(hw, 8))
+			weights[i] = 3
 		case upper == "SEV" || upper == "SEVERITY" || upper == "ANALYZER" || upper == "POLICY" ||
 			upper == "TYPE" || upper == "COUNT" || upper == "QOS" || upper == "PCT" ||
 			upper == "P95" || upper == "NS" || upper == "FIELD" ||
 			upper == "CPU" || upper == "MEM" ||
-			upper == "%CPU" || upper == "%MEM" || upper == "%CPU/R" || upper == "%CPU/L" || upper == "%MEM/R" || upper == "%MEM/L":
+			upper == "%CPU" || upper == "%MEM" || upper == "%CPU/R" || upper == "%CPU/L" || upper == "%MEM/R" || upper == "%MEM/L" ||
+			upper == "UTIL%" || upper == "MEM%" || upper == "DUTY/HBM" || upper == "CHIPS" ||
+			upper == "HOSTS" || upper == "ADMITTED" || upper == "PENDING" || upper == "PROVISIONED" ||
+			upper == "SIZE" || upper == "DEVICES" || upper == "WAIT" || upper == "TARGET-PORT":
 			floors[i] = min(natural[i], max(hw, 4))
 			weights[i] = 1
 		case upper == "RULES" || upper == "PARENTS" || upper == "PROGRAMMED" ||
 			upper == "ACCEPTED" || upper == "ATTACHED-ROUTES" || upper == "RESOLVED-REFS":
 			floors[i] = min(natural[i], max(hw, 5))
 			weights[i] = 1
-		case roles[i] == roleName || upper == "MESSAGE":
+		case roles[i] == roleName || upper == "MESSAGE" || (i == 0 && upper == "NODE"):
 			floors[i] = min(natural[i], max(hw, 10))
 			weights[i] = 4
 		case upper == "NAMESPACE" || upper == "CLUSTER" || upper == "CONTEXT":
@@ -785,7 +799,7 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		return normal
 	}
 
-	if trim == "-" {
+	if trim == "-" || lower == "n/a" {
 		return pick(st.muted, st.selMuted)
 	}
 
@@ -800,6 +814,9 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 	case roleActive:
 		if trim == "*" || lower == "true" || lower == "yes" {
 			return pick(st.ok, st.selOK)
+		}
+		if lower == "false" || lower == "no" {
+			return pick(st.crit, st.selCrit)
 		}
 		return pick(st.muted, st.selMuted)
 	case roleReady:
@@ -832,22 +849,25 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		}
 	case roleStatus:
 		switch lower {
-		case "running", "active", "ready", "bound", "succeeded", "healthy", "ok", "deployed":
+		case "running", "active", "ready", "bound", "succeeded", "healthy", "ok", "deployed", "allocated":
 			return pick(st.ok, st.selOK)
 		case "completed":
 			return pick(st.cyan, st.selCyan)
-		case "disabled", "stopped", "uninstalled":
+		case "disabled", "stopped", "uninstalled", "suspended":
 			return pick(st.muted, st.selMuted)
 		case "pending", "terminating", "containercreating", "podinitializing", "unknown", "init:0/1",
 			"reconnecting", "superseded", "uninstalling", "waiting":
 			return pick(st.warn, st.selWarn)
 		case "crashloopbackoff", "oomkilled", "imagepullbackoff", "errimagepull", "error", "failed",
-			"evicted", "notready", "createcontainerconfigerror", "backoff", "missing key", "airgap-blocked":
+			"evicted", "notready", "createcontainerconfigerror", "backoff", "missing key", "airgap-blocked",
+			"degraded", "incomplete", "tpu_unhealthy", "unhealthy", "preempting":
 			return pick(st.crit, st.selCrit)
 		default:
 			switch {
 			case strings.HasPrefix(lower, "pending-") || strings.Contains(lower, "crashloop") ||
-				strings.Contains(lower, "oom") || strings.Contains(lower, "backoff") || strings.Contains(lower, "error"):
+				strings.Contains(lower, "oom") || strings.Contains(lower, "backoff") || strings.Contains(lower, "error") ||
+				strings.Contains(lower, "unhealthy") || strings.Contains(lower, "degraded") ||
+				strings.Contains(lower, "incomplete") || strings.Contains(lower, "preempt"):
 				return pick(st.crit, st.selCrit)
 			case strings.HasPrefix(lower, "waiting"):
 				return pick(st.warn, st.selWarn)
@@ -875,16 +895,14 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 			return pick(st.ok, st.selOK)
 		}
 	case rolePercentUsage:
-		if strings.HasSuffix(trim, "%") {
-			if pct, err := strconv.ParseFloat(strings.TrimSuffix(trim, "%"), 64); err == nil {
-				switch {
-				case pct >= 90:
-					return pick(st.crit, st.selCrit)
-				case pct >= 75:
-					return pick(st.warn, st.selWarn)
-				default:
-					return pick(st.ok, st.selOK)
-				}
+		if pct, ok := parseMaxPercentCell(trim); ok {
+			switch {
+			case pct >= 90:
+				return pick(st.crit, st.selCrit)
+			case pct >= 75:
+				return pick(st.warn, st.selWarn)
+			default:
+				return pick(st.ok, st.selOK)
 			}
 		}
 	case roleAllowed:
@@ -905,11 +923,14 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		}
 	case roleCondition:
 		switch lower {
-		case "true", "error=false":
+		case "true", "error=false", "admitted=true", "provisioned=true", "accepted=true",
+			"available=true", "quotareserved=true", "finished=true", "completed", "startuppolicycompleted":
 			return pick(st.ok, st.selOK)
-		case "false", "error=true":
+		case "false", "error=true", "failed", "failed=true", "evicted=true",
+			"capacityrevoked=true", "bookingexpired=true", "available=false",
+			"admitted=false", "provisioned=false", "accepted=false":
 			return pick(st.crit, st.selCrit)
-		case "unknown", "error=unknown":
+		case "unknown", "error=unknown", "suspended", "progressing=true", "progressing=false":
 			return pick(st.warn, st.selWarn)
 		}
 	case roleAllowLog:
@@ -937,6 +958,15 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		}
 	case roleLocalAddr:
 		return pick(st.cyan, st.selCyan)
+	case roleAccelHealth:
+		switch {
+		case containsAnyFold(trim, "xid:", "xid ", "ecc:", "rowremap", "preempting", "tpuunhealthy", "tpu_unhealthy", "unhealthy", "notready", "incomplete", "degraded", "failed", "evicted", "thermal", "power_brake", "throttle"):
+			return pick(st.crit, st.selCrit)
+		case containsAnyFold(trim, "unknown", "pending", "warn"):
+			return pick(st.warn, st.selWarn)
+		case lower == "ok" || lower == "ready" || lower == "healthy" || containsAnyFold(trim, ":healthy"):
+			return pick(st.ok, st.selOK)
+		}
 	}
 
 	switch sev {
@@ -962,6 +992,34 @@ func parseReadyPair(s string) (int, int, bool) {
 		return 0, 0, false
 	}
 	return a, b, true
+}
+
+func parseMaxPercentCell(s string) (float64, bool) {
+	if strings.HasSuffix(s, "%") && !strings.Contains(s, "/") {
+		if pct, err := strconv.ParseFloat(strings.TrimSuffix(s, "%"), 64); err == nil {
+			return pct, true
+		}
+		return 0, false
+	}
+	if left, right, ok := strings.Cut(s, "/"); ok {
+		l := strings.TrimSpace(left)
+		r := strings.TrimSpace(right)
+		var best float64
+		found := false
+		for _, tok := range []string{l, r} {
+			if !strings.HasSuffix(tok, "%") {
+				continue
+			}
+			if pct, err := strconv.ParseFloat(strings.TrimSuffix(tok, "%"), 64); err == nil {
+				if !found || pct > best {
+					best = pct
+					found = true
+				}
+			}
+		}
+		return best, found
+	}
+	return 0, false
 }
 
 type preparedScrollCanvas struct {
@@ -1208,6 +1266,9 @@ func preparePerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme Th
 
 	if p.NetworkSignals != nil {
 		body = append(body, canvasNewlineSelectableLines(renderPerformanceDPv2Card(p.NetworkSignals, theme, width))...)
+	}
+	if hasPerformanceAccelSignals(p) {
+		body = append(body, canvasNewlineSelectableLines(renderPerformanceAccelCard(p.AcceleratorSignals, p.AILogSignals, theme, width))...)
 	}
 
 	if summary := strings.TrimSpace(SanitizeMultiline(p.Summary)); summary != "" {
@@ -1479,7 +1540,7 @@ func compactTierCap(availHeight int, expanded bool, nodeCount int) int {
 }
 
 func isUnhealthyGraphNode(n engine.GraphNode) bool {
-	return n.Missing || n.ZeroEndpoints || containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/", "unready", "notready", "zero-pods")
+	return n.Missing || n.ZeroEndpoints || containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/", "unready", "notready", "zero-pods", "degraded", "incomplete", "unhealthy", "preempt")
 }
 
 func selectTierWindow(tierNodes []int, g *engine.BlastRadiusView, selIdx, capLimit int) (visible []int, hiddenBefore, hiddenAfter int) {
@@ -1683,7 +1744,7 @@ func renderLayeredGraphDiagramWithOptions(g *engine.BlastRadiusView, cursor int,
 			borderColor = theme.StatusError
 		case selected:
 			borderColor = theme.BorderFocus
-		case containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/", "unready", "notready", "zero-pods"):
+		case containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/", "unready", "notready", "zero-pods", "degraded", "incomplete", "unhealthy", "preempt"):
 			borderColor = theme.StatusHighlight
 		}
 		marker := "·"
@@ -1833,16 +1894,24 @@ func classifyGraphNodeTier(n engine.GraphNode) int {
 	res := strings.ToLower(strings.TrimSpace(n.Ref.Resource))
 	id := strings.ToLower(strings.TrimSpace(n.ID))
 	switch {
-	case res == "ingresses" || res == "httproutes" || res == "gateways" || res == "grpcroutes" ||
-		strings.HasPrefix(id, "ing/") || strings.HasPrefix(id, "route/") || strings.HasPrefix(id, "gw/"):
+	case res == "ingresses" || res == "httproutes" || res == "gateways" || res == "grpcroutes" || res == "inferencemodels" ||
+		strings.HasPrefix(id, "ing/") || strings.HasPrefix(id, "route/") || strings.HasPrefix(id, "gw/") ||
+		strings.HasPrefix(id, "inferencemodels/") || strings.HasPrefix(id, "infmodel/"):
 		return 0
-	case res == "services" || res == "endpoints" || res == "endpointslices" ||
-		strings.HasPrefix(id, "svc/") || strings.HasPrefix(id, "ep/"):
+	case res == "services" || res == "endpoints" || res == "endpointslices" || res == "inferencepools" ||
+		strings.HasPrefix(id, "svc/") || strings.HasPrefix(id, "ep/") ||
+		strings.HasPrefix(id, "inferencepools/") || strings.HasPrefix(id, "infpool/"):
 		return 1
 	case res == "networkpolicies" || res == "fqdnnetworkpolicies" || res == "poddisruptionbudgets" ||
+		res == "clusterqueues" || res == "localqueues" || res == "workloads" || res == "provisioningrequests" ||
+		res == "resourceclaims" || res == "resourceslices" || res == "deviceclasses" ||
 		isAnetdGraphNode(n) ||
 		strings.HasPrefix(id, "netpol/") || strings.HasPrefix(id, "fqdnnetworkpolicies/") ||
-		strings.HasPrefix(id, "fqdnnp/") || strings.HasPrefix(id, "pdb/"):
+		strings.HasPrefix(id, "fqdnnp/") || strings.HasPrefix(id, "pdb/") ||
+		strings.HasPrefix(id, "clusterqueues/") || strings.HasPrefix(id, "localqueues/") ||
+		strings.HasPrefix(id, "workloads/") || strings.HasPrefix(id, "provisioningrequests/") ||
+		strings.HasPrefix(id, "resourceclaims/") || strings.HasPrefix(id, "resourceslices/") ||
+		strings.HasPrefix(id, "deviceclasses/"):
 		return 2
 	case res == "fqdns" || strings.HasPrefix(id, "fqdns/"):
 		return 3
@@ -1891,6 +1960,30 @@ func shortGraphKind(resource string) string {
 		return "job"
 	case "cronjobs":
 		return "cj"
+	case "jobsets", "jobset":
+		return "jobset"
+	case "leaderworkersets", "leaderworkerset", "lws":
+		return "lws"
+	case "tpuslices", "tpuslice", "tpupartitions", "tpupartition", "tpu":
+		return "tpu"
+	case "resourceclaims", "resourceclaim", "rclaim":
+		return "rclaim"
+	case "resourceslices", "resourceslice", "rslice":
+		return "rslice"
+	case "deviceclasses", "deviceclass", "dclass":
+		return "dclass"
+	case "clusterqueues", "clusterqueue", "cq":
+		return "cq"
+	case "localqueues", "localqueue", "lq":
+		return "lq"
+	case "workloads", "workload", "wl":
+		return "wl"
+	case "provisioningrequests", "provisioningrequest", "provreq":
+		return "provreq"
+	case "inferencepools", "inferencepool", "infpool":
+		return "infpool"
+	case "inferencemodels", "inferencemodel", "infmodel":
+		return "infmodel"
 	case "helmreleases":
 		return "helm"
 	case "secrets":
@@ -1976,6 +2069,305 @@ func renderPerformanceDPv2Card(sig *engine.NetworkSignals, theme Theme, width in
 		body = append(body, wrapTextPreserveIndent(l, wrapW)...)
 	}
 	return renderBoxCard("DPv2 / eBPF SIGNALS", body, border, theme, max(width, 10))
+}
+
+func hasPerformanceAccelSignals(p *engine.AppPerformanceReport) bool {
+	if p == nil {
+		return false
+	}
+	if p.AcceleratorSignals != nil && p.AcceleratorSignals.Detected {
+		return true
+	}
+	if len(p.AILogSignals) > 0 {
+		return true
+	}
+	return p.AcceleratorSignals != nil && len(p.AcceleratorSignals.AILogSignals) > 0
+}
+
+func renderPerformanceAccelCard(sig *engine.AcceleratorSignals, aiLogs []engine.AILogSignal, theme Theme, width int) []string {
+	rawLines, sev := buildPerformanceAccelLines(sig, aiLogs)
+	if len(rawLines) == 0 {
+		return nil
+	}
+	border := theme.StatusAdd
+	switch sev {
+	case engine.SeverityCritical:
+		border = theme.StatusError
+	case engine.SeverityWarning:
+		border = theme.StatusHighlight
+	}
+	body := make([]string, 0, len(rawLines))
+	wrapW := max(width-4, 8)
+	for _, l := range rawLines {
+		body = append(body, wrapTextPreserveIndent(l, wrapW)...)
+	}
+	return renderBoxCard("AI ACCELERATOR SIGNALS", body, border, theme, max(width, 10))
+}
+
+func buildPerformanceAccelLines(sig *engine.AcceleratorSignals, aiLogs []engine.AILogSignal) ([]string, engine.Severity) {
+	var (
+		lines  []string
+		maxSev engine.Severity
+	)
+	escalate := func(next engine.Severity) {
+		if next == engine.SeverityCritical {
+			maxSev = engine.SeverityCritical
+		} else if next == engine.SeverityWarning && maxSev != engine.SeverityCritical {
+			maxSev = engine.SeverityWarning
+		}
+	}
+
+	if sig != nil && sig.Detected {
+		sum := sig.Summary
+		allocStr := formatPerfAccelAlloc(sum)
+		utilStr := "n/a (Tier-C/GMP)"
+		if sum.UtilizationAvailable {
+			utilStr = fmt.Sprintf("%.0f%% compute / %.0f%% HBM", sum.AvgComputeUtilPct, sum.AvgMemoryUtilPct)
+		} else {
+			escalate(engine.SeverityWarning)
+		}
+		lines = append(lines, fmt.Sprintf("Alloc: %s | Util: %s", allocStr, utilStr))
+
+		if len(sig.TPUSlices) > 0 {
+			limit := min(len(sig.TPUSlices), 2)
+			sliceParts := make([]string, 0, limit)
+			for i := range limit {
+				s := sig.TPUSlices[i]
+				hosts := fmt.Sprintf("%d/?", s.ReadyHosts)
+				if s.ExpectedHosts > 0 {
+					hosts = fmt.Sprintf("%d/%d", s.ReadyHosts, s.ExpectedHosts)
+				}
+				st := nonEmpty(SanitizeInline(s.Status), "UNKNOWN")
+				if !strings.EqualFold(st, "HEALTHY") {
+					escalate(engine.SeverityCritical)
+				}
+				var meta []string
+				if topo := strings.TrimSpace(SanitizeInline(s.Topology)); topo != "" {
+					meta = append(meta, topo)
+				}
+				meta = append(meta, hosts, st)
+				if s.DutyCycleAvailable {
+					meta = append(meta, fmt.Sprintf("duty=%.0f%% hbm=%.0f%%", s.AvgDutyCyclePct, s.AvgHBMUtilPct))
+				} else {
+					meta = append(meta, "duty/hbm=n/a")
+				}
+				if len(s.DynamicPartitions) > 0 {
+					pParts := make([]string, 0, len(s.DynamicPartitions))
+					for _, dp := range s.DynamicPartitions {
+						pState := nonEmpty(SanitizeInline(dp.State), "UNKNOWN")
+						if strings.EqualFold(pState, "DEGRADED") {
+							escalate(engine.SeverityCritical)
+						}
+						pParts = append(pParts, SanitizeInline(dp.Shape)+":"+pState)
+					}
+					meta = append(meta, "part "+strings.Join(pParts, ","))
+				}
+				sliceParts = append(sliceParts, fmt.Sprintf("%s (%s)", nonEmpty(SanitizeInline(s.Slice), "tpu"), strings.Join(meta, " ")))
+			}
+			line := "TPU Slices: " + strings.Join(sliceParts, "; ")
+			if len(sig.TPUSlices) > limit {
+				line += fmt.Sprintf(" (+%d more)", len(sig.TPUSlices)-limit)
+			}
+			lines = append(lines, line)
+		}
+
+		faults, faultSev := formatPerfAccelFaults(sig)
+		escalate(faultSev)
+		lines = append(lines, "Faults: "+faults)
+
+		if len(sig.Inference) > 0 {
+			limit := min(len(sig.Inference), 2)
+			for i := range limit {
+				inf := sig.Inference[i]
+				rt := nonEmpty(SanitizeInline(inf.Runtime), "llm")
+				if !inf.Available {
+					lines = append(lines, fmt.Sprintf("Serving (%s): n/a", rt))
+					continue
+				}
+				if inf.KVCacheUsagePct >= 90 || inf.PreemptionsTotal > 0 {
+					escalate(engine.SeverityCritical)
+				} else if inf.KVCacheUsagePct >= 80 || inf.RequestsWaiting > 0 {
+					escalate(engine.SeverityWarning)
+				}
+				m := []string{fmt.Sprintf("KV=%.1f%%", inf.KVCacheUsagePct)}
+				if inf.RequestsRunning > 0 || inf.RequestsWaiting > 0 {
+					m = append(m, fmt.Sprintf("run=%d wait=%d", inf.RequestsRunning, inf.RequestsWaiting))
+				}
+				if inf.PreemptionsTotal > 0 {
+					m = append(m, fmt.Sprintf("preempt=%d", inf.PreemptionsTotal))
+				}
+				if inf.TTFTP95Ms > 0 {
+					m = append(m, fmt.Sprintf("TTFT p95=%.0fms", inf.TTFTP95Ms))
+				}
+				if inf.TPOTP95Ms > 0 {
+					m = append(m, fmt.Sprintf("TPOT p95=%.0fms", inf.TPOTP95Ms))
+				} else if inf.ITLP95Ms > 0 {
+					m = append(m, fmt.Sprintf("ITL p95=%.0fms", inf.ITLP95Ms))
+				}
+				lines = append(lines, fmt.Sprintf("Serving (%s): %s", rt, strings.Join(m, " ")))
+			}
+		}
+	}
+
+	mergedLogs := mergeAILogSignals(aiLogs, sig)
+	if len(mergedLogs) > 0 {
+		limit := min(len(mergedLogs), 4)
+		logParts := make([]string, 0, limit)
+		for i := range limit {
+			ls := mergedLogs[i]
+			if ls.Severity == engine.SeverityCritical {
+				escalate(engine.SeverityCritical)
+			} else {
+				escalate(engine.SeverityWarning)
+			}
+			cat := nonEmpty(SanitizeInline(ls.Category), "ai_fault")
+			cnt := max(ls.Count, 1)
+			if ls.ExitCode != 0 {
+				logParts = append(logParts, fmt.Sprintf("%s (x%d, exit=%d)", cat, cnt, ls.ExitCode))
+			} else {
+				logParts = append(logParts, fmt.Sprintf("%s (x%d)", cat, cnt))
+			}
+		}
+		line := "AI Logs: " + strings.Join(logParts, ", ")
+		if len(mergedLogs) > limit {
+			line += fmt.Sprintf(" (+%d more)", len(mergedLogs)-limit)
+		}
+		lines = append(lines, line)
+	}
+
+	if sig != nil && sig.Detected && !sig.Summary.UtilizationAvailable && len(sig.DegradedSources) > 0 {
+		if hint := strings.TrimSpace(SanitizeInline(sig.DegradedSources[0])); hint != "" {
+			lines = append(lines, "Hint: "+hint)
+		}
+	}
+
+	return lines, maxSev
+}
+
+func formatPerfAccelAlloc(sum engine.AcceleratorFleetSummary) string {
+	if len(sum.ByKind) == 0 {
+		return fmt.Sprintf("%d/%d req", sum.TotalRequested, sum.TotalAllocatable)
+	}
+	order := []struct {
+		kind  engine.AcceleratorKind
+		label string
+	}{
+		{engine.AccelNVIDIAGPU, "GPU"},
+		{engine.AccelNVIDIAMIG, "MIG"},
+		{engine.AccelGoogleTPU, "TPU"},
+		{engine.AccelAMDGPU, "AMD"},
+		{engine.AccelGaudi, "Gaudi"},
+	}
+	var parts []string
+	for _, item := range order {
+		t, ok := sum.ByKind[item.kind]
+		if !ok || (t.Capacity == 0 && t.Requested == 0) {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s:%d/%d", item.label, t.Requested, t.Allocatable))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("%d/%d req", sum.TotalRequested, sum.TotalAllocatable)
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatPerfAccelFaults(sig *engine.AcceleratorSignals) (string, engine.Severity) {
+	if sig == nil {
+		return "none", ""
+	}
+	var (
+		parts    []string
+		seen     = make(map[string]bool)
+		sev      engine.Severity
+		hasXID   bool
+		hasECC   bool
+		hasThrot bool
+	)
+	add := func(tok string, nextSev engine.Severity) {
+		clean := strings.TrimSpace(SanitizeInline(tok))
+		if clean == "" || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		parts = append(parts, clean)
+		if nextSev == engine.SeverityCritical {
+			sev = engine.SeverityCritical
+		} else if nextSev == engine.SeverityWarning && sev != engine.SeverityCritical {
+			sev = engine.SeverityWarning
+		}
+	}
+	for _, d := range sig.Devices {
+		if d.XIDError > 0 {
+			hasXID = true
+			add(fmt.Sprintf("XID:%d", d.XIDError), engine.SeverityCritical)
+		}
+		if d.ECCDBECount > 0 {
+			hasECC = true
+			add(fmt.Sprintf("ECC:%d", d.ECCDBECount), engine.SeverityCritical)
+		}
+		if d.RowRemapFailure {
+			add("RowRemap", engine.SeverityCritical)
+		}
+		if d.NVLinkCRCErrors > 0 {
+			add(fmt.Sprintf("NVLinkCRC:%d", d.NVLinkCRCErrors), engine.SeverityCritical)
+		}
+		for _, r := range d.ThrottleReasons {
+			hasThrot = true
+			add(r, engine.SeverityCritical)
+		}
+	}
+	sum := sig.Summary
+	if !hasXID && sum.ActiveXIDErrors > 0 {
+		add(fmt.Sprintf("XID:%d", sum.ActiveXIDErrors), engine.SeverityCritical)
+	}
+	if !hasECC && sum.ECCDoubleBitErrors > 0 {
+		add(fmt.Sprintf("ECC:%d", sum.ECCDoubleBitErrors), engine.SeverityCritical)
+	}
+	if !hasThrot && sum.ThermalThrottleCount > 0 {
+		add(fmt.Sprintf("Throttle:%d", sum.ThermalThrottleCount), engine.SeverityCritical)
+	}
+	if sum.UnhealthyCapacity > 0 {
+		add(fmt.Sprintf("Unhealthy:%d", sum.UnhealthyCapacity), engine.SeverityCritical)
+	}
+	if sum.GangLockWastedDevices > 0 {
+		add(fmt.Sprintf("GangLock:%d", sum.GangLockWastedDevices), engine.SeverityCritical)
+	}
+	if sum.PendingRequested > 0 {
+		add(fmt.Sprintf("Pend:%d", sum.PendingRequested), engine.SeverityWarning)
+	}
+	if sum.StrandedDeviceCount > 0 {
+		add(fmt.Sprintf("Stranded:%d", sum.StrandedDeviceCount), engine.SeverityWarning)
+	}
+	if len(parts) == 0 {
+		return "none", ""
+	}
+	return strings.Join(parts, ", "), sev
+}
+
+func mergeAILogSignals(direct []engine.AILogSignal, sig *engine.AcceleratorSignals) []engine.AILogSignal {
+	var extra []engine.AILogSignal
+	if sig != nil {
+		extra = sig.AILogSignals
+	}
+	if len(direct) == 0 && len(extra) == 0 {
+		return nil
+	}
+	out := make([]engine.AILogSignal, 0, len(direct)+len(extra))
+	seen := make(map[string]bool, len(direct)+len(extra))
+	addAll := func(items []engine.AILogSignal) {
+		for _, it := range items {
+			key := strings.ToLower(strings.TrimSpace(SanitizeInline(it.Category))) + "|" + strconv.Itoa(int(it.ExitCode))
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, it)
+		}
+	}
+	addAll(direct)
+	addAll(extra)
+	return out
 }
 
 func containsAnyFold(s string, subs ...string) bool {
@@ -2716,6 +3108,12 @@ func FormatPaneTitle(v *engine.ViewSpec, ws engine.WorkspaceState) string {
 		}
 		return fmt.Sprintf("Dash Compute (%s)", fallbackNS)
 	}
+	if strings.HasPrefix(lowerRaw, "dash accel") {
+		if scope, ok := trailingParenScope(raw); ok {
+			return fmt.Sprintf("Dash Accel (%s)", normalizePaneScope(scope))
+		}
+		return fmt.Sprintf("Dash Accel (%s)", fallbackNS)
+	}
 
 	for _, prefix := range []struct {
 		rawPrefix   string
@@ -2810,6 +3208,14 @@ func formatTypedPaneTitle(v *engine.ViewSpec, raw, fallbackNS string) (string, b
 		return fmt.Sprintf("Dash Compute (%s)", scope), true
 	case engine.ViewSubModeDashNet:
 		return fmt.Sprintf("Dash Net (%s)", scope), true
+	case engine.ViewSubModeDashAccel:
+		return fmt.Sprintf("Dash Accel (%s)", scope), true
+	case engine.ViewSubModeAccelList:
+		return fmt.Sprintf("Accelerators (%s)", scope), true
+	case engine.ViewSubModeGPUList:
+		return fmt.Sprintf("GPUs (%s)", scope), true
+	case engine.ViewSubModeTPUList:
+		return fmt.Sprintf("TPU Slices (%s)", scope), true
 	case engine.ViewSubModeFlows:
 		return fmt.Sprintf("Hubble Network Flows (%s)", scope), true
 	case engine.ViewSubModeDashTopo, engine.ViewSubModeBlastRadius:
@@ -3032,11 +3438,37 @@ var legacyKnownResourceClusterScoped = map[string]bool{
 	"ClusterRoles":                 true,
 	"ClusterRoleBindings":          true,
 	"StorageClasses":               true,
+	"ResourceClaims":               false,
+	"ResourceSlices":               true,
+	"DeviceClasses":                true,
+	"ClusterQueues":                true,
+	"LocalQueues":                  false,
+	"Workloads":                    false,
+	"ProvisioningRequests":         false,
+	"JobSets":                      false,
+	"LeaderWorkerSets":             false,
+	"InferencePools":               false,
+	"InferenceModels":              false,
 }
 
 func normalizeResourceTitleBase(base string) (normalized string, clusterScoped bool, knownResource bool) {
-	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(base)), ".gateway.networking.k8s.io")
-	key = strings.TrimSuffix(key, ".networking.gke.io")
+	key := strings.ToLower(strings.TrimSpace(base))
+	for _, suffix := range []string{
+		".gateway.networking.k8s.io",
+		".networking.gke.io",
+		".resource.k8s.io",
+		".kueue.x-k8s.io",
+		".jobset.x-k8s.io",
+		".leaderworkerset.x-k8s.io",
+		".autoscaling.x-k8s.io",
+		".inference.networking.k8s.io",
+		".inference.networking.x-k8s.io",
+	} {
+		if trimmed, ok := strings.CutSuffix(key, suffix); ok {
+			key = trimmed
+			break
+		}
+	}
 	if key == "flows" {
 		return "Flows", false, true
 	}
@@ -3904,6 +4336,12 @@ func extractPerformanceCopy(p *engine.AppPerformanceReport) string {
 				sig.DropRatePerS, topDrop, sig.TCPRSTRatePerS,
 				sig.EgressFlowsPerS, sig.IngressFlowsPerS, sig.ConntrackUsagePct,
 				sig.HealthyAnetdPods, sig.TotalAnetdPods, dnsText, httpText))
+		}
+	}
+
+	if hasPerformanceAccelSignals(p) {
+		if accelLines, _ := buildPerformanceAccelLines(p.AcceleratorSignals, p.AILogSignals); len(accelLines) > 0 {
+			lines = append(lines, "AI Accelerator Signals: "+strings.Join(accelLines, " | "))
 		}
 	}
 

@@ -393,7 +393,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	// 1. health
 	healthCmd := &cobra.Command{
 		Use:   "health",
-		Short: "Run all 17 deterministic RBAC/API-isolated Tier-1 health analyzers (0 LLM tokens)",
+		Short: "Run all 21 deterministic RBAC/API-isolated Tier-1 health analyzers (0 LLM tokens)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			view, err := dispatch(cmd, tier0, engine.Action{Kind: engine.ActionCLI, Input: "health"})
 			if err != nil {
@@ -617,12 +617,12 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	undoCmd.Flags().BoolVar(&undoDryRun, "dry-run", false, "preview rollback diff without applying")
 	undoCmd.Flags().BoolVar(&undoYes, "yes", false, "confirm rollback execution")
 
-	// 10. dash [sre|compute|topo|net]
+	// 10. dash [sre|compute|topo|net|accel]
 	var dashBottomUp bool
 	var dashAll bool
 	dashCmd := &cobra.Command{
-		Use:   "dash [sre|compute|topo|net] [target]",
-		Short: "Render one of the 4 built-in SRE cockpits (sre, compute, topo, net) with zero LLM tokens",
+		Use:   "dash [sre|compute|topo|net|accel] [target]",
+		Short: "Render one of the 5 built-in SRE cockpits (sre, compute, topo, net, accel) with zero LLM tokens",
 		Args:  cobra.RangeArgs(0, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if dashAll {
@@ -1321,9 +1321,55 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		{"fqdnnp", []string{"fqdnnetworkpolicy", "fqdnnetworkpolicies"}, "List GKE Dataplane V2 FQDNNetworkPolicies"},
 		{"netlog", []string{"networklogging", "networkloggings"}, "List GKE Dataplane V2 NetworkLoggings"},
 		{"sneg", []string{"servicenetworkendpointgroup", "servicenetworkendpointgroups"}, "List GKE ServiceNetworkEndpointGroups"},
+		{"rclaim", []string{"resourceclaim", "resourceclaims"}, "List DRA ResourceClaims"},
+		{"rslice", []string{"resourceslice", "resourceslices"}, "List DRA ResourceSlices"},
+		{"dclass", []string{"deviceclass", "deviceclasses"}, "List DRA DeviceClasses"},
+		{"cq", []string{"clusterqueue", "clusterqueues"}, "List Kueue ClusterQueues"},
+		{"lq", []string{"localqueue", "localqueues"}, "List Kueue LocalQueues"},
+		{"wl", []string{"workload", "workloads"}, "List Kueue Workloads"},
+		{"provreq", []string{"provisioningrequest", "provisioningrequests"}, "List DWS ProvisioningRequests"},
+		{"jobset", []string{"jobsets"}, "List JobSet gang training workloads"},
+		{"lws", []string{"leaderworkerset", "leaderworkersets"}, "List LeaderWorkerSet multi-node inference workloads"},
+		{"infpool", []string{"inferencepool", "inferencepools"}, "List Gateway API InferencePools"},
+		{"infmodel", []string{"inferencemodel", "inferencemodels"}, "List Gateway API InferenceModels"},
 	} {
 		registerResourceCLI(spec.use, spec.aliases, spec.short)
 	}
+
+	registerAccelCLI := func(verb string, aliases []string, short string) {
+		var sortFlag string
+		cmd := &cobra.Command{
+			Use:     verb,
+			Aliases: aliases,
+			Short:   short,
+			Args:    cobra.NoArgs,
+			RunE: func(c *cobra.Command, _ []string) error {
+				normNS := effectiveCLINamespace(flags)
+				var b strings.Builder
+				b.WriteString(verb)
+				if flags.allNamespaces || normNS == "" {
+					b.WriteString(" -A")
+				} else {
+					b.WriteString(" -n ")
+					b.WriteString(normNS)
+				}
+				if s := strings.TrimSpace(sortFlag); s != "" {
+					b.WriteString(" --sort=")
+					b.WriteString(s)
+				}
+				view, err := dispatch(c, tier0, engine.Action{Kind: engine.ActionCLI, Input: b.String(), Namespace: normNS})
+				if err != nil {
+					return err
+				}
+				return renderViewSpec(deps.stdout, view, flags.format)
+			},
+		}
+		cmd.Flags().StringVar(&sortFlag, "sort", "", "sort by column[:asc|:desc]")
+		root.AddCommand(cmd)
+	}
+	registerAccelCLI("accel", []string{"accelerators"}, "List AI-accelerator nodes across NVIDIA GPU/MIG, AMD ROCm, and GKE TPU")
+	registerAccelCLI("gpu", []string{"gpus"}, "List NVIDIA GPU/MIG and AMD ROCm nodes with utilization and hardware health")
+	registerAccelCLI("tpu", []string{"tpus"}, "List GKE Cloud TPU slices, multi-host readiness, and Dynamic Slicing partitions")
 
 	var getWide bool
 	var getSort, getCols string

@@ -122,7 +122,7 @@ func TestDecisionRouterGeminiDecision1AndUnavailable(t *testing.T) {
 	}
 }
 
-func TestEmbeddedSkillsToolsetLoadsAll5Runbooks(t *testing.T) {
+func TestEmbeddedSkillsToolsetLoadsAll8Runbooks(t *testing.T) {
 	t.Parallel()
 
 	ts, names, err := agent.NewSkillsToolset(context.Background(), "")
@@ -134,7 +134,10 @@ func TestEmbeddedSkillsToolsetLoadsAll5Runbooks(t *testing.T) {
 	}
 	want := []string{
 		"crashloop-backoff",
+		"gke-tpu-slice-triage",
+		"gpu-xid-nccl-triage",
 		"k8s-upgrade-preflight",
+		"llm-inference-latency-triage",
 		"network-policy-blackhole",
 		"oomkill-triage",
 		"pending-pvc-scheduling",
@@ -1956,13 +1959,13 @@ func TestSkillsToolsetDevKnowledgeResourcesAndHygiene(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// 1. Default NewSkillsToolset and EnableDevKnowledge=false stay limited to the 5 core SRE skills.
+	// 1. Default NewSkillsToolset and EnableDevKnowledge=false stay limited to the 8 core SRE skills.
 	_, defaultNames, err := agent.NewSkillsToolset(ctx, "")
 	if err != nil {
 		t.Fatalf("NewSkillsToolset: %v", err)
 	}
-	if len(defaultNames) != 5 || slices.Contains(defaultNames, "retrieving-developer-knowledge") {
-		t.Fatalf("default skills = %v, want 5 core SRE runbooks without retrieving-developer-knowledge", defaultNames)
+	if len(defaultNames) != 8 || slices.Contains(defaultNames, "retrieving-developer-knowledge") {
+		t.Fatalf("default skills = %v, want 8 core SRE runbooks without retrieving-developer-knowledge", defaultNames)
 	}
 
 	_, disabledNames, err := agent.NewSkillsToolsetWithOptions(ctx, agent.SkillsOptions{EnableDevKnowledge: false})
@@ -2255,8 +2258,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 	// 1. Enabled + non-airgapped + DEVELOPERKNOWLEDGE_API_KEY env fallback activates skill & clean headers.
 	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "dk-fallback-key")
 	enabledRes, enabledBody := runCase(true, false, map[string]string{"gem": "gem-key"}, true)
-	if !slices.Contains(enabledRes.LoadedSkills, "retrieving-developer-knowledge") || len(enabledRes.LoadedSkills) != 6 {
-		t.Errorf("enabled LoadedSkills = %v, want 6 skills including retrieving-developer-knowledge", enabledRes.LoadedSkills)
+	if !slices.Contains(enabledRes.LoadedSkills, "retrieving-developer-knowledge") || len(enabledRes.LoadedSkills) != 9 {
+		t.Errorf("enabled LoadedSkills = %v, want 9 skills including retrieving-developer-knowledge", enabledRes.LoadedSkills)
 	}
 	if !strings.Contains(enabledBody, "retrieving-developer-knowledge") || !strings.Contains(enabledBody, "devknowledge_search_documents") {
 		t.Errorf("enabled Gemini request missing skill/tool catalog:\n%s", enabledBody)
@@ -2276,8 +2279,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 
 	// 2. Airgapped=true omits retrieving-developer-knowledge even with DEVELOPERKNOWLEDGE_API_KEY set.
 	airRes, airBody := runCase(true, true, map[string]string{"gem": "gem-key"}, false)
-	if slices.Contains(airRes.LoadedSkills, "retrieving-developer-knowledge") || len(airRes.LoadedSkills) != 5 {
-		t.Errorf("airgapped LoadedSkills = %v, want 5 core SRE skills only", airRes.LoadedSkills)
+	if slices.Contains(airRes.LoadedSkills, "retrieving-developer-knowledge") || len(airRes.LoadedSkills) != 8 {
+		t.Errorf("airgapped LoadedSkills = %v, want 8 core SRE skills only", airRes.LoadedSkills)
 	}
 	if strings.Contains(airBody, "retrieving-developer-knowledge") || strings.Contains(airBody, "devknowledge_") {
 		t.Errorf("airgapped Gemini request leaked devknowledge skill or tools")
@@ -2285,8 +2288,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 
 	// 3. Enabled=false omits retrieving-developer-knowledge.
 	disRes, disBody := runCase(false, false, map[string]string{"gem": "gem-key"}, false)
-	if slices.Contains(disRes.LoadedSkills, "retrieving-developer-knowledge") || len(disRes.LoadedSkills) != 5 {
-		t.Errorf("disabled LoadedSkills = %v, want 5 core SRE skills only", disRes.LoadedSkills)
+	if slices.Contains(disRes.LoadedSkills, "retrieving-developer-knowledge") || len(disRes.LoadedSkills) != 8 {
+		t.Errorf("disabled LoadedSkills = %v, want 8 core SRE skills only", disRes.LoadedSkills)
 	}
 	if strings.Contains(disBody, "retrieving-developer-knowledge") {
 		t.Errorf("disabled Gemini request leaked retrieving-developer-knowledge")
@@ -2295,8 +2298,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 	// 4. Empty API key omits retrieving-developer-knowledge.
 	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "")
 	noKeyRes, noKeyBody := runCase(true, false, map[string]string{"gem": "gem-key"}, false)
-	if slices.Contains(noKeyRes.LoadedSkills, "retrieving-developer-knowledge") || len(noKeyRes.LoadedSkills) != 5 {
-		t.Errorf("unkeyed LoadedSkills = %v, want 5 core SRE skills only", noKeyRes.LoadedSkills)
+	if slices.Contains(noKeyRes.LoadedSkills, "retrieving-developer-knowledge") || len(noKeyRes.LoadedSkills) != 8 {
+		t.Errorf("unkeyed LoadedSkills = %v, want 8 core SRE skills only", noKeyRes.LoadedSkills)
 	}
 	if strings.Contains(noKeyBody, "retrieving-developer-knowledge") {
 		t.Errorf("unkeyed Gemini request leaked retrieving-developer-knowledge")
@@ -2663,7 +2666,7 @@ func TestSystem2DataplaneSignalsAndNetworkFlowsTools(t *testing.T) {
 	mgr := k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: dpv2})
 	oa := newScriptedOpenAI(t, func(n int, req map[string]any) map[string]any {
 		if n == 1 {
-			// Verify get_cluster_health advertises 17 analyzers and new DPv2 tools exist.
+			// Verify get_cluster_health advertises 21 analyzers and DPv2/accel tools exist.
 			tools, _ := req["tools"].([]any)
 			descs := make(map[string]string)
 			for _, raw := range tools {
@@ -2673,8 +2676,8 @@ func TestSystem2DataplaneSignalsAndNetworkFlowsTools(t *testing.T) {
 				desc, _ := fn["description"].(string)
 				descs[name] = desc
 			}
-			if !strings.Contains(descs["get_cluster_health"], "17") || strings.Contains(descs["get_cluster_health"], "13") {
-				t.Errorf("get_cluster_health description = %q, want 17 analyzers", descs["get_cluster_health"])
+			if !strings.Contains(descs["get_cluster_health"], "21") || strings.Contains(descs["get_cluster_health"], "13") {
+				t.Errorf("get_cluster_health description = %q, want 21 analyzers", descs["get_cluster_health"])
 			}
 			if _, ok := descs["get_dataplane_signals"]; !ok {
 				t.Errorf("missing get_dataplane_signals tool")
@@ -2784,7 +2787,10 @@ func TestEmbeddedSkillsToolAndAnalyzerAlignment(t *testing.T) {
 
 	sreSkills := []string{
 		"crashloop-backoff",
+		"gke-tpu-slice-triage",
+		"gpu-xid-nccl-triage",
 		"k8s-upgrade-preflight",
+		"llm-inference-latency-triage",
 		"network-policy-blackhole",
 		"oomkill-triage",
 		"pending-pvc-scheduling",
@@ -2909,8 +2915,8 @@ func TestInstructionProviderNaturalHistoryAndMultiStepParagraphJoins(t *testing.
 	if !slices.Equal(res.UsedSkills, []string{"oomkill-triage"}) {
 		t.Errorf("UsedSkills = %v, want [oomkill-triage]", res.UsedSkills)
 	}
-	if len(res.LoadedSkills) != 5 {
-		t.Errorf("LoadedSkills = %v, want 5 built-in SRE skills", res.LoadedSkills)
+	if len(res.LoadedSkills) != 8 {
+		t.Errorf("LoadedSkills = %v, want 8 built-in SRE skills", res.LoadedSkills)
 	}
 
 	// Second turn with no load_skill call must report empty UsedSkills while keeping LoadedSkills.
@@ -2928,8 +2934,8 @@ func TestInstructionProviderNaturalHistoryAndMultiStepParagraphJoins(t *testing.
 	if len(res2.UsedSkills) != 0 {
 		t.Errorf("UsedSkills without load_skill = %v, want empty", res2.UsedSkills)
 	}
-	if len(res2.LoadedSkills) != 5 {
-		t.Errorf("LoadedSkills = %v, want 5", res2.LoadedSkills)
+	if len(res2.LoadedSkills) != 8 {
+		t.Errorf("LoadedSkills = %v, want 8", res2.LoadedSkills)
 	}
 }
 
@@ -2945,8 +2951,8 @@ func TestSafeSkillSourceRootConfinementNoFDLeakAndResourceScrub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSkillsToolsetWithReport(empty): %v", err)
 	}
-	if len(warnsEmpty) != 0 || len(infosEmpty) != 5 {
-		t.Fatalf("empty dir: warns=%v len(infos)=%d, want 0 warns and 5 built-in infos", warnsEmpty, len(infosEmpty))
+	if len(warnsEmpty) != 0 || len(infosEmpty) != 8 {
+		t.Fatalf("empty dir: warns=%v len(infos)=%d, want 0 warns and 8 built-in infos", warnsEmpty, len(infosEmpty))
 	}
 	_, _, warnsMissing, err := agent.NewSkillsToolsetWithReport(context.Background(), agent.SkillsOptions{
 		UserSkillsDir: filepath.Join(t.TempDir(), "does-not-exist"),

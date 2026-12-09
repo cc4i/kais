@@ -97,6 +97,20 @@ var commandSpecs = []CommandSpec{
 	{Verb: "grpcroute", Aliases: []string{"grpcroutes"}, Category: CategoryResources, Usage: ":grpcroute [-n ns]", Summary: "GRPCRoutes (Gateway API)"},
 	{Verb: "refgrant", Aliases: []string{"referencegrant", "referencegrants"}, Category: CategoryResources, Usage: ":refgrant [-n ns]", Summary: "ReferenceGrants (Gateway API)"},
 	{Verb: "helm", Aliases: []string{"helmreleases"}, Category: CategoryResources, Usage: ":helm [release] [-n ns|-A]", Summary: "Helm v3 releases & history"},
+	{Verb: "accel", Aliases: []string{"accelerators"}, Category: CategoryResources, Usage: ":accel [-n ns|-A]", Summary: "AI accelerators fleet (GPU/TPU)"},
+	{Verb: "gpu", Aliases: []string{"gpus"}, Category: CategoryResources, Usage: ":gpu [-n ns|-A]", Summary: "NVIDIA GPU/MIG & AMD ROCm"},
+	{Verb: "tpu", Aliases: []string{"tpus"}, Category: CategoryResources, Usage: ":tpu [-n ns|-A]", Summary: "GKE TPU slices & partitions"},
+	{Verb: "rclaim", Aliases: []string{"resourceclaim", "resourceclaims"}, Category: CategoryResources, Usage: ":rclaim [-n ns]", Summary: "DRA ResourceClaims"},
+	{Verb: "rslice", Aliases: []string{"resourceslice", "resourceslices"}, Category: CategoryResources, Usage: ":rslice", Summary: "DRA ResourceSlices"},
+	{Verb: "dclass", Aliases: []string{"deviceclass", "deviceclasses"}, Category: CategoryResources, Usage: ":dclass", Summary: "DRA DeviceClasses"},
+	{Verb: "cq", Aliases: []string{"clusterqueue", "clusterqueues"}, Category: CategoryResources, Usage: ":cq", Summary: "Kueue ClusterQueues"},
+	{Verb: "lq", Aliases: []string{"localqueue", "localqueues"}, Category: CategoryResources, Usage: ":lq [-n ns]", Summary: "Kueue LocalQueues"},
+	{Verb: "wl", Aliases: []string{"workload", "workloads"}, Category: CategoryResources, Usage: ":wl [-n ns]", Summary: "Kueue Workloads"},
+	{Verb: "provreq", Aliases: []string{"provisioningrequest", "provisioningrequests"}, Category: CategoryResources, Usage: ":provreq [-n ns]", Summary: "DWS ProvisioningRequests"},
+	{Verb: "jobset", Aliases: []string{"jobsets"}, Category: CategoryResources, Usage: ":jobset [-n ns]", Summary: "JobSets (gang training)"},
+	{Verb: "lws", Aliases: []string{"leaderworkerset", "leaderworkersets"}, Category: CategoryResources, Usage: ":lws [-n ns]", Summary: "LeaderWorkerSets (multi-node)"},
+	{Verb: "infpool", Aliases: []string{"inferencepool", "inferencepools"}, Category: CategoryResources, Usage: ":infpool [-n ns]", Summary: "Gateway InferencePools"},
+	{Verb: "infmodel", Aliases: []string{"inferencemodel", "inferencemodels"}, Category: CategoryResources, Usage: ":infmodel [-n ns]", Summary: "Gateway InferenceModels"},
 
 	// Inspection & diagnostics
 	{Verb: "topo", Aliases: []string{"graph"}, Category: CategoryInspection, Usage: ":topo <target>", Summary: "Blast-radius topology", TakesArgs: true, ArgKind: ArgTarget},
@@ -110,7 +124,7 @@ var commandSpecs = []CommandSpec{
 	{Verb: "upgrade-check", Category: CategoryInspection, Usage: ":upgrade-check", Summary: "K8s upgrade readiness"},
 
 	// Live cockpits
-	{Verb: "dash", Aliases: []string{"dashboard"}, Category: CategoryCockpits, Usage: ":dash [sre|compute|topo|net]", Summary: "Live SRE cockpit", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"sre", "compute", "topo", "net"}},
+	{Verb: "dash", Aliases: []string{"dashboard"}, Category: CategoryCockpits, Usage: ":dash [sre|compute|topo|net|accel]", Summary: "Live SRE cockpit", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"sre", "compute", "topo", "net", "accel"}},
 
 	// AI, Policy, Context & Audit (ordered so "mo" completes models -> model -> mode -> mouse)
 	{Verb: "models", Category: CategoryAIAndPolicy, Usage: ":models", Summary: "AI model profiles picker"},

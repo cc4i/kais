@@ -103,7 +103,7 @@ func isWorkloadChildResource(resource string) bool {
 
 func isWorkloadControllerResource(resource string) bool {
 	switch strings.ToLower(strings.TrimSpace(resource)) {
-	case "deployments", "statefulsets", "daemonsets", "cronjobs":
+	case "deployments", "statefulsets", "daemonsets", "cronjobs", "jobsets", "leaderworkersets":
 		return true
 	default:
 		return false
