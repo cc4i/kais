@@ -1,7 +1,8 @@
 ---
 slug: daily-driver-scale-remote-accelerators
 kind: plan
-status: in-progress
+status: shipped
+shipped: 00d9cbf
 parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelera
 **Linked Spec**: [`docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-design.md`](../specs/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-design.md)  
 **Linked Intent**: [`docs/intent/2026-12-08-daily-driver-scale-remote-accelerators-intent.md`](../intent/2026-12-08-daily-driver-scale-remote-accelerators-intent.md)  
 **Date**: 2026-12-09  
-**Status**: `in-progress` (user-approved post-S4 live-cluster bugfix)
+**Status**: `shipped` (`00d9cbf`)
 
 ---
 
@@ -46,7 +47,7 @@ Running `:dash sre` against a live GKE cluster serving deprecated Kueue `v1beta1
 - [x] **Slice 2 (Red -> Green — `pkg/engine`, `pkg/health`, `pkg/graph`, `pkg/orchestrator`)**: Add `GVRProvisioningRequestsV1`, order Kueue `v1beta2 > v1beta1` and `ProvisioningRequests` `v1 > v1beta1 > v1alpha1`, and verify non-deprecated selection + `v1beta1` fallback.
 - [x] **Slice 3 (Red -> Green — `internal/tui`)**: Add global `Ctrl+L` (`ActionRedraw`) returning `tea.Batch(tea.ClearScreen, tea.RequestWindowSize)` and verify `HelpSections` fits `132x60` (`MaxScroll == 0`).
 - [x] **Slice 4 (Red -> Green — `cmd/kais-tui`)**: Wire `k8s.SilenceClientGoLogs()` + `silenceStdLog()` in `runTUI` and pass end-to-end `TestTUILiveDashSREZeroStderrCorruptionAndNonDeprecatedGVRs` (`0` bytes on `os.Stderr`).
-- [ ] **Slice 5 (Ship & Stamp)**: Commit fix cleanly on feature branch, stamp plan shipped and `docs/FEATURE-MAP.md`, and re-verify `make verify && make eval && make check-bands && make build-cli`.
+- [x] **Slice 5 (Ship & Stamp)**: Commit fix cleanly on feature branch (`00d9cbf`), stamp plan shipped and `docs/FEATURE-MAP.md`, and re-verify `make verify && make eval && make check-bands && make build-cli`.
 
 ---
 
