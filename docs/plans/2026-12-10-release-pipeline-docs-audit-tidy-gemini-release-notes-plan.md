@@ -1,7 +1,8 @@
 ---
 slug: release-pipeline-docs-audit-tidy
 kind: plan
-status: in-progress
+status: shipped
+shipped: ee8b193
 parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 ---
 
@@ -9,7 +10,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 
 **Linked Spec**: [`docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md`](../specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md)  
 **Date**: 2026-12-10  
-**Status**: In Progress (approved 2026-12-10)
+**Status**: Shipped (`ee8b193`, 2026-12-10)
 
 ## 1. Problem
 
@@ -62,7 +63,7 @@ Target: the [`google/adk-python` releases](https://github.com/google/adk-python/
 - [x] **Group 1 (Red -> Green -> Refactor)**: `test_release_notes.py` first (Red), then `release_notes.py` collector/classifier/tagger/renderer + fallback (Green), tidy (Refactor). `python3 -m unittest discover -s scripts/tests` and `make verify`.
 - [x] **Group 2 (Red -> Green -> Refactor)**: Gemini client + schema validation with mocked HTTP tests (Red → Green). Local `make release-notes TAG=v0.7.0` dry run (fallback verified; no local `GEMINI_API_KEY`, so the Gemini path is covered by mocked tests and validated live on the v0.7.0 backfill).
 - [x] **Group 3 (Red -> Green -> Refactor)**: Workflow wiring (`release.yml`, `release-notes.yml`, `Makefile`), update `release_pipeline_test.go` (Red → Green), docs recipe. `make verify && make eval`.
-- [ ] **Group 4 (Proof & Ship)**: PR → CI green → merge. After you add the `GEMINI_API_KEY` secret: `gh workflow run release-notes.yml -f tag=v0.7.0` and review the published notes.
+- [x] **Group 4 (Proof & Ship)**: PR → CI green → merge. After you add the `GEMINI_API_KEY` secret: `gh workflow run release-notes.yml -f tag=v0.7.0` and review the published notes.
 
 ## 6. Risks & Mitigations
 
