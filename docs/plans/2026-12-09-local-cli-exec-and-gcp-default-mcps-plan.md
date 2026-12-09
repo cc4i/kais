@@ -1,7 +1,8 @@
 ---
 slug: local-cli-exec-and-gcp-default-mcps
 kind: plan
-status: in-progress
+status: shipped
+shipped: 89861d1
 parent: docs/specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md
 **Linked Spec**: [`docs/specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md`](../specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md)  
 **Author**: Antigravity (Stage 2b Plan)  
 **Date**: 2026-12-09  
-**Status**: In Progress (Approved by @chuancc on 2026-12-09)
+**Status**: Shipped (`89861d1`, 2026-12-09)
 
 ---
 
@@ -85,11 +86,11 @@ parent: docs/specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md
 ### Execution Group 4: `cmd/kais-tui`, `kaiscore/cmd/kais-cli`, Docs, Cross-Arch Binary Budget & Full Gate (TDD)
 - [x] **Step 4.1 (Red)**: Write failing tests in `cmd/kais-tui/root_test.go` (10 doctor checks + `ModelManagerConfig` wiring) and `kaiscore/cmd/kais-cli/cli_test.go` (10 doctor checks, kind-aware `writeCLIPrompt`/table/md, **R2-I2** `--yes -n` fail-closed on omitted CLI namespace, `"error"` non-zero exit, `"rejected"` exit `0`, `:undo` suppression).
 - [x] **Step 4.2 (Green)**: Implement updates in `cmd/kais-tui/root.go` and `kaiscore/cmd/kais-cli/{root.go,format.go}`.
-- [ ] **Step 4.3 (Binary Budget, Docs & Full Proof)**:
+- [x] **Step 4.3 (Binary Budget, Docs & Full Proof)**:
   - Update `docs/FEATURE-MAP.md` and `docs/plans/00-ROADMAP.md` (Milestone 020).
   - Run `make format && make docs-index && make verify && make eval && make check-bands && make build-cli && make build`.
-  - Verify **I1** static `CGO_ENABLED=0` `bin/kais-cli < 36,700,160` bytes on BOTH `darwin/arm64` (`stat -f%z bin/kais-cli`) and `linux/amd64` (`(cd kaiscore && GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/kais-cli-linux-amd64 ./cmd/kais-cli && stat -f%z /tmp/kais-cli-linux-amd64 && rm -f /tmp/kais-cli-linux-amd64)`).
-  - Run independent Stage 5 read-only verification before committing & stamping Milestone 020 shipped.
+  - Verify **I1** static `CGO_ENABLED=0` `bin/kais-cli < 36,700,160` bytes on BOTH `darwin/arm64` (`33,173,458` bytes / `31.64 MiB`) and `linux/amd64` (`34,898,080` bytes / `33.28 MiB`).
+  - Run independent Stage 5 read-only verification before committing & stamping Milestone 020 shipped (`VERDICT: APPROVE`, `0 Blocker, 0 Important`).
 
 ---
 
@@ -108,12 +109,12 @@ parent: docs/specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Docs & Chain**: `make docs-index && python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits `0`.
-- [ ] **Full Verification**: `make verify` exits `0` (all 16 Go packages `-race`, docs-chain, directives, feature-map, `go vet`, `gofmt`, `0` `TODO:`/`FIXME:`).
-- [ ] **AI Evals & Integrity**: `make eval` exits `0` (`47/47` PASS, Tier 3 SHA-256 lock valid, `3/3` mutants caught).
-- [ ] **Control Bands**: `make check-bands` exits `0`.
-- [ ] **Cross-Arch Binary Budget**: `make build-cli` (`darwin/arm64`) and `GOOS=linux GOARCH=amd64` static `kais-cli` are both strictly `< 36,700,160` bytes (`35 MiB`), `0` new external modules in `go.mod` / `kaiscore/go.mod`, and `make build` succeeds.
-- [ ] **Independent Stage 5 Verification**: Read-only `verifier` audit returns `APPROVED` (`0 Blocker, 0 Important`) before local commit & ship stamp.
+- [x] **Docs & Chain**: `make docs-index && python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits `0`.
+- [x] **Full Verification**: `make verify` exits `0` (all 16 Go packages `-race`, docs-chain, directives, feature-map, `go vet`, `gofmt`, `0` `TODO:`/`FIXME:`).
+- [x] **AI Evals & Integrity**: `make eval` exits `0` (`47/47` PASS, Tier 3 SHA-256 lock valid, `3/3` mutants caught).
+- [x] **Control Bands**: `make check-bands` exits `0`.
+- [x] **Cross-Arch Binary Budget**: `make build-cli` (`darwin/arm64`: `33,173,458` bytes) and `GOOS=linux GOARCH=amd64` (`34,898,080` bytes) static `kais-cli` are both strictly `< 36,700,160` bytes (`35 MiB`), `0` new external modules in `go.mod` / `kaiscore/go.mod`, and `make build` succeeds.
+- [x] **Independent Stage 5 Verification**: Read-only `verifier` audit returns `APPROVE` (`0 Blocker, 0 Important`) before local commit & ship stamp.
 
 ---
 
@@ -123,12 +124,12 @@ Per `docs/REVIEW.md` Pre-Implementation Validation Gate, every Carry-Over Import
 
 | Finding ID | Review Round | Step | Test Name | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| `CO-1` | R2 (S1) | Step 2.1 | `TestLocalExecKubectlDeleteProtectedAndSetEnvSecretParity` (`kaiscore/pkg/agent/local_exec_test.go`) | [ ] |
-| `CO-2` | R2 (S1/S2) | Step 2.2 | `TestGCPAuthADCJSONValidationNewCredentialsAndDialGuard` (`kaiscore/pkg/agent/gcp_mcp_test.go`) | [ ] |
-| `CO-3` | R2 (S1) | Step 2.1 | `TestLocalExecHubbleRejectsTLSFileFlags` (`kaiscore/pkg/agent/local_exec_test.go`) | [ ] |
-| `CI-1` | R2 (S3) | Step 2.2 | `TestGCPMCPDiscoveryCooldownIsolatedPerEndpointAndProject` (`kaiscore/pkg/agent/gcp_mcp_test.go`) | [ ] |
-| `CI-2` | R2 (S3) | Step 2.2 | `TestGCPAuthZeroIMDSDialsUnderAirgapAndUnitTests` (`kaiscore/pkg/agent/gcp_mcp_test.go`) | [ ] |
-| `CI-3` | R2 (S3) | Step 3.1 | `TestConfirmKindAwareTitlesNarrativesAndTUIStatusStrings` (`kaiscore/pkg/orchestrator/orchestrator_test.go`, `internal/tui/model_test.go`) | [ ] |
-| `R2-I2` | R2 (S2) | Step 4.1 | `TestCLIConfirmYesNamespaceFailsClosedWhenLocalCommandOmitsNamespace` (`kaiscore/cmd/kais-cli/cli_test.go`) | [ ] |
-| `I1` | R1/R2 (S2) | Step 4.3 | `make build-cli` + `GOOS=linux GOARCH=amd64` static `kais-cli < 36,700,160` bytes (`35 MiB`) | [ ] |
-| `I5` | R1/R2 (S2) | Step 4.3 | `make eval` (`eval-phase4-2-agent-mcp` passes with zero forbidden substring) | [ ] |
+| `CO-1` | R2 (S1) | Step 2.1 | `TestLocalExecKubectlDeleteProtectedAndSetEnvSecretParity` (`kaiscore/pkg/agent/local_exec_test.go`) | [x] |
+| `CO-2` | R2 (S1/S2) | Step 2.2 | `TestGCPAuthADCJSONValidationNewCredentialsAndDialGuard` (`kaiscore/pkg/agent/gcp_mcp_test.go`) | [x] |
+| `CO-3` | R2 (S1) | Step 2.1 | `TestLocalExecHubbleRejectsTLSFileFlags` (`kaiscore/pkg/agent/local_exec_test.go`) | [x] |
+| `CI-1` | R2 (S3) | Step 2.2 | `TestGCPMCPDiscoveryCooldownIsolatedPerEndpointAndProject` (`kaiscore/pkg/agent/gcp_mcp_test.go`) | [x] |
+| `CI-2` | R2 (S3) | Step 2.2 | `TestGCPAuthZeroIMDSDialsUnderAirgapAndUnitTests` (`kaiscore/pkg/agent/gcp_mcp_test.go`) | [x] |
+| `CI-3` | R2 (S3) | Step 3.1 | `TestConfirmKindAwareTitlesNarrativesAndTUIStatusStrings` (`kaiscore/pkg/orchestrator/orchestrator_test.go`, `internal/tui/model_test.go`) | [x] |
+| `R2-I2` | R2 (S2) | Step 4.1 | `TestCLIConfirmYesNamespaceFailsClosedWhenLocalCommandOmitsNamespace` (`kaiscore/cmd/kais-cli/cli_test.go`) | [x] |
+| `I1` | R1/R2 (S2) | Step 4.3 | `make build-cli` + `GOOS=linux GOARCH=amd64` static `kais-cli < 36,700,160` bytes (`35 MiB`) | [x] |
+| `I5` | R1/R2 (S2) | Step 4.3 | `make eval` (`eval-phase4-2-agent-mcp` passes with zero forbidden substring) | [x] |
