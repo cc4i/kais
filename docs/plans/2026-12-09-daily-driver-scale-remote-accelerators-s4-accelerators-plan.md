@@ -1,7 +1,8 @@
 ---
 slug: daily-driver-scale-remote-accelerators
 kind: plan
-status: in-progress
+status: shipped
+shipped: f87638f
 parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-design.md
 ---
 
@@ -11,7 +12,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelera
 **Linked Intent**: [`docs/intent/2026-12-08-daily-driver-scale-remote-accelerators-intent.md`](../intent/2026-12-08-daily-driver-scale-remote-accelerators-intent.md)  
 **Author**: @s4-architect  
 **Date**: 2026-12-09  
-**Status**: `in-progress` (promoted per Milestone 019 authorization)
+**Status**: `shipped` (`f87638f`)
 
 ---
 
@@ -103,9 +104,9 @@ Every wave follows strict Behavioral TDD (`Red -> Green -> Refactor -> make veri
 - [x] **3C (`internal/tui`)**: 14 `commandSpecs` + `:dash accel`, `FormatPaneTitle` + `normalizeResourceTitleBase`, cell roles, graph tiers, `renderPerformanceAccelCard` + `extractPerformanceCopy`.
 
 ### Wave 4: CLI, Eval Manifest Lock, Binary Budget & Final Gate
-- [ ] **4.1 (`cmd/kais-cli`)**: `accel`, `gpu`, `tpu`, `dash accel`, 11 AI CRD subcommands, `perf` accel rows, `cli_test.go` (`17 -> 21`).
-- [ ] **4.2 (`evals/`)**: Update `evals/eval-config.json` + regenerate `evals/manifest.json` (`CO-5`).
-- [ ] **4.3 (Full Gate)**: `make verify && make eval && make check-bands && make build-cli` (verify `bin/kais-cli < 36,700,160` bytes) + independent read-only verifier audit.
+- [x] **4.1 (`cmd/kais-cli`)**: `accel`, `gpu`, `tpu`, `dash accel`, 11 AI CRD subcommands, `perf` accel rows, `cli_test.go` (`17 -> 21`).
+- [x] **4.2 (`evals/`)**: Update `evals/eval-config.json` + regenerate `evals/manifest.json` (`CO-5`).
+- [x] **4.3 (Full Gate)**: `make verify && make eval && make check-bands && make build-cli` (verify `bin/kais-cli < 36,700,160` bytes) + independent read-only verifier audit.
 
 ---
 
