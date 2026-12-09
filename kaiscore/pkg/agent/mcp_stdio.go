@@ -292,7 +292,7 @@ func (ts *stdioMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error)
 		cleanDesc := ts.redactor.ScrubString(mt.Description)
 		var cleanSchema any
 		if mt.InputSchema != nil {
-			cleanSchema = deepScrubValue(mt.InputSchema, ts.scrubber, ts.redactor)
+			cleanSchema = deepScrubJSONSchema(mt.InputSchema, ts.scrubber, ts.redactor)
 		}
 		decl := &genai.FunctionDeclaration{
 			Name:        exposedName,

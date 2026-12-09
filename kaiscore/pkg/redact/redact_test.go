@@ -562,3 +562,22 @@ func TestStripANSIRemovesEscapeSequencesAndControls(t *testing.T) {
 		t.Fatalf("StripANSI = %q, want %q", got, want)
 	}
 }
+
+func TestIsSensitiveKeyExemptsPaginationAndSchemaKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, safeKey := range []string{
+		"pageToken", "page_token", "nextPageToken", "next_page_token",
+		"continuationToken", "continuation_token", "secretName", "secretKeyRef",
+		"automountServiceAccountToken",
+	} {
+		if redact.IsSensitiveKey(safeKey) {
+			t.Errorf("IsSensitiveKey(%q) = true, want false", safeKey)
+		}
+	}
+	for _, secretKey := range []string{"token", "accessToken", "refresh_token", "apiKey", "password", "client_secret", "authorization"} {
+		if !redact.IsSensitiveKey(secretKey) {
+			t.Errorf("IsSensitiveKey(%q) = false, want true", secretKey)
+		}
+	}
+}

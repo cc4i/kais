@@ -203,7 +203,7 @@ func (d *DirectReader) GetFlows(ctx context.Context, q engine.FlowQuery) (*engin
 	var creds credentials.TransportCredentials
 	if useTLS {
 		var tlsErr error
-		creds, tlsErr = d.buildHubbleTLSCredentials(ctx, hubbleCfg, relayNS, usedAutoPF && remoteSvcPort == 443)
+		creds, tlsErr = d.buildHubbleTLSCredentials(ctx, hubbleCfg, relayNS, usedAutoPF, usedAutoPF && remoteSvcPort == 443)
 		if tlsErr != nil {
 			return &engine.FlowSnapshot{
 				Available:      false,
@@ -474,6 +474,7 @@ func (d *DirectReader) buildHubbleTLSCredentials(
 	ctx context.Context,
 	cfg config.HubbleRemoteConfig,
 	relayNS string,
+	usedAutoPF bool,
 	allowImplicitAutoCerts bool,
 ) (credentials.TransportCredentials, error) {
 	tlsCfg := &tls.Config{
@@ -519,10 +520,7 @@ func (d *DirectReader) buildHubbleTLSCredentials(
 			}
 			tlsCfg.Certificates = []tls.Certificate{pair}
 		}
-		return credentials.NewTLS(tlsCfg), nil
-	}
-
-	if cfg.AutoCerts || allowImplicitAutoCerts {
+	} else if cfg.AutoCerts || allowImplicitAutoCerts {
 		pool, pair, hasPair, err := d.loadHubbleClientCertsFromSecret(ctx, relayNS)
 		if err != nil {
 			if cfg.AutoCerts {
@@ -535,6 +533,46 @@ func (d *DirectReader) buildHubbleTLSCredentials(
 			if hasPair {
 				tlsCfg.Certificates = []tls.Certificate{pair}
 			}
+		}
+	}
+
+	// When auto-port-forwarding to 127.0.0.1:<port> without an explicit serverName,
+	// verify the peer certificate chain strictly against canonical in-cluster Hubble
+	// Relay DNS SANs (never against IP 127.0.0.1, which cluster certs omit).
+	if usedAutoPF && tlsCfg.ServerName == "" && !cfg.InsecureSkipVerify && strings.TrimSpace(relayNS) != "" {
+		ns := strings.TrimSpace(relayNS)
+		canonicalDNS := []string{
+			fmt.Sprintf("hubble-relay.%s.svc.cluster.local", ns),
+			fmt.Sprintf("hubble-relay.%s.svc", ns),
+			fmt.Sprintf("hubble-relay.%s.hubble-relay.cilium.io", ns),
+			"ui.hubble-relay.cilium.io",
+		}
+		tlsCfg.ServerName = canonicalDNS[0]
+		roots := tlsCfg.RootCAs
+		tlsCfg.InsecureSkipVerify = true //nolint:gosec // custom VerifyConnection enforces full x509 chain + canonical Hubble DNS SAN verification
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("hubble-relay presented no TLS peer certificates")
+			}
+			inters := x509.NewCertPool()
+			for _, cert := range cs.PeerCertificates[1:] {
+				inters.AddCert(cert)
+			}
+			var lastErr error
+			for _, dnsName := range canonicalDNS {
+				opts := x509.VerifyOptions{
+					Roots:         roots,
+					Intermediates: inters,
+					DNSName:       dnsName,
+					KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				}
+				if _, err := cs.PeerCertificates[0].Verify(opts); err == nil {
+					return nil
+				} else {
+					lastErr = err
+				}
+			}
+			return lastErr
 		}
 	}
 

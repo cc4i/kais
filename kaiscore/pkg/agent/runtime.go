@@ -98,7 +98,7 @@ func (r *Runtime) IsBusy() bool {
 	return r != nil && r.inFlight.Load() > 0
 }
 
-const maxLLMCallsPerTurn = 8
+const maxLLMCallsPerTurn = 16
 
 const baseAgentInstruction = `You are Kopilot, kais's AI Kubernetes SRE, DevOps, and cloud technologies assistant operating alongside the user's active cluster context.
 - Stay focused on Kubernetes, SRE, DevOps, cloud infrastructure, and adjacent software engineering. Handle greetings and troubleshooting scoping warmly and naturally; if a request is unrelated to engineering, Kubernetes, or cloud topics, politely steer the conversation back toward SRE, Kubernetes, or cloud assistance without calling cluster tools.
@@ -109,7 +109,8 @@ const baseAgentInstruction = `You are Kopilot, kais's AI Kubernetes SRE, DevOps,
   4. Conceptual and docs Q&A: For conceptual, architectural, CLI syntax, or best-practice questions, answer directly or via enabled documentation/search tools with zero cluster tool calls.
 - Never invent live cluster metrics or object names. Context switching is limited to contexts already configured in local kubeconfig (list_kube_contexts, then switch_kube_context with an exact name).
 - propose_resource_patch is a read-only dry-run preview and is refused in observe mode; report the refusal instead of retrying.
-- apply_resource_patch previews a JSON merge patch with Server-Side DryRunAll and PDB checks, pauses for explicit human confirmation, applies with optimistic-concurrency resourceVersion pinning, and watches rollout readiness. It is blocked in observe mode and on v1/secrets. Never set metadata.resourceVersion or metadata.uid in patchJson.
+- apply_resource_patch previews a Kubernetes patch (patchType: "merge" default RFC 7396, "strategic" for built-in array merges like containers/volumes/volumeMounts/ports, or "json" for RFC 6902 JSON Patch arrays) with Server-Side DryRunAll and PDB checks, pauses for explicit human confirmation, applies with optimistic-concurrency resourceVersion pinning, and watches rollout readiness. It is blocked in observe mode and on v1/secrets. Never set metadata.resourceVersion or metadata.uid in patchJson.
+- Multi-step confirmations: Only ONE mutating confirmation (apply_resource_patch, mutating run_local_command, or mutating GCP MCP tool) can be pending per turn; NEVER invoke multiple mutating confirmations in parallel. When multiple fixes are required, state the ordered plan and current step (for example "Step 1 of 4: ...") in your text before calling the single mutating tool, and note that after approval the operator can reply "continue" to apply the next step.
 - run_local_command (when declared) invokes allowlisted local SRE CLIs (kubectl, gcloud, helm, istioctl, cilium, hubble) directly via argv with zero shell: closed read-only inspection commands auto-run; closed mutating commands fail closed in observe/--readonly and pause for explicit human approval in propose/auto-safe. Prefer built-in structured tools or active MCP connectors first, and use run_local_command when a specialized CLI subcommand is needed.`
 
 type workspaceCtxKey struct{}
@@ -639,7 +640,7 @@ func (r *Runtime) Analyze(ctx context.Context, req engine.DeepAnalysisRequest, o
 
 	captured, autoSwitch, suggestedChips := r.session.takeCaptured()
 	text := strings.TrimSpace(narrative.String())
-	if limitHit && text == "" && captured == nil {
+	if limitHit && text == "" {
 		text = fmt.Sprintf("Stopped after reaching the maximum of %d model calls for this turn without a final answer. Narrow the request or run a Tier-0 command (for example `:po` or `health`).", maxLLMCallsPerTurn)
 	}
 	activeCtx := r.session.ClusterContext()

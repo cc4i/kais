@@ -734,7 +734,7 @@ func (ts *streamableMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, e
 		cleanDesc := truncateUTF8Bytes(redact.StripANSI(ts.redactor.ScrubString(mt.Description)), maxMCPToolDescBytes, "...")
 		var cleanSchema any
 		if mt.InputSchema != nil {
-			cleanSchema = capMCPToolSchema(deepScrubValue(mt.InputSchema, ts.scrubber, ts.redactor))
+			cleanSchema = capMCPToolSchema(deepScrubJSONSchema(mt.InputSchema, ts.scrubber, ts.redactor))
 		}
 		decl := &genai.FunctionDeclaration{
 			Name:        exposedName,

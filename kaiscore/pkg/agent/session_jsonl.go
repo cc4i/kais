@@ -901,7 +901,7 @@ func scrubMapInPlace(m map[string]any, scrubber *redact.Scrubber) {
 		v := m[k]
 		cleanKey := scrubStr(k)
 		sensitive := redact.IsSensitiveKey(k) || redact.IsSensitiveKey(cleanKey)
-		cleaned := scrubValueWith(v, scrubStr, false, sensitive)
+		cleaned := scrubValueWithOpts(v, scrubStr, false, sensitive, true)
 		if cleanKey != k {
 			delete(m, k)
 		}
@@ -921,7 +921,25 @@ func deepScrubValue(v any, scrubber *redact.Scrubber, exact *mcpSecretRedactor) 
 		}
 		return scrubTextFull(s, scrubber)
 	}
-	return scrubValueWith(v, scrubStr, true, false)
+	return scrubValueWithOpts(v, scrubStr, true, false, true)
+}
+
+// deepScrubJSONSchema returns a deep-cloned scrubbed copy of a JSON Schema descriptor
+// (such as an MCP tool's inputSchema). It scrubs secret patterns and exact tokens inside
+// all string fields (e.g. descriptions, defaults, titles) without letting property names
+// like "pageToken", "secretName", or "kmsKeyName" force-redact structural schema fields
+// like "type": "string".
+func deepScrubJSONSchema(v any, scrubber *redact.Scrubber, exact *mcpSecretRedactor) any {
+	if scrubber == nil && exact == nil {
+		return v
+	}
+	scrubStr := func(s string) string {
+		if exact != nil {
+			return exact.ScrubString(s)
+		}
+		return scrubTextFull(s, scrubber)
+	}
+	return scrubValueWithOpts(v, scrubStr, true, false, false)
 }
 
 // scrubValue returns a scrubbed copy (or in-place scrubbed value) of v covering strings,
@@ -930,10 +948,10 @@ func scrubValue(v any, scrubber *redact.Scrubber) any {
 	if scrubber == nil {
 		return v
 	}
-	return scrubValueWith(v, func(s string) string { return scrubTextFull(s, scrubber) }, false, false)
+	return scrubValueWithOpts(v, func(s string) string { return scrubTextFull(s, scrubber) }, false, false, true)
 }
 
-func scrubValueWith(v any, scrubStr func(string) string, clone, forceRedact bool) any {
+func scrubValueWithOpts(v any, scrubStr func(string) string, clone, forceRedact, checkSensitiveKeys bool) any {
 	switch tv := v.(type) {
 	case nil:
 		return nil
@@ -970,11 +988,11 @@ func scrubValueWith(v any, scrubStr func(string) string, clone, forceRedact bool
 		for _, k := range keys {
 			val := tv[k]
 			ck := scrubStr(k)
-			sensitive := forceRedact || redact.IsSensitiveKey(k) || redact.IsSensitiveKey(ck)
+			sensitive := forceRedact || (checkSensitiveKeys && (redact.IsSensitiveKey(k) || redact.IsSensitiveKey(ck)))
 			if !clone && ck != k {
 				delete(out, k)
 			}
-			out[ck] = scrubValueWith(val, scrubStr, clone, sensitive)
+			out[ck] = scrubValueWithOpts(val, scrubStr, clone, sensitive, checkSensitiveKeys)
 		}
 		return out
 	case []any:
@@ -983,13 +1001,13 @@ func scrubValueWith(v any, scrubStr func(string) string, clone, forceRedact bool
 			out = make([]any, len(tv))
 		}
 		for i, item := range tv {
-			out[i] = scrubValueWith(item, scrubStr, clone, forceRedact)
+			out[i] = scrubValueWithOpts(item, scrubStr, clone, forceRedact, checkSensitiveKeys)
 		}
 		return out
 	case []string:
 		out := make([]string, len(tv))
 		for i, s := range tv {
-			out[i] = scrubValueWith(s, scrubStr, clone, forceRedact).(string)
+			out[i] = scrubValueWithOpts(s, scrubStr, clone, forceRedact, checkSensitiveKeys).(string)
 		}
 		return out
 	case []map[string]any:
@@ -998,13 +1016,13 @@ func scrubValueWith(v any, scrubStr func(string) string, clone, forceRedact bool
 			out = make([]map[string]any, len(tv))
 		}
 		for i, item := range tv {
-			out[i] = scrubValueWith(item, scrubStr, clone, forceRedact).(map[string]any)
+			out[i] = scrubValueWithOpts(item, scrubStr, clone, forceRedact, checkSensitiveKeys).(map[string]any)
 		}
 		return out
 	case [][]string:
 		out := make([][]string, len(tv))
 		for i, row := range tv {
-			out[i] = scrubValueWith(row, scrubStr, clone, forceRedact).([]string)
+			out[i] = scrubValueWithOpts(row, scrubStr, clone, forceRedact, checkSensitiveKeys).([]string)
 		}
 		return out
 	}
@@ -1014,7 +1032,7 @@ func scrubValueWith(v any, scrubStr func(string) string, clone, forceRedact bool
 	case reflect.Slice, reflect.Array:
 		out := make([]any, rv.Len())
 		for i := range rv.Len() {
-			out[i] = scrubValueWith(rv.Index(i).Interface(), scrubStr, true, forceRedact)
+			out[i] = scrubValueWithOpts(rv.Index(i).Interface(), scrubStr, true, forceRedact, checkSensitiveKeys)
 		}
 		return out
 	case reflect.Map, reflect.Struct, reflect.Pointer, reflect.Interface:
@@ -1029,7 +1047,7 @@ func scrubValueWith(v any, scrubStr func(string) string, clone, forceRedact bool
 		if err := json.Unmarshal(b, &generic); err != nil {
 			return redactedValue
 		}
-		return scrubValueWith(generic, scrubStr, true, forceRedact)
+		return scrubValueWithOpts(generic, scrubStr, true, forceRedact, checkSensitiveKeys)
 	default:
 		if forceRedact {
 			return redactedValue

@@ -145,7 +145,8 @@ func isExactRedactedToken(val string) bool {
 func isNonSecretSchemaKey(key string) bool {
 	k := strings.Trim(strings.TrimLeft(strings.TrimSpace(key), "-"), `"`)
 	switch strings.ToLower(k) {
-	case "automountserviceaccounttoken", "secretname", "secretkeyref", "configmapkeyref", "topologykey":
+	case "automountserviceaccounttoken", "secretname", "secretkeyref", "configmapkeyref", "topologykey",
+		"pagetoken", "page_token", "nextpagetoken", "next_page_token", "continuationtoken", "continuation_token":
 		return true
 	default:
 		return false
@@ -340,8 +341,12 @@ func (s *Scrubber) HasUnredactedSecret(in string) bool {
 	return s.ScrubText(in) != in
 }
 
-// IsSensitiveKey reports whether a map or env key name matches credential patterns.
+// IsSensitiveKey reports whether a map or env key name matches credential patterns,
+// excluding non-secret K8s/API schema and pagination cursor keys.
 func IsSensitiveKey(key string) bool {
+	if isNonSecretSchemaKey(key) {
+		return false
+	}
 	return reSensitiveKeyName.MatchString(key)
 }
 

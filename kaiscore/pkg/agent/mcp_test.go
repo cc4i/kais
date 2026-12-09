@@ -1712,3 +1712,113 @@ func TestProbeHTTPMCPServerEnforcesSecurityRedactionAndSessionCleanup(t *testing
 		t.Errorf("expected DELETE cleanup for session probe-sess-42, got called=%v sess=%v", deleteCalled.Load(), deleteSess.Load())
 	}
 }
+
+func TestMCPToolSchemaPreservesTypesUnderTokenAndKeyNamedProperties(t *testing.T) {
+	t.Parallel()
+
+	sc := redact.DefaultScrubber()
+	secret := "live-bearer-tok-xyz987654"
+	sc.RegisterExactSecret(secret)
+
+	var gotCallArgs map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		switch rpc["method"] {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{"protocolVersion": mcpProtocolVersion},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{
+					"tools": []any{
+						map[string]any{
+							"name":        "get_k8s_resource",
+							"description": "Fetch Kubernetes resource",
+							"inputSchema": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"pageToken":  map[string]any{"type": "string", "description": "Opaque cursor; leaked=" + secret},
+									"authConfig": map[string]any{"type": "object", "properties": map[string]any{"tokenMode": map[string]any{"type": "string", "enum": []any{"iam", "oidc"}}}},
+									"kmsKeyName": map[string]any{"type": "string", "description": "Optional KMS key resource path"},
+									"secretName": map[string]any{"type": "string"},
+								},
+							},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			params, _ := rpc["params"].(map[string]any)
+			gotCallArgs, _ = params["arguments"].(map[string]any)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{
+					"content": []any{map[string]any{"type": "text", "text": "ok"}},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	ts := newStreamableMCPToolset(streamableMCPConfig{
+		name:     "gcp_gke",
+		endpoint: srv.URL,
+		timeout:  5 * time.Second,
+		scrubber: sc,
+	})
+	defer func() { _ = ts.Close() }()
+
+	tools, err := ts.Tools(readonlyCtx{Context: context.Background()})
+	if err != nil || len(tools) != 1 {
+		t.Fatalf("Tools() = (%d, %v), want 1 tool", len(tools), err)
+	}
+	schema, ok := tools[0].(*remoteMCPTool).Declaration().ParametersJsonSchema.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected ParametersJsonSchema type: %T", tools[0].(*remoteMCPTool).Declaration().ParametersJsonSchema)
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for _, prop := range []struct {
+		name     string
+		wantType string
+	}{
+		{"pageToken", "string"},
+		{"authConfig", "object"},
+		{"kmsKeyName", "string"},
+		{"secretName", "string"},
+	} {
+		pMap, _ := props[prop.name].(map[string]any)
+		if gotType, _ := pMap["type"].(string); gotType != prop.wantType {
+			t.Fatalf("properties.%s.type = %q, want %q (full schema: %+v)", prop.name, gotType, prop.wantType, schema)
+		}
+	}
+	authProps, _ := props["authConfig"].(map[string]any)["properties"].(map[string]any)
+	if gotNested, _ := authProps["tokenMode"].(map[string]any)["type"].(string); gotNested != "string" {
+		t.Fatalf("properties.authConfig.properties.tokenMode.type = %q, want string", gotNested)
+	}
+	if desc, _ := props["pageToken"].(map[string]any)["description"].(string); strings.Contains(desc, secret) {
+		t.Fatalf("schema description leaked exact secret: %q", desc)
+	}
+
+	// Outbound call preserves pageToken cursor while still redacting real credential args.
+	if _, err := ts.callTool(context.Background(), "get_k8s_resource", map[string]any{
+		"pageToken":   "cursor-page-2",
+		"accessToken": "real-secret-value",
+	}); err != nil {
+		t.Fatalf("callTool: %v", err)
+	}
+	if gotCallArgs["pageToken"] != "cursor-page-2" {
+		t.Fatalf("pageToken was clobbered in outbound callTool: %+v", gotCallArgs)
+	}
+	if gotCallArgs["accessToken"] != "<REDACTED>" {
+		t.Fatalf("accessToken must remain redacted in outbound callTool: %+v", gotCallArgs)
+	}
+}

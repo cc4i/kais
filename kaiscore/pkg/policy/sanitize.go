@@ -88,12 +88,29 @@ func SanitizeYAMLForAudit(gvr engine.GVR, yamlText string, scrubber *redact.Scru
 	return SanitizeManifestForAudit(gvr, obj, scrubber)
 }
 
-// ScrubPatchForAudit structurally scrubs a JSON patch without stripping metadata or status
-// and serializes compact JSON with HTML escaping disabled. Malformed or non-object JSON
-// is normalized to "{}".
+// ScrubPatchForAudit structurally scrubs a JSON patch (object merge/strategic patch or
+// RFC 6902 JSON Patch array) without stripping metadata or status and serializes compact
+// JSON with HTML escaping disabled. Malformed JSON is normalized to "{}".
 func ScrubPatchForAudit(gvr engine.GVR, patch []byte, scrubber *redact.Scrubber) string {
 	if scrubber == nil {
 		scrubber = redact.DefaultScrubber()
+	}
+	trimmed := bytes.TrimSpace(patch)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		ops, err := decodeJSONPatchOps(trimmed)
+		if err != nil {
+			return "{}"
+		}
+		for _, op := range ops {
+			if val, hasVal := op["value"]; hasVal {
+				op["value"] = sanitizeAnyValue(val, gvr, scrubber)
+			}
+		}
+		out, err := encodeJSONNoEscape(ops)
+		if err != nil {
+			return "{}"
+		}
+		return string(out)
 	}
 	obj, err := decodeJSONObject(patch)
 	if err != nil || obj == nil {
@@ -107,17 +124,95 @@ func ScrubPatchForAudit(gvr engine.GVR, patch []byte, scrubber *redact.Scrubber)
 	return string(out)
 }
 
-// PatchHasStructuralSecret reports whether a JSON object patch carries unredacted credentials.
-// RFC 7396 null tombstones and already-redacted "<REDACTED" markers are not flagged as secrets.
+// PatchHasStructuralSecret reports whether a JSON object or RFC 6902 JSON Patch array
+// carries unredacted credentials. RFC 7396 null tombstones and "<REDACTED" markers are ignored.
 func PatchHasStructuralSecret(gvr engine.GVR, patch []byte, scrubber *redact.Scrubber) (bool, error) {
 	if scrubber == nil {
 		scrubber = redact.DefaultScrubber()
+	}
+	trimmed := bytes.TrimSpace(patch)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		ops, err := decodeJSONPatchOps(trimmed)
+		if err != nil {
+			return false, err
+		}
+		for _, op := range ops {
+			pathStr, _ := op["path"].(string)
+			val, hasVal := op["value"]
+			if !hasVal || val == nil {
+				continue
+			}
+			// Check if JSON pointer targets a sensitive key (e.g. /data/apiKey or /spec/.../password).
+			if segs := strings.Split(strings.Trim(pathStr, "/"), "/"); len(segs) > 0 {
+				lastSeg := segs[len(segs)-1]
+				if redact.IsSensitiveKey(lastSeg) {
+					if s, ok := val.(string); ok && strings.TrimSpace(s) != "" && !strings.Contains(s, "<REDACTED") {
+						return true, nil
+					}
+				}
+			}
+			if valueHasStructuralSecret(val, gvr, scrubber) {
+				return true, nil
+			}
+		}
+		return false, nil
 	}
 	obj, err := decodeJSONObject(patch)
 	if err != nil {
 		return false, err
 	}
 	return objectHasStructuralSecret(obj, gvr, scrubber), nil
+}
+
+func decodeJSONPatchOps(patch []byte) ([]map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(patch))
+	dec.UseNumber()
+	var ops []map[string]any
+	if err := dec.Decode(&ops); err != nil {
+		return nil, fmt.Errorf("decode JSON patch array: %w", err)
+	}
+	if ops == nil {
+		return nil, errors.New("JSON patch array must not be null")
+	}
+	return ops, nil
+}
+
+func sanitizeAnyValue(v any, gvr engine.GVR, scrubber *redact.Scrubber) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		sanitizeObjectInPlace(tv, gvr, scrubber)
+		return tv
+	case []any:
+		for i, item := range tv {
+			tv[i] = sanitizeAnyValue(item, gvr, scrubber)
+		}
+		return tv
+	case string:
+		return scrubber.ScrubText(scrubber.ScrubInlineKV(tv))
+	default:
+		return v
+	}
+}
+
+func valueHasStructuralSecret(v any, gvr engine.GVR, scrubber *redact.Scrubber) bool {
+	switch tv := v.(type) {
+	case map[string]any:
+		return objectHasStructuralSecret(tv, gvr, scrubber)
+	case []any:
+		for _, item := range tv {
+			if valueHasStructuralSecret(item, gvr, scrubber) {
+				return true
+			}
+		}
+		return false
+	case string:
+		if strings.TrimSpace(tv) == "" || strings.Contains(tv, "<REDACTED") {
+			return false
+		}
+		return scrubber.HasExplicitSecret(tv) || scrubber.ScrubInlineKV(tv) != tv
+	default:
+		return false
+	}
 }
 
 // YAMLHasStructuralSecret inspects raw single-document YAML (prior to metadata stripping)
@@ -220,30 +315,83 @@ func scrubUnifiedDiff(diff string, scrubber *redact.Scrubber) string {
 	return strings.Join(lines, "\n")
 }
 
+// computeLineDiff computes an ordered LCS line diff so swapped/reordered YAML lines
+// (such as swapped container port names) always surface accurate "-" and "+" hunks.
 func computeLineDiff(before, after string) string {
 	bLines := strings.Split(before, "\n")
 	aLines := strings.Split(after, "\n")
-	aSet := make(map[string]int, len(aLines))
-	for _, l := range aLines {
-		aSet[l]++
+	prefix := 0
+	for prefix < len(bLines) && prefix < len(aLines) && bLines[prefix] == aLines[prefix] {
+		prefix++
 	}
-	var out strings.Builder
-	for _, l := range bLines {
-		if aSet[l] > 0 {
-			aSet[l]--
-		} else if l != "" {
-			out.WriteString("- " + l + "\n")
+	bEnd, aEnd := len(bLines), len(aLines)
+	for bEnd > prefix && aEnd > prefix && bLines[bEnd-1] == aLines[aEnd-1] {
+		bEnd--
+		aEnd--
+	}
+	bMid := bLines[prefix:bEnd]
+	aMid := aLines[prefix:aEnd]
+	m, n := len(bMid), len(aMid)
+	if m == 0 && n == 0 {
+		return ""
+	}
+	const maxLCSCells = 2_000_000
+	if m*n > maxLCSCells {
+		var out strings.Builder
+		for _, l := range bMid {
+			if l != "" {
+				out.WriteString("- " + l + "\n")
+			}
+		}
+		for _, l := range aMid {
+			if l != "" {
+				out.WriteString("+ " + l + "\n")
+			}
+		}
+		return out.String()
+	}
+
+	dp := make([]int, (m+1)*(n+1))
+	stride := n + 1
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if bMid[i] == aMid[j] {
+				dp[i*stride+j] = dp[(i+1)*stride+(j+1)] + 1
+			} else if dp[(i+1)*stride+j] >= dp[i*stride+(j+1)] {
+				dp[i*stride+j] = dp[(i+1)*stride+j]
+			} else {
+				dp[i*stride+j] = dp[i*stride+(j+1)]
+			}
 		}
 	}
-	bRem := make(map[string]int, len(bLines))
-	for _, l := range bLines {
-		bRem[l]++
+
+	var out strings.Builder
+	i, j := 0, 0
+	for i < m && j < n {
+		switch {
+		case bMid[i] == aMid[j]:
+			i++
+			j++
+		case dp[(i+1)*stride+j] >= dp[i*stride+(j+1)]:
+			if bMid[i] != "" {
+				out.WriteString("- " + bMid[i] + "\n")
+			}
+			i++
+		default:
+			if aMid[j] != "" {
+				out.WriteString("+ " + aMid[j] + "\n")
+			}
+			j++
+		}
 	}
-	for _, l := range aLines {
-		if bRem[l] > 0 {
-			bRem[l]--
-		} else if l != "" {
-			out.WriteString("+ " + l + "\n")
+	for ; i < m; i++ {
+		if bMid[i] != "" {
+			out.WriteString("- " + bMid[i] + "\n")
+		}
+	}
+	for ; j < n; j++ {
+		if aMid[j] != "" {
+			out.WriteString("+ " + aMid[j] + "\n")
 		}
 	}
 	return out.String()
@@ -303,11 +451,30 @@ func rfc7396DiffMap(live, before map[string]any) map[string]any {
 // InjectResourceVersion injects metadata.resourceVersion=expectedRV into a JSON object patch,
 // or strips metadata.resourceVersion (and empty metadata if stripping emptied it) when expectedRV == "".
 func InjectResourceVersion(patch []byte, expectedRV string) ([]byte, error) {
+	rv := strings.TrimSpace(expectedRV)
+	trimmed := bytes.TrimSpace(patch)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		ops, err := decodeJSONPatchOps(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		if rv == "" {
+			return encodeJSONNoEscape(ops)
+		}
+		testOp := map[string]any{
+			"op":    "test",
+			"path":  "/metadata/resourceVersion",
+			"value": rv,
+		}
+		pinned := make([]map[string]any, 0, len(ops)+1)
+		pinned = append(pinned, testOp)
+		pinned = append(pinned, ops...)
+		return encodeJSONNoEscape(pinned)
+	}
 	obj, err := decodeJSONObject(patch)
 	if err != nil {
 		return nil, err
 	}
-	rv := strings.TrimSpace(expectedRV)
 	rawMeta, hasMeta := obj["metadata"]
 	if hasMeta {
 		metaMap, ok := rawMeta.(map[string]any)

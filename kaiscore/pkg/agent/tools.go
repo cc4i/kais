@@ -243,7 +243,8 @@ type patchToolArgs struct {
 	Namespace string `json:"namespace,omitempty" jsonschema:"namespace; defaults to the workspace namespace"`
 	Resource  string `json:"resource" jsonschema:"resource kind, plural, or short name"`
 	Name      string `json:"name" jsonschema:"object name"`
-	PatchJSON string `json:"patchJson" jsonschema:"JSON merge patch document"`
+	PatchJSON string `json:"patchJson" jsonschema:"JSON patch document (object for merge/strategic; RFC 6902 array for json)"`
+	PatchType string `json:"patchType,omitempty" jsonschema:"patch strategy: merge (default RFC 7396), strategic (Strategic Merge Patch for built-in k8s array merges like containers/volumes/ports), or json (RFC 6902 JSON Patch array)"`
 }
 
 type dataplaneSignalsArgs struct {

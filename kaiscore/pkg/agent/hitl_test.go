@@ -46,10 +46,11 @@ type hitlClusterReader struct {
 	watchBlocks    chan struct{}
 	onWatchPoll    func(pollNum int)
 
-	dryRunCalls atomic.Int32
-	applyCalls  atomic.Int32
-	watchPolls  atomic.Int32
-	lastApplied []byte
+	dryRunCalls   atomic.Int32
+	applyCalls    atomic.Int32
+	watchPolls    atomic.Int32
+	lastApplied   []byte
+	lastApplyType engine.PatchType
 }
 
 func newHITLClusterReader() *hitlClusterReader {
@@ -217,10 +218,11 @@ func (r *hitlClusterReader) DryRunPatch(_ context.Context, gvr engine.GVR, ns, n
 	}, nil
 }
 
-func (r *hitlClusterReader) ApplyPatch(_ context.Context, gvr engine.GVR, ns, name string, patch []byte, _ engine.PatchType) (*engine.ResourceDoc, error) {
+func (r *hitlClusterReader) ApplyPatch(_ context.Context, gvr engine.GVR, ns, name string, patch []byte, pt engine.PatchType) (*engine.ResourceDoc, error) {
 	r.applyCalls.Add(1)
 	r.mu.Lock()
 	r.lastApplied = append([]byte(nil), patch...)
+	r.lastApplyType = pt
 	applyErr := r.applyErr
 	if applyErr == nil {
 		r.rv = "43"
@@ -1450,5 +1452,77 @@ func TestApplyResourcePatchThreeProviderHITLPauseResumeAndAbandonment(t *testing
 				h.checkTurn3(t, mode, reqs())
 			})
 		}
+	}
+}
+
+func TestApplyPatchSupportsStrategicAndJSONPatchTypes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		patchType string
+		wantType  engine.PatchType
+		patchJSON string
+		wantRVSub string
+	}{
+		{
+			name:      "strategic merge patch",
+			patchType: "strategic",
+			wantType:  engine.PatchStrategicMerge,
+			patchJSON: `{"spec":{"template":{"spec":{"volumes":[{"name":"audit-cache","emptyDir":{}}]}}}}`,
+			wantRVSub: `"resourceVersion":"42"`,
+		},
+		{
+			name:      "rfc6902 json patch",
+			patchType: "json",
+			wantType:  engine.PatchJSON,
+			patchJSON: `[{"op":"add","path":"/spec/template/spec/volumes/-","value":{"name":"audit-cache","emptyDir":{}}}]`,
+			wantRVSub: `{"op":"test","path":"/metadata/resourceVersion","value":"42"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			argsJSON, _ := json.Marshal(map[string]string{
+				"namespace": "prod",
+				"resource":  "deployments",
+				"name":      "api",
+				"patchJson": tc.patchJSON,
+				"patchType": tc.patchType,
+			})
+			oa := newHITLOpenAIServer(t, func(n int, _ map[string]any) map[string]any {
+				if n == 1 {
+					return oaApplyToolCall("call_pt_"+tc.patchType, string(argsJSON))
+				}
+				return oaTextMsg("done")
+			})
+			reader := newHITLClusterReader()
+			gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl")))
+			rt := newHITLRuntime(t, oa.srv.URL, gate, k8s.NewStaticContextManager("staging", k8s.StaticContext{Name: "staging", Reader: reader}), "")
+
+			p1, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+				Query:     "patch api",
+				Workspace: engine.WorkspaceState{ClusterContext: "staging", Namespace: "prod", PolicyMode: engine.PolicyPropose, SessionID: "sess-" + tc.patchType},
+			}, nil)
+			if err != nil || p1.PendingConfirmation == nil {
+				t.Fatalf("Turn 1 failed: (%+v, %v)", p1, err)
+			}
+			p2, err := rt.ConfirmPending(context.Background(), "sess-"+tc.patchType, engine.ConfirmationDecision{
+				ConfirmationID: p1.PendingConfirmation.ID,
+				Approved:       true,
+			}, nil)
+			if err != nil || p2.ConfirmOutcome != "applied" {
+				t.Fatalf("Turn 2 failed: (%+v, %v)", p2, err)
+			}
+			reader.mu.Lock()
+			gotPatch := string(reader.lastApplied)
+			gotType := reader.lastApplyType
+			reader.mu.Unlock()
+			if gotType != tc.wantType {
+				t.Fatalf("ApplyPatch type = %q, want %q", gotType, tc.wantType)
+			}
+			if !strings.Contains(gotPatch, tc.wantRVSub) {
+				t.Fatalf("ApplyPatch missing RV pin %q in %s", tc.wantRVSub, gotPatch)
+			}
+		})
 	}
 }

@@ -1809,3 +1809,225 @@ type customDiscHelper struct {
 }
 
 func (c *customDiscHelper) Discovery() k8s.DiscoverySource { return c.disc }
+
+func TestDiscoveryCoreV1PrecedenceOverMetricsAndQualifiedGVR(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/version":
+			_, _ = w.Write([]byte(`{"major":"1","minor":"32","gitVersion":"v1.32.2"}`))
+		case "/api":
+			_, _ = w.Write([]byte(`{
+				"kind":"APIGroupDiscoveryList","apiVersion":"apidiscovery.k8s.io/v2",
+				"items":[{
+					"metadata":{"name":""},
+					"versions":[{
+						"version":"v1",
+						"resources":[
+							{"resource":"pods","responseKind":{"version":"v1","kind":"Pod"},"scope":"Namespaced","verbs":["get","list","watch"],"shortNames":["po"]},
+							{"resource":"nodes","responseKind":{"version":"v1","kind":"Node"},"scope":"Cluster","verbs":["get","list","watch"],"shortNames":["no"]},
+							{"resource":"events","responseKind":{"version":"v1","kind":"Event"},"scope":"Namespaced","verbs":["get","list","watch"],"shortNames":["ev"]}
+						]
+					}]
+				}]
+			}`))
+		case "/apis":
+			_, _ = w.Write([]byte(`{
+				"kind":"APIGroupDiscoveryList","apiVersion":"apidiscovery.k8s.io/v2",
+				"items":[
+					{
+						"metadata":{"name":"metrics.k8s.io"},
+						"versions":[{
+							"version":"v1beta1",
+							"resources":[
+								{"resource":"pods","responseKind":{"group":"metrics.k8s.io","version":"v1beta1","kind":"PodMetrics"},"scope":"Namespaced","verbs":["get","list"]},
+								{"resource":"nodes","responseKind":{"group":"metrics.k8s.io","version":"v1beta1","kind":"NodeMetrics"},"scope":"Cluster","verbs":["get","list"]}
+							]
+						}]
+					},
+					{
+						"metadata":{"name":"events.k8s.io"},
+						"versions":[{
+							"version":"v1",
+							"resources":[
+								{"resource":"events","responseKind":{"group":"events.k8s.io","version":"v1","kind":"Event"},"scope":"Namespaced","verbs":["get","list","watch"],"shortNames":["ev"]}
+							]
+						}]
+					}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	reader, err := k8s.NewDirectReaderFromRESTConfigForTest(&rest.Config{Host: srv.URL}, "gke-precedence")
+	if err != nil {
+		t.Fatalf("NewDirectReaderFromRESTConfigForTest: %v", err)
+	}
+	defer reader.Close()
+
+	for _, tc := range []struct {
+		in   string
+		want engine.GVR
+	}{
+		{"pods", engine.GVRPods},
+		{"po", engine.GVRPods},
+		{"v1/pods", engine.GVRPods},
+		{"core/v1/pods", engine.GVRPods},
+		{"nodes", engine.GVRNodes},
+		{"events", engine.GVREvents},
+		{"pods.metrics.k8s.io", engine.GVR{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "pods"}},
+		{"metrics.k8s.io/v1beta1/pods", engine.GVR{Group: "metrics.k8s.io", Version: "v1beta1", Resource: "pods"}},
+		{"events.events.k8s.io", engine.GVR{Group: "events.k8s.io", Version: "v1", Resource: "events"}},
+	} {
+		got, err := reader.ResolveGVR(ctx, tc.in)
+		if err != nil {
+			t.Fatalf("ResolveGVR(%q) error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Errorf("ResolveGVR(%q) = %+v, want %+v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestHubbleAutoPFDefaultDNSServerNameVerifiesCertWithoutIPSAN(t *testing.T) {
+	t.Setenv("KAIS_HUBBLE_RELAY_ADDR", "")
+	ctx := context.Background()
+
+	// Build a server cert carrying ONLY the in-cluster DNS SAN (no 127.0.0.1 IP SAN),
+	// matching real GKE Dataplane V2 hubble-relay certificates.
+	bundle := generateTestHubbleMTLSBundleForDNS(t, "hubble-relay.gke-managed-dpv2-observability.svc.cluster.local")
+	hubbleAddr, stopHubble := startMockHubbleGRPC(t, bundle.serverTLS)
+	defer stopHubble()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/namespaces/gke-managed-dpv2-observability/services/hubble-relay":
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Service","metadata":{"name":"hubble-relay","namespace":"gke-managed-dpv2-observability"},"spec":{"ports":[{"name":"grpc","port":443}]}}`))
+		case r.URL.Path == "/api/v1/namespaces/gke-managed-dpv2-observability/secrets/hubble-relay-client-certs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Secret",
+				"metadata":   map[string]any{"name": "hubble-relay-client-certs", "namespace": "gke-managed-dpv2-observability"},
+				"data": map[string]any{
+					"ca.crt":  base64.StdEncoding.EncodeToString(bundle.caPEM),
+					"tls.crt": base64.StdEncoding.EncodeToString(bundle.clientCertPEM),
+					"tls.key": base64.StdEncoding.EncodeToString(bundle.clientKeyPEM),
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/selfsubjectaccessreviews"):
+			_, _ = w.Write([]byte(`{"status":{"allowed":true}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	reader, err := k8s.NewDirectReaderFromRESTConfigForTest(&rest.Config{Host: srv.URL}, "dpv2-default-sni")
+	if err != nil {
+		t.Fatalf("NewDirectReaderFromRESTConfigForTest: %v", err)
+	}
+	defer reader.Close()
+	pf := &fakePFManager{nextAddr: hubbleAddr}
+	reader.SetPortForwardManager(pf)
+	// Intentionally leave ServerName empty to test automatic canonical DNS SAN verification.
+	reader.SetHubbleConfig(config.HubbleRemoteConfig{
+		AutoPortForward: true,
+		AutoCerts:       true,
+	})
+
+	snap, err := reader.GetFlows(ctx, engine.FlowQuery{Namespace: "prod", Limit: 10})
+	if err != nil {
+		t.Fatalf("GetFlows default SNI auto-PF: %v", err)
+	}
+	if !snap.Available || snap.Source != "hubble-grpc+tls (auto-pf)" || len(snap.Flows) != 1 {
+		t.Fatalf("GetFlows default SNI auto-PF = %+v, want Available=true Source='hubble-grpc+tls (auto-pf)'", snap)
+	}
+}
+
+type testHubbleDNSBundle struct {
+	caPEM         []byte
+	clientCertPEM []byte
+	clientKeyPEM  []byte
+	serverTLS     *tls.Config
+}
+
+func generateTestHubbleMTLSBundleForDNS(t *testing.T, dnsSAN string) testHubbleDNSBundle {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("ca key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(10),
+		Subject:               pkix.Name{CommonName: "dpv2-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("ca cert: %v", err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	srvKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(11),
+		Subject:      pkix.Name{CommonName: dnsSAN},
+		DNSNames:     []string{dnsSAN},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("srv cert: %v", err)
+	}
+	srvKeyDER, _ := x509.MarshalECPrivateKey(srvKey)
+	srvCert, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: srvKeyDER}),
+	)
+	if err != nil {
+		t.Fatalf("srv keypair: %v", err)
+	}
+
+	cliKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	cliTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(12),
+		Subject:      pkix.Name{CommonName: "hubble-client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	cliDER, err := x509.CreateCertificate(rand.Reader, cliTmpl, caCert, &cliKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("cli cert: %v", err)
+	}
+	cliKeyDER, _ := x509.MarshalECPrivateKey(cliKey)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	return testHubbleDNSBundle{
+		caPEM:         caPEM,
+		clientCertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cliDER}),
+		clientKeyPEM:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: cliKeyDER}),
+		serverTLS: &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{srvCert},
+			ClientCAs:    pool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+		},
+	}
+}

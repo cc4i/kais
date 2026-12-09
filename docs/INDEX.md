@@ -83,6 +83,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-09-local-cli-exec-and-gcp-default-mcps-intent.md](intent/2026-12-09-local-cli-exec-and-gcp-default-mcps-intent.md) | intent | accepted | - |
 | [2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md](specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md) | spec | approved | - |
 | [2026-12-09-local-cli-exec-and-gcp-default-mcps-plan.md](plans/2026-12-09-local-cli-exec-and-gcp-default-mcps-plan.md) | plan | shipped | 89861d1 |
+| [2026-12-09-local-cli-exec-and-gcp-default-mcps-schema-scrub-fix-plan.md](plans/2026-12-09-local-cli-exec-and-gcp-default-mcps-schema-scrub-fix-plan.md) | plan | in-progress | - |
 
 ## phase0-kaiscore-foundation
 

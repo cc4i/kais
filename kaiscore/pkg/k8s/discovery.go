@@ -390,19 +390,25 @@ func (r *DiscoveryRegistry) ensureLoaded(ctx context.Context) error {
 		registerAliases := func(entry discoveredEntry, isGatewayAPI bool) {
 			resLower := strings.ToLower(entry.gvr.Resource)
 			grpLower := strings.ToLower(entry.gvr.Group)
+			isMetrics := grpLower == "metrics.k8s.io"
 			if grpLower != "" {
 				r.aliases[resLower+"."+grpLower] = entry.gvr
 			}
-			r.aliases[resLower] = entry.gvr
+			// Never let metrics.k8s.io/v1beta1 overwrite bare "pods"/"nodes" aliases.
+			if !isMetrics {
+				r.aliases[resLower] = entry.gvr
+			}
 			if entry.kind != "" {
 				r.aliases[strings.ToLower(entry.kind)] = entry.gvr
 			}
-			for _, sn := range entry.shortNames {
-				low := strings.ToLower(sn)
-				if low == "" || (isGatewayAPI && low == "gw") {
-					continue
+			if !isMetrics {
+				for _, sn := range entry.shortNames {
+					low := strings.ToLower(sn)
+					if low == "" || (isGatewayAPI && low == "gw") {
+						continue
+					}
+					r.aliases[low] = entry.gvr
 				}
-				r.aliases[low] = entry.gvr
 			}
 			if isGatewayAPI {
 				for _, alias := range gatewayAPIFamilyAliases(resLower) {
@@ -419,23 +425,30 @@ func (r *DiscoveryRegistry) ensureLoaded(ctx context.Context) error {
 			}
 		}
 
-		// Register non-GA priority groups first (preserving Istio gw and registering
-		// inference.networking.x-k8s.io before inference.networking.k8s.io), then register
-		// gateway.networking.k8s.io and GA inference.networking.k8s.io so GA unconditionally
-		// owns short aliases (gtw/gateway/gateways, infpool/inferencepool/inferencepools).
-		isPreferredGAGroup := func(group string) bool {
-			return strings.EqualFold(group, "gateway.networking.k8s.io") ||
-				strings.EqualFold(group, "inference.networking.k8s.io")
-		}
-		for _, k := range order {
-			entry := bestByGroupRes[k]
-			if !isPreferredGAGroup(entry.gvr.Group) {
-				registerAliases(entry, false)
+		// Register in ascending precedence tiers so Kubernetes Core (v1) and standard
+		// built-in API groups always own canonical bare names (pods, nodes, events,
+		// deployments, services, etc.), followed by GA extension APIs (Gateway API /
+		// InferencePool), above third-party/metrics/beta groups.
+		aliasTier := func(group string) int {
+			switch strings.ToLower(strings.TrimSpace(group)) {
+			case "":
+				return 3
+			case "apps", "batch", "networking.k8s.io", "policy", "autoscaling",
+				"storage.k8s.io", "rbac.authorization.k8s.io", "discovery.k8s.io",
+				"events.k8s.io", "coordination.k8s.io", "apiextensions.k8s.io":
+				return 2
+			case "gateway.networking.k8s.io", "inference.networking.k8s.io":
+				return 1
+			default:
+				return 0
 			}
 		}
-		for _, k := range order {
-			entry := bestByGroupRes[k]
-			if isPreferredGAGroup(entry.gvr.Group) {
+		for tier := 0; tier <= 3; tier++ {
+			for _, k := range order {
+				entry := bestByGroupRes[k]
+				if aliasTier(entry.gvr.Group) != tier {
+					continue
+				}
 				registerAliases(entry, strings.EqualFold(entry.gvr.Group, "gateway.networking.k8s.io"))
 			}
 		}
@@ -723,7 +736,9 @@ func (r *DiscoveryRegistry) PreferredGVR(ctx context.Context, candidates ...engi
 	return engine.GVR{}, false, nil
 }
 
-// ResolveGVR maps a kind, plural resource name, or k9s short alias to an engine.GVR.
+// ResolveGVR maps a kind, plural resource name, k9s short alias, or explicit
+// group/version/resource (e.g. "v1/pods", "core/v1/pods", "apps/v1/deployments")
+// to an engine.GVR.
 func (r *DiscoveryRegistry) ResolveGVR(ctx context.Context, kindOrShort string) (engine.GVR, error) {
 	if err := r.ensureLoaded(ctx); err != nil {
 		return engine.GVR{}, err
@@ -733,6 +748,39 @@ func (r *DiscoveryRegistry) ResolveGVR(ctx context.Context, kindOrShort string) 
 	defer r.mu.RUnlock()
 	if gvr, ok := r.aliases[key]; ok {
 		return gvr, nil
+	}
+	if strings.Contains(key, "/") {
+		parts := strings.Split(key, "/")
+		var group, version, res string
+		switch len(parts) {
+		case 2:
+			if parts[0] == "v1" {
+				group, version, res = "", "v1", parts[1]
+			}
+		case 3:
+			group, version, res = parts[0], parts[1], parts[2]
+			if group == "core" {
+				group = ""
+			}
+		}
+		if version != "" && res != "" {
+			// Match against canonical alias (supporting singular/short names like "v1/pod")
+			// or directly against server-discovered GVRs.
+			candidate := engine.GVR{Group: group, Version: version, Resource: res}
+			if r.available[candidate] {
+				return candidate, nil
+			}
+			lookupKey := res
+			if group != "" {
+				lookupKey = res + "." + group
+			}
+			if gvr, ok := r.aliases[lookupKey]; ok && strings.EqualFold(gvr.Group, group) && strings.EqualFold(gvr.Version, version) {
+				return gvr, nil
+			}
+			if gvr, ok := r.aliases[res]; ok && strings.EqualFold(gvr.Group, group) && strings.EqualFold(gvr.Version, version) {
+				return gvr, nil
+			}
+		}
 	}
 	return engine.GVR{}, fmt.Errorf("unknown kubernetes resource %q", kindOrShort)
 }

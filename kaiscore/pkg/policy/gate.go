@@ -116,7 +116,53 @@ func scrubPolicyError(err error, scrubber *redact.Scrubber) error {
 	}
 }
 
-func validateIncomingPatch(gvr engine.GVR, ns, name string, patch []byte, scrubber *redact.Scrubber, forbidRV bool) error {
+func validateIncomingPatch(gvr engine.GVR, ns, name string, patch []byte, patchType engine.PatchType, scrubber *redact.Scrubber, forbidRV bool) error {
+	if patchType == engine.PatchJSON {
+		ops, err := decodeJSONPatchOps(patch)
+		if err != nil {
+			return err
+		}
+		if len(ops) == 0 {
+			return errors.New("JSON patch array must contain at least one operation")
+		}
+		for _, op := range ops {
+			opName, _ := op["op"].(string)
+			pathStr, _ := op["path"].(string)
+			switch opName {
+			case "add", "remove", "replace", "test":
+			default:
+				return fmt.Errorf("unsupported JSON patch op %q (allowed: add, remove, replace, test)", opName)
+			}
+			if !strings.HasPrefix(pathStr, "/") {
+				return fmt.Errorf("JSON patch path %q must start with '/'", pathStr)
+			}
+			lowPath := strings.ToLower(pathStr)
+			switch {
+			case lowPath == "/metadata/uid" || strings.HasPrefix(lowPath, "/metadata/uid/"):
+				return errors.New("patch must not modify metadata.uid")
+			case lowPath == "/metadata/name" || strings.HasPrefix(lowPath, "/metadata/name/"):
+				return errors.New("patch must not modify metadata.name")
+			case lowPath == "/metadata/namespace" || strings.HasPrefix(lowPath, "/metadata/namespace/"):
+				return errors.New("patch must not modify metadata.namespace")
+			case lowPath == "/metadata/resourceversion" || strings.HasPrefix(lowPath, "/metadata/resourceversion/"):
+				if forbidRV || opName != "test" {
+					return errors.New("patch must not mutate metadata.resourceVersion")
+				}
+			}
+		}
+		if JSONContainsRedacted(patch) {
+			return errors.New("patch must not contain <REDACTED> placeholders")
+		}
+		hasSecret, err := PatchHasStructuralSecret(gvr, patch, scrubber)
+		if err != nil {
+			return err
+		}
+		if hasSecret {
+			return errors.New("patch contains unredacted secret data")
+		}
+		return nil
+	}
+
 	obj, err := decodeJSONObject(patch)
 	if err != nil {
 		return err
@@ -284,7 +330,7 @@ func (g *Gate) ProposePatch(
 	if err := g.CheckMutation(clusterContext, "patch"); err != nil {
 		return nil, nil, err
 	}
-	if err := validateIncomingPatch(gvr, ns, name, patch, scrubber, true); err != nil {
+	if err := validateIncomingPatch(gvr, ns, name, patch, patchType, scrubber, true); err != nil {
 		return nil, nil, scrubPolicyError(err, scrubber)
 	}
 	if reader == nil {
@@ -356,7 +402,7 @@ func (g *Gate) ApplyApprovedPatch(
 	if err := g.CheckMutation(clusterContext, "apply-patch"); err != nil {
 		return nil, nil, err
 	}
-	if err := validateIncomingPatch(gvr, ns, name, patch, scrubber, false); err != nil {
+	if err := validateIncomingPatch(gvr, ns, name, patch, patchType, scrubber, false); err != nil {
 		return nil, nil, scrubPolicyError(err, scrubber)
 	}
 	if reader == nil {

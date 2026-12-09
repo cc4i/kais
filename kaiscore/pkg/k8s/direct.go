@@ -748,27 +748,79 @@ func parseBytes(raw string) int64 {
 func simpleLineDiff(before, after string) string {
 	bLines := strings.Split(before, "\n")
 	aLines := strings.Split(after, "\n")
-	aSet := make(map[string]int, len(aLines))
-	for _, l := range aLines {
-		aSet[l]++
+	// Trim identical prefix and suffix to keep LCS compact on large manifests.
+	prefix := 0
+	for prefix < len(bLines) && prefix < len(aLines) && bLines[prefix] == aLines[prefix] {
+		prefix++
 	}
-	var out strings.Builder
-	for _, l := range bLines {
-		if aSet[l] > 0 {
-			aSet[l]--
-		} else if l != "" {
-			out.WriteString("- " + l + "\n")
+	bEnd, aEnd := len(bLines), len(aLines)
+	for bEnd > prefix && aEnd > prefix && bLines[bEnd-1] == aLines[aEnd-1] {
+		bEnd--
+		aEnd--
+	}
+	bMid := bLines[prefix:bEnd]
+	aMid := aLines[prefix:aEnd]
+	m, n := len(bMid), len(aMid)
+	if m == 0 && n == 0 {
+		return ""
+	}
+	const maxLCSCells = 2_000_000
+	if m*n > maxLCSCells {
+		var out strings.Builder
+		for _, l := range bMid {
+			if l != "" {
+				out.WriteString("- " + l + "\n")
+			}
+		}
+		for _, l := range aMid {
+			if l != "" {
+				out.WriteString("+ " + l + "\n")
+			}
+		}
+		return out.String()
+	}
+
+	dp := make([]int, (m+1)*(n+1))
+	stride := n + 1
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if bMid[i] == aMid[j] {
+				dp[i*stride+j] = dp[(i+1)*stride+(j+1)] + 1
+			} else if dp[(i+1)*stride+j] >= dp[i*stride+(j+1)] {
+				dp[i*stride+j] = dp[(i+1)*stride+j]
+			} else {
+				dp[i*stride+j] = dp[i*stride+(j+1)]
+			}
 		}
 	}
-	bRem := make(map[string]int, len(bLines))
-	for _, l := range bLines {
-		bRem[l]++
+
+	var out strings.Builder
+	i, j := 0, 0
+	for i < m && j < n {
+		switch {
+		case bMid[i] == aMid[j]:
+			i++
+			j++
+		case dp[(i+1)*stride+j] >= dp[i*stride+(j+1)]:
+			if bMid[i] != "" {
+				out.WriteString("- " + bMid[i] + "\n")
+			}
+			i++
+		default:
+			if aMid[j] != "" {
+				out.WriteString("+ " + aMid[j] + "\n")
+			}
+			j++
+		}
 	}
-	for _, l := range aLines {
-		if bRem[l] > 0 {
-			bRem[l]--
-		} else if l != "" {
-			out.WriteString("+ " + l + "\n")
+	for ; i < m; i++ {
+		if bMid[i] != "" {
+			out.WriteString("- " + bMid[i] + "\n")
+		}
+	}
+	for ; j < n; j++ {
+		if aMid[j] != "" {
+			out.WriteString("+ " + aMid[j] + "\n")
 		}
 	}
 	return out.String()

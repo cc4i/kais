@@ -330,18 +330,35 @@ func (p *policyPatchToolset) Tools(_ adkagent.ReadonlyContext) ([]tool.Tool, err
 	return p.tools, nil
 }
 
+func parsePatchToolType(raw string) (engine.PatchType, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "merge", string(engine.PatchMerge):
+		return engine.PatchMerge, nil
+	case "strategic", "strategic-merge", string(engine.PatchStrategicMerge):
+		return engine.PatchStrategicMerge, nil
+	case "json", "json-patch", string(engine.PatchJSON):
+		return engine.PatchJSON, nil
+	default:
+		return "", fmt.Errorf("unsupported patchType %q (allowed: merge, strategic, json)", raw)
+	}
+}
+
 func buildProposePatchTool(d toolDeps) (tool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name:        proposeResourcePatchToolName,
-		Description: "Preview a JSON merge patch with Server-Side DryRunAll and PDB blast-radius check (read-only; nothing is applied). Blocked in observe mode.",
+		Description: "Preview a Kubernetes patch (patchType: merge [default], strategic for array merges like containers/volumes/ports, or json for RFC 6902 arrays) with Server-Side DryRunAll and PDB blast-radius check (read-only; nothing is applied). Blocked in observe mode.",
 	}, func(ctx adkagent.Context, args patchToolArgs) (map[string]any, error) {
 		d.sc.toolMu.Lock()
 		defer d.sc.toolMu.Unlock()
 		if d.gate == nil {
 			return nil, errors.New("policy gate not configured")
 		}
+		patchType, err := parsePatchToolType(args.PatchType)
+		if err != nil {
+			return nil, err
+		}
 		if !json.Valid([]byte(args.PatchJSON)) {
-			return nil, errors.New("patchJson must be a valid JSON merge patch document")
+			return nil, errors.New("patchJson must be a valid JSON document")
 		}
 		ctxName, reader, err := d.sc.Current()
 		if err != nil {
@@ -355,7 +372,7 @@ func buildProposePatchTool(d toolDeps) (tool.Tool, error) {
 		if err != nil {
 			return nil, err
 		}
-		preview, rec, err := d.gate.ProposePatch(ctx, reader, ctxName, gvr, ns, args.Name, []byte(args.PatchJSON), engine.PatchMerge, "system2")
+		preview, rec, err := d.gate.ProposePatch(ctx, reader, ctxName, gvr, ns, args.Name, []byte(args.PatchJSON), patchType, "system2")
 		if err != nil {
 			return nil, err
 		}
@@ -395,7 +412,7 @@ func buildProposePatchTool(d toolDeps) (tool.Tool, error) {
 func buildApplyPatchTool(d toolDeps) (tool.Tool, error) {
 	return functiontool.New(functiontool.Config{
 		Name:        applyResourcePatchToolName,
-		Description: "Preview a JSON merge patch with Server-Side DryRunAll and PDB blast-radius check, pause for explicit human approval, apply with optimistic-concurrency resourceVersion pinning, and watch rollout readiness up to 60s. Blocked in observe mode and on v1/secrets.",
+		Description: "Preview a Kubernetes patch (patchType: merge [default], strategic for containers/volumes/ports merges, or json for RFC 6902 arrays) with Server-Side DryRunAll and PDB checks, pause for explicit human approval, apply with optimistic-concurrency resourceVersion pinning, and watch rollout readiness up to 60s. Only ONE confirmation may be staged per turn (never call in parallel). Blocked in observe mode and on v1/secrets.",
 	}, func(ctx adkagent.Context, args patchToolArgs) (map[string]any, error) {
 		d.sc.toolMu.Lock()
 		defer d.sc.toolMu.Unlock()
@@ -415,10 +432,14 @@ func handleApplyPatchTurn1(ctx adkagent.Context, d toolDeps, args patchToolArgs)
 		return nil, errors.New("HITL confirmation bridge not configured")
 	}
 	if d.hitl.hasPending() {
-		return nil, errors.New("another patch confirmation is already pending in this turn; complete or cancel it first")
+		return nil, errors.New("another confirmation is already pending in this turn; stage only one mutating action per turn and wait for operator approval")
+	}
+	patchType, err := parsePatchToolType(args.PatchType)
+	if err != nil {
+		return nil, err
 	}
 	if !json.Valid([]byte(args.PatchJSON)) {
-		return nil, errors.New("patchJson must be a valid JSON merge patch document")
+		return nil, errors.New("patchJson must be a valid JSON document")
 	}
 
 	ctxName, reader, err := d.sc.Current()
@@ -435,7 +456,7 @@ func handleApplyPatchTurn1(ctx adkagent.Context, d toolDeps, args patchToolArgs)
 	}
 
 	rawPatch := []byte(args.PatchJSON)
-	preview, proposedRec, err := d.gate.ProposePatch(ctx, reader, ctxName, gvr, ns, args.Name, rawPatch, engine.PatchMerge, d.hitl.modelName)
+	preview, proposedRec, err := d.gate.ProposePatch(ctx, reader, ctxName, gvr, ns, args.Name, rawPatch, patchType, d.hitl.modelName)
 	if err != nil {
 		return nil, err
 	}
@@ -485,7 +506,7 @@ func handleApplyPatchTurn1(ctx adkagent.Context, d toolDeps, args patchToolArgs)
 		name:           args.Name,
 		target:         target,
 		pinnedPatch:    append([]byte(nil), rawPatch...),
-		patchType:      engine.PatchMerge,
+		patchType:      patchType,
 		expectedRV:     expectedRV,
 		preview:        preview,
 		hasPDBBlocker:  hasPDBBlocker,
