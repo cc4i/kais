@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.1 (2026-12-09)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🔧 Other Changes
+* docs(readme): overhaul README with v0.6.0 TUI showcase and issue templates by @cc4i in https://github.com/cc4i/kais/pull/23
+
+
+**Full Changelog**: https://github.com/cc4i/kais/compare/v0.6.0...v0.6.1
+
 ## [0.6.0](https://github.com/cc4i/kais/compare/v0.5.1...v0.6.0) (2026-12-08)
 
 
