@@ -2599,41 +2599,6 @@ func renderKaisHeaderLogo(theme Theme, version, bgHex string) ([3]string, int) {
 	return rawLines, logoW
 }
 
-func renderKaisLogo(theme Theme, version string, maxWidth int) []string {
-	if maxWidth < 19 {
-		return nil
-	}
-	pal := theme.Palette()
-	ver := nonEmpty(SanitizeInline(version), DefaultVersion)
-	raw := []string{
-		"█ ▄▀  ▄▀▄  ▀█▀  ▄▀▀",
-		"██▄   █▀█   █   ▀▀▄",
-		"█  █  █ █  ▄█▄  ▄▄▀",
-	}
-	if maxWidth >= 36 {
-		raw[1] += "  " + ver
-		raw[2] += "  " + BrandCredit
-	} else if maxWidth >= 28 {
-		raw[2] += "  " + BrandCredit
-	}
-	colors := []string{theme.TitleFg, theme.BorderFocus, pal.AccentCyan}
-	styled := make([]string, len(raw))
-	for i, line := range raw {
-		styled[i] = lipgloss.NewStyle().Foreground(lipgloss.Color(colors[i])).Bold(true).Render(line)
-	}
-	if maxWidth >= 28 {
-		title := ""
-		if maxWidth < 36 {
-			title = ver
-		}
-		return renderBoxCard(title, styled, theme.TitleFg, theme, min(maxWidth, 38))
-	}
-	for i := range styled {
-		styled[i] = clipToWidth(styled[i], maxWidth)
-	}
-	return styled
-}
-
 func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
 	return slicePreparedCanvas(prepareLogAnomaly(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
 }

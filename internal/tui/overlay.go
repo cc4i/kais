@@ -94,11 +94,11 @@ func RenderHelpOverlayWithVersion(km KeyMap, scrollOffset int, version string, t
 	if width >= 12 && height >= 5 {
 		innerW = width - 2
 	}
-	bodyLines := buildHelpOverlayLines(km, version, theme, innerW, height)
+	bodyLines := buildHelpOverlayLines(km, theme, innerW)
 
 	return renderOverlayBox(
 		"Keyboard Shortcuts (?)",
-		"Mode-aware zero-collision k9s + Kopilot keybindings",
+		helpOverlaySubtitle(version),
 		bodyLines,
 		"j/k PgUp/PgDn g/G scroll | ? / Esc / q close",
 		scrollOffset,
@@ -108,7 +108,13 @@ func RenderHelpOverlayWithVersion(km KeyMap, scrollOffset int, version string, t
 	)
 }
 
-func buildHelpOverlayLines(km KeyMap, version string, theme Theme, innerW, height int) []string {
+// helpOverlaySubtitle carries the sanitized version and credit as plain text (no logo card).
+func helpOverlaySubtitle(version string) string {
+	ver := nonEmpty(SanitizeInline(version), DefaultVersion)
+	return fmt.Sprintf("kais %s %s · Mode-aware zero-collision k9s + Kopilot keybindings", ver, BrandCredit)
+}
+
+func buildHelpOverlayLines(km KeyMap, theme Theme, innerW int) []string {
 	sections := HelpSections(km)
 	leftLines := make([]string, 0, 48)
 	for i, sec := range sections {
@@ -125,12 +131,7 @@ func buildHelpOverlayLines(km KeyMap, version string, theme Theme, innerW, heigh
 	if innerW >= 92 {
 		rightW := min(max(innerW-54, 34), 40)
 		leftW := innerW - rightW - 2
-		var rightLines []string
-		if height >= 18 {
-			rightLines = append(rightLines, renderKaisLogo(theme, version, min(rightW, 38))...)
-			rightLines = append(rightLines, "")
-		}
-		rightLines = append(rightLines, RenderHelpCommands(theme, rightW, 0)...)
+		rightLines := RenderHelpCommands(theme, rightW, 0)
 
 		totalRows := max(len(leftLines), len(rightLines))
 		bodyLines := make([]string, totalRows)
@@ -150,23 +151,6 @@ func buildHelpOverlayLines(km KeyMap, version string, theme Theme, innerW, heigh
 	}
 
 	bodyLines := leftLines
-	if height >= 18 && innerW >= 78 && len(bodyLines) >= 5 {
-		logo := renderKaisLogo(theme, version, 38)
-		if len(logo) > 0 && len(logo) <= len(bodyLines) {
-			leftW := innerW - 40
-			for i, lLine := range logo {
-				bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
-			}
-		}
-	} else if height >= 18 && innerW >= 74 && len(bodyLines) >= 5 {
-		logo := renderKaisLogo(theme, version, 32)
-		if len(logo) > 0 && len(logo) <= len(bodyLines) {
-			leftW := innerW - 34
-			for i, lLine := range logo {
-				bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
-			}
-		}
-	}
 	if cmdLines := RenderHelpCommands(theme, innerW, 0); len(cmdLines) > 0 {
 		bodyLines = append(bodyLines, "")
 		bodyLines = append(bodyLines, cmdLines...)

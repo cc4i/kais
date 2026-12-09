@@ -1418,9 +1418,18 @@ func TestRenderHelpOverlayUncappedScrollableProgressAndDegenerateBounds(t *testi
 
 	wideBot := tui.RenderHelpOverlayWithVersion(km, wideTop.MaxScroll, "v0.3.0", theme, 132, 34)
 	plainBot := tui.SanitizeMultiline(wideBot.Content)
-	for _, want := range []string{"Overlays", "ctrl+v", "Resources", "refgrant"} {
+	for _, want := range []string{"Overlays", "ctrl+v"} {
 		if !strings.Contains(plainBot, want) {
 			t.Errorf("wide 132x34 bottom missing %q in:\n%s", want, plainBot)
+		}
+	}
+	for _, want := range []string{"Resources", "refgrant"} {
+		found := false
+		for off := 0; off <= wideTop.MaxScroll && !found; off++ {
+			found = strings.Contains(tui.SanitizeMultiline(tui.RenderHelpOverlayWithVersion(km, off, "v0.3.0", theme, 132, 34).Content), want)
+		}
+		if !found {
+			t.Errorf("wide 132x34 missing %q across scroll range", want)
 		}
 	}
 

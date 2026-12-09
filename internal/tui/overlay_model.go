@@ -193,9 +193,9 @@ func (o *OverlayModel) ensurePrepared(km KeyMap, ws engine.WorkspaceState, redMo
 		o.preparedFooter = "j/k PgUp/PgDn g/G scroll | / search | Esc / Ctrl-V / q close"
 	case OverlayHelp:
 		o.preparedTitle = "Keyboard Shortcuts (?)"
-		o.preparedSubtitle = "Mode-aware zero-collision k9s + Kopilot keybindings"
+		o.preparedSubtitle = helpOverlaySubtitle(version)
 		o.preparedFooter = "j/k PgUp/PgDn g/G scroll | / search | ? / Esc / q close"
-		rawBodyLines = buildHelpOverlayLines(km, version, theme, innerW, height)
+		rawBodyLines = buildHelpOverlayLines(km, theme, innerW)
 	}
 
 	q := strings.TrimSpace(o.searchQuery)

@@ -633,10 +633,13 @@ func TestRenderHelpOverlay(t *testing.T) {
 
 	res := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
 	plain := tui.SanitizeMultiline(res.Content)
-	for _, want := range []string{"Navigation", "Inspection & Topology", "Kopilot", "shift+enter", "Esc", "▄▀", "v0.2.0-dev", "by CC"} {
+	for _, want := range []string{"Navigation", "Inspection & Topology", "Kopilot", "shift+enter", "Esc", "v0.2.0-dev", "by CC"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("HelpOverlay missing %q in:\n%s", want, plain)
 		}
+	}
+	if strings.Contains(plain, "▄▀") {
+		t.Errorf("HelpOverlay must not render the KAIS logo card:\n%s", plain)
 	}
 	if strings.Contains(plain, "⎈ KAIS") {
 		t.Errorf("HelpOverlay must not display ⎈ KAIS label:\n%s", plain)
@@ -1160,12 +1163,14 @@ func TestRenderHelpOverlayTwoColumnNoClipAnd96x12ScrollOverlays(t *testing.T) {
 		"dash",
 		"split",
 		"mouse",
-		"▄▀",
 		"by CC",
 	} {
 		if !strings.Contains(plainWide, want) {
 			t.Errorf("96x54 HelpOverlay missing %q in:\n%s", want, plainWide)
 		}
+	}
+	if strings.Contains(plainWide, "▄▀") {
+		t.Errorf("96x54 HelpOverlay must not render the KAIS logo card:\n%s", plainWide)
 	}
 
 	// 96x12 scrolled reveals Overlays/ctrl+v/q and reports scroll progress.
@@ -1420,6 +1425,11 @@ func TestRenderHelpOverlayWithVersionAndSanitization(t *testing.T) {
 			}
 			if strings.Contains(plain, "v0.2.0-dev") {
 				t.Errorf("%s leaked hardcoded v0.2.0-dev:\n%s", vp.name, plain)
+			}
+			for _, glyph := range []string{"█ ▄▀  ▄▀▄", "██▄   █▀█", "█  █  █ █"} {
+				if strings.Contains(plain, glyph) {
+					t.Errorf("%s must not render the KAIS logo card (%q):\n%s", vp.name, glyph, plain)
+				}
 			}
 		})
 	}
@@ -1727,10 +1737,15 @@ func TestRenderHelpOverlayUncappedScrollableWideAndNarrow(t *testing.T) {
 	resBot := tui.RenderHelpOverlay(km, res132.MaxScroll, theme, 132, 34)
 	assertRenderBoundsAndClean(t, "help-uncapped-bot-132x34", resBot.Content, 132, 34)
 	plainBot := tui.SanitizeMultiline(resBot.Content)
-	for _, want := range []string{"ctrl+y", "shift+enter", "Overlays", "ctrl+v", "Resources"} {
+	for _, want := range []string{"ctrl+y", "shift+enter", "Overlays", "ctrl+v"} {
 		if !strings.Contains(plainBot, want) {
 			t.Errorf("HelpOverlay 132x34 bottom missing %q:\n%s", want, plainBot)
 		}
+	}
+	// The right-hand command column is shorter than the keybinding column (no logo card), so
+	// its tail ("Resources") is reachable somewhere across the scroll range, not pinned to the bottom.
+	if !strings.Contains(plainTop+plainBot, "Resources") {
+		t.Errorf("HelpOverlay 132x34 missing \"Resources\" across scroll range")
 	}
 
 	fullTall := tui.RenderHelpOverlay(km, 0, theme, 132, res132.TotalLines+10)

@@ -26,6 +26,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-design.md](specs/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-design.md) | spec | approved | - |
 | [2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-plan.md](plans/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-plan.md) | plan | shipped | e5f5cb0 |
 | [2026-12-09-daily-driver-scale-remote-accelerators-blast-radius-chip-fix-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-blast-radius-chip-fix-plan.md) | plan | shipped | 6b1bbe0 |
+| [2026-12-09-daily-driver-scale-remote-accelerators-help-overlay-no-logo-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-help-overlay-no-logo-plan.md) | plan | in-progress | - |
 | [2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-plan.md) | plan | shipped | 0a1c43d |
 | [2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-plan.md) | plan | shipped | 4aae680 |
 | [2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-plan.md) | plan | shipped | f87638f |
