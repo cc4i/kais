@@ -746,7 +746,9 @@ func buildTools(d toolDeps) ([]tool.Tool, error) {
 		if ns != "" {
 			upgCmd += " -n " + ns
 		}
-		d.capture(engine.FormatHealthView(rep, "Kubernetes Upgrade Readiness", engine.TierSystem2Deep, "", nil), false, &engine.ActionChip{Label: "Upgrade Check", Command: upgCmd, Tier: engine.TierLocalFast})
+		view := engine.FormatHealthView(rep, "Kubernetes Upgrade Readiness", engine.TierSystem2Deep, "", nil)
+		view.SubMode = engine.ViewSubModeUpgradeCheck
+		d.capture(view, false, &engine.ActionChip{Label: "Upgrade Check", Command: upgCmd, Tier: engine.TierLocalFast})
 		return healthSummary(rep, ns), nil
 	})); err != nil {
 		return nil, fmt.Errorf("build run_upgrade_check tool: %w", err)

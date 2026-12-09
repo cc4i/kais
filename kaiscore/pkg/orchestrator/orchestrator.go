@@ -84,6 +84,7 @@ type Orchestrator struct {
 	capsEpoch              uint64
 	metricsServerKnown     bool
 	metricsServerAvailable bool
+	cachedResources        []engine.DiscoveredResource
 	nextTurnID             uint64
 	inFlightTurnID         uint64
 	inFlightCtx            string
@@ -241,6 +242,31 @@ func (o *Orchestrator) CachedPaletteData() engine.PaletteCache {
 		}
 		sort.Strings(out.KopilotProfiles)
 		sort.Strings(out.RouterProfiles)
+	}
+	o.mu.RLock()
+	cachedRes := cloneDiscoveredResources(o.cachedResources)
+	o.mu.RUnlock()
+	if len(cachedRes) == 0 && o.deps.ContextManager == nil {
+		if drp, ok := o.deps.Reader.(engine.DiscoveredResourceProvider); ok && drp != nil {
+			cachedRes = cloneDiscoveredResources(drp.DiscoveredResources())
+		}
+	}
+	out.Resources = cachedRes
+	return out
+}
+
+func cloneDiscoveredResources(in []engine.DiscoveredResource) []engine.DiscoveredResource {
+	if len(in) == 0 {
+		return nil
+	}
+	limit := min(len(in), engine.MaxDiscoveredPaletteResources)
+	out := make([]engine.DiscoveredResource, limit)
+	for i := range limit {
+		cp := in[i]
+		if len(cp.ShortNames) > 0 {
+			cp.ShortNames = append([]string(nil), cp.ShortNames...)
+		}
+		out[i] = cp
 	}
 	return out
 }
@@ -467,6 +493,7 @@ func (o *Orchestrator) syncContext() bool {
 		o.workspace.ServerVersion = ""
 		o.serverVerCtx = ""
 		o.serverVerEpoch = 0
+		o.cachedResources = nil
 		o.clearTableStateLocked()
 		o.inFlightTurnID = 0
 		o.inFlightCtx = ""
@@ -569,9 +596,30 @@ func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onD
 		if res.ConfirmOutcome != "" {
 			title = fmt.Sprintf("Patch %s", strings.ToUpper(res.ConfirmOutcome))
 		}
-		view = &engine.ViewSpec{Kind: engine.ViewDiffConfirmation, Title: title}
+		view = &engine.ViewSpec{
+			Kind:    engine.ViewDiffConfirmation,
+			SubMode: engine.ViewSubModeDiffConfirm,
+			Title:   title,
+		}
 	}
 	view.Kind = engine.ViewDiffConfirmation
+	view.SubMode = engine.ViewSubModeDiffConfirm
+	if view.Target == nil {
+		switch {
+		case res.PendingConfirmation != nil && res.PendingConfirmation.Target.Name != "":
+			cp := res.PendingConfirmation.Target
+			view.Target = &cp
+		case res.Rollout != nil && res.Rollout.Target.Name != "":
+			cp := res.Rollout.Target
+			view.Target = &cp
+		case view.DiffPreview != nil && view.DiffPreview.Target.Name != "":
+			cp := view.DiffPreview.Target
+			view.Target = &cp
+		}
+	}
+	if view.Scope == "" && view.Target != nil {
+		view.Scope = strings.TrimSpace(view.Target.Namespace)
+	}
 	view.Tier = engine.TierSystem2Deep
 	view.RouterMode = formatRouterMode(res.Provider, res.Model)
 	view.AutoSwitchCanvas = true
@@ -628,8 +676,12 @@ func (o *Orchestrator) executeUndo(ctx context.Context, auditID string, dryOnly 
 		title = fmt.Sprintf("Undo Rollback Applied: %s (audit=%s)", auditID, recID)
 		outcome = "rollback-applied"
 	}
+	undoTarget := preview.Target
 	view := &engine.ViewSpec{
 		Kind:           engine.ViewDiffConfirmation,
+		SubMode:        engine.ViewSubModeDiffConfirm,
+		Target:         &undoTarget,
+		Scope:          strings.TrimSpace(preview.Target.Namespace),
 		Title:          title,
 		Subtitle:       fmt.Sprintf("Context %s | Target %s | DryRunPassed=%v", ctxName, preview.Target.FQN(), preview.DryRunPassed),
 		Tier:           engine.TierLocalFast,
@@ -731,6 +783,7 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 		}
 		o.scrubHealthReport(rep)
 		view := engine.FormatHealthView(rep, "Kubernetes Upgrade Readiness", engine.TierLocalFast, tier0Mode, nil)
+		view.SubMode = engine.ViewSubModeUpgradeCheck
 		if cmd.targetVersion != "" && !strings.HasPrefix(view.Subtitle, "Target ") {
 			view.Subtitle = fmt.Sprintf("Target %s | %s", cmd.targetVersion, view.Subtitle)
 		}
@@ -826,6 +879,10 @@ func (o *Orchestrator) refreshServerVersionIfNeeded(ctx context.Context, ctxName
 		return
 	}
 	ver := strings.TrimSpace(caps.ServerVersion)
+	var discovered []engine.DiscoveredResource
+	if drp, ok := reader.(engine.DiscoveredResourceProvider); ok && drp != nil {
+		discovered = cloneDiscoveredResources(drp.DiscoveredResources())
+	}
 	o.mu.Lock()
 	if o.workspace.ClusterContext == ctxName && o.contextEpoch == epoch {
 		o.capsKnown = true
@@ -833,6 +890,7 @@ func (o *Orchestrator) refreshServerVersionIfNeeded(ctx context.Context, ctxName
 		o.capsEpoch = epoch
 		o.metricsServerKnown = true
 		o.metricsServerAvailable = caps.MetricsServer
+		o.cachedResources = discovered
 		if ver != "" {
 			o.workspace.ServerVersion = ver
 			o.serverVerCtx = ctxName
@@ -1113,6 +1171,7 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 	}
 
 	view := engine.FormatPerfView(perfRep, engine.TierLocalFast, tier0Mode, nil)
+	view.SubMode = engine.ViewSubModeDiagnose
 	view.Title = fmt.Sprintf("Diagnosis: %s", targetRef.FQN())
 	view.Health = healthRep
 	view.Graph = bv
@@ -1159,6 +1218,16 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 			view.Kind = engine.ViewDiffConfirmation
 			if deepRes.CapturedView != nil && deepRes.CapturedView.DiffPreview != nil {
 				view.DiffPreview = deepRes.CapturedView.DiffPreview
+			}
+		}
+		view.SubMode = engine.ViewSubModeDiffConfirm
+		if view.Target == nil {
+			if deepRes.PendingConfirmation != nil && deepRes.PendingConfirmation.Target.Name != "" {
+				cp := deepRes.PendingConfirmation.Target
+				view.Target = &cp
+			} else if view.DiffPreview != nil && view.DiffPreview.Target.Name != "" {
+				cp := view.DiffPreview.Target
+				view.Target = &cp
 			}
 		}
 		view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, prevWarnings, view.Warnings, deepRes.Warnings)
@@ -1222,13 +1291,23 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 		cp := *deepRes.CapturedView
 		view = &cp
 	} else {
-		view = &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "kais AI Response"}
+		view = &engine.ViewSpec{
+			Kind:    engine.ViewDynamicTable,
+			SubMode: engine.ViewSubModeAIResponse,
+			Title:   "kais AI Response",
+		}
 	}
 	if deepRes.PendingConfirmation != nil {
 		view.Kind = engine.ViewDiffConfirmation
+		view.SubMode = engine.ViewSubModeDiffConfirm
+		cp := deepRes.PendingConfirmation.Target
+		view.Target = &cp
+		view.Scope = strings.TrimSpace(cp.Namespace)
 		if view.Title == "kais AI Response" {
 			view.Title = fmt.Sprintf("Confirm Patch: %s", deepRes.PendingConfirmation.Target.FQN())
 		}
+	} else if view.Kind == engine.ViewDiffConfirmation && view.SubMode == engine.ViewSubModeUnspecified {
+		view.SubMode = engine.ViewSubModeDiffConfirm
 	}
 	autoSwitch := deepRes.AutoSwitchCanvas ||
 		deepRes.PendingConfirmation != nil ||
@@ -1378,9 +1457,17 @@ func mergeChips(lists ...[]engine.ActionChip) []engine.ActionChip {
 	return out
 }
 
-func isContextListTable(v *engine.ViewSpec) bool {
-	return v != nil && v.Kind == engine.ViewDynamicTable &&
-		len(v.Columns) >= 4 &&
+func isContextListView(v *engine.ViewSpec) bool {
+	if v == nil || v.Kind != engine.ViewDynamicTable {
+		return false
+	}
+	if v.SubMode != engine.ViewSubModeUnspecified {
+		return v.SubMode == engine.ViewSubModeContextList
+	}
+	if v.TableMeta != nil && v.TableMeta.GVR.Valid() {
+		return false
+	}
+	return len(v.Columns) >= 4 &&
 		v.Columns[0].Name == "ACTIVE" &&
 		v.Columns[1].Name == "CONTEXT" &&
 		v.Columns[2].Name == "CLUSTER" &&
@@ -1421,7 +1508,7 @@ func activeRefForView(v *engine.ViewSpec) (*engine.ResourceRef, bool) {
 			return &cp, true
 		}
 	case engine.ViewDynamicTable:
-		if isContextListTable(v) || len(v.Rows) == 0 || v.Rows[0].Ref == nil {
+		if isContextListView(v) || len(v.Rows) == 0 || v.Rows[0].Ref == nil {
 			return nil, true
 		}
 		cp := *v.Rows[0].Ref

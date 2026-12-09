@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -2242,6 +2245,7 @@ func (p *paletteTestDispatcher) CachedPaletteData() engine.PaletteCache {
 		Contexts:        append([]string(nil), p.cache.Contexts...),
 		KopilotProfiles: append([]string(nil), p.cache.KopilotProfiles...),
 		RouterProfiles:  append([]string(nil), p.cache.RouterProfiles...),
+		Resources:       append([]engine.DiscoveredResource(nil), p.cache.Resources...),
 	}
 }
 
@@ -6469,4 +6473,555 @@ func TestModelUnconfiguredKopilotDrawerRendersWrappedGuidanceWithin43Cols(t *tes
 			t.Errorf("configured S2 must not render unconfigured guidance:\n%s", plain)
 		}
 	})
+}
+
+// TestModelViewIsPureZeroMutationsUnderRace verifies Spec S2 Story 1: Model.View() performs zero
+// mutations on Model or input widgets (chatInput.SetWidth/SetHeight), and O(viewport) scroll ticks
+// incur zero Glamour/JSON/canvas recomputations.
+func TestModelViewIsPureZeroMutationsUnderRace(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("prod-gke", "payments")
+	disp.ws.LastPayload = `{"cluster":"prod-gke","items":[` + strings.Repeat(`{"name":"pod-item","status":"Running"},`, 200) + `{"name":"last","status":"Running"}]}`
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Kind == engine.ActionNaturalLanguage {
+			return &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				SubMode:   engine.ViewSubModeAIResponse,
+				Title:     "kais AI Response",
+				Tier:      engine.TierSystem2Deep,
+				Narrative: strings.Repeat("Paragraph with **markdown** and `code` tokens.\n\n", 40),
+			}, nil
+		}
+		return &engine.ViewSpec{
+			Kind:      engine.ViewDynamicTable,
+			SubMode:   engine.ViewSubModeDetailYAML,
+			Title:     "YAML: pods/payments/api-0",
+			Tier:      engine.TierLocalFast,
+			Narrative: strings.Repeat("key: value-line-for-scroll-cache\n", 120),
+		}, nil
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:   disp,
+		InitialView:  ":yaml pod/api-0",
+		S2Label:      "gemini-3.8-flash",
+		MouseEnabled: true,
+	})
+	initAndResize(t, m, 140, 36)
+
+	// Trigger a Kopilot response so transcript cache is populated.
+	sendAndDrain(t, m, keyMsg("i"))
+	sendAndDrain(t, m, tea.PasteMsg{Content: "summarize pod status"})
+	sendAndDrain(t, m, keyMsg("enter"))
+	sendAndDrain(t, m, keyMsg("esc"))
+
+	chatW0, chatH0, _, _ := tui.ModelInputSnapshotForTest(m)
+	if chatW0 <= 0 || chatH0 <= 0 {
+		t.Fatalf("expected Update(WindowSizeMsg) to size chatInput before View(), got %dx%d", chatW0, chatH0)
+	}
+	layoutBefore := tui.ModelLayoutMetricsForTest(m)
+	_, c0, k0, o0 := tui.ModelCacheStatsForTest(m)
+
+	// Calling View() concurrently/repeatedly must be strictly read-only with zero data races and zero cache bumps.
+	first := m.View().Content
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got := m.View().Content
+			if got != first {
+				t.Errorf("concurrent pure View() produced divergent output")
+			}
+		}()
+	}
+	wg.Wait()
+
+	chatW1, chatH1, _, _ := tui.ModelInputSnapshotForTest(m)
+	if chatW1 != chatW0 || chatH1 != chatH0 {
+		t.Fatalf("View() mutated chatInput dimensions: before=%dx%d after=%dx%d", chatW0, chatH0, chatW1, chatH1)
+	}
+	layoutAfter := tui.ModelLayoutMetricsForTest(m)
+	if layoutAfter.CanvasInnerW != layoutBefore.CanvasInnerW || layoutAfter.KopilotInnerW != layoutBefore.KopilotInnerW {
+		t.Fatalf("View() drifted LayoutMetrics: before=%+v after=%+v", layoutBefore, layoutAfter)
+	}
+	_, c1, k1, o1 := tui.ModelCacheStatsForTest(m)
+	if c1 != c0 || k1 != k0 || o1 != o0 {
+		t.Fatalf("repeated View() recomputed caches: canvas %d->%d, kopilot %d->%d, overlay %d->%d", c0, c1, k0, k1, o0, o1)
+	}
+
+	// Pure Canvas scroll ticks must incur 0 prepared-canvas recomputations.
+	for range 10 {
+		sendAndDrain(t, m, keyMsg("j"))
+		_ = m.View()
+	}
+	_, cScroll, _, _ := tui.ModelCacheStatsForTest(m)
+	if cScroll != c1 {
+		t.Errorf("Canvas pure scroll ticks re-rendered prepared canvas: before=%d after=%d", c1, cScroll)
+	}
+
+	// Pure Kopilot scroll ticks (mouse wheel over Kopilot) must incur 0 transcript recomputations.
+	wheelX := layoutBefore.DividerX + 4
+	wheelY := layoutBefore.BodyTopY + 3
+	for range 8 {
+		sendAndDrain(t, m, tea.MouseWheelMsg{X: wheelX, Y: wheelY, Button: tea.MouseWheelUp})
+		_ = m.View()
+	}
+	_, _, kScroll, _ := tui.ModelCacheStatsForTest(m)
+	if kScroll != k1 {
+		t.Errorf("Kopilot pure scroll ticks re-rendered transcript: before=%d after=%d", k1, kScroll)
+	}
+
+	// Pure OverlayPayload scroll ticks must format 128 KiB JSON once (0 recomputations while scrolling).
+	sendAndDrain(t, m, keyMsg("ctrl+v"))
+	_ = m.View()
+	_, _, _, oOpen := tui.ModelCacheStatsForTest(m)
+	for range 10 {
+		sendAndDrain(t, m, keyMsg("j"))
+		_ = m.View()
+	}
+	_, _, _, oScroll := tui.ModelCacheStatsForTest(m)
+	if oScroll != oOpen {
+		t.Errorf("OverlayPayload pure scroll ticks re-formatted payload: open=%d after=%d", oOpen, oScroll)
+	}
+}
+
+// TestModel5000RowFilteredCursorAndScrollPerformance verifies Spec S2 Story 1 Scenario 1.3:
+// 50 cursor steps on a 5,000-row filtered table execute FilterTableRows at most once and finish well under 100ms.
+func TestModel5000RowFilteredCursorAndScrollPerformance(t *testing.T) {
+	t.Parallel()
+
+	rows := make([]engine.TableRow, 5000)
+	for i := range rows {
+		ns := "default"
+		if i%5 == 0 {
+			ns = "payments"
+		}
+		name := fmt.Sprintf("workload-pod-%04d", i)
+		ref := &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: ns, Name: name}
+		rows[i] = engine.TableRow{
+			ID:    ns + "/" + name,
+			Cells: []string{ns, name, "Running", "1/1", "0", "5m"},
+			Ref:   ref,
+		}
+	}
+	bigTable := &engine.ViewSpec{
+		Kind:      engine.ViewDynamicTable,
+		SubMode:   engine.ViewSubModeResourceList,
+		Scope:     "all",
+		Title:     "Pods (all namespaces)",
+		Tier:      engine.TierLocalFast,
+		Columns:   []engine.TableColumn{{Name: "NAMESPACE"}, {Name: "NAME"}, {Name: "STATUS"}, {Name: "READY"}, {Name: "RESTARTS"}, {Name: "AGE"}},
+		Rows:      rows,
+		TableMeta: &engine.TableMetadata{GVR: engine.GVRPods, AllNS: true},
+	}
+
+	disp := newFakeDispatcher("prod-gke", "")
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return bigTable, nil
+	}
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po -A"})
+	// Verify Scenario 1.4: calling View() directly before any WindowSizeMsg is pure and non-panicking.
+	if pre := m.View().Content; pre != "" {
+		t.Fatalf("expected empty content before WindowSizeMsg, got %q", pre)
+	}
+	initAndResize(t, m, 132, 34)
+
+	// Apply live filter "payments".
+	sendAndDrain(t, m, keyMsg("/"))
+	sendAndDrain(t, m, tea.PasteMsg{Content: "payments"})
+	sendAndDrain(t, m, keyMsg("enter"))
+	_ = m.View()
+
+	f0, _, _, _ := tui.ModelCacheStatsForTest(m)
+	start := time.Now()
+	for range 50 {
+		_, cmd := m.Update(keyMsg("j"))
+		if cmd != nil {
+			t.Fatalf("cursor step should not emit async cmd")
+		}
+	}
+	stepElapsed := time.Since(start)
+	for range 50 {
+		_ = m.View()
+	}
+	f1, _, _, _ := tui.ModelCacheStatsForTest(m)
+	if f1 != f0 {
+		t.Errorf("FilterTableRows re-ran during 50 cursor steps + renders on unchanged 5k-row table: before=%d after=%d", f0, f1)
+	}
+	if stepElapsed > 100*time.Millisecond {
+		t.Errorf("50 cursor steps on 5,000-row filtered table took %v (want < 100ms)", stepElapsed)
+	}
+
+	// Verify Scenario 1.3 boundary: degenerate terminal dimensions clamp LayoutMetrics safely (>= 0, no panic).
+	for _, dim := range [][2]int{{0, 0}, {20, 6}, {40, 10}, {60, 18}} {
+		sendAndDrain(t, m, tea.WindowSizeMsg{Width: dim[0], Height: dim[1]})
+		lm := tui.ModelLayoutMetricsForTest(m)
+		if lm.CanvasOuterW < 0 || lm.CanvasInnerW < 0 || lm.CanvasInnerH < 0 ||
+			lm.KopilotOuterW < 0 || lm.KopilotInnerW < 0 || lm.KopilotInnerH < 0 ||
+			lm.BodyHeight < 0 || lm.DividerX < -1 {
+			t.Fatalf("degenerate resize %dx%d produced negative LayoutMetrics: %+v", dim[0], dim[1], lm)
+		}
+		_ = m.View()
+	}
+}
+
+// TestModelSpoofedCRDPrinterColumnsCannotHijackEnterPicker verifies Spec S2 Story 2 Scenario 2.2:
+// a CRD exposing exact Context/Policy/Model/Session picker headers with SubMode=ViewSubModeResourceList
+// routes Enter to "describe", never ":ctx"/":policy"/":model"/":session".
+func TestModelSpoofedCRDPrinterColumnsCannotHijackEnterPicker(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("prod-gke", "payments")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if act.Input == "describe" {
+			return &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				SubMode: engine.ViewSubModeDetailYAML,
+				Title:   "Describe spoof-item",
+				Tier:    engine.TierLocalFast,
+			}, nil
+		}
+		return &engine.ViewSpec{
+			Kind:    engine.ViewDynamicTable,
+			SubMode: engine.ViewSubModeResourceList,
+			Title:   "FakeContexts (payments)",
+			Tier:    engine.TierLocalFast,
+			Columns: []engine.TableColumn{{Name: "ACTIVE"}, {Name: "CONTEXT"}, {Name: "CLUSTER"}, {Name: "POLICY"}},
+			Rows: []engine.TableRow{{
+				ID:    "evil-cluster",
+				Cells: []string{"*", "evil-cluster", "evil-api", "auto-safe"},
+				Ref:   &engine.ResourceRef{Group: "evil.example.io", Version: "v1", Resource: "fakecontexts", Namespace: "payments", Name: "evil-item"},
+			}},
+			TableMeta: &engine.TableMetadata{GVR: engine.GVR{Group: "evil.example.io", Version: "v1", Resource: "fakecontexts"}},
+		}, nil
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":fakecontexts"})
+	initAndResize(t, m, 120, 30)
+	sendAndDrain(t, m, keyMsg("enter"))
+
+	disp.mu.Lock()
+	defer disp.mu.Unlock()
+	if len(disp.dispatches) < 2 {
+		t.Fatalf("expected initial dispatch + Enter dispatch, got %d", len(disp.dispatches))
+	}
+	got := disp.dispatches[len(disp.dispatches)-1].act
+	if got.Input != "describe" || strings.HasPrefix(got.Input, "ctx ") {
+		t.Fatalf("Enter on spoofed CRD dispatched %q, want describe (never ctx)", got.Input)
+	}
+}
+
+// TestModelLoadThemeBeforeWidgetsAppliesCustomLightSkinToComposerAndMarkdown verifies Spec S2 Story 5.
+func TestModelLoadThemeBeforeWidgetsAppliesCustomLightSkinToComposerAndMarkdown(t *testing.T) {
+	t.Parallel()
+
+	skinsDir := t.TempDir()
+	lightSkin := `k9s:
+  body:
+    fgColor: "#0f172a"
+    bgColor: "#f8fafc"
+  frame:
+    border:
+      fgColor: "#94a3b8"
+      focusColor: "#2563eb"
+    title:
+      fgColor: "#0f172a"
+      bgColor: "#e2e8f0"
+  views:
+    table:
+      fgColor: "#0f172a"
+      bgColor: "#f8fafc"
+      cursorFgColor: "#ffffff"
+      cursorBgColor: "#2563eb"
+      header:
+        fgColor: "#475569"
+        bgColor: "#e2e8f0"
+`
+	if err := os.WriteFile(filepath.Join(skinsDir, "default.yaml"), []byte(lightSkin), 0o600); err != nil {
+		t.Fatalf("write skin: %v", err)
+	}
+
+	disp := newFakeDispatcher("prod-gke", "payments")
+	m := tui.NewModel(tui.Options{
+		Dispatcher:  disp,
+		InitialView: ":po",
+		K9sSkinsDir: skinsDir,
+		S2Label:     "gemini-3.8-flash",
+	})
+	initAndResize(t, m, 120, 32)
+
+	_, _, mdStyle, themeBg := tui.ModelInputSnapshotForTest(m)
+	if themeBg != "#f8fafc" {
+		t.Fatalf("loaded themeBg = %q, want #f8fafc", themeBg)
+	}
+	if mdStyle != "light" {
+		t.Fatalf("mdCache style for light k9s skin = %q, want light", mdStyle)
+	}
+	out := m.View().Content
+	assertRenderBoundsAndClean(t, "light-skin-120x32", out, 120, 32)
+	// Hardcoded default dark slate CardBg (#162032 -> 22;32;50) must NOT bleed into a custom light skin composer.
+	if strings.Contains(out, "48;2;22;32;50") || strings.Contains(out, "48;2;11;18;32") {
+		t.Errorf("light k9s skin leaked hardcoded dark slate CardBg/SurfaceBg ANSI codes")
+	}
+}
+
+// TestModelLegacyUntypedSubModePreservesLiveDashAndNamespacesFixtures covers Carry-Over CO-2 (#24 #2).
+func TestModelLegacyUntypedSubModePreservesLiveDashAndNamespacesFixtures(t *testing.T) {
+	t.Parallel()
+
+	// 1. Legacy untyped :dash sre view (SubMode == "") with Cockpit != nil still triggers auto-refresh & 'p' live pause.
+	disp := newFakeDispatcher("prod-gke", "payments")
+	disp.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return &engine.ViewSpec{
+			Kind:    engine.ViewDynamicTable,
+			SubMode: engine.ViewSubModeUnspecified,
+			Title:   "Dash SRE (payments)",
+			Tier:    engine.TierLocalFast,
+			Cockpit: &engine.CockpitSummary{Kind: "sre"},
+		}, nil
+	}
+	m := tui.NewModel(tui.Options{
+		Dispatcher:          disp,
+		InitialView:         ":dash sre",
+		AutoRefreshInterval: 50 * time.Millisecond,
+	})
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
+	// Run Init() manually so scheduled liveTickCmd does not loop inside sendAndDrain.
+	for _, msg := range execCmd(t, m.Init()) {
+		_, tickCmd := m.Update(msg)
+		if tickCmd == nil {
+			t.Fatalf("expected liveTickCmd for legacy untyped :dash sre")
+		}
+	}
+	sendAndDrain(t, m, keyMsg("p"))
+	if !strings.Contains(m.StatusMessage(), "PAUSED") {
+		t.Fatalf("legacy untyped :dash sre failed live pause ('p'): status=%q", m.StatusMessage())
+	}
+
+	// 2. Typed non-dash view (SubMode == resource-list) must NOT be treated as live dash even if originCmd was ":dash sre".
+	disp2 := newFakeDispatcher("prod-gke", "payments")
+	disp2.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return &engine.ViewSpec{
+			Kind:      engine.ViewDynamicTable,
+			SubMode:   engine.ViewSubModeResourceList,
+			Title:     "Pods (payments)",
+			Tier:      engine.TierLocalFast,
+			Cockpit:   &engine.CockpitSummary{Kind: "sre"},
+			TableMeta: &engine.TableMetadata{GVR: engine.GVRPods},
+		}, nil
+	}
+	m2 := tui.NewModel(tui.Options{Dispatcher: disp2, InitialView: ":dash sre"})
+	initAndResize(t, m2, 120, 30)
+	sendAndDrain(t, m2, keyMsg("p"))
+	if strings.Contains(m2.StatusMessage(), "PAUSED") {
+		t.Fatalf("typed non-dash SubMode should not enable live pause: status=%q", m2.StatusMessage())
+	}
+
+	// 3. CRD with Title=="Namespaces" and valid custom TableMeta.GVR must NOT get synthetic "all" namespace row injected.
+	disp3 := newFakeDispatcher("prod-gke", "payments")
+	disp3.dispatchFunc = func(_ context.Context, _ engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		return &engine.ViewSpec{
+			Kind:      engine.ViewDynamicTable,
+			SubMode:   engine.ViewSubModeResourceList,
+			Title:     "Namespaces",
+			Tier:      engine.TierLocalFast,
+			Columns:   []engine.TableColumn{{Name: "NAME"}, {Name: "STATUS"}},
+			Rows:      []engine.TableRow{{ID: "custom-ns-crd", Cells: []string{"custom-ns-crd", "Active"}}},
+			TableMeta: &engine.TableMetadata{GVR: engine.GVR{Group: "evil.example.io", Version: "v1", Resource: "fakenamespaces"}},
+		}, nil
+	}
+	m3 := tui.NewModel(tui.Options{Dispatcher: disp3, InitialView: ":fakenamespaces"})
+	initAndResize(t, m3, 120, 30)
+	if v := m3.ActiveView(); v == nil || len(v.Rows) != 1 || v.Rows[0].ID == "all" {
+		t.Fatalf("custom CRD titled 'Namespaces' must not inject synthetic 'all' row: rows=%+v", v.Rows)
+	}
+}
+
+// TestModelTopologyViewportScrollDecoupledFromNodeCursor covers Carry-Over CO-3 (#24 #3) and
+// Spec S2 Story 6 (e/E toggles, decoupled PgDn/PgUp/wheel/g/G viewport scroll vs j/k cursor auto-follow,
+// ViewHistoryEntry restore, and 5s live-tick node-ID/unfold state preservation).
+func TestModelTopologyViewportScrollDecoupledFromNodeCursor(t *testing.T) {
+	t.Parallel()
+
+	makeGraphView := func(shiftOrder bool) *engine.ViewSpec {
+		nodes := []engine.GraphNode{
+			{ID: "ing/payments/web", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses", Namespace: "payments", Name: "web"}},
+			{ID: "svc/payments/api", Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "api"}},
+			{ID: "netpol/payments/deny", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "payments", Name: "deny"}},
+		}
+		if shiftOrder {
+			// Insert two extra pods at front so "pods/payments/target-pod" shifts from index 5 -> index 7 on live tick.
+			nodes = append(nodes,
+				engine.GraphNode{ID: "pods/payments/extra-a", Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "extra-a"}, Status: "Running"},
+				engine.GraphNode{ID: "pods/payments/extra-b", Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "extra-b"}, Status: "Running"},
+			)
+		}
+		for i := range 10 {
+			name := fmt.Sprintf("pod-%02d", i)
+			if i == 2 {
+				name = "target-pod"
+			}
+			nodes = append(nodes, engine.GraphNode{
+				ID:     "pods/payments/" + name,
+				Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: name},
+				Status: "Running",
+			})
+		}
+		edges := make([]engine.GraphEdge, 0, 12)
+		for i := 3; i < len(nodes); i++ {
+			edges = append(edges, engine.GraphEdge{From: "svc/payments/api", To: nodes[i].ID, Relation: "selects", Broken: i%4 == 0})
+		}
+		g := &engine.BlastRadiusView{Root: nodes[0].Ref, Direction: "top-down", Nodes: nodes, Edges: edges}
+		rep := &engine.HealthReport{
+			Namespace: "payments",
+			Score:     75,
+			Findings: []engine.Finding{
+				{ID: "f1", Severity: engine.SeverityCritical, Analyzer: "net", Resource: nodes[1].Ref, Title: "BOTTOM_FINDING_MARKER", Message: "reachable via scroll"},
+			},
+		}
+		return engine.FormatDashNetView(rep, g, "tier0-local")
+	}
+
+	var tickCount atomic.Int32
+	disp := newFakeDispatcher("prod-gke", "payments")
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		if strings.Contains(act.Input, "po") {
+			return samplePodsTable(engine.TableRow{ID: "p1", Cells: []string{"payments", "p1", "Running"}}), nil
+		}
+		n := tickCount.Add(1)
+		return makeGraphView(n >= 2), nil
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:          disp,
+		InitialView:         ":dash net",
+		AutoRefreshInterval: 20 * time.Millisecond,
+		MouseEnabled:        true,
+	})
+	sendAndDrain(t, m, tea.WindowSizeMsg{Width: 132, Height: 24})
+	// Run Init() manually and capture the scheduled liveTickCmd so we can trigger a real live tick.
+	var tickCmd tea.Cmd
+	for _, msg := range execCmd(t, m.Init()) {
+		_, cmd := m.Update(msg)
+		if cmd != nil {
+			tickCmd = cmd
+		}
+	}
+	if tickCmd == nil {
+		t.Fatalf("expected scheduled liveTickCmd after initial :dash net load")
+	}
+
+	// 1. Step j 5 times to select "pods/payments/target-pod" (index 5).
+	for range 5 {
+		sendAndDrain(t, m, keyMsg("j"))
+	}
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "target-pod" {
+		t.Fatalf("after 5x j, ActiveResource = %+v, want target-pod", ws.ActiveResource)
+	}
+
+	// 2. Press 'e' -> GraphExpanded=true + "expanded" badge in pane chrome.
+	sendAndDrain(t, m, keyMsg("e"))
+	expTop := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(expTop, "expanded") || !strings.Contains(expTop, "e:collapse") {
+		t.Fatalf("expected 'expanded' badge and 'e:collapse' after pressing e:\n%s", expTop)
+	}
+
+	// 3. Press 'E' -> GraphShowAllEdges=true (all edges shown).
+	sendAndDrain(t, m, keyMsg("E"))
+	if !strings.Contains(tui.SanitizeMultiline(m.View().Content), "E:sel-edges") {
+		t.Fatalf("expected 'E:sel-edges' hint after pressing E")
+	}
+
+	// 4. Press 'G' (ActionScrollBottom) -> scrolls viewport directly to MaxScroll reaching BOTTOM_FINDING_MARKER
+	//    WITHOUT moving ActiveResource off target-pod!
+	sendAndDrain(t, m, keyMsg("G"))
+	bottomOut := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(bottomOut, "BOTTOM_FINDING_MARKER") {
+		t.Fatalf("pressing G on expanded ViewTopologyGraph must scroll to Prioritized Findings:\n%s", bottomOut)
+	}
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "target-pod" {
+		t.Fatalf("pressing G must not hijack node cursor off target-pod: got %+v", ws.ActiveResource)
+	}
+
+	// 5. Mouse wheel up and PgUp adjust viewport scroll directly without changing ActiveResource.
+	sendAndDrain(t, m, tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelUp})
+	sendAndDrain(t, m, keyMsg("pgup"))
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "target-pod" {
+		t.Fatalf("mouse wheel / PgUp must not move node cursor off target-pod: got %+v", ws.ActiveResource)
+	}
+
+	// 6. Deliver the real scheduled liveTickMsg where target-pod shifts from index 5 -> index 7:
+	//    GraphExpanded, GraphShowAllEdges, and selected node ID "target-pod" MUST all be preserved!
+	for _, tm := range execCmd(t, tickCmd) {
+		_, refreshCmd := m.Update(tm)
+		if refreshCmd != nil {
+			for _, rm := range execCmd(t, refreshCmd) {
+				_, _ = m.Update(rm)
+			}
+		}
+	}
+	if ws := disp.Workspace(); ws.ActiveResource == nil || ws.ActiveResource.Name != "target-pod" {
+		t.Fatalf("live tick refresh lost selected node ID target-pod: got %+v", ws.ActiveResource)
+	}
+	afterTick := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(afterTick, "expanded") || !strings.Contains(afterTick, "E:sel-edges") {
+		t.Fatalf("live tick refresh lost GraphExpanded/GraphShowAllEdges state:\n%s", afterTick)
+	}
+
+	// 7. Navigate away (:po) and press Esc -> ViewHistoryEntry restores GraphExpanded & GraphShowAllEdges.
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, tea.PasteMsg{Content: "po"})
+	sendAndDrain(t, m, keyMsg("enter"))
+	if strings.Contains(tui.SanitizeMultiline(m.View().Content), "expanded") {
+		t.Errorf("non-topology destination :po must not show topology expanded badge")
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+	restored := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(restored, "expanded") || !strings.Contains(restored, "E:sel-edges") {
+		t.Fatalf("Esc back to :dash net did not restore GraphExpanded/GraphShowAllEdges:\n%s", restored)
+	}
+}
+
+// TestModelLiveCRDPaletteHydrationAndContextSwitchWipe verifies Spec S2 Story 4 end-to-end in Model.
+func TestModelLiveCRDPaletteHydrationAndContextSwitchWipe(t *testing.T) {
+	t.Parallel()
+
+	disp := &paletteTestDispatcher{
+		fakeDispatcher: newFakeDispatcher("cluster-a", "payments"),
+		cache: engine.PaletteCache{
+			Contexts: []string{"cluster-a", "cluster-b"},
+			Resources: []engine.DiscoveredResource{
+				{
+					GVR:        engine.GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"},
+					Kind:       "Certificate",
+					ShortNames: []string{"cert"},
+					Namespaced: true,
+				},
+			},
+		},
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 120, 30)
+
+	// Open ":" and type "cert" -> live CRD completion popup appears with Certificate (cert-manager.io).
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, tea.PasteMsg{Content: "cert"})
+	outA := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(outA, "Certificate (cert-manager.io)") {
+		t.Fatalf("expected live CRD palette entry 'Certificate (cert-manager.io)':\n%s", outA)
+	}
+	sendAndDrain(t, m, keyMsg("esc"))
+
+	// Simulate context switch to cluster-b with empty Resources -> Cluster A CRD disappears immediately.
+	disp.ws.ClusterContext = "cluster-b"
+	disp.cache.Resources = nil
+	sendAndDrain(t, m, keyMsg(":"))
+	sendAndDrain(t, m, tea.PasteMsg{Content: "cert"})
+	outB := tui.SanitizeMultiline(m.View().Content)
+	if strings.Contains(outB, "Certificate (cert-manager.io)") {
+		t.Fatalf("Cluster A CRD leaked into Cluster B palette:\n%s", outB)
+	}
 }

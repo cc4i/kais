@@ -3,17 +3,28 @@
 package k8s
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/version"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+)
+
+const maxDiscoveryKindRunes = 128
+
+var (
+	reANSIDiscovery      = regexp.MustCompile(`\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\|$)|[PX^_][^\x1b]*(?:\x1b\\|$)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])|\x{009b}[0-9;?]*[ -/]*[@-~]|\x{009d}[^\x07\x1b\x{009c}]*(?:\x07|\x1b\\|\x{009c}|$)`)
+	reValidDiscoverToken = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 )
 
 // DiscoverySource abstracts Kubernetes API discovery without pulling kube-openapi bloat into binaries.
@@ -27,11 +38,12 @@ type DiscoverySource interface {
 type DiscoveryRegistry struct {
 	disc DiscoverySource
 
-	mu        sync.RWMutex
-	loaded    bool
-	caps      *engine.ServerCapabilities
-	available map[engine.GVR]bool
-	aliases   map[string]engine.GVR
+	mu         sync.RWMutex
+	loaded     bool
+	caps       *engine.ServerCapabilities
+	available  map[engine.GVR]bool
+	aliases    map[string]engine.GVR
+	discovered []engine.DiscoveredResource
 }
 
 // NewDiscoveryRegistry creates a DiscoveryRegistry backed by disc (may be nil for alias-only offline fallback).
@@ -174,12 +186,18 @@ func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
 		type discoveredEntry struct {
 			gvr        engine.GVR
 			kind       string
+			singular   string
 			shortNames []string
+			namespaced bool
+			listable   bool
 		}
 		var order []string
 		bestByGroupRes := make(map[string]discoveredEntry)
 
 		for _, rl := range lists {
+			if rl == nil {
+				continue
+			}
 			gv, parseErr := schema.ParseGroupVersion(rl.GroupVersion)
 			if parseErr != nil {
 				continue
@@ -214,6 +232,7 @@ func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
 				if strings.Contains(res.Name, "/") {
 					continue
 				}
+				listable := isListableResource(res.Verbs)
 				grKey := strings.ToLower(gv.Group) + "/" + strings.ToLower(res.Name)
 				prev, exists := bestByGroupRes[grKey]
 				if !exists {
@@ -221,18 +240,41 @@ func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
 					bestByGroupRes[grKey] = discoveredEntry{
 						gvr:        gvr,
 						kind:       res.Kind,
+						singular:   res.SingularName,
 						shortNames: res.ShortNames,
+						namespaced: res.Namespaced,
+						listable:   listable,
 					}
 					continue
 				}
-				if gvrVersionRank(gv.Version) > gvrVersionRank(prev.gvr.Version) {
+				newRank := gvrVersionRank(gv.Version)
+				prevRank := gvrVersionRank(prev.gvr.Version)
+				if newRank > prevRank {
 					prev.gvr = gvr
-				}
-				if prev.kind == "" && res.Kind != "" {
-					prev.kind = res.Kind
-				}
-				if len(prev.shortNames) == 0 && len(res.ShortNames) > 0 {
-					prev.shortNames = res.ShortNames
+					prev.namespaced = res.Namespaced
+					prev.listable = listable
+					if res.Kind != "" {
+						prev.kind = res.Kind
+					}
+					if res.SingularName != "" {
+						prev.singular = res.SingularName
+					}
+					if len(res.ShortNames) > 0 {
+						prev.shortNames = res.ShortNames
+					}
+				} else {
+					if newRank == prevRank && listable {
+						prev.listable = true
+					}
+					if prev.kind == "" && res.Kind != "" {
+						prev.kind = res.Kind
+					}
+					if prev.singular == "" && res.SingularName != "" {
+						prev.singular = res.SingularName
+					}
+					if len(prev.shortNames) == 0 && len(res.ShortNames) > 0 {
+						prev.shortNames = res.ShortNames
+					}
 				}
 				bestByGroupRes[grKey] = prev
 			}
@@ -281,11 +323,168 @@ func (r *DiscoveryRegistry) ensureLoaded(_ context.Context) error {
 				registerAliases(entry, true)
 			}
 		}
+
+		discoveredByKey := make(map[string]engine.DiscoveredResource, len(order))
+		for _, k := range order {
+			entry := bestByGroupRes[k]
+			if !entry.listable {
+				continue
+			}
+			cleanRes, ok := sanitizeDiscoveryToken(entry.gvr.Resource)
+			if !ok {
+				continue
+			}
+			cleanVer, ok := sanitizeDiscoveryToken(entry.gvr.Version)
+			if !ok {
+				continue
+			}
+			cleanGroup := ""
+			if entry.gvr.Group != "" {
+				cleanGroup, ok = sanitizeDiscoveryToken(entry.gvr.Group)
+				if !ok {
+					continue
+				}
+			}
+			isGatewayAPI := cleanGroup == "gateway.networking.k8s.io"
+			cleanSingular, _ := sanitizeDiscoveryToken(entry.singular)
+			cleanKind := sanitizeDiscoveryKind(entry.kind)
+			cleanShortNames := sanitizeDiscoveryShortNames(entry.shortNames, isGatewayAPI)
+			dr := engine.DiscoveredResource{
+				GVR: engine.GVR{
+					Group:    cleanGroup,
+					Version:  cleanVer,
+					Resource: cleanRes,
+				},
+				Kind:       cleanKind,
+				Singular:   cleanSingular,
+				ShortNames: cleanShortNames,
+				Namespaced: entry.namespaced,
+			}
+			sanitizedKey := cleanGroup + "/" + cleanRes
+			if prev, exists := discoveredByKey[sanitizedKey]; !exists || gvrVersionRank(cleanVer) > gvrVersionRank(prev.GVR.Version) {
+				discoveredByKey[sanitizedKey] = dr
+			}
+		}
+
+		discovered := make([]engine.DiscoveredResource, 0, len(discoveredByKey))
+		for _, dr := range discoveredByKey {
+			discovered = append(discovered, dr)
+		}
+		slices.SortFunc(discovered, func(a, b engine.DiscoveredResource) int {
+			if c := cmp.Compare(a.GVR.Resource, b.GVR.Resource); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.GVR.Group, b.GVR.Group); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.GVR.Version, b.GVR.Version)
+		})
+		if len(discovered) > engine.MaxDiscoveredPaletteResources {
+			discovered = discovered[:engine.MaxDiscoveredPaletteResources]
+		}
+		r.discovered = discovered
 	}
 
 	r.caps = caps
 	r.loaded = true
 	return nil
+}
+
+// DiscoveredResources returns a defensive snapshot of cached, sanitized, server-discovered
+// API resources strictly from already-loaded in-memory state with zero network I/O.
+func (r *DiscoveryRegistry) DiscoveredResources() []engine.DiscoveredResource {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.discovered) == 0 {
+		return nil
+	}
+	out := make([]engine.DiscoveredResource, len(r.discovered))
+	for i, res := range r.discovered {
+		if len(res.ShortNames) > 0 {
+			res.ShortNames = slices.Clone(res.ShortNames)
+		}
+		out[i] = res
+	}
+	return out
+}
+
+func isListableResource(verbs metav1.Verbs) bool {
+	if len(verbs) == 0 {
+		return true
+	}
+	for _, v := range verbs {
+		if strings.EqualFold(strings.TrimSpace(v), "list") {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeDiscoveryToken(raw string) (string, bool) {
+	cleaned := reANSIDiscovery.ReplaceAllString(raw, "")
+	for _, r := range cleaned {
+		if unicode.IsSpace(r) {
+			return "", false
+		}
+	}
+	cleaned = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, cleaned)
+	cleaned = strings.ToLower(cleaned)
+	if !reValidDiscoverToken.MatchString(cleaned) {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func sanitizeDiscoveryKind(raw string) string {
+	cleaned := reANSIDiscovery.ReplaceAllString(raw, "")
+	cleaned = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, cleaned)
+	cleaned = strings.TrimSpace(cleaned)
+	if len(cleaned) > maxDiscoveryKindRunes {
+		runes := []rune(cleaned)
+		if len(runes) > maxDiscoveryKindRunes {
+			cleaned = string(runes[:maxDiscoveryKindRunes])
+		}
+	}
+	return cleaned
+}
+
+func sanitizeDiscoveryShortNames(raw []string, isGatewayAPI bool) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, sn := range raw {
+		clean, ok := sanitizeDiscoveryToken(sn)
+		if !ok {
+			continue
+		}
+		if isGatewayAPI && clean == "gw" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // Capabilities returns cached server version and API feature probes.

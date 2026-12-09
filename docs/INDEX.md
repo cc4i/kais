@@ -21,7 +21,11 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 |---|---|---|---|
 | [2026-12-08-daily-driver-scale-remote-accelerators-intent.md](intent/2026-12-08-daily-driver-scale-remote-accelerators-intent.md) | intent | accepted | - |
 | [2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-design.md](specs/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-design.md) | spec | approved | - |
+| [2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md](specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md) | spec | approved | - |
+| [2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-design.md](specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-design.md) | spec | approved | - |
+| [2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-design.md](specs/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-design.md) | spec | approved | - |
 | [2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-plan.md](plans/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-plan.md) | plan | shipped | e5f5cb0 |
+| [2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-plan.md) | plan | in-progress | - |
 
 ## devknowledge-retrieval-skill
 

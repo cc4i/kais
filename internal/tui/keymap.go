@@ -143,6 +143,10 @@ const (
 	ActionColumnsReset
 	// ActionCopy copies active selection or focus-aware content to clipboard ("ctrl+y").
 	ActionCopy
+	// ActionToggleGraphExpand toggles full tier/node unfolding on topology views ("e" in FocusCanvas).
+	ActionToggleGraphExpand
+	// ActionToggleGraphEdges toggles selected-node vs all Wire Flow edges on topology views ("E" / "shift+e" in FocusCanvas).
+	ActionToggleGraphEdges
 )
 
 // KeyMap holds the collision-free keybindings across all canvas, input, and overlay modes.
@@ -192,6 +196,8 @@ type KeyMap struct {
 	ChatArrowUp       key.Binding
 	ChatArrowDown     key.Binding
 	Copy              key.Binding
+	ToggleGraphExpand key.Binding
+	ToggleGraphEdges  key.Binding
 }
 
 // DefaultKeyMap returns the canonical k9s-compatible keybindings with zero intra-mode collisions.
@@ -242,6 +248,8 @@ func DefaultKeyMap() KeyMap {
 		ChatArrowUp:       key.NewBinding(key.WithKeys("up"), key.WithHelp("up", "scroll transcript up")),
 		ChatArrowDown:     key.NewBinding(key.WithKeys("down"), key.WithHelp("down", "scroll transcript down")),
 		Copy:              key.NewBinding(key.WithKeys("ctrl+y"), key.WithHelp("ctrl+y", "copy reply / row / view")),
+		ToggleGraphExpand: key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "expand/collapse topology")),
+		ToggleGraphEdges:  key.NewBinding(key.WithKeys("E", "shift+e"), key.WithHelp("E", "all/selected wire edges")),
 	}
 }
 
@@ -364,6 +372,8 @@ func resolveCanvasKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		{km.YAML, ActionYAML},
 		{km.Diagnose, ActionDiagnose},
 		{km.ToggleTopo, ActionToggleTopo},
+		{km.ToggleGraphExpand, ActionToggleGraphExpand},
+		{km.ToggleGraphEdges, ActionToggleGraphEdges},
 		{km.ToggleWrap, ActionToggleWrap},
 		{km.OpenColumns, ActionOpenColumns},
 		{km.ToggleWide, ActionToggleWide},
@@ -422,7 +432,7 @@ type HelpSection struct {
 	Bindings []key.Binding
 }
 
-// HelpSections returns the four categorized keybinding groups rendered by OverlayHelp.
+// HelpSections returns the categorized keybinding groups rendered by the scrollable OverlayHelp.
 func HelpSections(km KeyMap) []HelpSection {
 	return []HelpSection{
 		{
@@ -434,12 +444,14 @@ func HelpSections(km KeyMap) []HelpSection {
 			},
 		},
 		{
-			Title: "Inspection",
+			Title: "Inspection & Topology",
 			Bindings: []key.Binding{
 				km.Logs, km.Describe, km.YAML, km.Diagnose,
-				km.ToggleTopo, km.ToggleWrap, km.Refresh, km.ToggleLive,
-				key.NewBinding(key.WithKeys("c", "W", "s"), key.WithHelp("c/W/s", "cols / wide / sort")),
-				key.NewBinding(key.WithKeys("0", "1", "2", "3", "4"), key.WithHelp("0,1-4", "all ns / action chips 1-4")),
+				km.ToggleTopo, km.ToggleGraphExpand, km.ToggleGraphEdges,
+				km.ToggleWrap, km.Refresh, km.ToggleLive,
+				km.OpenColumns, km.ToggleWide, km.CycleSort,
+				km.AllNamespaces,
+				key.NewBinding(key.WithKeys("1", "2", "3", "4"), key.WithHelp("1-4", "action chips 1-4")),
 			},
 		},
 		{

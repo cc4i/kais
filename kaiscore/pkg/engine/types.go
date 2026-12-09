@@ -93,6 +93,79 @@ func (k ViewKind) Valid() bool {
 	}
 }
 
+// ViewSubMode provides an explicit, typed semantic discriminator for every ViewSpec
+// so TUI and CLI renderers never sniff column headers or English title prefixes.
+type ViewSubMode string
+
+// Supported semantic sub-modes attached to typed ViewSpecs.
+const (
+	ViewSubModeUnspecified  ViewSubMode = ""
+	ViewSubModeResourceList ViewSubMode = "resource-list"
+	ViewSubModeContextList  ViewSubMode = "context-list"
+	ViewSubModeModelList    ViewSubMode = "model-list"
+	ViewSubModePolicyList   ViewSubMode = "policy-list"
+	ViewSubModeSkillList    ViewSubMode = "skill-list"
+	ViewSubModeSessionList  ViewSubMode = "session-list"
+	ViewSubModeDetailYAML   ViewSubMode = "detail-yaml"
+	ViewSubModeDescribe     ViewSubMode = "describe"
+	ViewSubModeHealth       ViewSubMode = "health"
+	ViewSubModeUpgradeCheck ViewSubMode = "upgrade-check"
+	ViewSubModeAudit        ViewSubMode = "audit"
+	ViewSubModeFlows        ViewSubMode = "flows"
+	ViewSubModeDashSRE      ViewSubMode = "dash-sre"
+	ViewSubModeDashCompute  ViewSubMode = "dash-compute"
+	ViewSubModeDashTopo     ViewSubMode = "dash-topo"
+	ViewSubModeDashNet      ViewSubMode = "dash-net"
+	ViewSubModeBlastRadius  ViewSubMode = "blast-radius"
+	ViewSubModePerf         ViewSubMode = "perf"
+	ViewSubModeLogAnomaly   ViewSubMode = "log-anomaly"
+	ViewSubModeDiffConfirm  ViewSubMode = "diff-confirm"
+	ViewSubModeDiagnose     ViewSubMode = "diagnose"
+	ViewSubModeAIResponse   ViewSubMode = "ai-response"
+)
+
+// Valid reports whether s is empty (legacy untyped backward compatibility) or a known ViewSubMode.
+func (s ViewSubMode) Valid() bool {
+	switch s {
+	case ViewSubModeUnspecified,
+		ViewSubModeResourceList,
+		ViewSubModeContextList,
+		ViewSubModeModelList,
+		ViewSubModePolicyList,
+		ViewSubModeSkillList,
+		ViewSubModeSessionList,
+		ViewSubModeDetailYAML,
+		ViewSubModeDescribe,
+		ViewSubModeHealth,
+		ViewSubModeUpgradeCheck,
+		ViewSubModeAudit,
+		ViewSubModeFlows,
+		ViewSubModeDashSRE,
+		ViewSubModeDashCompute,
+		ViewSubModeDashTopo,
+		ViewSubModeDashNet,
+		ViewSubModeBlastRadius,
+		ViewSubModePerf,
+		ViewSubModeLogAnomaly,
+		ViewSubModeDiffConfirm,
+		ViewSubModeDiagnose,
+		ViewSubModeAIResponse:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsLiveDash reports whether s identifies one of the four 5s auto-refresh :dash cockpits.
+func (s ViewSubMode) IsLiveDash() bool {
+	switch s {
+	case ViewSubModeDashSRE, ViewSubModeDashCompute, ViewSubModeDashTopo, ViewSubModeDashNet:
+		return true
+	default:
+		return false
+	}
+}
+
 // ActionChip represents a hotkey-accessible next-step guidance action rendered by the TUI.
 type ActionChip struct {
 	Hotkey  string      `json:"hotkey" yaml:"hotkey"`

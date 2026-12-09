@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
 // MaxCommandHistory bounds in-memory session ":" command recall entries.
@@ -146,6 +147,7 @@ type PaletteCacheData struct {
 	RouterProfiles  []string
 	Namespaces      []string
 	Targets         []string
+	Resources       []engine.DiscoveredResource
 }
 
 // PaletteCandidate represents one completion item in Stage 1 (verb) or Stage 2 (argument).
@@ -169,6 +171,7 @@ type PaletteMatch struct {
 
 type candidateSeed struct {
 	text       string
+	matchKey   string
 	usage      string
 	desc       string
 	category   CommandCategory
@@ -184,7 +187,7 @@ func MatchPalette(input string, cursor int, cache PaletteCacheData) PaletteMatch
 
 	if hasLeadingSpaceOnly || !hasSpace {
 		token := strings.TrimSpace(raw)
-		cands := matchStage1(token)
+		cands := matchStage1(token, cache.Resources)
 		sel := clampIndex(cursor, len(cands))
 		ghost := ""
 		if len(cands) > 0 && (token != "" || sel > 0) {
@@ -250,12 +253,16 @@ func computeGhostSuffix(candidate, token string) string {
 	return string(candRunes[len(tokRunes):])
 }
 
-func matchStage1(query string) []PaletteCandidate {
+func matchStage1(query string, resources []engine.DiscoveredResource) []PaletteCandidate {
 	var seeds []candidateSeed
 	q := strings.ToLower(strings.TrimSpace(query))
+	reserved := builtinCommandTokenSet()
+	seen := make(map[string]bool, len(commandSpecs))
+
 	if q == "" {
-		seeds = make([]candidateSeed, 0, len(commandSpecs))
+		seeds = make([]candidateSeed, 0, len(commandSpecs)+len(resources))
 		for _, sp := range commandSpecs {
+			seen[sp.Verb] = true
 			seeds = append(seeds, candidateSeed{
 				text:      sp.Verb,
 				usage:     sp.Usage,
@@ -264,10 +271,10 @@ func matchStage1(query string) []PaletteCandidate {
 				takesArgs: sp.TakesArgs,
 			})
 		}
+		seeds = appendDiscoveredStage1Seeds(seeds, q, resources, reserved, seen)
 		return rankCandidateSeeds(seeds, "")
 	}
 
-	seen := make(map[string]bool, len(commandSpecs))
 	for _, sp := range commandSpecs {
 		_, _, okVerb := fuzzyMatchScore(sp.Verb, q)
 		if okVerb {
@@ -299,10 +306,253 @@ func matchStage1(query string) []PaletteCandidate {
 			}
 		}
 	}
+	seeds = appendDiscoveredStage1Seeds(seeds, q, resources, reserved, seen)
 	return rankCandidateSeeds(seeds, q)
 }
 
+type normalizedDiscoveredResource struct {
+	resource   string
+	group      string
+	kind       string
+	singular   string
+	shortNames []string
+	namespaced bool
+	qualified  string
+}
+
+func builtinCommandTokenSet() map[string]bool {
+	set := make(map[string]bool, len(commandSpecs)*2)
+	for _, sp := range commandSpecs {
+		set[strings.ToLower(sp.Verb)] = true
+		for _, al := range sp.Aliases {
+			set[strings.ToLower(al)] = true
+		}
+	}
+	return set
+}
+
+func sanitizePaletteToken(raw string) (string, bool) {
+	if strings.ContainsAny(raw, " \t\r\n/") {
+		return "", false
+	}
+	clean := strings.ToLower(strings.TrimSpace(SanitizeInline(raw)))
+	if !isValidPaletteResourceToken(clean) {
+		return "", false
+	}
+	return clean, true
+}
+
+func isValidPaletteResourceToken(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlnum {
+				return false
+			}
+			continue
+		}
+		if !isAlnum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeDiscoveredResources(raw []engine.DiscoveredResource) []normalizedDiscoveredResource {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]normalizedDiscoveredResource, 0, min(len(raw), engine.MaxDiscoveredPaletteResources))
+	seenGVR := make(map[string]bool, min(len(raw), engine.MaxDiscoveredPaletteResources))
+	for _, r := range raw {
+		if len(out) >= engine.MaxDiscoveredPaletteResources {
+			break
+		}
+		resTok, ok := sanitizePaletteToken(r.GVR.Resource)
+		if !ok {
+			continue
+		}
+		groupTok := ""
+		if strings.TrimSpace(r.GVR.Group) != "" {
+			g, okG := sanitizePaletteToken(r.GVR.Group)
+			if !okG {
+				continue
+			}
+			groupTok = g
+		}
+		key := resTok + "\x00" + groupTok
+		if seenGVR[key] {
+			continue
+		}
+		seenGVR[key] = true
+
+		kind := strings.TrimSpace(SanitizeInline(r.Kind))
+		singular := ""
+		if sing, okS := sanitizePaletteToken(r.Singular); okS {
+			singular = sing
+		}
+		var shorts []string
+		seenShort := make(map[string]bool, len(r.ShortNames))
+		for _, sn := range r.ShortNames {
+			cleanSN, okSN := sanitizePaletteToken(sn)
+			if !okSN || cleanSN == resTok || seenShort[cleanSN] {
+				continue
+			}
+			seenShort[cleanSN] = true
+			shorts = append(shorts, cleanSN)
+		}
+		qualified := resTok
+		if groupTok != "" {
+			qualified = resTok + "." + groupTok
+		}
+		out = append(out, normalizedDiscoveredResource{
+			resource:   resTok,
+			group:      groupTok,
+			kind:       kind,
+			singular:   singular,
+			shortNames: shorts,
+			namespaced: r.Namespaced,
+			qualified:  qualified,
+		})
+	}
+	return out
+}
+
+func formatDiscoveredDesc(r normalizedDiscoveredResource) string {
+	kind := r.kind
+	if kind == "" {
+		kind = r.resource
+	}
+	if r.group != "" {
+		return fmt.Sprintf("%s (%s)", kind, r.group)
+	}
+	return kind
+}
+
+func formatDiscoveredUsage(verb string, namespaced bool) string {
+	if namespaced {
+		return fmt.Sprintf(":%s [-n ns|-A]", verb)
+	}
+	return ":" + verb
+}
+
+func appendDiscoveredStage1Seeds(seeds []candidateSeed, q string, raw []engine.DiscoveredResource, reserved, seen map[string]bool) []candidateSeed {
+	norm := normalizeDiscoveredResources(raw)
+	if len(norm) == 0 {
+		return seeds
+	}
+
+	pluralCount := make(map[string]int, len(norm))
+	shortCount := make(map[string]int, len(norm))
+	for _, r := range norm {
+		pluralCount[r.resource]++
+		for _, sn := range r.shortNames {
+			if !reserved[sn] {
+				shortCount[sn]++
+			}
+		}
+	}
+
+	addSeed := func(text, matchKey, desc string, namespaced bool) {
+		if text == "" || reserved[text] || seen[text] {
+			return
+		}
+		seen[text] = true
+		seeds = append(seeds, candidateSeed{
+			text:     text,
+			matchKey: matchKey,
+			usage:    formatDiscoveredUsage(text, namespaced),
+			desc:     desc,
+			category: CategoryResources,
+		})
+	}
+
+	if q == "" {
+		for _, r := range norm {
+			desc := formatDiscoveredDesc(r)
+			switch {
+			case !reserved[r.resource] && pluralCount[r.resource] == 1:
+				addSeed(r.resource, "", desc, r.namespaced)
+			case r.group != "":
+				addSeed(r.qualified, "", desc, r.namespaced)
+			}
+		}
+		return seeds
+	}
+
+	wantQualified := strings.Contains(q, ".")
+	for _, r := range norm {
+		desc := formatDiscoveredDesc(r)
+
+		// 1. Unique non-reserved shortNames (or group-qualified disambiguation on cross-CRD shortName collision).
+		for _, sn := range r.shortNames {
+			if reserved[sn] {
+				continue
+			}
+			if _, _, ok := fuzzyMatchScore(sn, q); !ok {
+				continue
+			}
+			if shortCount[sn] == 1 {
+				addSeed(sn, "", desc, r.namespaced)
+			} else if r.group != "" {
+				addSeed(r.qualified, sn, fmt.Sprintf("%s (short :%s)", desc, sn), r.namespaced)
+			}
+		}
+
+		// 2. Plural resource name (or group-qualified on built-in / cross-CRD plural collision).
+		switch {
+		case !reserved[r.resource] && pluralCount[r.resource] == 1:
+			if _, _, ok := fuzzyMatchScore(r.resource, q); ok {
+				addSeed(r.resource, "", desc, r.namespaced)
+			}
+			if wantQualified && r.group != "" {
+				if _, _, ok := fuzzyMatchScore(r.qualified, q); ok {
+					addSeed(r.qualified, "", desc, r.namespaced)
+				}
+			}
+		case r.group != "":
+			if _, _, ok := fuzzyMatchScore(r.qualified, q); ok {
+				addSeed(r.qualified, "", desc, r.namespaced)
+			}
+		}
+	}
+	return seeds
+}
+
+func lookupDiscoveredResource(verb string, raw []engine.DiscoveredResource) (normalizedDiscoveredResource, bool) {
+	v := strings.ToLower(strings.TrimSpace(verb))
+	if v == "" || len(raw) == 0 {
+		return normalizedDiscoveredResource{}, false
+	}
+	norm := normalizeDiscoveredResources(raw)
+	for _, r := range norm {
+		if r.qualified == v {
+			return r, true
+		}
+	}
+	for _, r := range norm {
+		if r.resource == v || (r.singular != "" && r.singular == v) || slices.Contains(r.shortNames, v) {
+			return r, true
+		}
+	}
+	return normalizedDiscoveredResource{}, false
+}
+
 func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []candidateSeed {
+	sp, isBuiltin := lookupCommandSpec(verb)
+	var discovered normalizedDiscoveredResource
+	isDiscovered := false
+	if !isBuiltin {
+		discovered, isDiscovered = lookupDiscoveredResource(verb, cache.Resources)
+		if isDiscovered && !discovered.namespaced {
+			return nil
+		}
+	}
+
 	if len(prevArgs) > 0 {
 		last := prevArgs[len(prevArgs)-1]
 		if last == "-n" || last == "--namespace" {
@@ -316,8 +566,21 @@ func stage2SeedPool(verb string, prevArgs []string, cache PaletteCacheData) []ca
 		}
 	}
 
-	sp, ok := lookupCommandSpec(verb)
-	if !ok {
+	if !isBuiltin {
+		if !isDiscovered || !discovered.namespaced {
+			return nil
+		}
+		posArgs := filterPositionalArgs(prevArgs)
+		if len(posArgs) == 0 &&
+			!hasFlagInArgs(prevArgs, "-n") &&
+			!hasFlagInArgs(prevArgs, "--namespace") &&
+			!hasFlagInArgs(prevArgs, "-A") &&
+			!hasFlagInArgs(prevArgs, "--all-namespaces") {
+			return []candidateSeed{
+				{text: "-n", desc: "Namespace scope", category: CategoryResources, needsSpace: true},
+				{text: "-A", desc: "All namespaces", category: CategoryResources},
+			}
+		}
 		return nil
 	}
 
@@ -483,6 +746,14 @@ func rankCandidateSeeds(seeds []candidateSeed, query string) []PaletteCandidate 
 
 	for _, sd := range seeds {
 		isPrefix, score, ok := fuzzyMatchScore(sd.text, q)
+		matchedExact := ok && strings.EqualFold(sd.text, q)
+		if !ok && sd.matchKey != "" {
+			if _, aliasScore, okAlias := fuzzyMatchScore(sd.matchKey, q); okAlias {
+				ok = true
+				isPrefix = false
+				score = aliasScore
+			}
+		}
 		if !ok {
 			continue
 		}
@@ -495,7 +766,7 @@ func rankCandidateSeeds(seeds []candidateSeed, query string) []PaletteCandidate 
 			NeedsSpaceAfterAccept: sd.needsSpace,
 		}
 		switch {
-		case strings.EqualFold(sd.text, q):
+		case matchedExact:
 			exact = append(exact, c)
 		case isPrefix:
 			prefix = append(prefix, c)
@@ -708,8 +979,9 @@ func RenderCommandPalettePopup(match PaletteMatch, theme Theme, width, maxRows i
 }
 
 // RenderHelpCommands builds categorized "Commands (:)" Help reference lines from CommandSpecs.
+// Positive maxLines caps output to <= maxLines; maxLines <= 0 returns the full uncapped reference.
 func RenderHelpCommands(theme Theme, width, maxLines int) []string {
-	if width < 12 || maxLines <= 0 {
+	if width < 12 {
 		return nil
 	}
 	pal := theme.Palette()
@@ -794,7 +1066,7 @@ func RenderHelpCommands(theme Theme, width, maxLines int) []string {
 		lines = append(lines, fitANSICell("  "+descStyle.Render(strings.Join(lineVerbs, "  ")), width))
 	}
 
-	if len(lines) > maxLines {
+	if maxLines > 0 && len(lines) > maxLines {
 		return lines[:maxLines]
 	}
 	return lines

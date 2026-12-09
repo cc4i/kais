@@ -165,8 +165,12 @@ func buildPendingView(p *pendingPatchState, scrubber *redact.Scrubber) *engine.V
 		cp.PDBWarnings = append([]string(nil), p.pdbWarnings...)
 		preview = &cp
 	}
+	target := p.target
 	view := &engine.ViewSpec{
 		Kind:                engine.ViewDiffConfirmation,
+		SubMode:             engine.ViewSubModeDiffConfirm,
+		Target:              &target,
+		Scope:               strings.TrimSpace(target.Namespace),
 		Title:               fmt.Sprintf("Confirm Patch: %s", p.target.FQN()),
 		Subtitle:            fmt.Sprintf("Context=%s | RV=%s | PreviewAudit=%s", p.contextName, p.expectedRV, p.auditPreviewID),
 		Tier:                engine.TierSystem2Deep,
@@ -313,9 +317,22 @@ func buildProposePatchTool(d toolDeps) (tool.Tool, error) {
 		}
 		pdbWarnings, hasPDB := k8s.EvaluatePDBBlockers(ctx, reader, gvr, ns, args.Name, preview.PostApplyYAML)
 		preview.PDBWarnings = mergeScrubbedWarnings(preview.PDBWarnings, pdbWarnings, d.scrubber)
+		target := preview.Target
+		if target.Name == "" {
+			target = engine.ResourceRef{
+				Group:     gvr.Group,
+				Version:   gvr.Version,
+				Resource:  gvr.Resource,
+				Namespace: ns,
+				Name:      args.Name,
+			}
+		}
 		d.capture(&engine.ViewSpec{
 			Kind:        engine.ViewDiffConfirmation,
-			Title:       fmt.Sprintf("Dry-Run Patch Preview: %s", preview.Target.FQN()),
+			SubMode:     engine.ViewSubModeDiffConfirm,
+			Target:      &target,
+			Scope:       strings.TrimSpace(target.Namespace),
+			Title:       fmt.Sprintf("Dry-Run Patch Preview: %s", target.FQN()),
 			Subtitle:    fmt.Sprintf("DryRunPassed=%v | audit=%s | read-only preview, nothing applied", preview.DryRunPassed, rec.ID),
 			Tier:        engine.TierSystem2Deep,
 			DiffPreview: preview,
@@ -687,9 +704,14 @@ func buildConfirmOutcomeView(
 	scrubber *redact.Scrubber,
 ) *engine.ViewSpec {
 	titleTarget := ""
+	var target *engine.ResourceRef
+	scope := ""
 	var preview *engine.PatchPreview
 	if p != nil {
 		titleTarget = p.target.FQN()
+		targetCopy := p.target
+		target = &targetCopy
+		scope = strings.TrimSpace(targetCopy.Namespace)
 		if p.preview != nil {
 			cp := *p.preview
 			cp.PDBWarnings = append([]string(nil), p.pdbWarnings...)
@@ -705,6 +727,9 @@ func buildConfirmOutcomeView(
 	}
 	v := &engine.ViewSpec{
 		Kind:                engine.ViewDiffConfirmation,
+		SubMode:             engine.ViewSubModeDiffConfirm,
+		Target:              target,
+		Scope:               scope,
 		Title:               fmt.Sprintf("Patch %s: %s", strings.ToUpper(outcome), titleTarget),
 		Subtitle:            sub,
 		Tier:                engine.TierSystem2Deep,

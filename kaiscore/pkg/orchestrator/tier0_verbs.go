@@ -246,9 +246,13 @@ func (o *Orchestrator) handleDescribeOrYAML(ctx context.Context, act engine.Acti
 	}
 	cappedYAML := truncateUTF8Inclusive(strings.TrimSpace(string(yamlBytes)), maxDescribeBytes)
 
+	targetCopy := ref
 	if cmd.verb == "yaml" {
 		view := &engine.ViewSpec{
 			Kind:       engine.ViewDynamicTable,
+			SubMode:    engine.ViewSubModeDetailYAML,
+			Target:     &targetCopy,
+			Scope:      strings.TrimSpace(ref.Namespace),
 			Title:      fmt.Sprintf("YAML: %s/%s", ref.Resource, ref.FQN()),
 			Subtitle:   "Projected via SafeProjection",
 			Tier:       engine.TierLocalFast,
@@ -262,6 +266,9 @@ func (o *Orchestrator) handleDescribeOrYAML(ctx context.Context, act engine.Acti
 	rows := buildDescribeRows(projected)
 	view := &engine.ViewSpec{
 		Kind:       engine.ViewDynamicTable,
+		SubMode:    engine.ViewSubModeDescribe,
+		Target:     &targetCopy,
+		Scope:      strings.TrimSpace(ref.Namespace),
 		Title:      fmt.Sprintf("Describe: %s/%s", ref.Resource, ref.FQN()),
 		Subtitle:   "Projected via SafeProjection",
 		Tier:       engine.TierLocalFast,

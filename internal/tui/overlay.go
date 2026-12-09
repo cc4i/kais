@@ -83,74 +83,18 @@ func RenderHelpOverlay(km KeyMap, scrollOffset int, theme Theme, width, height i
 	return RenderHelpOverlayWithVersion(km, scrollOffset, DefaultVersion, theme, width, height)
 }
 
-// RenderHelpOverlayWithVersion renders the "?" categorized keybinding cheat sheet modal
+// RenderHelpOverlayWithVersion renders the scrollable "?" categorized keybinding cheat sheet modal
 // using the supplied release version label in the KAIS logo card.
 func RenderHelpOverlayWithVersion(km KeyMap, scrollOffset int, version string, theme Theme, width, height int) RenderResult {
 	if width <= 0 || height <= 0 {
 		return RenderResult{}
 	}
 
-	sections := HelpSections(km)
-	bodyLines := make([]string, 0, 40)
-	for i, sec := range sections {
-		if i > 0 {
-			bodyLines = append(bodyLines, "")
-		}
-		bodyLines = append(bodyLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render(sec.Title))
-		for _, b := range sec.Bindings {
-			help := b.Help()
-			bodyLines = append(bodyLines, fmt.Sprintf("  %-18s %s", SanitizeInline(help.Key), SanitizeInline(help.Desc)))
-		}
-	}
-
 	innerW := width
 	if width >= 12 && height >= 5 {
 		innerW = width - 2
 	}
-	if innerW >= 92 {
-		rightW := min(max(innerW-54, 34), 40)
-		leftW := innerW - rightW - 2
-		var rightLines []string
-		if height >= 18 {
-			rightLines = append(rightLines, renderKaisLogo(theme, version, min(rightW, 38))...)
-			rightLines = append(rightLines, "")
-		}
-		cmdBudget := max(len(bodyLines)-len(rightLines), 0)
-		rightLines = append(rightLines, RenderHelpCommands(theme, rightW, cmdBudget)...)
-		if len(rightLines) > len(bodyLines) {
-			rightLines = rightLines[:len(bodyLines)]
-		}
-		for i := range bodyLines {
-			left := fitANSICell(bodyLines[i], leftW)
-			if i < len(rightLines) {
-				bodyLines[i] = left + "  " + fitANSICell(rightLines[i], rightW)
-			} else {
-				bodyLines[i] = left
-			}
-		}
-	} else {
-		if height >= 18 && innerW >= 78 && len(bodyLines) >= 5 {
-			logo := renderKaisLogo(theme, version, 38)
-			if len(logo) > 0 && len(logo) <= len(bodyLines) {
-				leftW := innerW - 40
-				for i, lLine := range logo {
-					bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
-				}
-			}
-		} else if height >= 18 && innerW >= 74 && len(bodyLines) >= 5 {
-			logo := renderKaisLogo(theme, version, 32)
-			if len(logo) > 0 && len(logo) <= len(bodyLines) {
-				leftW := innerW - 34
-				for i, lLine := range logo {
-					bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
-				}
-			}
-		}
-		if cmdLines := RenderHelpCommands(theme, innerW, 64); len(cmdLines) > 0 {
-			bodyLines = append(bodyLines, "")
-			bodyLines = append(bodyLines, cmdLines...)
-		}
-	}
+	bodyLines := buildHelpOverlayLines(km, version, theme, innerW, height)
 
 	return renderOverlayBox(
 		"Keyboard Shortcuts (?)",
@@ -162,6 +106,72 @@ func RenderHelpOverlayWithVersion(km KeyMap, scrollOffset int, version string, t
 		width,
 		height,
 	)
+}
+
+func buildHelpOverlayLines(km KeyMap, version string, theme Theme, innerW, height int) []string {
+	sections := HelpSections(km)
+	leftLines := make([]string, 0, 48)
+	for i, sec := range sections {
+		if i > 0 {
+			leftLines = append(leftLines, "")
+		}
+		leftLines = append(leftLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render(sec.Title))
+		for _, b := range sec.Bindings {
+			help := b.Help()
+			leftLines = append(leftLines, fmt.Sprintf("  %-18s %s", SanitizeInline(help.Key), SanitizeInline(help.Desc)))
+		}
+	}
+
+	if innerW >= 92 {
+		rightW := min(max(innerW-54, 34), 40)
+		leftW := innerW - rightW - 2
+		var rightLines []string
+		if height >= 18 {
+			rightLines = append(rightLines, renderKaisLogo(theme, version, min(rightW, 38))...)
+			rightLines = append(rightLines, "")
+		}
+		rightLines = append(rightLines, RenderHelpCommands(theme, rightW, 0)...)
+
+		totalRows := max(len(leftLines), len(rightLines))
+		bodyLines := make([]string, totalRows)
+		emptyLeft := strings.Repeat(" ", max(leftW, 0))
+		for i := range totalRows {
+			left := emptyLeft
+			if i < len(leftLines) {
+				left = fitANSICell(leftLines[i], leftW)
+			}
+			if i < len(rightLines) {
+				bodyLines[i] = left + "  " + fitANSICell(rightLines[i], rightW)
+			} else {
+				bodyLines[i] = left
+			}
+		}
+		return bodyLines
+	}
+
+	bodyLines := leftLines
+	if height >= 18 && innerW >= 78 && len(bodyLines) >= 5 {
+		logo := renderKaisLogo(theme, version, 38)
+		if len(logo) > 0 && len(logo) <= len(bodyLines) {
+			leftW := innerW - 40
+			for i, lLine := range logo {
+				bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
+			}
+		}
+	} else if height >= 18 && innerW >= 74 && len(bodyLines) >= 5 {
+		logo := renderKaisLogo(theme, version, 32)
+		if len(logo) > 0 && len(logo) <= len(bodyLines) {
+			leftW := innerW - 34
+			for i, lLine := range logo {
+				bodyLines[i] = fitANSICell(bodyLines[i], leftW) + "  " + lLine
+			}
+		}
+	}
+	if cmdLines := RenderHelpCommands(theme, innerW, 0); len(cmdLines) > 0 {
+		bodyLines = append(bodyLines, "")
+		bodyLines = append(bodyLines, cmdLines...)
+	}
+	return bodyLines
 }
 
 func renderOverlayBox(title, subtitle string, bodyLines []string, footer string, scrollOffset int, theme Theme, width, height int) RenderResult {
@@ -194,6 +204,18 @@ func renderOverlayBox(title, subtitle string, bodyLines []string, footer string,
 
 	bodyH := max(innerH-headerCount-dividerCount-footerCount, 1)
 	visible, total := viewportSlice(bodyLines, scrollOffset, bodyH)
+	maxScroll := max(total-bodyH, 0)
+	if maxScroll > 0 && len(visible) > 0 {
+		clampedOff := min(max(scrollOffset, 0), maxScroll)
+		startLine := clampedOff + 1
+		endLine := min(clampedOff+len(visible), total)
+		progress := fmt.Sprintf("Lines %d-%d/%d", startLine, endLine, total)
+		footerText := progress
+		if footer != "" {
+			footerText = progress + " | " + footer
+		}
+		footLine = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render(fitPlainCell(footerText, innerW))
+	}
 
 	innerLines := make([]string, 0, innerH)
 	innerLines = append(innerLines, titleLine)
@@ -224,7 +246,7 @@ func renderOverlayBox(title, subtitle string, bodyLines []string, footer string,
 	return RenderResult{
 		Content:    wrapOverlayBorder(content, useBorder, theme, width, height),
 		TotalLines: total,
-		MaxScroll:  max(total-bodyH, 0),
+		MaxScroll:  maxScroll,
 	}
 }
 

@@ -32,24 +32,52 @@ const (
 
 // CanvasState captures transient viewport state passed into RenderCanvas.
 type CanvasState struct {
-	Cursor       int
-	ScrollOffset int
-	Filter       string
-	PolicyMode   engine.PolicyMode
-	Framed       bool
-	NoWrap       bool
+	Cursor            int
+	ScrollOffset      int
+	Filter            string
+	PolicyMode        engine.PolicyMode
+	Framed            bool
+	NoWrap            bool
+	GraphExpanded     bool
+	GraphShowAllEdges bool
 }
 
 // RenderResult carries bounded ANSI-safe canvas or overlay content plus total scrollable lines.
 type RenderResult struct {
-	Content    string
-	TotalLines int
-	MaxScroll  int
+	Content        string
+	TotalLines     int
+	MaxScroll      int
+	HasSelectedRow bool
+	SelectedRowTop int
+	SelectedRowBot int
 }
 
-// ClassifyDynamicTable determines the interaction sub-mode of view using explicit §3.4 predicates.
+// ClassifyDynamicTable determines the interaction sub-mode of view using typed ViewSpec.SubMode
+// first (closing CRD printer-column spoofing), falling back to legacy column predicates strictly
+// for untyped views without a valid resource GVR.
 func ClassifyDynamicTable(view *engine.ViewSpec) TableSubMode {
 	if view == nil {
+		return TableSubModeResourceList
+	}
+	if view.SubMode != engine.ViewSubModeUnspecified {
+		switch view.SubMode {
+		case engine.ViewSubModeContextList:
+			return TableSubModeContextList
+		case engine.ViewSubModeModelList:
+			return TableSubModeModelList
+		case engine.ViewSubModePolicyList:
+			return TableSubModePolicyList
+		case engine.ViewSubModeSkillList:
+			return TableSubModeSkillList
+		case engine.ViewSubModeSessionList:
+			return TableSubModeSessionList
+		case engine.ViewSubModeDetailYAML, engine.ViewSubModeDescribe:
+			return TableSubModeDetailYAML
+		default:
+			return TableSubModeResourceList
+		}
+	}
+	if view.TableMeta != nil && view.TableMeta.GVR.Valid() {
 		return TableSubModeResourceList
 	}
 	if isContextListColumns(view.Columns) {
@@ -196,6 +224,13 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 	if ClassifyDynamicTable(view) == TableSubModeDetailYAML {
 		return renderDetailYAML(view, state, theme, width, height)
 	}
+	return renderDynamicTableWithFiltered(view, FilterTableRows(view.Rows, state.Filter), state, theme, width, height)
+}
+
+func renderDynamicTableWithFiltered(view *engine.ViewSpec, filtered []engine.TableRow, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	if ClassifyDynamicTable(view) == TableSubModeDetailYAML {
+		return renderDetailYAML(view, state, theme, width, height)
+	}
 
 	pal := theme.Palette()
 	// DynamicTableView in resource-list and context-list modes never renders System 2 Narrative on the canvas.
@@ -215,7 +250,6 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 		headerLines = append(headerLines, canvasNewlineSelectableLines(cockpitLines)...)
 	}
 
-	filtered := FilterTableRows(view.Rows, state.Filter)
 	cols := view.Columns
 	if len(cols) == 0 && len(filtered) > 0 {
 		for i := range filtered[0].Cells {
@@ -835,7 +869,69 @@ func parseReadyPair(s string) (int, int, bool) {
 	return a, b, true
 }
 
+type preparedScrollCanvas struct {
+	header    []SelectableLine
+	body      []SelectableLine
+	bodyH     int
+	maxScroll int
+	hasSel    bool
+	selTop    int
+	selBot    int
+}
+
+func makePreparedScrollCanvas(header, body []SelectableLine, height int, hasSel bool, selTop, selBot int) preparedScrollCanvas {
+	bodyH := max(height-len(header), 0)
+	maxScroll := 0
+	if len(header) < height {
+		maxScroll = max(len(body)-bodyH, 0)
+	}
+	return preparedScrollCanvas{
+		header:    header,
+		body:      body,
+		bodyH:     bodyH,
+		maxScroll: maxScroll,
+		hasSel:    hasSel,
+		selTop:    selTop,
+		selBot:    selBot,
+	}
+}
+
+func slicePreparedCanvas(prep preparedScrollCanvas, scrollOffset int, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	selLines, res := renderScrollableCanvas(prep.header, prep.body, scrollOffset, theme, width, height)
+	res.HasSelectedRow = prep.hasSel
+	res.SelectedRowTop = prep.selTop
+	res.SelectedRowBot = prep.selBot
+	return selLines, res
+}
+
+func prepareScrollableCanvasView(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) (preparedScrollCanvas, bool) {
+	if view == nil || width <= 0 || height <= 0 {
+		return preparedScrollCanvas{}, false
+	}
+	switch view.Kind {
+	case engine.ViewDynamicTable:
+		if ClassifyDynamicTable(view) == TableSubModeDetailYAML {
+			return prepareDetailYAML(view, state, theme, width, height), true
+		}
+		return preparedScrollCanvas{}, false
+	case engine.ViewPerformanceCanvas:
+		return preparePerformanceCanvas(view, state, theme, width, height), true
+	case engine.ViewTopologyGraph:
+		return prepareTopologyGraph(view, state, theme, width, height), true
+	case engine.ViewLogAnomaly:
+		return prepareLogAnomaly(view, state, theme, width, height), true
+	case engine.ViewDiffConfirmation:
+		return prepareDiffConfirmation(view, state, theme, width, height), true
+	default:
+		return preparedScrollCanvas{}, false
+	}
+}
+
 func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	return slicePreparedCanvas(prepareDetailYAML(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
+}
+
+func prepareDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]SelectableLine, 0, len(view.Rows)+32)
 
@@ -866,10 +962,14 @@ func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 		body = append(body, wrapOrSplitLinesWithMeta(narr, width, state.NoWrap)...)
 	}
 
-	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	return makePreparedScrollCanvas(headerLines, body, height, false, 0, 0)
 }
 
 func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	return slicePreparedCanvas(preparePerformanceCanvas(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
+}
+
+func preparePerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	p := view.Performance
 	if p == nil {
@@ -877,7 +977,7 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Performance report unavailable (nil data)."),
 			WrapJoin: WrapJoinNewline,
 		}}
-		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+		return makePreparedScrollCanvas(headerLines, body, height, false, 0, 0)
 	}
 
 	pal := theme.Palette()
@@ -1012,7 +1112,7 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 		}
 	}
 
-	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	return makePreparedScrollCanvas(headerLines, body, height, false, 0, 0)
 }
 
 func thresholdHighColor(val, warnAt, critAt float64, theme Theme) string {
@@ -1027,6 +1127,10 @@ func thresholdHighColor(val, warnAt, critAt float64, theme Theme) string {
 }
 
 func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	return slicePreparedCanvas(prepareTopologyGraph(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
+}
+
+func prepareTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	g := view.Graph
 	if g == nil {
@@ -1039,11 +1143,11 @@ func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, 
 			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Topology graph unavailable (nil data)."),
 			WrapJoin: WrapJoinNewline,
 		})
-		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+		return makePreparedScrollCanvas(headerLines, body, height, false, 0, 0)
 	}
 
 	if view.Cockpit != nil {
-		return renderLiveCockpitGraph(view, g, headerLines, state, theme, width, height)
+		return prepareLiveCockpitGraph(view, g, headerLines, state, theme, width, height)
 	}
 
 	pal := theme.Palette()
@@ -1120,10 +1224,10 @@ func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, 
 		}
 	}
 
-	return renderScrollableCanvas(headerLines, canvasNewlineSelectableLines(body), state.ScrollOffset, theme, width, height)
+	return makePreparedScrollCanvas(headerLines, canvasNewlineSelectableLines(body), height, false, 0, 0)
 }
 
-func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, headerLines []SelectableLine, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+func prepareLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, headerLines []SelectableLine, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	pal := theme.Palette()
 	body := make([]SelectableLine, 0, 32+len(g.Nodes)+len(g.Edges)+len(view.Rows))
 	availCockpitH := max(height-len(headerLines)-8, 1)
@@ -1150,14 +1254,43 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 			selStatus = " (" + SanitizeInline(n.Status) + ")"
 		}
 	}
-	selLine := fmt.Sprintf("Selected: %s%s  [j/k:node · d:desc · y:yaml · I:diag · t:dir · p:live]", selLabel, selStatus)
-	body = append(body, SelectableLine{
+	expandHint := "e:expand"
+	if state.GraphExpanded {
+		expandHint = "e:collapse"
+	}
+	edgeHint := "E:all-edges"
+	if state.GraphShowAllEdges {
+		edgeHint = "E:sel-edges"
+	}
+	selLine := fmt.Sprintf("Selected: %s%s  [%s · %s · j/k:node · d:desc · y:yaml · I:diag · t:dir · p:live]", selLabel, selStatus, expandHint, edgeHint)
+	selEntry := SelectableLine{
 		Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render(fitPlainCell(selLine, width)),
 		WrapJoin: WrapJoinNewline,
-	})
+	}
+	if height >= 6 {
+		headerLines = append(headerLines, selEntry)
+	} else {
+		body = append(body, selEntry)
+	}
 
+	var (
+		hasSelRow bool
+		selRowTop int
+		selRowBot int
+	)
 	if width >= 52 && len(g.Nodes) > 0 {
-		body = append(body, canvasNewlineSelectableLines(renderLayeredGraphDiagram(g, state.Cursor, theme, width))...)
+		availDiagramH := max(height-len(headerLines)-len(body)-2, 0)
+		diagLines, relTop, relBot, relHasSel := renderLayeredGraphDiagramWithOptions(g, state.Cursor, theme, width, graphDiagramOptions{
+			AvailHeight:  availDiagramH,
+			Expanded:     state.GraphExpanded,
+			ShowAllEdges: state.GraphShowAllEdges,
+		})
+		if relHasSel {
+			hasSelRow = true
+			selRowTop = len(body) + relTop
+			selRowBot = len(body) + relBot
+		}
+		body = append(body, canvasNewlineSelectableLines(diagLines)...)
 	} else {
 		var treeLines []string
 		treeLines = append(treeLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("● "+rootFQN))
@@ -1170,6 +1303,9 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 			prefix := " "
 			if i == selIdx {
 				prefix = "▸"
+				hasSelRow = true
+				selRowTop = len(body) + len(treeLines)
+				selRowBot = selRowTop
 			}
 			label := fmt.Sprintf("%s %s (%s)", prefix, nonEmpty(SanitizeInline(n.Ref.FQN()), SanitizeInline(n.ID)), SanitizeInline(n.Status))
 			st := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg))
@@ -1180,16 +1316,10 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 			}
 			treeLines = append(treeLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branch)+st.Render(label))
 		}
-		for i, e := range g.Edges {
-			branch := "├── "
-			if i == len(g.Edges)-1 {
-				branch = "└── "
-			}
-			glyph, edgeColor := edgeWireStyle(e, theme)
-			line := fmt.Sprintf("%s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
-			treeLines = append(treeLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branch)+
-				lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Bold(e.Broken).Render(line))
-		}
+		treeLines = append(treeLines, renderWireFlowLines(g, selIdx, theme, graphDiagramOptions{
+			Expanded:     state.GraphExpanded,
+			ShowAllEdges: state.GraphShowAllEdges,
+		}, 0)...)
 		body = append(body, canvasNewlineSelectableLines(treeLines)...)
 	}
 
@@ -1205,7 +1335,7 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 		body = append(body, canvasNewlineSelectableLines(findingLines)...)
 	}
 
-	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	return makePreparedScrollCanvas(headerLines, body, height, hasSelRow, selRowTop, selRowBot)
 }
 
 type graphTierGroup struct {
@@ -1213,9 +1343,202 @@ type graphTierGroup struct {
 	nodes []int
 }
 
-func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Theme, width int) []string {
-	if g == nil || len(g.Nodes) == 0 {
+type graphDiagramOptions struct {
+	AvailHeight  int
+	Expanded     bool
+	ShowAllEdges bool
+}
+
+func compactTierCap(availHeight int, expanded bool, nodeCount int) int {
+	if expanded {
+		return nodeCount
+	}
+	if availHeight <= 0 {
+		return min(nodeCount, 3)
+	}
+	usableH := max(availHeight-6, 10)
+	tierCap := min(max((usableH-2)/3, 3), 12)
+	return min(nodeCount, tierCap)
+}
+
+func isUnhealthyGraphNode(n engine.GraphNode) bool {
+	return n.Missing || n.ZeroEndpoints || containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/", "unready", "notready", "zero-pods")
+}
+
+func selectTierWindow(tierNodes []int, g *engine.BlastRadiusView, selIdx, capLimit int) (visible []int, hiddenBefore, hiddenAfter int) {
+	if len(tierNodes) <= capLimit || capLimit <= 0 {
+		return tierNodes, 0, 0
+	}
+	picked := make([]bool, len(tierNodes))
+	count := 0
+	selPos := -1
+	for p, idx := range tierNodes {
+		if idx == selIdx {
+			selPos = p
+			picked[p] = true
+			count++
+			break
+		}
+	}
+	for p, idx := range tierNodes {
+		if count >= capLimit {
+			break
+		}
+		if !picked[p] && isUnhealthyGraphNode(g.Nodes[idx]) {
+			picked[p] = true
+			count++
+		}
+	}
+	center := selPos
+	if center < 0 {
+		center = 0
+	}
+	for dist := 0; count < capLimit && dist < len(tierNodes); dist++ {
+		if right := center + dist; right < len(tierNodes) && !picked[right] {
+			picked[right] = true
+			count++
+		}
+		if count < capLimit && dist > 0 {
+			if left := center - dist; left >= 0 && !picked[left] {
+				picked[left] = true
+				count++
+			}
+		}
+	}
+	visible = make([]int, 0, count)
+	for p, idx := range tierNodes {
+		if picked[p] {
+			visible = append(visible, idx)
+			continue
+		}
+		if selPos >= 0 && p < selPos {
+			hiddenBefore++
+		} else {
+			hiddenAfter++
+		}
+	}
+	return visible, hiddenBefore, hiddenAfter
+}
+
+func graphOverflowHint(hiddenBefore, hiddenAfter int) string {
+	total := hiddenBefore + hiddenAfter
+	if total <= 0 {
+		return ""
+	}
+	if hiddenBefore > 0 {
+		return fmt.Sprintf("+%d more · ↑%d/↓%d (e:expand)", total, hiddenBefore, hiddenAfter)
+	}
+	return fmt.Sprintf("+%d more (e:expand)", total)
+}
+
+func edgeIncidentToNode(e engine.GraphEdge, n engine.GraphNode) bool {
+	from := strings.ToLower(strings.TrimSpace(e.From))
+	to := strings.ToLower(strings.TrimSpace(e.To))
+	if from == "" && to == "" {
+		return false
+	}
+	matches := func(cand string) bool {
+		c := strings.ToLower(strings.TrimSpace(cand))
+		if c == "" {
+			return false
+		}
+		return from == c || to == c
+	}
+	if matches(n.ID) || matches(n.Ref.FQN()) || matches(n.Ref.Name) {
+		return true
+	}
+	if res := strings.TrimSpace(n.Ref.Resource); res != "" {
+		if fqn := strings.TrimSpace(n.Ref.FQN()); fqn != "" {
+			if matches(res+"/"+fqn) || matches(shortGraphKind(res)+"/"+fqn) {
+				return true
+			}
+		}
+		if name := strings.TrimSpace(n.Ref.Name); name != "" {
+			if matches(res+"/"+name) || matches(shortGraphKind(res)+"/"+name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func orderBrokenFirst(edges []engine.GraphEdge) []engine.GraphEdge {
+	out := make([]engine.GraphEdge, 0, len(edges))
+	for _, e := range edges {
+		if e.Broken {
+			out = append(out, e)
+		}
+	}
+	for _, e := range edges {
+		if !e.Broken {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func renderWireFlowLines(g *engine.BlastRadiusView, selIdx int, theme Theme, opts graphDiagramOptions, tierCap int) []string {
+	if g == nil || len(g.Edges) == 0 {
 		return nil
+	}
+	pal := theme.Palette()
+	mutedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg))
+	var lines []string
+
+	if opts.ShowAllEdges {
+		lines = append(lines, mutedStyle.Bold(true).Render(fmt.Sprintf("Wire Flow: all %d edges (E:selected)", len(g.Edges))))
+		for _, e := range orderBrokenFirst(g.Edges) {
+			glyph, wireColor := edgeWireStyle(e, theme)
+			edgeStr := fmt.Sprintf("  %s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
+			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(wireColor)).Bold(e.Broken).Render(edgeStr))
+		}
+		return lines
+	}
+
+	lines = append(lines, mutedStyle.Bold(true).Render(fmt.Sprintf("Wire Flow: selected (E:all %d)", len(g.Edges))))
+	var incident []engine.GraphEdge
+	selName := "node"
+	if len(g.Nodes) > 0 {
+		selNode := g.Nodes[clampIndex(selIdx, len(g.Nodes))]
+		selName = nonEmpty(SanitizeInline(selNode.Ref.FQN()), SanitizeInline(selNode.ID))
+		for _, e := range g.Edges {
+			if edgeIncidentToNode(e, selNode) {
+				incident = append(incident, e)
+			}
+		}
+	}
+	if len(incident) == 0 {
+		lines = append(lines, mutedStyle.Render(fmt.Sprintf("  No direct edges for %s (press E for all %d edges)", selName, len(g.Edges))))
+		return lines
+	}
+	ordered := orderBrokenFirst(incident)
+	limit := len(ordered)
+	if !opts.Expanded {
+		maxCompact := max(tierCap*2, 8)
+		if limit > maxCompact {
+			limit = maxCompact
+		}
+	}
+	for i := range limit {
+		e := ordered[i]
+		glyph, wireColor := edgeWireStyle(e, theme)
+		edgeStr := fmt.Sprintf("  %s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
+		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(wireColor)).Bold(e.Broken).Render(edgeStr))
+	}
+	if len(ordered) > limit {
+		lines = append(lines, mutedStyle.Render(fmt.Sprintf("  +%d more incident edges (e:expand · E:all %d)", len(ordered)-limit, len(g.Edges))))
+	}
+	return lines
+}
+
+func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Theme, width int) []string {
+	lines, _, _, _ := renderLayeredGraphDiagramWithOptions(g, cursor, theme, width, graphDiagramOptions{})
+	return lines
+}
+
+func renderLayeredGraphDiagramWithOptions(g *engine.BlastRadiusView, cursor int, theme Theme, width int, opts graphDiagramOptions) (lines []string, selRowTop, selRowBot int, hasSel bool) {
+	if g == nil || len(g.Nodes) == 0 {
+		return nil, 0, 0, false
 	}
 	selIdx := clampIndex(cursor, len(g.Nodes))
 	tierNames := [4]string{"L7 INGRESS / ROUTE", "L4 SERVICE / EP", "NETPOL / POLICY", "WORKLOAD / POD"}
@@ -1230,7 +1553,7 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 		}
 	}
 	if len(tiers) == 0 {
-		return nil
+		return nil, 0, 0, false
 	}
 
 	nodeBox := func(idx int, boxW int) []string {
@@ -1285,7 +1608,7 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 	}
 
 	pal := theme.Palette()
-	var lines []string
+	maxTierCap := 0
 
 	if width >= 88 && len(tiers) >= 2 {
 		const wireW = 6
@@ -1297,13 +1620,23 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 			colLines := []string{
 				lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render(fitPlainCell(tier.label, colW)),
 			}
-			limit := min(len(tier.nodes), 3)
-			for ni := range limit {
-				colLines = append(colLines, nodeBox(tier.nodes[ni], colW)...)
+			capLimit := compactTierCap(opts.AvailHeight, opts.Expanded, len(tier.nodes))
+			if capLimit > maxTierCap {
+				maxTierCap = capLimit
 			}
-			if len(tier.nodes) > limit {
+			visible, hiddenBefore, hiddenAfter := selectTierWindow(tier.nodes, g, selIdx, capLimit)
+			for _, nodeIdx := range visible {
+				box := nodeBox(nodeIdx, colW)
+				if nodeIdx == selIdx {
+					hasSel = true
+					selRowTop = len(colLines)
+					selRowBot = len(colLines) + len(box) - 1
+				}
+				colLines = append(colLines, box...)
+			}
+			if hint := graphOverflowHint(hiddenBefore, hiddenAfter); hint != "" {
 				colLines = append(colLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(
-					fitPlainCell(fmt.Sprintf("+%d more nodes", len(tier.nodes)-limit), colW),
+					fitPlainCell(hint, colW),
 				))
 			}
 			cols[ci] = colLines
@@ -1340,8 +1673,22 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 		boxW := min(max(width-4, 24), 60)
 		for ti, tier := range tiers {
 			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render("▸ "+tier.label))
-			for _, ni := range tier.nodes {
-				lines = append(lines, nodeBox(ni, boxW)...)
+			capLimit := compactTierCap(opts.AvailHeight, opts.Expanded, len(tier.nodes))
+			if capLimit > maxTierCap {
+				maxTierCap = capLimit
+			}
+			visible, hiddenBefore, hiddenAfter := selectTierWindow(tier.nodes, g, selIdx, capLimit)
+			for _, nodeIdx := range visible {
+				box := nodeBox(nodeIdx, boxW)
+				if nodeIdx == selIdx {
+					hasSel = true
+					selRowTop = len(lines)
+					selRowBot = len(lines) + len(box) - 1
+				}
+				lines = append(lines, box...)
+			}
+			if hint := graphOverflowHint(hiddenBefore, hiddenAfter); hint != "" {
+				lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("  "+fitPlainCell(hint, max(boxW-2, 8))))
 			}
 			if ti < len(tiers)-1 {
 				wire := renderedTierConnector(g, tiers[ti].nodes, tiers[ti+1].nodes, theme)
@@ -1350,20 +1697,8 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 		}
 	}
 
-	if len(g.Edges) > 0 {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render("Wire Flow:"))
-		maxEdges := min(len(g.Edges), 6)
-		for i := range maxEdges {
-			e := g.Edges[i]
-			glyph, wireColor := edgeWireStyle(e, theme)
-			edgeStr := fmt.Sprintf("  %s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
-			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(wireColor)).Bold(e.Broken).Render(edgeStr))
-		}
-		if len(g.Edges) > maxEdges {
-			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fmt.Sprintf("  +%d additional edges", len(g.Edges)-maxEdges)))
-		}
-	}
-	return lines
+	lines = append(lines, renderWireFlowLines(g, selIdx, theme, opts, maxTierCap)...)
+	return lines, selRowTop, selRowBot, hasSel
 }
 
 func isAnetdGraphNode(n engine.GraphNode) bool {
@@ -1773,6 +2108,10 @@ func renderKaisLogo(theme Theme, version string, maxWidth int) []string {
 }
 
 func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	return slicePreparedCanvas(prepareLogAnomaly(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
+}
+
+func prepareLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]SelectableLine, 0, 24)
 	pal := theme.Palette()
@@ -1828,10 +2167,14 @@ func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 		body = append(body, wrapOrSplitLinesWithMeta(tail, width, state.NoWrap)...)
 	}
 
-	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	return makePreparedScrollCanvas(headerLines, body, height, false, 0, 0)
 }
 
 func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	return slicePreparedCanvas(prepareDiffConfirmation(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
+}
+
+func prepareDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]string, 0, 28)
 	pal := theme.Palette()
@@ -1920,7 +2263,7 @@ func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Them
 		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(footer))
 	}
 
-	return renderScrollableCanvas(headerLines, canvasNewlineSelectableLines(body), state.ScrollOffset, theme, width, height)
+	return makePreparedScrollCanvas(headerLines, canvasNewlineSelectableLines(body), height, false, 0, 0)
 }
 
 func diffPDBWarnings(view *engine.ViewSpec) []string {
@@ -2182,8 +2525,8 @@ func styleDiffLine(line string, theme Theme) string {
 	}
 }
 
-// FormatPaneTitle converts raw ViewSpec titles into human-readable framed pane titles
-// without mutating orchestrator ViewSpec.Title strings or emitting raw ViewKind slugs.
+// FormatPaneTitle converts typed ViewSpec metadata (SubMode, TableMeta.GVR, Target, Scope)
+// into human-readable framed pane titles without mutating ViewSpec.Title or emitting raw ViewKind slugs.
 func FormatPaneTitle(v *engine.ViewSpec, ws engine.WorkspaceState) string {
 	if v == nil {
 		return "Workspace"
@@ -2192,8 +2535,14 @@ func FormatPaneTitle(v *engine.ViewSpec, ws engine.WorkspaceState) string {
 	if fallbackNS == "" {
 		fallbackNS = "all"
 	}
-
 	raw := strings.TrimSpace(SanitizeInline(v.Title))
+
+	if v.SubMode != engine.ViewSubModeUnspecified {
+		if title, ok := formatTypedPaneTitle(v, raw, fallbackNS); ok {
+			return title
+		}
+	}
+
 	if raw == "" {
 		return defaultPaneTitleForKind(v.Kind, fallbackNS)
 	}
@@ -2301,6 +2650,121 @@ func FormatPaneTitle(v *engine.ViewSpec, ws engine.WorkspaceState) string {
 	return normBase
 }
 
+func formatTypedPaneTitle(v *engine.ViewSpec, raw, fallbackNS string) (string, bool) {
+	scope := paneScopeFromView(v, raw, fallbackNS)
+	switch v.SubMode {
+	case engine.ViewSubModeContextList:
+		return "Contexts", true
+	case engine.ViewSubModeModelList:
+		return "AI Models", true
+	case engine.ViewSubModePolicyList:
+		return "Policy Modes", true
+	case engine.ViewSubModeSkillList:
+		return "Kopilot Skills", true
+	case engine.ViewSubModeSessionList:
+		return "Kopilot Sessions", true
+	case engine.ViewSubModeAudit:
+		return "Audit Log", true
+	case engine.ViewSubModeHealth:
+		return "Cluster Health", true
+	case engine.ViewSubModeUpgradeCheck:
+		return "Upgrade Check", true
+	case engine.ViewSubModeDashSRE:
+		return fmt.Sprintf("Dash SRE (%s)", scope), true
+	case engine.ViewSubModeDashCompute:
+		return fmt.Sprintf("Dash Compute (%s)", scope), true
+	case engine.ViewSubModeDashNet:
+		return fmt.Sprintf("Dash Net (%s)", scope), true
+	case engine.ViewSubModeFlows:
+		return fmt.Sprintf("Hubble Network Flows (%s)", scope), true
+	case engine.ViewSubModeDashTopo, engine.ViewSubModeBlastRadius:
+		ref := v.Target
+		if (ref == nil || strings.TrimSpace(ref.Name) == "") && v.Graph != nil && strings.TrimSpace(v.Graph.Root.Name) != "" {
+			ref = &v.Graph.Root
+		}
+		if ref != nil && strings.TrimSpace(ref.Name) != "" {
+			return formatScopedTargetPaneTitle("Topology", "", ref, fallbackNS), true
+		}
+		if _, after, found := strings.Cut(raw, ":"); found {
+			return formatScopedTargetPaneTitle("Topology", strings.TrimSpace(after), nil, fallbackNS), true
+		}
+		return fmt.Sprintf("Topology (%s)", scope), true
+	case engine.ViewSubModePerf:
+		ref := v.Target
+		if (ref == nil || strings.TrimSpace(ref.Name) == "") && v.Performance != nil && strings.TrimSpace(v.Performance.Target.Name) != "" {
+			ref = &v.Performance.Target
+		}
+		if ref != nil && strings.TrimSpace(ref.Name) != "" {
+			return formatScopedTargetPaneTitle("Performance", "", ref, fallbackNS), true
+		}
+		return fmt.Sprintf("Performance (%s)", scope), true
+	case engine.ViewSubModeDiagnose:
+		ref := v.Target
+		if (ref == nil || strings.TrimSpace(ref.Name) == "") && v.Performance != nil && strings.TrimSpace(v.Performance.Target.Name) != "" {
+			ref = &v.Performance.Target
+		}
+		if ref != nil && strings.TrimSpace(ref.Name) != "" {
+			return formatScopedTargetPaneTitle("Diagnosis", "", ref, fallbackNS), true
+		}
+		return fmt.Sprintf("Diagnosis (%s)", scope), true
+	case engine.ViewSubModeLogAnomaly:
+		ref := v.Target
+		if (ref == nil || strings.TrimSpace(ref.Name) == "") && v.LogAnomalies != nil && strings.TrimSpace(v.LogAnomalies.Target.Name) != "" {
+			ref = &v.LogAnomalies.Target
+		}
+		if ref != nil && strings.TrimSpace(ref.Name) != "" {
+			return formatScopedTargetPaneTitle("Logs", "", ref, fallbackNS), true
+		}
+		return fmt.Sprintf("Logs (%s)", scope), true
+	case engine.ViewSubModeDescribe:
+		_, after, _ := strings.Cut(raw, ":")
+		return formatScopedTargetPaneTitle("Describe", strings.TrimSpace(after), v.Target, fallbackNS), true
+	case engine.ViewSubModeDetailYAML:
+		_, after, _ := strings.Cut(raw, ":")
+		return formatScopedTargetPaneTitle("YAML", strings.TrimSpace(after), v.Target, fallbackNS), true
+	case engine.ViewSubModeDiffConfirm:
+		if raw != "" {
+			return raw, true
+		}
+		return "Patch Review", true
+	case engine.ViewSubModeAIResponse:
+		if raw != "" {
+			return raw, true
+		}
+		return "kais AI Response", true
+	case engine.ViewSubModeResourceList:
+		if v.TableMeta != nil && v.TableMeta.GVR.Valid() {
+			name := SanitizeInline(engine.ResourceDisplayName(v.TableMeta.GVR))
+			if engine.IsClusterScopedGVR(v.TableMeta.GVR) {
+				return name, true
+			}
+			if v.TableMeta.AllNS {
+				return fmt.Sprintf("%s (all)", name), true
+			}
+			return fmt.Sprintf("%s (%s)", name, scope), true
+		}
+	}
+	return "", false
+}
+
+func paneScopeFromView(v *engine.ViewSpec, raw, fallbackNS string) string {
+	if s := strings.TrimSpace(SanitizeInline(v.Scope)); s != "" {
+		return normalizePaneScope(s)
+	}
+	if v.TableMeta != nil {
+		if v.TableMeta.AllNS {
+			return "all"
+		}
+		if s := strings.TrimSpace(SanitizeInline(v.TableMeta.Namespace)); s != "" {
+			return normalizePaneScope(s)
+		}
+	}
+	if paren, ok := trailingParenScope(raw); ok {
+		return normalizePaneScope(paren)
+	}
+	return fallbackNS
+}
+
 func defaultPaneTitleForKind(kind engine.ViewKind, fallbackNS string) string {
 	switch kind {
 	case engine.ViewPerformanceCanvas:
@@ -2375,81 +2839,55 @@ func formatScopedTargetPaneTitle(prefix, rawTarget string, ref *engine.ResourceR
 	}
 }
 
+var legacyKnownResourceClusterScoped = map[string]bool{
+	"FQDNNetworkPolicies":          false,
+	"NetworkLoggings":              true,
+	"ServiceNetworkEndpointGroups": false,
+	"Gateways":                     false,
+	"HTTPRoutes":                   false,
+	"GRPCRoutes":                   false,
+	"ReferenceGrants":              false,
+	"GatewayClasses":               true,
+	"Pods":                         false,
+	"Deployments":                  false,
+	"Services":                     false,
+	"StatefulSets":                 false,
+	"DaemonSets":                   false,
+	"ReplicaSets":                  false,
+	"Jobs":                         false,
+	"CronJobs":                     false,
+	"Events":                       false,
+	"Ingresses":                    false,
+	"ConfigMaps":                   false,
+	"Secrets":                      false,
+	"PDBs":                         false,
+	"HPAs":                         false,
+	"Endpoints":                    false,
+	"EndpointSlices":               false,
+	"PVCs":                         false,
+	"NetworkPolicies":              false,
+	"Nodes":                        true,
+	"Namespaces":                   true,
+	"PersistentVolumes":            true,
+	"CRDs":                         true,
+	"ClusterRoles":                 true,
+	"ClusterRoleBindings":          true,
+	"StorageClasses":               true,
+}
+
 func normalizeResourceTitleBase(base string) (normalized string, clusterScoped bool, knownResource bool) {
 	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(base)), ".gateway.networking.k8s.io")
 	key = strings.TrimSuffix(key, ".networking.gke.io")
-	switch key {
-	case "fqdnnp", "fqdnnetworkpolicy", "fqdnnetworkpolicies":
-		return "FQDNNetworkPolicies", false, true
-	case "netlog", "networklogging", "networkloggings":
-		return "NetworkLoggings", true, true
-	case "sneg", "servicenetworkendpointgroup", "servicenetworkendpointgroups":
-		return "ServiceNetworkEndpointGroups", false, true
-	case "flows":
+	if key == "flows" {
 		return "Flows", false, true
-	case "gtw", "gateway", "gateways":
-		return "Gateways", false, true
-	case "httproute", "httproutes":
-		return "HTTPRoutes", false, true
-	case "grpcroute", "grpcroutes":
-		return "GRPCRoutes", false, true
-	case "refgrant", "referencegrant", "referencegrants":
-		return "ReferenceGrants", false, true
-	case "gc", "gatewayclass", "gatewayclasses":
-		return "GatewayClasses", true, true
-	case "po", "pod", "pods":
-		return "Pods", false, true
-	case "deploy", "deployment", "deployments":
-		return "Deployments", false, true
-	case "svc", "service", "services":
-		return "Services", false, true
-	case "sts", "statefulset", "statefulsets":
-		return "StatefulSets", false, true
-	case "ds", "daemonset", "daemonsets":
-		return "DaemonSets", false, true
-	case "rs", "replicaset", "replicasets":
-		return "ReplicaSets", false, true
-	case "job", "jobs":
-		return "Jobs", false, true
-	case "cj", "cronjob", "cronjobs":
-		return "CronJobs", false, true
-	case "ev", "event", "events":
-		return "Events", false, true
-	case "ing", "ingress", "ingresses":
-		return "Ingresses", false, true
-	case "cm", "configmap", "configmaps":
-		return "ConfigMaps", false, true
-	case "sec", "secret", "secrets":
-		return "Secrets", false, true
-	case "pdb", "poddisruptionbudget", "poddisruptionbudgets":
-		return "PDBs", false, true
-	case "hpa", "horizontalpodautoscaler", "horizontalpodautoscalers":
-		return "HPAs", false, true
-	case "ep", "endpoints":
-		return "Endpoints", false, true
-	case "eps", "endpointslice", "endpointslices":
-		return "EndpointSlices", false, true
-	case "pvc", "persistentvolumeclaim", "persistentvolumeclaims":
-		return "PVCs", false, true
-	case "netpol", "networkpolicy", "networkpolicies":
-		return "NetworkPolicies", false, true
-	case "no", "node", "nodes":
-		return "Nodes", true, true
-	case "ns", "namespace", "namespaces":
-		return "Namespaces", true, true
-	case "pv", "persistentvolume", "persistentvolumes":
-		return "PersistentVolumes", true, true
-	case "crd", "customresourcedefinition", "customresourcedefinitions":
-		return "CRDs", true, true
-	case "clusterrole", "clusterroles":
-		return "ClusterRoles", true, true
-	case "clusterrolebinding", "clusterrolebindings":
-		return "ClusterRoleBindings", true, true
-	case "sc", "storageclass", "storageclasses":
-		return "StorageClasses", true, true
-	default:
-		return strings.TrimSpace(base), false, false
 	}
+	if key != "" && !strings.ContainsAny(key, " \t") {
+		disp := engine.ResourceDisplayName(engine.GVR{Resource: key})
+		if cs, ok := legacyKnownResourceClusterScoped[disp]; ok {
+			return disp, cs, true
+		}
+	}
+	return strings.TrimSpace(base), false, false
 }
 
 func renderViewHeader(view *engine.ViewSpec, framed bool, theme Theme, width int) []SelectableLine {

@@ -67,7 +67,10 @@ type DirectReader struct {
 	cadvisorSamples map[cadvisorSampleKey]cadvisorCounterSample
 }
 
-var _ engine.NodeStatsProvider = (*DirectReader)(nil)
+var (
+	_ engine.NodeStatsProvider          = (*DirectReader)(nil)
+	_ engine.DiscoveredResourceProvider = (*DirectReader)(nil)
+)
 
 // NewDirectReader creates a DirectReader over a dynamic client and narrow ClusterHelper.
 func NewDirectReader(helper ClusterHelper, dyn dynamic.Interface, contextName string) *DirectReader {
@@ -114,6 +117,15 @@ func (d *DirectReader) ResolveGVR(ctx context.Context, kindOrShort string) (engi
 // PreferredGVR selects the first server-supported GVR from candidates.
 func (d *DirectReader) PreferredGVR(ctx context.Context, candidates ...engine.GVR) (engine.GVR, bool, error) {
 	return d.discovery.PreferredGVR(ctx, candidates...)
+}
+
+// DiscoveredResources returns a defensive snapshot of cached server-discovered API resources
+// strictly from already-loaded in-memory discovery state with zero network I/O.
+func (d *DirectReader) DiscoveredResources() []engine.DiscoveredResource {
+	if d == nil || d.discovery == nil {
+		return nil
+	}
+	return d.discovery.DiscoveredResources()
 }
 
 // Get fetches one resource and projects it into a version-neutral engine.ResourceDoc.

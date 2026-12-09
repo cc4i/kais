@@ -10,8 +10,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	authv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -950,4 +952,508 @@ func TestRestHelperCheckAccessSubresourceSplit(t *testing.T) {
 	if seen[2].Resource != "deployments" || seen[2].Subresource != "" || seen[2].Name != "api" {
 		t.Errorf("seen[2] = %+v, want resource=deployments empty subresource", seen[2])
 	}
+}
+
+var (
+	_ engine.DiscoveredResourceProvider = (*k8s.DirectReader)(nil)
+	_ engine.DiscoveredResourceProvider = (*k8s.InformerReader)(nil)
+)
+
+type countingDiscoveryFake struct {
+	version        *version.Info
+	preferred      []*metav1.APIResourceList
+	groups         []*metav1.APIGroup
+	allLists       []*metav1.APIResourceList
+	versionCalls   atomic.Int32
+	preferredCalls atomic.Int32
+	groupsCalls    atomic.Int32
+}
+
+func (f *countingDiscoveryFake) ServerVersion() (*version.Info, error) {
+	f.versionCalls.Add(1)
+	return f.version, nil
+}
+
+func (f *countingDiscoveryFake) ServerPreferredResources() ([]*metav1.APIResourceList, error) {
+	f.preferredCalls.Add(1)
+	return f.preferred, nil
+}
+
+func (f *countingDiscoveryFake) ServerGroupsAndResources() ([]*metav1.APIGroup, []*metav1.APIResourceList, error) {
+	f.groupsCalls.Add(1)
+	return f.groups, f.allLists, nil
+}
+
+func (f *countingDiscoveryFake) totalCalls() int32 {
+	return f.versionCalls.Load() + f.preferredCalls.Load() + f.groupsCalls.Load()
+}
+
+type discoveryOnlyHelper struct {
+	disc k8s.DiscoverySource
+}
+
+func (h *discoveryOnlyHelper) Discovery() k8s.DiscoverySource { return h.disc }
+
+func (h *discoveryOnlyHelper) PodLogs(_ context.Context, _, _, _ string, _ engine.LogOptions) (io.ReadCloser, error) {
+	return nil, errors.New("unused")
+}
+
+func (h *discoveryOnlyHelper) CheckAccess(_ context.Context, _ string, _ engine.GVR, _, _ string) (bool, error) {
+	return true, nil
+}
+
+func hasControlOrEscape(s string) bool {
+	for _, r := range s {
+		if r == '\x1b' || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDiscoveryRegistryDiscoveredResourcesZeroNetworkAndBounded512(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("zero network when unloaded, offline nil returns empty, and defensive copy isolation", func(t *testing.T) {
+		t.Parallel()
+
+		src := &countingDiscoveryFake{
+			version: &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.1"},
+			allLists: []*metav1.APIResourceList{
+				{
+					GroupVersion: "cert-manager.io/v1",
+					APIResources: []metav1.APIResource{
+						{
+							Name:         "certificates",
+							SingularName: "certificate",
+							Namespaced:   true,
+							Kind:         "Certificate",
+							ShortNames:   []string{"cert", "certs"},
+							Verbs:        metav1.Verbs{"get", "list", "watch"},
+						},
+					},
+				},
+			},
+		}
+
+		reg := k8s.NewDiscoveryRegistry(src)
+		if got := reg.DiscoveredResources(); len(got) != 0 {
+			t.Fatalf("unloaded DiscoveredResources() = %+v, want empty", got)
+		}
+		if calls := src.totalCalls(); calls != 0 {
+			t.Fatalf("unloaded DiscoveredResources() issued %d DiscoverySource calls, want 0", calls)
+		}
+
+		if _, err := reg.Capabilities(ctx); err != nil {
+			t.Fatalf("Capabilities: %v", err)
+		}
+		callsAfterLoad := src.totalCalls()
+		if callsAfterLoad == 0 {
+			t.Fatalf("expected Capabilities to query DiscoverySource at least once")
+		}
+
+		snap1 := reg.DiscoveredResources()
+		if src.totalCalls() != callsAfterLoad {
+			t.Fatalf("DiscoveredResources() after load issued extra network calls: before=%d after=%d", callsAfterLoad, src.totalCalls())
+		}
+		if len(snap1) != 1 {
+			t.Fatalf("len(DiscoveredResources()) = %d, want 1 (%+v)", len(snap1), snap1)
+		}
+		if snap1[0].GVR != engine.GVRCertManagerCerts || snap1[0].Kind != "Certificate" || snap1[0].Singular != "certificate" || !snap1[0].Namespaced {
+			t.Fatalf("unexpected discovered resource: %+v", snap1[0])
+		}
+		if len(snap1[0].ShortNames) != 2 || snap1[0].ShortNames[0] != "cert" || snap1[0].ShortNames[1] != "certs" {
+			t.Fatalf("ShortNames = %v, want [cert certs]", snap1[0].ShortNames)
+		}
+
+		// Mutating returned slice and nested ShortNames must not mutate cached registry state.
+		snap1[0].Kind = "MUTATED"
+		snap1[0].ShortNames[0] = "mutated"
+		snap2 := reg.DiscoveredResources()
+		if snap2[0].Kind != "Certificate" || snap2[0].ShortNames[0] != "cert" {
+			t.Fatalf("DiscoveredResources() did not return a defensive copy: %+v", snap2[0])
+		}
+
+		// Offline nil DiscoverySource returns empty even after Capabilities.
+		offline := k8s.NewDiscoveryRegistry(nil)
+		if _, err := offline.Capabilities(ctx); err != nil {
+			t.Fatalf("offline Capabilities: %v", err)
+		}
+		if got := offline.DiscoveredResources(); len(got) != 0 {
+			t.Fatalf("offline DiscoveredResources() = %+v, want empty", got)
+		}
+	})
+
+	t.Run("filtering subresources non-listable verbs sanitization malformed tokens and multi-version rank", func(t *testing.T) {
+		t.Parallel()
+
+		src := &countingDiscoveryFake{
+			version: &version.Info{Major: "1", Minor: "33", GitVersion: "v1.33.1"},
+			allLists: []*metav1.APIResourceList{
+				{
+					GroupVersion: "cert-manager.io/v1",
+					APIResources: []metav1.APIResource{
+						{
+							Name:         "certificates",
+							SingularName: "certificate",
+							Namespaced:   true,
+							Kind:         "Certificate",
+							ShortNames:   []string{"cert", "certs"},
+							Verbs:        metav1.Verbs{"get", "list", "watch"},
+						},
+						{
+							Name:       "certificates/status",
+							Namespaced: true,
+							Kind:       "Certificate",
+							Verbs:      metav1.Verbs{"get", "update"},
+						},
+					},
+				},
+				{
+					GroupVersion: "argoproj.io/v1alpha1",
+					APIResources: []metav1.APIResource{
+						// Minimal fixture with empty Verbs MUST be preserved.
+						{
+							Name:       "applications",
+							Namespaced: true,
+							Kind:       "Application",
+							ShortNames: []string{"app", "apps"},
+						},
+					},
+				},
+				{
+					GroupVersion: "apiextensions.k8s.io/v1",
+					APIResources: []metav1.APIResource{
+						{
+							Name:       "customresourcedefinitions",
+							Namespaced: false,
+							Kind:       "CustomResourceDefinition",
+							ShortNames: []string{"crd", "crds"},
+							Verbs:      metav1.Verbs{"get", "list"},
+						},
+					},
+				},
+				{
+					GroupVersion: "authentication.k8s.io/v1",
+					APIResources: []metav1.APIResource{
+						// Explicit non-empty Verbs without "list" MUST be skipped.
+						{
+							Name:       "tokenreviews",
+							Namespaced: false,
+							Kind:       "TokenReview",
+							Verbs:      metav1.Verbs{"create"},
+						},
+						{
+							Name:       "getonly",
+							Namespaced: true,
+							Kind:       "GetOnly",
+							Verbs:      metav1.Verbs{"get", "watch"},
+						},
+					},
+				},
+				{
+					GroupVersion: "evil.io\x1b]52;c;cHduZWQ=\x07/v1",
+					APIResources: []metav1.APIResource{
+						{
+							Name:         "widgets",
+							SingularName: "\x1b[33mwidget\x1b[0m",
+							Namespaced:   true,
+							Kind:         "\x1b]52;c;cHduZWQ=\x07Evil\x1b[31mWidget\x1b[0m\n",
+							ShortNames:   []string{"\x1b[32mwdg\x1b[0m", "wdg", "bad short", "bad\nshort", "-leadingdash", strings.Repeat("x", 129)},
+							Verbs:        metav1.Verbs{"list"},
+						},
+						{Name: "", Namespaced: true, Kind: "Empty"},
+						{Name: "bad name", Namespaced: true, Kind: "HasSpace"},
+						{Name: "bad\nname", Namespaced: true, Kind: "HasNewline"},
+						{Name: "-leadingdash", Namespaced: true, Kind: "LeadingDash"},
+						{Name: strings.Repeat("a", 129), Namespaced: true, Kind: "TooLong"},
+					},
+				},
+				{
+					// Pure ANSI group must NOT degrade into core "" group.
+					GroupVersion: "\x1b]52;c;evil\x07/v1",
+					APIResources: []metav1.APIResource{
+						{Name: "spoofedpods", Namespaced: true, Kind: "SpoofedPod"},
+					},
+				},
+				{
+					// Group with space must be rejected.
+					GroupVersion: "bad group/v1",
+					APIResources: []metav1.APIResource{
+						{Name: "badgroupres", Namespaced: true, Kind: "BadGroup"},
+					},
+				},
+				{
+					// Multi-version test: v1beta1 listed before v1; v1 must win.
+					GroupVersion: "demo.example.io/v1beta1",
+					APIResources: []metav1.APIResource{
+						{Name: "gadgets", Namespaced: true, Kind: "Gadget", ShortNames: []string{"gdg-beta"}},
+					},
+				},
+				{
+					GroupVersion: "demo.example.io/v1",
+					APIResources: []metav1.APIResource{
+						{Name: "gadgets", Namespaced: true, Kind: "Gadget", ShortNames: []string{"gdg"}},
+					},
+				},
+			},
+		}
+
+		reg := k8s.NewDiscoveryRegistry(src)
+		if _, err := reg.Capabilities(ctx); err != nil {
+			t.Fatalf("Capabilities: %v", err)
+		}
+		got := reg.DiscoveredResources()
+
+		byKey := make(map[string]engine.DiscoveredResource, len(got))
+		for _, r := range got {
+			if hasControlOrEscape(r.GVR.Group) || hasControlOrEscape(r.GVR.Version) || hasControlOrEscape(r.GVR.Resource) ||
+				hasControlOrEscape(r.Kind) || hasControlOrEscape(r.Singular) {
+				t.Errorf("unsanitized control/ANSI char leaked in resource: %+v", r)
+			}
+			for _, sn := range r.ShortNames {
+				if hasControlOrEscape(sn) {
+					t.Errorf("unsanitized control/ANSI char leaked in shortName %q of %+v", sn, r)
+				}
+			}
+			byKey[r.GVR.Group+"/"+r.GVR.Resource] = r
+		}
+
+		if len(got) != 5 {
+			t.Fatalf("len(DiscoveredResources()) = %d, want 5; got=%+v", len(got), got)
+		}
+
+		// Verify deterministic sort order by (Resource, Group).
+		wantOrder := []string{
+			"argoproj.io/applications",
+			"cert-manager.io/certificates",
+			"apiextensions.k8s.io/customresourcedefinitions",
+			"demo.example.io/gadgets",
+			"evil.io/widgets",
+		}
+		for i, wantKey := range wantOrder {
+			gotKey := got[i].GVR.Group + "/" + got[i].GVR.Resource
+			if gotKey != wantKey {
+				t.Errorf("got[%d] = %q, want %q (all=%+v)", i, gotKey, wantKey, got)
+			}
+		}
+
+		if crd := byKey["apiextensions.k8s.io/customresourcedefinitions"]; crd.Namespaced {
+			t.Errorf("expected cluster-scoped CRD Namespaced=false, got true")
+		}
+		if gdg := byKey["demo.example.io/gadgets"]; gdg.GVR.Version != "v1" || len(gdg.ShortNames) != 1 || gdg.ShortNames[0] != "gdg" {
+			t.Errorf("expected v1 gadgets to win over v1beta1, got %+v", gdg)
+		}
+		wdg := byKey["evil.io/widgets"]
+		if wdg.Kind != "EvilWidget" || wdg.Singular != "widget" || len(wdg.ShortNames) != 1 || wdg.ShortNames[0] != "wdg" {
+			t.Errorf("sanitized evil widget mismatch: %+v", wdg)
+		}
+		for _, forbidden := range []string{
+			"cert-manager.io/certificates/status",
+			"authentication.k8s.io/tokenreviews",
+			"authentication.k8s.io/getonly",
+			"/spoofedpods",
+			"bad group/badgroupres",
+		} {
+			if _, exists := byKey[forbidden]; exists {
+				t.Errorf("forbidden/malformed resource %q should have been filtered out", forbidden)
+			}
+		}
+	})
+
+	t.Run("Istio gw vs Gateway API gtw isolation in both discovery orders", func(t *testing.T) {
+		t.Parallel()
+
+		istioList := &metav1.APIResourceList{
+			GroupVersion: "networking.istio.io/v1beta1",
+			APIResources: []metav1.APIResource{
+				{Name: "gateways", SingularName: "gateway", Namespaced: true, Kind: "Gateway", ShortNames: []string{"gw"}, Verbs: metav1.Verbs{"get", "list"}},
+			},
+		}
+		gwAPIList := &metav1.APIResourceList{
+			GroupVersion: "gateway.networking.k8s.io/v1",
+			APIResources: []metav1.APIResource{
+				{Name: "gateways", SingularName: "gateway", Namespaced: true, Kind: "Gateway", ShortNames: []string{"gw", "gtw"}, Verbs: metav1.Verbs{"get", "list"}},
+			},
+		}
+
+		orders := []struct {
+			name  string
+			lists []*metav1.APIResourceList
+		}{
+			{"istio-first", []*metav1.APIResourceList{istioList, gwAPIList}},
+			{"gateway-api-first", []*metav1.APIResourceList{gwAPIList, istioList}},
+		}
+		for _, tc := range orders {
+			src := &countingDiscoveryFake{allLists: tc.lists}
+			reg := k8s.NewDiscoveryRegistry(src)
+			if _, err := reg.Capabilities(ctx); err != nil {
+				t.Fatalf("%s Capabilities: %v", tc.name, err)
+			}
+			got := reg.DiscoveredResources()
+			if len(got) != 2 {
+				t.Fatalf("%s len(DiscoveredResources()) = %d, want 2 (%+v)", tc.name, len(got), got)
+			}
+			// Deterministic (Resource, Group) order: gateway.networking.k8s.io before networking.istio.io.
+			gwRes := got[0]
+			istioRes := got[1]
+			if gwRes.GVR.Group != "gateway.networking.k8s.io" || istioRes.GVR.Group != "networking.istio.io" {
+				t.Fatalf("%s unexpected sort order: %+v", tc.name, got)
+			}
+			for _, sn := range gwRes.ShortNames {
+				if sn == "gw" {
+					t.Errorf("%s gateway.networking.k8s.io gateways must NOT retain shortName gw: %v", tc.name, gwRes.ShortNames)
+				}
+			}
+			if len(gwRes.ShortNames) != 1 || gwRes.ShortNames[0] != "gtw" {
+				t.Errorf("%s gateway.networking.k8s.io ShortNames = %v, want [gtw]", tc.name, gwRes.ShortNames)
+			}
+			if len(istioRes.ShortNames) != 1 || istioRes.ShortNames[0] != "gw" {
+				t.Errorf("%s networking.istio.io ShortNames = %v, want [gw]", tc.name, istioRes.ShortNames)
+			}
+		}
+	})
+
+	t.Run("bounded at 512 with deterministic sort independent of discovery order", func(t *testing.T) {
+		t.Parallel()
+
+		const totalCRDs = 1200
+		forwardResources := make([]metav1.APIResource, 0, totalCRDs+2)
+		for i := range totalCRDs {
+			forwardResources = append(forwardResources, metav1.APIResource{
+				Name:       fmt.Sprintf("crds-%04d", i),
+				Namespaced: i%2 == 0,
+				Kind:       fmt.Sprintf("CRD%04d", i),
+				ShortNames: []string{fmt.Sprintf("c%04d", i)},
+				Verbs:      metav1.Verbs{"get", "list"},
+			})
+		}
+		forwardResources = append(forwardResources,
+			metav1.APIResource{Name: "crds-0000/status", Namespaced: true, Kind: "CRD0000", Verbs: metav1.Verbs{"get"}},
+			metav1.APIResource{Name: "nonlistable-0000", Namespaced: true, Kind: "NoList", Verbs: metav1.Verbs{"create"}},
+		)
+
+		reverseResources := make([]metav1.APIResource, len(forwardResources))
+		for i := range forwardResources {
+			reverseResources[i] = forwardResources[len(forwardResources)-1-i]
+		}
+
+		regFwd := k8s.NewDiscoveryRegistry(&countingDiscoveryFake{
+			allLists: []*metav1.APIResourceList{{GroupVersion: "scale.example.io/v1", APIResources: forwardResources}},
+		})
+		regRev := k8s.NewDiscoveryRegistry(&countingDiscoveryFake{
+			allLists: []*metav1.APIResourceList{{GroupVersion: "scale.example.io/v1", APIResources: reverseResources}},
+		})
+		if _, err := regFwd.Capabilities(ctx); err != nil {
+			t.Fatalf("regFwd Capabilities: %v", err)
+		}
+		if _, err := regRev.Capabilities(ctx); err != nil {
+			t.Fatalf("regRev Capabilities: %v", err)
+		}
+
+		gotFwd := regFwd.DiscoveredResources()
+		gotRev := regRev.DiscoveredResources()
+		if len(gotFwd) != engine.MaxDiscoveredPaletteResources {
+			t.Fatalf("len(gotFwd) = %d, want %d", len(gotFwd), engine.MaxDiscoveredPaletteResources)
+		}
+		if len(gotRev) != engine.MaxDiscoveredPaletteResources {
+			t.Fatalf("len(gotRev) = %d, want %d", len(gotRev), engine.MaxDiscoveredPaletteResources)
+		}
+		if gotFwd[0].GVR.Resource != "crds-0000" || gotFwd[len(gotFwd)-1].GVR.Resource != "crds-0511" {
+			t.Fatalf("expected deterministic prefix [crds-0000..crds-0511], got first=%q last=%q",
+				gotFwd[0].GVR.Resource, gotFwd[len(gotFwd)-1].GVR.Resource)
+		}
+		for i := range gotFwd {
+			if i > 0 {
+				prev, cur := gotFwd[i-1].GVR, gotFwd[i].GVR
+				if prev.Resource > cur.Resource || (prev.Resource == cur.Resource && prev.Group > cur.Group) {
+					t.Fatalf("DiscoveredResources not deterministically sorted at %d: %+v > %+v", i, prev, cur)
+				}
+			}
+			if gotFwd[i].GVR != gotRev[i].GVR || gotFwd[i].Kind != gotRev[i].Kind {
+				t.Fatalf("order-dependent discovery snapshot at %d: fwd=%+v rev=%+v", i, gotFwd[i], gotRev[i])
+			}
+		}
+	})
+
+	t.Run("CO-4 DirectReader and InformerReader auto-promoted DiscoveredResourceProvider parity and race safety", func(t *testing.T) {
+		t.Parallel()
+
+		lists := []*metav1.APIResourceList{
+			{
+				GroupVersion: "cert-manager.io/v1",
+				APIResources: []metav1.APIResource{
+					{Name: "certificates", SingularName: "certificate", Namespaced: true, Kind: "Certificate", ShortNames: []string{"cert"}, Verbs: metav1.Verbs{"get", "list"}},
+				},
+			},
+			{
+				GroupVersion: "networking.istio.io/v1beta1",
+				APIResources: []metav1.APIResource{
+					{Name: "gateways", SingularName: "gateway", Namespaced: true, Kind: "Gateway", ShortNames: []string{"gw"}, Verbs: metav1.Verbs{"get", "list"}},
+				},
+			},
+		}
+
+		directSrc := &countingDiscoveryFake{allLists: lists}
+		directReader := k8s.NewDirectReader(&discoveryOnlyHelper{disc: directSrc}, nil, "ctx-direct")
+		defer directReader.Close()
+
+		informerSrc := &countingDiscoveryFake{allLists: lists}
+		informerReader := k8s.NewInformerReader(&discoveryOnlyHelper{disc: informerSrc}, nil, "ctx-informer", k8s.InformerOptions{})
+		defer informerReader.Close()
+
+		var directProv engine.DiscoveredResourceProvider = directReader
+		var informerProv engine.DiscoveredResourceProvider = informerReader
+
+		// Zero network before Capabilities is called.
+		if got := directProv.DiscoveredResources(); len(got) != 0 || directSrc.totalCalls() != 0 {
+			t.Fatalf("unloaded DirectReader.DiscoveredResources = (%+v, calls=%d), want empty and 0 calls", got, directSrc.totalCalls())
+		}
+		if got := informerProv.DiscoveredResources(); len(got) != 0 || informerSrc.totalCalls() != 0 {
+			t.Fatalf("unloaded InformerReader.DiscoveredResources = (%+v, calls=%d), want empty and 0 calls", got, informerSrc.totalCalls())
+		}
+
+		if _, err := directReader.Capabilities(ctx); err != nil {
+			t.Fatalf("directReader.Capabilities: %v", err)
+		}
+		if _, err := informerReader.Capabilities(ctx); err != nil {
+			t.Fatalf("informerReader.Capabilities: %v", err)
+		}
+
+		gotDirect := directProv.DiscoveredResources()
+		gotInformer := informerProv.DiscoveredResources()
+		if len(gotDirect) != 2 || len(gotInformer) != 2 {
+			t.Fatalf("DirectReader/InformerReader DiscoveredResources lengths = (%d, %d), want (2, 2)", len(gotDirect), len(gotInformer))
+		}
+		for i := range gotDirect {
+			if gotDirect[i].GVR != gotInformer[i].GVR || gotDirect[i].Kind != gotInformer[i].Kind {
+				t.Fatalf("DirectReader vs InformerReader parity mismatch at %d: %+v vs %+v", i, gotDirect[i], gotInformer[i])
+			}
+		}
+
+		// Concurrent readers under -race.
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				res := informerProv.DiscoveredResources()
+				if len(res) != 2 {
+					t.Errorf("concurrent InformerReader.DiscoveredResources len = %d, want 2", len(res))
+				}
+			}()
+		}
+		wg.Wait()
+
+		// Nil receiver safety.
+		var nilDirect *k8s.DirectReader
+		if got := nilDirect.DiscoveredResources(); len(got) != 0 {
+			t.Errorf("nil DirectReader.DiscoveredResources() = %+v, want nil", got)
+		}
+		var zeroInformer k8s.InformerReader
+		if got := zeroInformer.DiscoveredResources(); len(got) != 0 {
+			t.Errorf("zero InformerReader.DiscoveredResources() = %+v, want nil", got)
+		}
+	})
 }

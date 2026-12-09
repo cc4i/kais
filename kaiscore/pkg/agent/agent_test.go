@@ -4245,3 +4245,447 @@ func TestGetWorkloadPerfToolExposesCFSAndMemoryUnavailableFlags(t *testing.T) {
 		}
 	}
 }
+
+type versionedAgentReader struct {
+	*agentReader
+	mu         sync.Mutex
+	rv         string
+	generation int64
+}
+
+func newVersionedAgentReader(prefix string) *versionedAgentReader {
+	return &versionedAgentReader{
+		agentReader: newAgentReader(prefix),
+		rv:          "42",
+		generation:  2,
+	}
+}
+
+func (v *versionedAgentReader) Get(ctx context.Context, gvr engine.GVR, ns, name string) (*engine.ResourceDoc, error) {
+	doc, err := v.agentReader.Get(ctx, gvr, ns, name)
+	if err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	rv := v.rv
+	gen := v.generation
+	v.mu.Unlock()
+	doc.Version = rv
+	if gvr == engine.GVRDeployments {
+		doc.Raw = map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":            name,
+				"namespace":       ns,
+				"resourceVersion": rv,
+				"generation":      gen,
+			},
+			"spec": map[string]any{
+				"replicas": int64(3),
+				"selector": map[string]any{"matchLabels": map[string]any{"app": name}},
+			},
+			"status": map[string]any{
+				"observedGeneration":  gen,
+				"replicas":            int64(3),
+				"updatedReplicas":     int64(3),
+				"readyReplicas":       int64(3),
+				"availableReplicas":   int64(3),
+				"unavailableReplicas": int64(0),
+			},
+		}
+	}
+	return doc, nil
+}
+
+func (v *versionedAgentReader) DryRunPatch(ctx context.Context, gvr engine.GVR, ns, name string, patch []byte, pt engine.PatchType) (*engine.PatchPreview, error) {
+	preview, err := v.agentReader.DryRunPatch(ctx, gvr, ns, name, patch, pt)
+	if err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	preview.ResourceVersion = v.rv
+	v.mu.Unlock()
+	preview.PreApplyYAML = fmt.Sprintf("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: %s\n  namespace: %s\nspec:\n  replicas: 2\n", name, ns)
+	preview.PostApplyYAML = fmt.Sprintf("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: %s\n  namespace: %s\nspec:\n  replicas: 3\n", name, ns)
+	return preview, nil
+}
+
+func (v *versionedAgentReader) ApplyPatch(_ context.Context, gvr engine.GVR, ns, name string, _ []byte, _ engine.PatchType) (*engine.ResourceDoc, error) {
+	v.applyCalls.Add(1)
+	v.mu.Lock()
+	v.rv = "43"
+	v.generation++
+	rv := v.rv
+	gen := v.generation
+	v.mu.Unlock()
+	return &engine.ResourceDoc{
+		APIVersion: "apps/v1",
+		Kind:       "Deployment",
+		Version:    rv,
+		Ref:        engine.ResourceRef{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource, Namespace: ns, Name: name},
+		Raw: map[string]any{
+			"metadata": map[string]any{
+				"name":            name,
+				"namespace":       ns,
+				"resourceVersion": rv,
+				"generation":      gen,
+			},
+		},
+	}, nil
+}
+
+func TestAgentViewSpecSubModeTargetAndScopeParity(t *testing.T) {
+	t.Parallel()
+
+	wantDeployTarget := engine.ResourceRef{
+		Group:     "apps",
+		Version:   "v1",
+		Resource:  "deployments",
+		Namespace: "prod",
+		Name:      "api",
+	}
+	wantPodTarget := engine.ResourceRef{
+		Version:   "v1",
+		Resource:  "pods",
+		Namespace: "prod",
+		Name:      "api-1",
+	}
+	wantNodeTarget := engine.ResourceRef{
+		Version:  "v1",
+		Resource: "nodes",
+		Name:     "dev-node-1",
+	}
+
+	assertViewMetadata := func(t *testing.T, v *engine.ViewSpec, wantKind engine.ViewKind, wantSubMode engine.ViewSubMode, wantTarget *engine.ResourceRef, wantScope string) {
+		t.Helper()
+		if v == nil {
+			t.Fatalf("expected non-nil ViewSpec")
+		}
+		if err := v.Validate(); err != nil {
+			t.Fatalf("ViewSpec.Validate() failed: %v (view=%+v)", err, v)
+		}
+		if v.Kind != wantKind {
+			t.Errorf("Kind = %q, want %q", v.Kind, wantKind)
+		}
+		if v.SubMode != wantSubMode {
+			t.Errorf("SubMode = %q, want %q", v.SubMode, wantSubMode)
+		}
+		if v.Scope != wantScope {
+			t.Errorf("Scope = %q, want %q", v.Scope, wantScope)
+		}
+		switch {
+		case wantTarget == nil && v.Target != nil:
+			t.Errorf("Target = %+v, want nil", *v.Target)
+		case wantTarget != nil && v.Target == nil:
+			t.Errorf("Target = nil, want %+v", *wantTarget)
+		case wantTarget != nil && *v.Target != *wantTarget:
+			t.Errorf("Target = %+v, want %+v", *v.Target, *wantTarget)
+		}
+	}
+
+	toolCases := []struct {
+		name        string
+		toolName    string
+		toolArgs    string
+		workspaceNS string
+		policyMode  engine.PolicyMode
+		wantNilView bool
+		wantKind    engine.ViewKind
+		wantSubMode engine.ViewSubMode
+		wantTarget  *engine.ResourceRef
+		wantScope   string
+	}{
+		{
+			name:        "list_kube_contexts",
+			toolName:    "list_kube_contexts",
+			toolArgs:    `{}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeContextList,
+			wantScope:   "",
+		},
+		{
+			name:        "switch_kube_context",
+			toolName:    "switch_kube_context",
+			toolArgs:    `{"context":"prod-gke"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeContextList,
+			wantScope:   "",
+		},
+		{
+			name:        "list_resources_namespaced",
+			toolName:    "list_resources",
+			toolArgs:    `{"resource":"pods","namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeResourceList,
+			wantScope:   "prod",
+		},
+		{
+			name:        "list_resources_all_namespaces",
+			toolName:    "list_resources",
+			toolArgs:    `{"resource":"pods","allNamespaces":true}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeResourceList,
+			wantScope:   "all",
+		},
+		{
+			name:        "list_resources_cluster_scoped",
+			toolName:    "list_resources",
+			toolArgs:    `{"resource":"nodes"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeResourceList,
+			wantScope:   "",
+		},
+		{
+			name:        "get_resource_no_captured_view",
+			toolName:    "get_resource",
+			toolArgs:    `{"resource":"pods","namespace":"prod","name":"api-1"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantNilView: true,
+		},
+		{
+			name:        "get_pod_logs",
+			toolName:    "get_pod_logs",
+			toolArgs:    `{"pod":"api-1","namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewLogAnomaly,
+			wantSubMode: engine.ViewSubModeLogAnomaly,
+			wantTarget:  &wantPodTarget,
+			wantScope:   "prod",
+		},
+		{
+			name:        "get_workload_perf",
+			toolName:    "get_workload_perf",
+			toolArgs:    `{"workload":"api","namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewPerformanceCanvas,
+			wantSubMode: engine.ViewSubModePerf,
+			wantTarget:  &wantDeployTarget,
+			wantScope:   "prod",
+		},
+		{
+			name:        "get_cluster_health",
+			toolName:    "get_cluster_health",
+			toolArgs:    `{"namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeHealth,
+			wantScope:   "prod",
+		},
+		{
+			name:        "get_blast_radius",
+			toolName:    "get_blast_radius",
+			toolArgs:    `{"resource":"deploy","namespace":"prod","name":"api"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewTopologyGraph,
+			wantSubMode: engine.ViewSubModeBlastRadius,
+			wantTarget:  &wantDeployTarget,
+			wantScope:   "prod",
+		},
+		{
+			name:        "run_upgrade_check_cluster_wide",
+			toolName:    "run_upgrade_check",
+			toolArgs:    `{}`,
+			workspaceNS: "",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeUpgradeCheck,
+			wantScope:   "",
+		},
+		{
+			name:        "run_upgrade_check_namespaced",
+			toolName:    "run_upgrade_check",
+			toolArgs:    `{"namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeUpgradeCheck,
+			wantScope:   "prod",
+		},
+		{
+			name:        "get_network_flows",
+			toolName:    "get_network_flows",
+			toolArgs:    `{"namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeFlows,
+			wantScope:   "prod",
+		},
+		{
+			name:        "propose_resource_patch_namespaced",
+			toolName:    "propose_resource_patch",
+			toolArgs:    `{"resource":"deployments","namespace":"prod","name":"api","patchJson":"{\"spec\":{\"replicas\":3}}"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyPropose,
+			wantKind:    engine.ViewDiffConfirmation,
+			wantSubMode: engine.ViewSubModeDiffConfirm,
+			wantTarget:  &wantDeployTarget,
+			wantScope:   "prod",
+		},
+		{
+			name:        "propose_resource_patch_cluster_scoped",
+			toolName:    "propose_resource_patch",
+			toolArgs:    `{"resource":"nodes","name":"dev-node-1","patchJson":"{\"spec\":{\"unschedulable\":true}}"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyPropose,
+			wantKind:    engine.ViewDiffConfirmation,
+			wantSubMode: engine.ViewSubModeDiffConfirm,
+			wantTarget:  &wantNodeTarget,
+			wantScope:   "",
+		},
+	}
+
+	for _, tc := range toolCases {
+		t.Run("tool/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			oa := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+				if n == 1 {
+					return toolCallMsg("tc-"+tc.name, tc.toolName, tc.toolArgs)
+				}
+				return textMsg("done")
+			})
+			gate := policy.NewGate(config.PolicyConfig{DefaultMode: tc.policyMode}, false, policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl")))
+			mgr := devProdManager("dev-gke")
+			rt := newProviderRuntime(t, openAIProfile(oa.URL()), "", gate, mgr)
+			t.Cleanup(func() { _ = rt.Close() })
+
+			res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+				Query: "run " + tc.toolName,
+				Workspace: engine.WorkspaceState{
+					ClusterContext: "dev-gke",
+					Namespace:      tc.workspaceNS,
+					PolicyMode:     tc.policyMode,
+					SessionID:      "sess-submode-" + tc.name,
+				},
+			}, nil)
+			if err != nil {
+				t.Fatalf("Analyze(%s): %v", tc.name, err)
+			}
+			if tc.wantNilView {
+				if res.CapturedView != nil {
+					t.Fatalf("expected nil CapturedView for %s, got %+v", tc.toolName, res.CapturedView)
+				}
+				return
+			}
+			assertViewMetadata(t, res.CapturedView, tc.wantKind, tc.wantSubMode, tc.wantTarget, tc.wantScope)
+		})
+	}
+
+	hitlCases := []struct {
+		name      string
+		confirmFn func(t *testing.T, rt *agent.Runtime, mgr *k8s.StaticContextManager, sessionID, confirmID string) (*engine.DeepAnalysisResult, error)
+		wantState string
+	}{
+		{
+			name: "applied",
+			confirmFn: func(_ *testing.T, rt *agent.Runtime, _ *k8s.StaticContextManager, sessionID, confirmID string) (*engine.DeepAnalysisResult, error) {
+				return rt.ConfirmPending(context.Background(), sessionID, engine.ConfirmationDecision{
+					ConfirmationID: confirmID,
+					Approved:       true,
+				}, nil)
+			},
+			wantState: "applied",
+		},
+		{
+			name: "rejected",
+			confirmFn: func(_ *testing.T, rt *agent.Runtime, _ *k8s.StaticContextManager, sessionID, confirmID string) (*engine.DeepAnalysisResult, error) {
+				return rt.ConfirmPending(context.Background(), sessionID, engine.ConfirmationDecision{
+					ConfirmationID: confirmID,
+					Approved:       false,
+					Reason:         "operator declined",
+				}, nil)
+			},
+			wantState: "rejected",
+		},
+		{
+			name: "invalidated_on_context_change",
+			confirmFn: func(t *testing.T, rt *agent.Runtime, mgr *k8s.StaticContextManager, sessionID, confirmID string) (*engine.DeepAnalysisResult, error) {
+				t.Helper()
+				if _, err := mgr.SwitchContext("prod-gke"); err != nil {
+					t.Fatalf("SwitchContext: %v", err)
+				}
+				return rt.ConfirmPending(context.Background(), sessionID, engine.ConfirmationDecision{
+					ConfirmationID: confirmID,
+					Approved:       true,
+				}, nil)
+			},
+			wantState: "invalidated",
+		},
+	}
+
+	for _, hc := range hitlCases {
+		t.Run("hitl/"+hc.name, func(t *testing.T) {
+			t.Parallel()
+			oa := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+				if n == 1 {
+					return toolCallMsg("tc-apply-"+hc.name, "apply_resource_patch", `{"resource":"deployments","namespace":"prod","name":"api","patchJson":"{\"spec\":{\"replicas\":3}}"}`)
+				}
+				return textMsg("unexpected second LLM call")
+			})
+			gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl")))
+			mgr := k8s.NewStaticContextManager("dev-gke",
+				k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: newVersionedAgentReader("dev")},
+				k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: newVersionedAgentReader("prod")},
+			)
+			prof := openAIProfile(oa.URL())
+			rt, err := agent.NewRuntime(context.Background(), agent.RuntimeConfig{
+				AIConfig:            config.AIConfig{System2Profile: prof.Name, Profiles: map[string]engine.ModelProfile{prof.Name: prof}},
+				ContextManager:      mgr,
+				PolicyGate:          gate,
+				Scrubber:            redact.DefaultScrubber(),
+				SessionDir:          filepath.Join(t.TempDir(), "sessions"),
+				RolloutWatchTimeout: 100 * time.Millisecond,
+				RolloutPollInterval: 5 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("NewRuntime: %v", err)
+			}
+			t.Cleanup(func() { _ = rt.Close() })
+
+			sessID := "sess-hitl-submode-" + hc.name
+			res1, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+				Query: "scale api to 3",
+				Workspace: engine.WorkspaceState{
+					ClusterContext: "dev-gke",
+					Namespace:      "prod",
+					PolicyMode:     engine.PolicyPropose,
+					SessionID:      sessID,
+				},
+			}, nil)
+			if err != nil {
+				t.Fatalf("Turn 1 Analyze: %v", err)
+			}
+			if res1.PendingConfirmation == nil || res1.ConfirmOutcome != "pending" {
+				t.Fatalf("expected pending confirmation on Turn 1, got outcome=%q pending=%+v", res1.ConfirmOutcome, res1.PendingConfirmation)
+			}
+			// Verify buildPendingView (hitl.go:168).
+			assertViewMetadata(t, res1.CapturedView, engine.ViewDiffConfirmation, engine.ViewSubModeDiffConfirm, &wantDeployTarget, "prod")
+
+			// Verify buildConfirmOutcomeView (hitl.go:706).
+			res2, err := hc.confirmFn(t, rt, mgr, sessID, res1.PendingConfirmation.ID)
+			if err != nil {
+				t.Fatalf("ConfirmPending(%s): %v", hc.name, err)
+			}
+			if res2.ConfirmOutcome != hc.wantState {
+				t.Fatalf("ConfirmOutcome = %q, want %q", res2.ConfirmOutcome, hc.wantState)
+			}
+			assertViewMetadata(t, res2.CapturedView, engine.ViewDiffConfirmation, engine.ViewSubModeDiffConfirm, &wantDeployTarget, "prod")
+		})
+	}
+}

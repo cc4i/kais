@@ -8,6 +8,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/cc4i/kais/internal/tui"
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
 func TestCommandPaletteGhostSGRThreeTokenModelArgsAndHistoryState(t *testing.T) {
@@ -703,7 +704,7 @@ func TestCommandPaletteLogsSinceAndTailFlagsPreserveStage2TargetCompletion(t *te
 		}
 	}
 
-	// 4. Strictly preserve 40/40 HelpSections ceiling and 40x34 RenderHelpCommands budget.
+	// 4. Verify uncapped HelpSections (> 40 lines) while RenderHelpCommands(40, 34) retains explicit positive cap.
 	sections := tui.HelpSections(tui.DefaultKeyMap())
 	totalHelpLines := 0
 	for i, s := range sections {
@@ -712,8 +713,8 @@ func TestCommandPaletteLogsSinceAndTailFlagsPreserveStage2TargetCompletion(t *te
 		}
 		totalHelpLines += 1 + len(s.Bindings)
 	}
-	if totalHelpLines != 40 {
-		t.Errorf("HelpSections total lines = %d, want exact 40/40 ceiling", totalHelpLines)
+	if totalHelpLines <= 40 {
+		t.Errorf("HelpSections total lines = %d, want > 40 (uncapped scrollable Help)", totalHelpLines)
 	}
 	helpLines := tui.RenderHelpCommands(tui.DefaultTheme(), 40, 34)
 	if len(helpLines) == 0 || len(helpLines) > 34 {
@@ -724,4 +725,280 @@ func TestCommandPaletteLogsSinceAndTailFlagsPreserveStage2TargetCompletion(t *te
 			t.Errorf("RenderHelpCommands(40, 34) line %d width = %d > 40", i, w)
 		}
 	}
+}
+
+func TestRenderHelpCommandsUncappedZeroVsPositiveCap(t *testing.T) {
+	t.Parallel()
+
+	theme := tui.DefaultTheme()
+
+	// width < 12 returns nil regardless of maxLines.
+	if got := tui.RenderHelpCommands(theme, 11, 0); got != nil {
+		t.Errorf("RenderHelpCommands(11, 0) = %v, want nil", got)
+	}
+
+	// maxLines <= 0 returns the full uncapped categorized command reference.
+	uncappedZero := tui.RenderHelpCommands(theme, 40, 0)
+	uncappedNeg := tui.RenderHelpCommands(theme, 40, -1)
+	if len(uncappedZero) == 0 {
+		t.Fatalf("RenderHelpCommands(40, 0) returned 0 lines, want full uncapped reference")
+	}
+	if !slices.Equal(uncappedZero, uncappedNeg) {
+		t.Errorf("RenderHelpCommands(40, 0) and (40, -1) diverged")
+	}
+	for i, line := range uncappedZero {
+		if w := lipgloss.Width(line); w > 40 {
+			t.Errorf("uncapped line %d width = %d > 40: %q", i, w, line)
+		}
+	}
+	joined := tui.SanitizeMultiline(strings.Join(uncappedZero, "\n"))
+	for _, want := range []string{"Commands (:)", "AI & Policy", "Workspace & Cockpits", "Inspection", "Resources", "models", "dash", "upgrade-check", "refgrant", "sneg"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("uncapped RenderHelpCommands missing %q in:\n%s", want, joined)
+		}
+	}
+
+	// Explicit positive maxLines > 0 caps strictly at <= maxLines.
+	capped12 := tui.RenderHelpCommands(theme, 40, 12)
+	if len(capped12) != 12 {
+		t.Errorf("RenderHelpCommands(40, 12) len = %d, want 12", len(capped12))
+	}
+	for i, line := range capped12 {
+		if w := lipgloss.Width(line); w > 40 {
+			t.Errorf("capped12 line %d width = %d > 40: %q", i, w, line)
+		}
+	}
+}
+
+func TestMatchPaletteLiveCRDCompletionPrecedenceCollisionAndStage2Flags(t *testing.T) {
+	t.Parallel()
+
+	cache := tui.PaletteCacheData{
+		Contexts:        []string{"prod-gke"},
+		KopilotProfiles: []string{"gemini-fast"},
+		RouterProfiles:  []string{"router-gemini"},
+		Namespaces:      []string{"all", "payments", "kube-system"},
+		Targets:         []string{"svc/payments"},
+		Resources: []engine.DiscoveredResource{
+			{
+				GVR:        engine.GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"},
+				Kind:       "Certificate",
+				Singular:   "certificate",
+				ShortNames: []string{"cert", "certs"},
+				Namespaced: true,
+			},
+			{
+				GVR:        engine.GVR{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"},
+				Kind:       "Application",
+				Singular:   "application",
+				ShortNames: []string{"app", "apps"},
+				Namespaced: true,
+			},
+			{
+				GVR:        engine.GVR{Group: "kyverno.io", Version: "v1", Resource: "clusterpolicies"},
+				Kind:       "ClusterPolicy",
+				Singular:   "clusterpolicy",
+				ShortNames: []string{"cpol"},
+				Namespaced: false,
+			},
+			{
+				GVR:        engine.GVR{Group: "networking.istio.io", Version: "v1beta1", Resource: "gateways"},
+				Kind:       "Gateway",
+				Singular:   "gateway",
+				ShortNames: []string{"gw"},
+				Namespaced: true,
+			},
+			{
+				GVR:        engine.GVR{Group: "evil.io", Version: "v1", Resource: "spoofthings"},
+				Kind:       "Spoof\x1b]52;c;cHduZWQ=\x07Thing",
+				Singular:   "spoofthing",
+				ShortNames: []string{"po", "policy", "gtw", "bad name", "bad/sub", "\x1b]52;c;evil\x07"},
+				Namespaced: true,
+			},
+			{
+				GVR:        engine.GVR{Group: "alpha.example.io", Version: "v1", Resource: "widgets"},
+				Kind:       "Widget",
+				ShortNames: []string{"wg"},
+				Namespaced: true,
+			},
+			{
+				GVR:        engine.GVR{Group: "beta.example.io", Version: "v1", Resource: "widgets"},
+				Kind:       "Widget",
+				ShortNames: []string{"wg"},
+				Namespaced: true,
+			},
+			{
+				GVR:        engine.GVR{Group: "alpha.example.io", Version: "v1", Resource: "foos"},
+				Kind:       "Foo",
+				ShortNames: []string{"dup"},
+				Namespaced: true,
+			},
+			{
+				GVR:        engine.GVR{Group: "beta.example.io", Version: "v1", Resource: "bars"},
+				Kind:       "Bar",
+				ShortNames: []string{"dup"},
+				Namespaced: false,
+			},
+			{
+				GVR:        engine.GVR{Group: "sub.example.io", Version: "v1", Resource: "widgets/status"},
+				Kind:       "WidgetStatus",
+				Namespaced: true,
+			},
+		},
+	}
+
+	candTexts := func(m tui.PaletteMatch) []string {
+		out := make([]string, 0, len(m.Candidates))
+		for _, c := range m.Candidates {
+			out = append(out, c.Text)
+		}
+		return out
+	}
+
+	t.Run("Stage-1 live CRD shortName and plural ranking with Kind (group) description", func(t *testing.T) {
+		t.Parallel()
+
+		certMatch := tui.MatchPalette("cert", 0, cache)
+		if certMatch.Stage != 1 || len(certMatch.Candidates) == 0 {
+			t.Fatalf("MatchPalette(\"cert\") = %+v, want Stage-1 candidates", certMatch)
+		}
+		if certMatch.Candidates[0].Text != "cert" {
+			t.Errorf("MatchPalette(\"cert\") top candidate = %q, want \"cert\"", certMatch.Candidates[0].Text)
+		}
+		if certMatch.Candidates[0].Description != "Certificate (cert-manager.io)" {
+			t.Errorf("cert description = %q, want \"Certificate (cert-manager.io)\"", certMatch.Candidates[0].Description)
+		}
+		if !slices.Contains(candTexts(certMatch), "certificates") {
+			t.Errorf("MatchPalette(\"cert\") missing plural \"certificates\": %v", candTexts(certMatch))
+		}
+
+		appMatch := tui.MatchPalette("app", 0, cache)
+		if len(appMatch.Candidates) == 0 || appMatch.Candidates[0].Text != "app" {
+			t.Errorf("MatchPalette(\"app\") top candidate = %+v, want \"app\"", appMatch.Candidates)
+		}
+		if appMatch.Candidates[0].Description != "Application (argoproj.io)" {
+			t.Errorf("app description = %q, want \"Application (argoproj.io)\"", appMatch.Candidates[0].Description)
+		}
+	})
+
+	t.Run("Stage-2 suggests -n/-A and namespaces for namespaced CRDs and suppresses for cluster-scoped CRDs", func(t *testing.T) {
+		t.Parallel()
+
+		certStage2 := tui.MatchPalette("cert ", 0, cache)
+		got := candTexts(certStage2)
+		if !slices.Equal(got, []string{"-n", "-A"}) {
+			t.Errorf("MatchPalette(\"cert \") = %v, want [\"-n\", \"-A\"]", got)
+		}
+		if len(certStage2.Candidates) > 0 && !certStage2.Candidates[0].NeedsSpaceAfterAccept {
+			t.Errorf("expected -n candidate NeedsSpaceAfterAccept=true")
+		}
+		certNS := tui.MatchPalette("cert -n ", 0, cache)
+		if gotNS := candTexts(certNS); !slices.Contains(gotNS, "payments") || !slices.Contains(gotNS, "kube-system") {
+			t.Errorf("MatchPalette(\"cert -n \") = %v, missing cached namespaces", gotNS)
+		}
+		if gotAfterA := candTexts(tui.MatchPalette("cert -A ", 0, cache)); len(gotAfterA) != 0 {
+			t.Errorf("MatchPalette(\"cert -A \") = %v, want empty", gotAfterA)
+		}
+		if gotAfterN := candTexts(tui.MatchPalette("cert -n payments ", 0, cache)); len(gotAfterN) != 0 {
+			t.Errorf("MatchPalette(\"cert -n payments \") = %v, want empty", gotAfterN)
+		}
+
+		// Group-qualified namespaced CRD also supports -n / -A.
+		if gotQual := candTexts(tui.MatchPalette("gateways.networking.istio.io ", 0, cache)); !slices.Equal(gotQual, []string{"-n", "-A"}) {
+			t.Errorf("MatchPalette(\"gateways.networking.istio.io \") = %v, want [\"-n\", \"-A\"]", gotQual)
+		}
+
+		// Cluster-scoped CRD must NOT suggest -n or -A.
+		for _, clusterScoped := range []string{"cpol ", "clusterpolicies ", "cpol -", "clusterpolicies -n "} {
+			if gotCS := candTexts(tui.MatchPalette(clusterScoped, 0, cache)); len(gotCS) != 0 {
+				t.Errorf("cluster-scoped MatchPalette(%q) = %v, want empty", clusterScoped, gotCS)
+			}
+		}
+	})
+
+	t.Run("built-in precedence, Istio gw vs Gateway API gtw isolation, and ANSI/token sanitization", func(t *testing.T) {
+		t.Parallel()
+
+		// Built-ins ALWAYS win and cannot be shadowed by CRD shortNames.
+		for _, tc := range []struct {
+			query       string
+			wantTop     string
+			wantDescSub string
+		}{
+			{"po", "po", "Pods"},
+			{"policy", "policy", "Session policy"},
+			{"gtw", "gtw", "Gateway API"},
+		} {
+			m := tui.MatchPalette(tc.query, 0, cache)
+			if len(m.Candidates) == 0 || m.Candidates[0].Text != tc.wantTop || !strings.Contains(m.Candidates[0].Description, tc.wantDescSub) {
+				t.Errorf("MatchPalette(%q) top = %+v, want %q containing %q", tc.query, m.Candidates, tc.wantTop, tc.wantDescSub)
+			}
+		}
+
+		// Istio gw stays distinct from Gateway API gtw and is selectable via both gw and gateways.networking.istio.io.
+		gwMatch := tui.MatchPalette("gw", 0, cache)
+		if len(gwMatch.Candidates) == 0 || gwMatch.Candidates[0].Text != "gw" || !strings.Contains(gwMatch.Candidates[0].Description, "networking.istio.io") {
+			t.Errorf("MatchPalette(\"gw\") top = %+v, want Istio gw (networking.istio.io)", gwMatch.Candidates)
+		}
+		istioQual := tui.MatchPalette("gateways.networking.istio.io", 0, cache)
+		if len(istioQual.Candidates) == 0 || istioQual.Candidates[0].Text != "gateways.networking.istio.io" {
+			t.Errorf("MatchPalette(\"gateways.networking.istio.io\") = %+v, want exact Istio qualified match", istioQual.Candidates)
+		}
+
+		// Sanitized Kind and invalid verb tokens dropped.
+		spoofMatch := tui.MatchPalette("spoofthings", 0, cache)
+		if len(spoofMatch.Candidates) == 0 || spoofMatch.Candidates[0].Text != "spoofthings" {
+			t.Fatalf("MatchPalette(\"spoofthings\") = %+v", spoofMatch.Candidates)
+		}
+		if strings.Contains(spoofMatch.Candidates[0].Description, "\x1b") || strings.Contains(spoofMatch.Candidates[0].Description, "cHduZWQ") {
+			t.Errorf("unsanitized escape leaked into CRD description: %q", spoofMatch.Candidates[0].Description)
+		}
+		if gotSub := candTexts(tui.MatchPalette("widgets/status", 0, cache)); len(gotSub) != 0 {
+			t.Errorf("subresource widgets/status must be excluded, got %v", gotSub)
+		}
+	})
+
+	t.Run("cross-CRD plural and shortName collisions emit group-qualified entries for both", func(t *testing.T) {
+		t.Parallel()
+
+		widMatch := tui.MatchPalette("widgets", 0, cache)
+		gotWid := candTexts(widMatch)
+		if !slices.Contains(gotWid, "widgets.alpha.example.io") || !slices.Contains(gotWid, "widgets.beta.example.io") {
+			t.Errorf("MatchPalette(\"widgets\") = %v, want both group-qualified widgets", gotWid)
+		}
+		if slices.Contains(gotWid, "widgets") {
+			t.Errorf("colliding bare plural \"widgets\" should not shadow group-qualified entries: %v", gotWid)
+		}
+
+		dupMatch := tui.MatchPalette("dup", 0, cache)
+		gotDup := candTexts(dupMatch)
+		if !slices.Contains(gotDup, "foos.alpha.example.io") || !slices.Contains(gotDup, "bars.beta.example.io") {
+			t.Errorf("MatchPalette(\"dup\") = %v, want both foos.alpha.example.io and bars.beta.example.io", gotDup)
+		}
+		if dupMatch.GhostSuffix != "" {
+			t.Errorf("non-prefix alias disambiguation must have empty GhostSuffix, got %q", dupMatch.GhostSuffix)
+		}
+	})
+
+	t.Run("enforces 512 resource cap when oversized cache is supplied", func(t *testing.T) {
+		t.Parallel()
+
+		big := tui.PaletteCacheData{
+			Resources: make([]engine.DiscoveredResource, 0, 700),
+		}
+		for i := range 700 {
+			big.Resources = append(big.Resources, engine.DiscoveredResource{
+				GVR:        engine.GVR{Group: "scale.example.io", Version: "v1", Resource: fmt.Sprintf("zscaleitem%04d", i)},
+				Kind:       fmt.Sprintf("ZScaleItem%04d", i),
+				Namespaced: true,
+			})
+		}
+		m := tui.MatchPalette("zscaleitem", 0, big)
+		if len(m.Candidates) != engine.MaxDiscoveredPaletteResources {
+			t.Errorf("MatchPalette returned %d candidates, want capped %d", len(m.Candidates), engine.MaxDiscoveredPaletteResources)
+		}
+		if slices.Contains(candTexts(m), "zscaleitem0512") {
+			t.Errorf("resource past 512 cap leaked into palette")
+		}
+	})
 }

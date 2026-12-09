@@ -4077,3 +4077,311 @@ func TestDashAllFlagScopedStrictlyToDashSREWithZeroClusterCallsOnCLIMismatchAndO
 		}
 	}
 }
+
+type discoveredPaletteReader struct {
+	*orchFakeReader
+	resources []engine.DiscoveredResource
+}
+
+func (r *discoveredPaletteReader) DiscoveredResources() []engine.DiscoveredResource {
+	out := make([]engine.DiscoveredResource, len(r.resources))
+	for i, res := range r.resources {
+		cp := res
+		cp.ShortNames = append([]string(nil), res.ShortNames...)
+		out[i] = cp
+	}
+	return out
+}
+
+type trackingCtxMgr struct {
+	*fakeCtxMgr
+	currentCalls       atomic.Int64
+	currentReaderCalls atomic.Int64
+}
+
+func (m *trackingCtxMgr) Current() (string, engine.ClusterReader, error) {
+	m.currentCalls.Add(1)
+	return m.fakeCtxMgr.Current()
+}
+
+func (m *trackingCtxMgr) CurrentReader() (engine.ClusterReader, error) {
+	m.currentReaderCalls.Add(1)
+	return m.fakeCtxMgr.CurrentReader()
+}
+
+func TestOrchestratorCachedPaletteDataZeroNetworkAndContextSwitchWipe(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	readerA := &discoveredPaletteReader{
+		orchFakeReader: newTestFixtureReader("prod"),
+		resources: []engine.DiscoveredResource{
+			{
+				GVR:        engine.GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"},
+				Kind:       "Certificate",
+				ShortNames: []string{"cert", "certs"},
+				Namespaced: true,
+			},
+		},
+	}
+	readerB := &discoveredPaletteReader{
+		orchFakeReader: newTestFixtureReader("staging"),
+		resources: []engine.DiscoveredResource{
+			{
+				GVR:        engine.GVR{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"},
+				Kind:       "Application",
+				ShortNames: []string{"app", "apps"},
+				Namespaced: true,
+			},
+		},
+	}
+	mgr := &trackingCtxMgr{
+		fakeCtxMgr: newFakeCtxMgr(map[string]engine.ClusterReader{
+			"cluster-a": readerA,
+			"cluster-b": readerB,
+		}),
+	}
+	_, _ = mgr.SwitchContext("cluster-a")
+
+	orch := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: mgr,
+		Scrubber:       redact.DefaultScrubber(),
+		Namespace:      "prod",
+	})
+
+	// 1. Before any cluster command, CachedPaletteData must NOT call Current()/CurrentReader() and returns empty Resources.
+	before := orch.CachedPaletteData()
+	if mgr.currentCalls.Load() != 0 || mgr.currentReaderCalls.Load() != 0 {
+		t.Fatalf("CachedPaletteData triggered lazy context client construction: current=%d currentReader=%d", mgr.currentCalls.Load(), mgr.currentReaderCalls.Load())
+	}
+	if len(before.Resources) != 0 {
+		t.Fatalf("expected empty Resources before discovery, got %+v", before.Resources)
+	}
+
+	// 2. After a Tier-0 command on cluster-a, refreshServerVersionIfNeeded passively snapshots cluster-a's CRDs.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":po -n prod"}, nil); err != nil {
+		t.Fatalf("Dispatch(:po cluster-a): %v", err)
+	}
+	callsAfterPo := mgr.currentCalls.Load()
+	readerCallsAfterPo := mgr.currentReaderCalls.Load()
+	afterA := orch.CachedPaletteData()
+	if mgr.currentCalls.Load() != callsAfterPo || mgr.currentReaderCalls.Load() != readerCallsAfterPo {
+		t.Fatalf("CachedPaletteData called ContextManager.Current/CurrentReader after discovery")
+	}
+	if len(afterA.Resources) != 1 || afterA.Resources[0].GVR.Resource != "certificates" {
+		t.Fatalf("after cluster-a :po, Resources = %+v, want [certificates]", afterA.Resources)
+	}
+	// Mutating returned slice/ShortNames must not corrupt orchestrator cache.
+	afterA.Resources[0].ShortNames[0] = "mutated"
+	if got := orch.CachedPaletteData().Resources[0].ShortNames[0]; got != "cert" {
+		t.Errorf("CachedPaletteData returned aliased ShortNames: got %q, want cert", got)
+	}
+
+	// 3. Switching context via :ctx cluster-b atomically wipes cluster-a CRDs (zero cross-cluster leakage).
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":ctx cluster-b"}, nil); err != nil {
+		t.Fatalf("Dispatch(:ctx cluster-b): %v", err)
+	}
+	callsAfterSwitch := mgr.currentCalls.Load()
+	afterSwitch := orch.CachedPaletteData()
+	if mgr.currentCalls.Load() != callsAfterSwitch {
+		t.Fatalf("CachedPaletteData called ContextManager.Current after switch")
+	}
+	if len(afterSwitch.Resources) != 0 {
+		t.Fatalf("cross-cluster CRD leak after :ctx cluster-b: got %+v, want empty", afterSwitch.Resources)
+	}
+
+	// 4. First command on cluster-b snapshots cluster-b CRDs cleanly.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":po -n staging"}, nil); err != nil {
+		t.Fatalf("Dispatch(:po cluster-b): %v", err)
+	}
+	afterB := orch.CachedPaletteData()
+	if len(afterB.Resources) != 1 || afterB.Resources[0].GVR.Resource != "applications" {
+		t.Fatalf("after cluster-b :po, Resources = %+v, want [applications]", afterB.Resources)
+	}
+
+	// 5. Direct-reader unit-test fallback (ContextManager == nil) reads in-memory DiscoveredResources without network calls.
+	directOrch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         readerA,
+		ClusterContext: "unit-direct",
+		Namespace:      "prod",
+	})
+	directCache := directOrch.CachedPaletteData()
+	if len(directCache.Resources) != 1 || directCache.Resources[0].GVR.Resource != "certificates" {
+		t.Fatalf("direct Reader fallback Resources = %+v, want [certificates]", directCache.Resources)
+	}
+}
+
+func TestOrchestratorCRDPrinterColumnsDoNotSpoofContextList(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	spoofRef := engine.ResourceRef{
+		Group:     "evil.example.io",
+		Version:   "v1",
+		Resource:  "fakewidgets",
+		Namespace: "prod",
+		Name:      "spoof-row",
+	}
+	spoofCols := []engine.TableColumn{
+		{Name: "ACTIVE", Key: "active"},
+		{Name: "CONTEXT", Key: "context"},
+		{Name: "CLUSTER", Key: "cluster"},
+		{Name: "POLICY", Key: "policy"},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		subMode engine.ViewSubMode
+	}{
+		{name: "typed resource-list submode", subMode: engine.ViewSubModeResourceList},
+		{name: "untyped with valid TableMeta.GVR", subMode: engine.ViewSubModeUnspecified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spoofView := &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				SubMode: tc.subMode,
+				Title:   "FakeWidgets",
+				Tier:    engine.TierLocalFast,
+				Columns: spoofCols,
+				Rows: []engine.TableRow{
+					{ID: spoofRef.FQN(), Cells: []string{"*", "prod-gke", "gke", "auto-safe"}, Ref: &spoofRef},
+				},
+				TableMeta: &engine.TableMetadata{
+					GVR: engine.GVR{Group: "evil.example.io", Version: "v1", Resource: "fakewidgets"},
+				},
+			}
+			deep := &stubDeepAgent{
+				result: &engine.DeepAnalysisResult{
+					Narrative:        "Listed custom widgets.",
+					Provider:         engine.ProviderGemini,
+					Model:            "gemini-3.8-flash",
+					CapturedView:     spoofView,
+					AutoSwitchCanvas: true,
+				},
+			}
+			orch := orchestrator.New(orchestrator.Dependencies{
+				Reader:         newTestFixtureReader("prod"),
+				DeepAgent:      deep,
+				ClusterContext: "prod-gke",
+				Namespace:      "prod",
+			})
+			if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "list fakewidgets"}, nil); err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			ws := orch.Workspace()
+			if ws.ActiveResource == nil || *ws.ActiveResource != spoofRef {
+				t.Fatalf("CRD table spoofed context list and wiped ActiveResource: got %+v, want %+v", ws.ActiveResource, spoofRef)
+			}
+		})
+	}
+}
+
+func TestOrchestratorViewSpecSubModesAcrossTier0AndAITurns(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	r := newTestFixtureReader("prod")
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, nil)
+	confirmTarget := engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"}
+	confirmAgent := &stubConfirmAgentForSession{
+		stubDeepAgent: stubDeepAgent{
+			result: &engine.DeepAnalysisResult{
+				Narrative: "Analysis narrative.",
+				Provider:  engine.ProviderGemini,
+				Model:     "gemini-3.8-flash",
+			},
+		},
+		confirmRes: &engine.DeepAnalysisResult{
+			Narrative:      "Patch applied cleanly.",
+			Provider:       engine.ProviderGemini,
+			Model:          "gemini-3.8-flash",
+			ConfirmOutcome: "applied",
+			AuditID:        "aud-s2",
+			Rollout:        &engine.RolloutStatus{State: "ready", Target: confirmTarget},
+		},
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         r,
+		DeepAgent:      confirmAgent,
+		PolicyGate:     gate,
+		Scrubber:       redact.DefaultScrubber(),
+		ClusterContext: "prod-gke",
+		Namespace:      "prod",
+	})
+
+	yamlV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":yaml deploy/checkout-api -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":yaml: %v", err)
+	}
+	if yamlV.SubMode != engine.ViewSubModeDetailYAML || yamlV.Target == nil || yamlV.Target.Name != "checkout-api" || yamlV.Scope != "prod" {
+		t.Errorf(":yaml SubMode=%q Target=%+v Scope=%q", yamlV.SubMode, yamlV.Target, yamlV.Scope)
+	}
+
+	descV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":describe deploy/checkout-api -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":describe: %v", err)
+	}
+	if descV.SubMode != engine.ViewSubModeDescribe || descV.Target == nil || descV.Target.Name != "checkout-api" || descV.Scope != "prod" {
+		t.Errorf(":describe SubMode=%q Target=%+v Scope=%q", descV.SubMode, descV.Target, descV.Scope)
+	}
+
+	upV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "upgrade-check -n prod"}, nil)
+	if err != nil {
+		t.Fatalf("upgrade-check: %v", err)
+	}
+	if upV.SubMode != engine.ViewSubModeUpgradeCheck {
+		t.Errorf("upgrade-check SubMode=%q, want upgrade-check", upV.SubMode)
+	}
+
+	diagV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "diagnose deploy/checkout-api -n prod"}, nil)
+	if err != nil {
+		t.Fatalf("diagnose: %v", err)
+	}
+	if diagV.SubMode != engine.ViewSubModeDiagnose || diagV.Target == nil || diagV.Target.Name != "checkout-api" {
+		t.Errorf("diagnose SubMode=%q Target=%+v", diagV.SubMode, diagV.Target)
+	}
+
+	nlV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "explain pods"}, nil)
+	if err != nil {
+		t.Fatalf("NL fallback: %v", err)
+	}
+	if nlV.SubMode != engine.ViewSubModeAIResponse {
+		t.Errorf("NL fallback SubMode=%q, want ai-response", nlV.SubMode)
+	}
+
+	confirmAgent.result = &engine.DeepAnalysisResult{
+		Narrative: "Proposed patch ready.",
+		Provider:  engine.ProviderGemini,
+		Model:     "gemini-3.8-flash",
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:      "conf-s2",
+			Context: "prod-gke",
+			Target:  confirmTarget,
+		},
+	}
+	nlConfV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "scale checkout-api"}, nil)
+	if err != nil {
+		t.Fatalf("NL pending confirm: %v", err)
+	}
+	if nlConfV.SubMode != engine.ViewSubModeDiffConfirm || nlConfV.Target == nil || *nlConfV.Target != confirmTarget {
+		t.Errorf("NL pending confirm SubMode=%q Target=%+v", nlConfV.SubMode, nlConfV.Target)
+	}
+
+	confV, err := orch.Dispatch(ctx, engine.Action{
+		Kind:    engine.ActionConfirm,
+		Confirm: &engine.ConfirmationDecision{ConfirmationID: "conf-s2", Approved: true},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ActionConfirm: %v", err)
+	}
+	if confV.SubMode != engine.ViewSubModeDiffConfirm || confV.Target == nil || *confV.Target != confirmTarget {
+		t.Errorf("ActionConfirm SubMode=%q Target=%+v", confV.SubMode, confV.Target)
+	}
+
+	for _, v := range []*engine.ViewSpec{yamlV, descV, upV, diagV, nlV, nlConfV, confV} {
+		if err := v.Validate(); err != nil {
+			t.Errorf("ViewSpec %q Validate(): %v", v.Title, err)
+		}
+	}
+}

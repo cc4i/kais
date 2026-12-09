@@ -60,6 +60,8 @@ func FormatHealthView(rep *HealthReport, title string, tier RoutingTier, routerM
 	}
 	return &ViewSpec{
 		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModeHealth,
+		Scope:      strings.TrimSpace(rep.Namespace),
 		Title:      title,
 		Subtitle:   fmt.Sprintf("Score %d/100 | %d finding(s) | %d incident(s) | %d analyzer(s)", rep.Score, len(rep.Findings), len(rep.Incidents), len(rep.Analyzers)),
 		Tier:       tier,
@@ -102,8 +104,12 @@ func FormatPerfView(rep *AppPerformanceReport, tier RoutingTier, routerMode stri
 			{Hotkey: "2", Label: "Cluster Health", Command: "health", Tier: TierLocalFast},
 		}
 	}
+	targetCopy := rep.Target
 	return &ViewSpec{
 		Kind:        ViewPerformanceCanvas,
+		SubMode:     ViewSubModePerf,
+		Target:      &targetCopy,
+		Scope:       strings.TrimSpace(rep.Target.Namespace),
 		Title:       fmt.Sprintf("Performance: %s", rep.Target.FQN()),
 		Subtitle:    rep.Summary,
 		Tier:        tier,
@@ -124,8 +130,12 @@ func FormatGraphView(bv *BlastRadiusView, tier RoutingTier, routerMode string, c
 			{Hotkey: "2", Label: "Cluster Health", Command: "health", Tier: TierLocalFast},
 		}
 	}
+	rootCopy := bv.Root
 	return &ViewSpec{
 		Kind:       ViewTopologyGraph,
+		SubMode:    ViewSubModeBlastRadius,
+		Target:     &rootCopy,
+		Scope:      strings.TrimSpace(bv.Root.Namespace),
 		Title:      fmt.Sprintf("Blast Radius (%s): %s", bv.Direction, bv.Root.FQN()),
 		Subtitle:   fmt.Sprintf("%d node(s) | %d edge(s) | %d affected | %d PDB blocker(s)", len(bv.Nodes), len(bv.Edges), len(bv.Affected), len(bv.PDBBlockers)),
 		Tier:       tier,
@@ -145,8 +155,12 @@ func FormatLogAnomalyView(rep *LogAnomalyReport, tier RoutingTier, routerMode st
 			{Hotkey: "1", Label: "Cluster Health", Command: "health", Tier: TierLocalFast},
 		}
 	}
+	targetCopy := rep.Target
 	return &ViewSpec{
 		Kind:         ViewLogAnomaly,
+		SubMode:      ViewSubModeLogAnomaly,
+		Target:       &targetCopy,
+		Scope:        strings.TrimSpace(rep.Target.Namespace),
 		Title:        fmt.Sprintf("Log Anomalies: %s", rep.Target.FQN()),
 		Subtitle:     fmt.Sprintf("%d error line(s) of %d (%.1f/min) | p50=%.0fms p95=%.0fms p99=%.0fms", rep.ErrorLines, rep.TotalLines, rep.ErrorRatePerMin, rep.P50Ms, rep.P95Ms, rep.P99Ms),
 		Tier:         tier,
@@ -175,6 +189,7 @@ func FormatContextsView(title, subtitle string, ctxs []ContextInfo, policyLookup
 	}
 	return &ViewSpec{
 		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModeContextList,
 		Title:      title,
 		Subtitle:   subtitle,
 		Tier:       tier,
@@ -207,6 +222,7 @@ func FormatModelsView(title, subtitle string, models []ModelProfileInfo, tier Ro
 	}
 	return &ViewSpec{
 		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModeModelList,
 		Title:      title,
 		Subtitle:   subtitle,
 		Tier:       tier,
@@ -264,6 +280,7 @@ func FormatPolicyView(title, subtitle, activeCtx string, activeMode PolicyMode, 
 	}
 	return &ViewSpec{
 		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModePolicyList,
 		Title:      title,
 		Subtitle:   subtitle,
 		Tier:       tier,
@@ -338,6 +355,8 @@ func FormatDashSREViewWithOptions(rep *HealthReport, podCount int, opts DashSREO
 			{Hotkey: "4", Label: "Upgrade", Command: "upgrade-check", Tier: TierLocalFast},
 		},
 	)
+	view.SubMode = ViewSubModeDashSRE
+	view.Scope = strings.TrimSpace(rep.Namespace)
 	if view.TableMeta != nil {
 		view.TableMeta.ViewKey = "dash-sre"
 	}
@@ -400,6 +419,8 @@ func FormatDashComputeView(ns string, rows []TableRow, kpis []CockpitKPI, degrad
 	}
 	return &ViewSpec{
 		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModeDashCompute,
+		Scope:      strings.TrimSpace(ns),
 		Title:      fmt.Sprintf("Dash Compute (%s)", scopeLabel(ns)),
 		Subtitle:   sub,
 		Tier:       TierLocalFast,
@@ -447,6 +468,8 @@ func FormatDashTopoView(bv *BlastRadiusView, routerMode string) *ViewSpec {
 		{Hotkey: "3", Label: "Compute", Command: ":dash compute", Tier: TierLocalFast},
 		{Hotkey: "4", Label: "Health", Command: "health", Tier: TierLocalFast},
 	})
+	view.SubMode = ViewSubModeDashTopo
+	view.Scope = strings.TrimSpace(bv.Root.Namespace)
 	view.Title = fmt.Sprintf("Dash Topo (%s): %s", nonEmptyStr(bv.Direction, "top-down"), nonEmptyStr(bv.Root.FQN(), "cluster"))
 	view.Cockpit = &CockpitSummary{
 		Kind: "topo",
@@ -557,8 +580,16 @@ func FormatDashNetViewWithSignals(rep *HealthReport, bv *BlastRadiusView, sig *N
 		fourthChip = ActionChip{Hotkey: "4", Label: "Trace Drops", Command: ":flows --verdict DROPPED", Tier: TierLocalFast}
 	}
 
+	var netTarget *ResourceRef
+	if strings.TrimSpace(bv.Root.Name) != "" {
+		cp := bv.Root
+		netTarget = &cp
+	}
 	return &ViewSpec{
 		Kind:       ViewTopologyGraph,
+		SubMode:    ViewSubModeDashNet,
+		Target:     netTarget,
+		Scope:      strings.TrimSpace(rep.Namespace),
 		Title:      fmt.Sprintf("Dash Net — NetworkPolicy & L4/L7 Topology (%s)", scopeLabel(rep.Namespace)),
 		Subtitle:   subtitle,
 		Tier:       TierLocalFast,
@@ -653,6 +684,8 @@ func FormatFlowsView(snap *FlowSnapshot, ns, target string, tier RoutingTier, ro
 	}
 	return &ViewSpec{
 		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModeFlows,
+		Scope:      strings.TrimSpace(ns),
 		Title:      fmt.Sprintf("Hubble Network Flows (%s)", scope),
 		Subtitle:   sub,
 		Tier:       tier,
@@ -703,6 +736,7 @@ func FormatSkillsView(skills []SkillInfo, routerMode string) *ViewSpec {
 	}
 	return &ViewSpec{
 		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModeSkillList,
 		Title:      "Kopilot Skills",
 		Subtitle:   fmt.Sprintf("%d loaded skill(s) | Enter inspect | Esc back", len(rows)),
 		Tier:       TierLocalFast,
@@ -741,6 +775,7 @@ func FormatSessionsView(sessions []SessionInfo, activeID, routerMode string) *Vi
 	}
 	return &ViewSpec{
 		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModeSessionList,
 		Title:      "Kopilot Sessions",
 		Subtitle:   sub,
 		Tier:       TierLocalFast,

@@ -710,3 +710,165 @@ func TestFormatDashSREViewWithOptionsSubtitleCoversRuntimeZeroHiddenHiddenCountA
 		t.Errorf("IncludeAll FormatDashSREViewWithOptions Subtitle = %q, should omit runtime/hidden suffix", vAll.Subtitle)
 	}
 }
+
+func TestS2ResourceDisplayNameAndTypedViewBuilderSubModes(t *testing.T) {
+	t.Parallel()
+
+	displayCases := []struct {
+		gvr  engine.GVR
+		want string
+	}{
+		{engine.GVRPods, "Pods"},
+		{engine.GVRDeployments, "Deployments"},
+		{engine.GVRServices, "Services"},
+		{engine.GVRNodes, "Nodes"},
+		{engine.GVRNamespaces, "Namespaces"},
+		{engine.GVRStatefulSets, "StatefulSets"},
+		{engine.GVRDaemonSets, "DaemonSets"},
+		{engine.GVRReplicaSets, "ReplicaSets"},
+		{engine.GVRJobs, "Jobs"},
+		{engine.GVRCronJobs, "CronJobs"},
+		{engine.GVRConfigMaps, "ConfigMaps"},
+		{engine.GVRSecrets, "Secrets"},
+		{engine.GVRPersistentVolumeClaims, "PVCs"},
+		{engine.GVRPersistentVolumes, "PersistentVolumes"},
+		{engine.GVREndpoints, "Endpoints"},
+		{engine.GVREndpointSlices, "EndpointSlices"},
+		{engine.GVRIngresses, "Ingresses"},
+		{engine.GVRNetworkPolicies, "NetworkPolicies"},
+		{engine.GVRPodDisruptionBudgets, "PDBs"},
+		{engine.GVRHorizontalPodAutoscalers, "HPAs"},
+		{engine.GVRCustomResourceDefs, "CRDs"},
+		{engine.GVRGateways, "Gateways"},
+		{engine.GVRGatewayClasses, "GatewayClasses"},
+		{engine.GVRHTTPRoutes, "HTTPRoutes"},
+		{engine.GVRGRPCRoutes, "GRPCRoutes"},
+		{engine.GVRReferenceGrants, "ReferenceGrants"},
+		{engine.GVRFQDNNetworkPolicies, "FQDNNetworkPolicies"},
+		{engine.GVRNetworkLoggings, "NetworkLoggings"},
+		{engine.GVRServiceNetworkEndpointGroups, "ServiceNetworkEndpointGroups"},
+		{engine.GVR{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}, "ClusterRoles"},
+		{engine.GVRClusterRoleBindings, "ClusterRoleBindings"},
+		{engine.GVR{Group: "storage.k8s.io", Version: "v1", Resource: "storageclasses"}, "StorageClasses"},
+		{engine.GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}, "Certificates"},
+		{engine.GVR{Group: "argoproj.io", Version: "v1alpha1", Resource: "rollout-sets"}, "Rollout-Sets"},
+		{engine.GVR{Group: "evil.io", Version: "v1", Resource: "widgets\x1b[31m\n"}, "Widgets"},
+		{engine.GVR{}, "Resources"},
+	}
+	for _, tc := range displayCases {
+		if got := engine.ResourceDisplayName(tc.gvr); got != tc.want {
+			t.Errorf("ResourceDisplayName(%+v) = %q, want %q", tc.gvr, got, tc.want)
+		}
+	}
+
+	// Verify all 16 engine view/table builders emit canonical non-empty SubMode, Target, and Scope.
+	resAll := engine.FormatResourceTableWithOptions("Pods", engine.GVRPods, nil, engine.ResourceTableOptions{
+		Tier:          engine.TierLocalFast,
+		AllNamespaces: true,
+	})
+	if resAll.SubMode != engine.ViewSubModeResourceList || resAll.Scope != "all" {
+		t.Errorf("FormatResourceTableWithOptions(all) SubMode=%q Scope=%q, want resource-list/all", resAll.SubMode, resAll.Scope)
+	}
+	resNS := engine.FormatResourceTableWithOptions("Pods", engine.GVRPods, nil, engine.ResourceTableOptions{
+		Tier:      engine.TierLocalFast,
+		Namespace: "payments",
+	})
+	if resNS.SubMode != engine.ViewSubModeResourceList || resNS.Scope != "payments" {
+		t.Errorf("FormatResourceTableWithOptions(ns) SubMode=%q Scope=%q, want resource-list/payments", resNS.SubMode, resNS.Scope)
+	}
+	resCluster := engine.FormatResourceTableWithOptions("Nodes", engine.GVRNodes, nil, engine.ResourceTableOptions{
+		Tier:          engine.TierLocalFast,
+		AllNamespaces: true,
+		Namespace:     "ignored",
+	})
+	if resCluster.SubMode != engine.ViewSubModeResourceList || resCluster.Scope != "" {
+		t.Errorf("FormatResourceTableWithOptions(cluster) SubMode=%q Scope=%q, want resource-list/empty", resCluster.SubMode, resCluster.Scope)
+	}
+
+	auditV := engine.FormatAuditTableWithOptions("prod", nil, nil, engine.AuditTableOptions{})
+	if auditV.SubMode != engine.ViewSubModeAudit || auditV.Scope != "" {
+		t.Errorf("FormatAuditTableWithOptions SubMode=%q Scope=%q", auditV.SubMode, auditV.Scope)
+	}
+
+	rep := &engine.HealthReport{Namespace: "payments", Score: 92}
+	healthV := engine.FormatHealthView(rep, "Cluster Health", engine.TierLocalFast, "tier0-local", nil)
+	if healthV.SubMode != engine.ViewSubModeHealth || healthV.Scope != "payments" {
+		t.Errorf("FormatHealthView SubMode=%q Scope=%q", healthV.SubMode, healthV.Scope)
+	}
+
+	sreV := engine.FormatDashSREView(rep, 3, "tier0-local")
+	if sreV.SubMode != engine.ViewSubModeDashSRE || sreV.Scope != "payments" {
+		t.Errorf("FormatDashSREView SubMode=%q Scope=%q", sreV.SubMode, sreV.Scope)
+	}
+
+	perfTarget := engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "payments", Name: "api"}
+	perfV := engine.FormatPerfView(&engine.AppPerformanceReport{Target: perfTarget}, engine.TierLocalFast, "tier0-local", nil)
+	if perfV.SubMode != engine.ViewSubModePerf || perfV.Target == nil || *perfV.Target != perfTarget {
+		t.Errorf("FormatPerfView SubMode=%q Target=%+v", perfV.SubMode, perfV.Target)
+	}
+
+	bv := &engine.BlastRadiusView{Root: perfTarget, Direction: "top-down"}
+	graphV := engine.FormatGraphView(bv, engine.TierLocalFast, "tier0-local", nil)
+	if graphV.SubMode != engine.ViewSubModeBlastRadius || graphV.Target == nil || *graphV.Target != perfTarget {
+		t.Errorf("FormatGraphView SubMode=%q Target=%+v", graphV.SubMode, graphV.Target)
+	}
+
+	topoV := engine.FormatDashTopoView(bv, "tier0-local")
+	if topoV.SubMode != engine.ViewSubModeDashTopo || topoV.Scope != "payments" || topoV.Target == nil || *topoV.Target != perfTarget {
+		t.Errorf("FormatDashTopoView SubMode=%q Scope=%q Target=%+v", topoV.SubMode, topoV.Scope, topoV.Target)
+	}
+
+	netV := engine.FormatDashNetViewWithSignals(rep, bv, nil, false, "tier0-local")
+	if netV.SubMode != engine.ViewSubModeDashNet || netV.Scope != "payments" {
+		t.Errorf("FormatDashNetViewWithSignals SubMode=%q Scope=%q", netV.SubMode, netV.Scope)
+	}
+
+	logV := engine.FormatLogAnomalyView(&engine.LogAnomalyReport{Target: perfTarget}, engine.TierLocalFast, "tier0-local", nil)
+	if logV.SubMode != engine.ViewSubModeLogAnomaly || logV.Target == nil || *logV.Target != perfTarget {
+		t.Errorf("FormatLogAnomalyView SubMode=%q Target=%+v", logV.SubMode, logV.Target)
+	}
+
+	ctxV := engine.FormatContextsView("", "", nil, nil, engine.TierLocalFast, "tier0-local")
+	if ctxV.SubMode != engine.ViewSubModeContextList {
+		t.Errorf("FormatContextsView SubMode=%q, want context-list", ctxV.SubMode)
+	}
+
+	modV := engine.FormatModelsView("", "", nil, engine.TierLocalFast, "tier0-local")
+	if modV.SubMode != engine.ViewSubModeModelList {
+		t.Errorf("FormatModelsView SubMode=%q, want model-list", modV.SubMode)
+	}
+
+	polV := engine.FormatPolicyView("", "", "prod", engine.PolicyObserve, false, engine.TierLocalFast, "tier0-local")
+	if polV.SubMode != engine.ViewSubModePolicyList {
+		t.Errorf("FormatPolicyView SubMode=%q, want policy-list", polV.SubMode)
+	}
+
+	compV := engine.FormatDashComputeView("payments", nil, nil, nil, "tier0-local")
+	if compV.SubMode != engine.ViewSubModeDashCompute || compV.Scope != "payments" {
+		t.Errorf("FormatDashComputeView SubMode=%q Scope=%q", compV.SubMode, compV.Scope)
+	}
+
+	flowsV := engine.FormatFlowsView(nil, "payments", "", engine.TierLocalFast, "tier0-local", nil)
+	if flowsV.SubMode != engine.ViewSubModeFlows || flowsV.Scope != "payments" {
+		t.Errorf("FormatFlowsView SubMode=%q Scope=%q", flowsV.SubMode, flowsV.Scope)
+	}
+
+	skillsV := engine.FormatSkillsView(nil, "tier0-local")
+	if skillsV.SubMode != engine.ViewSubModeSkillList {
+		t.Errorf("FormatSkillsView SubMode=%q, want skill-list", skillsV.SubMode)
+	}
+
+	sessionsV := engine.FormatSessionsView(nil, "", "tier0-local")
+	if sessionsV.SubMode != engine.ViewSubModeSessionList {
+		t.Errorf("FormatSessionsView SubMode=%q, want session-list", sessionsV.SubMode)
+	}
+
+	for _, v := range []*engine.ViewSpec{
+		resAll, resNS, resCluster, auditV, healthV, sreV, perfV, graphV,
+		topoV, netV, logV, ctxV, modV, polV, compV, flowsV, skillsV, sessionsV,
+	} {
+		if err := v.Validate(); err != nil {
+			t.Errorf("ViewSpec %q (%q) Validate() failed: %v", v.Title, v.SubMode, err)
+		}
+	}
+}

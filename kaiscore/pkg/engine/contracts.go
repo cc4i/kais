@@ -630,6 +630,9 @@ type AuditSummaryRow struct {
 // ViewSpec is the typed generative view emitted by pkg/orchestrator to CLI and TUI shells.
 type ViewSpec struct {
 	Kind                ViewKind              `json:"kind"`
+	SubMode             ViewSubMode           `json:"subMode,omitempty"`
+	Target              *ResourceRef          `json:"target,omitempty"`
+	Scope               string                `json:"scope,omitempty"`
 	Title               string                `json:"title"`
 	Subtitle            string                `json:"subtitle,omitempty"`
 	Tier                RoutingTier           `json:"tier"`
@@ -654,10 +657,13 @@ type ViewSpec struct {
 	SessionID           string                `json:"sessionId,omitempty"`
 }
 
-// Validate checks ViewSpec invariants, including bounded [1..4] ActionChips and Cockpit KPIs.
+// Validate checks ViewSpec invariants, including valid SubMode, bounded [1..4] ActionChips, and Cockpit KPIs.
 func (v ViewSpec) Validate() error {
 	if !v.Kind.Valid() {
 		return fmt.Errorf("invalid view kind %q", v.Kind)
+	}
+	if !v.SubMode.Valid() {
+		return fmt.Errorf("invalid view sub-mode %q", v.SubMode)
 	}
 	if strings.TrimSpace(v.Title) == "" {
 		return errors.New("view spec title must not be empty")
@@ -925,11 +931,30 @@ type ModelManager interface {
 	Close() error
 }
 
+// MaxDiscoveredPaletteResources bounds in-memory server-discovered resources exposed to TUI palette.
+const MaxDiscoveredPaletteResources = 512
+
+// DiscoveredResource carries sanitized, read-only server API resource metadata for ":" completion.
+type DiscoveredResource struct {
+	GVR        GVR      `json:"gvr"`
+	Kind       string   `json:"kind"`
+	Singular   string   `json:"singular,omitempty"`
+	ShortNames []string `json:"shortNames,omitempty"`
+	Namespaced bool     `json:"namespaced"`
+}
+
+// DiscoveredResourceProvider is optionally implemented by ClusterReaders that cache server discovery.
+// Implementations MUST read strictly from already-loaded in-memory state with zero network I/O.
+type DiscoveredResourceProvider interface {
+	DiscoveredResources() []DiscoveredResource
+}
+
 // PaletteCache holds strictly in-memory snapshots used by TUI command-palette completion.
 type PaletteCache struct {
-	Contexts        []string `json:"contexts,omitempty"`
-	KopilotProfiles []string `json:"kopilotProfiles,omitempty"`
-	RouterProfiles  []string `json:"routerProfiles,omitempty"`
+	Contexts        []string             `json:"contexts,omitempty"`
+	KopilotProfiles []string             `json:"kopilotProfiles,omitempty"`
+	RouterProfiles  []string             `json:"routerProfiles,omitempty"`
+	Resources       []DiscoveredResource `json:"resources,omitempty"`
 }
 
 // PaletteCacheProvider optionally supplies cached context and profile names without network calls.
