@@ -1,7 +1,8 @@
 ---
 slug: daily-driver-scale-remote-accelerators
 kind: plan
-status: in-progress
+status: shipped
+shipped: 4aae680
 parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-design.md
 ---
 
@@ -11,7 +12,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-re
 **Absorbs Roadmap Milestone**: Milestone `006` (`docs/plans/00-ROADMAP.md` — Private Remote Transport, Native Exec/Debug & Auto-PF, per Intent Resolved Decision #2)  
 **Author**: @s3-architect  
 **Date**: 2026-12-09  
-**Status**: In Progress  
+**Status**: Shipped (`4aae680`)  
 
 ---
 
@@ -202,14 +203,14 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-re
 - [x] **Step 4B.3 (Verify)**: Run `go test -race -count=1 ./internal/tui/... ./cmd/kais-tui/...`.
 
 ### Execution Group 5 (Wave 5): Docs Finalization, Full Gate Proof & Independent Verifier
-- [ ] **Step 5.1**: Finalize `docs/FEATURE-MAP.md`, update Milestone `018` in `docs/plans/00-ROADMAP.md`, regenerate `docs/INDEX.md` via `make docs-index`.
-- [ ] **Step 5.2**: Run full verification & binary budget gates:
+- [x] **Step 5.1**: Finalize `docs/FEATURE-MAP.md`, update Milestone `018` in `docs/plans/00-ROADMAP.md`, regenerate `docs/INDEX.md` via `make docs-index`.
+- [x] **Step 5.2**: Run full verification & binary budget gates:
   - `make verify`
   - `make eval`
   - `make check-bands`
   - `make build-cli && make build` (confirm `bin/kais-cli` `CGO_ENABLED=0` and `< 35 MiB`)
   - `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`
-- [ ] **Step 5.3**: Pass independent read-only verifier audit (`.agents/agents/verifier.md`) with `0 Blocker` / `0 Important` and all §6 Carry-Over tests passing.
+- [x] **Step 5.3**: Pass independent read-only verifier audit (`.agents/agents/verifier.md`) with `0 Blocker` / `0 Important` and all §6 Carry-Over tests passing.
 
 ---
 
@@ -229,12 +230,12 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-re
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Command**: `make verify` exits code `0` (docs chain, `INDEX.md`, directives, feature map, `gofmt`, `go vet`, `golangci-lint` 5-rule `depguard`, `go test -race ./...`, zero `TODO:`/`FIXME:`).
-- [ ] **Command**: `make eval` exits code `0` (all eval checks + SHA-256 dataset lock + planted-mutant grader checks).
-- [ ] **Command**: `make check-bands` exits code `0`.
-- [ ] **Command**: `make build-cli && make build` exits code `0` with `bin/kais-cli` `CGO_ENABLED=0` and `< 35 MiB`.
-- [ ] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
-- [ ] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, skipped tests, or weakened assertions.
+- [x] **Command**: `make verify` exits code `0` (docs chain, `INDEX.md`, directives, feature map, `gofmt`, `go vet`, `golangci-lint` 5-rule `depguard`, `go test -race ./...`, zero `TODO:`/`FIXME:`).
+- [x] **Command**: `make eval` exits code `0` (all eval checks + SHA-256 dataset lock + planted-mutant grader checks).
+- [x] **Command**: `make check-bands` exits code `0`.
+- [x] **Command**: `make build-cli && make build` exits code `0` with `bin/kais-cli` `CGO_ENABLED=0` and `< 35 MiB` (`35,932,546` bytes / `34.27 MiB`).
+- [x] **Command**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits code `0`.
+- [x] **Zero Anti-Shortcuts**: Zero `TODO:`, `FIXME:`, skipped tests, or weakened assertions.
 
 ---
 
