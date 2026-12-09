@@ -62,6 +62,10 @@ type Options struct {
 	DefaultDebugImage     string
 	SecretIdleTTL         time.Duration
 	WatchDebounce         time.Duration
+	// ConfirmReturnDelay is the countdown before an applied/rejected confirmation outcome returns to
+	// the previous screen (DefaultConfirmReturnDelay in production). <= 0 disables the countdown;
+	// Esc/Enter still return. Failure outcomes never auto-return.
+	ConfirmReturnDelay time.Duration
 }
 
 type pendingInvalidator interface {
@@ -159,6 +163,8 @@ type Model struct {
 	confirmInFlight        bool
 	confirmInFlightKind    engine.ConfirmationKind
 	confirmCancelRequested bool
+	confirmReturn          confirmReturnState
+	confirmReturnDelay     time.Duration
 
 	enrichReqID  uint64
 	enrichGen    uint64
@@ -308,6 +314,7 @@ func NewModel(opts Options) *Model {
 		mdCache:             NewMarkdownCacheForTheme(theme),
 		clipboard:           clip,
 		nowFunc:             nowFn,
+		confirmReturnDelay:  opts.ConfirmReturnDelay,
 		remoteExecOpt:       opts.RemoteExecutor,
 		pfMgrOpt:            opts.PortForwardManager,
 		watchNotifierOpt:    opts.WatchNotifier,
@@ -472,6 +479,7 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleMouseWheel(msg)
 
 	case tea.MouseClickMsg:
+		m.pinConfirmReturn()
 		return m.handleMouseClick(msg)
 
 	case tea.MouseMotionMsg:
@@ -500,6 +508,9 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case liveTickMsg:
 		return m.handleLiveTick(msg)
+
+	case confirmReturnTickMsg:
+		return m.handleConfirmReturnTick(msg)
 
 	case watchNotifyMsg:
 		return m.handleWatchNotify(msg)
@@ -898,6 +909,9 @@ func (m *Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if handled, next, cmd := m.handleConfirmReturnKey(msg); handled {
+		return next, cmd
+	}
 	var action KeyAction
 	if m.overlays.kind != OverlayNone {
 		action = ResolveOverlayKeyWithSearch(
@@ -1114,6 +1128,9 @@ func (m *Model) clampAllScrollOffsets() {
 }
 
 func (m *Model) setFocus(next FocusMode) {
+	if next != FocusCanvas {
+		m.pinConfirmReturn()
+	}
 	m.focus = next
 	if next == FocusCommand {
 		m.palette.cmdInput.Focus()

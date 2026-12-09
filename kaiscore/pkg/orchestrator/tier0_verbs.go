@@ -605,3 +605,28 @@ func truncateUTF8Inclusive(s string, maxBytes int) string {
 	}
 	return s[:cut] + truncationSuffix
 }
+
+// recordStartupView persists the bare verb of a successful resource-list or :dash cockpit command
+// as the context's restore view. Arguments, filters, and non-list verbs are never recorded.
+func (o *Orchestrator) recordStartupView(ctxName string, cmd parsedCommand, view *engine.ViewSpec) {
+	if o.deps.StateStore == nil || view == nil {
+		return
+	}
+	verb := strings.ToLower(strings.TrimSpace(cmd.verb))
+	candidate := ":" + verb
+	switch {
+	case verb == "dash" || verb == "dashboard":
+		if view.Cockpit == nil {
+			return
+		}
+		sub := strings.ToLower(strings.TrimSpace(cmd.target))
+		if sub == "" {
+			sub = "sre"
+		}
+		candidate = ":dash " + sub
+	case view.Kind == engine.ViewDynamicTable && view.SubMode == engine.ViewSubModeResourceList && view.TableMeta != nil && view.TableMeta.GVR.Valid():
+	default:
+		return
+	}
+	_ = o.deps.StateStore.SetContextView(ctxName, candidate)
+}

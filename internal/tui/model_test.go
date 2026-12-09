@@ -7224,3 +7224,156 @@ func TestBlastRadiusAndDeepRCAChipsTargetLiveCursorRow(t *testing.T) {
 		t.Fatalf("[3] Deep RCA dispatched Input=%q Deep=%v, want expanded cursor-row query", last.act.Input, last.act.Deep)
 	}
 }
+
+func TestConfirmOutcomeTimedSuccessReturnAndStickyFailure(t *testing.T) {
+	t.Parallel()
+
+	setup := func(t *testing.T, confirmFn func() (*engine.ViewSpec, error), delay time.Duration) (*tui.Model, *fakeDispatcher) {
+		t.Helper()
+		disp := newFakeDispatcher("dev-gke", "prod")
+		disp.ws.PolicyMode = engine.PolicyPropose
+		pendingView := makePendingDiffView("conf-1", "sess-1", "dev-gke", false)
+		disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+			switch act.Kind {
+			case engine.ActionNaturalLanguage:
+				return pendingView, nil
+			case engine.ActionConfirm:
+				return confirmFn()
+			default:
+				return samplePodsTable(engine.TableRow{ID: "p0", Cells: []string{"prod", "p0", "Running"}, Ref: samplePodRef("prod", "p0")}), nil
+			}
+		}
+		m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", ConfirmReturnDelay: delay})
+		initAndResize(t, m, 140, 36)
+		sendAndDrain(t, m, keyMsg("i"))
+		typeChatAndSubmit(t, m, "scale checkout-api")
+		if m.ActiveView() == nil || m.ActiveView().PendingConfirmation == nil {
+			t.Fatalf("expected pending confirmation view, got %+v", m.ActiveView())
+		}
+		return m, disp
+	}
+	applied := func() (*engine.ViewSpec, error) {
+		return &engine.ViewSpec{Kind: engine.ViewDiffConfirmation, Title: "Patch APPLIED: prod/checkout-api", Tier: engine.TierSystem2Deep, AuditID: "aud-1", ConfirmOutcome: "applied"}, nil
+	}
+	countPodsDispatches := func(d *fakeDispatcher) int {
+		n := 0
+		for _, r := range d.snapshotDispatches() {
+			if r.act.Kind != engine.ActionNaturalLanguage && r.act.Kind != engine.ActionConfirm {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("applied returns to previous view after countdown and refreshes it", func(t *testing.T) {
+		t.Parallel()
+		m, disp := setup(t, applied, 30*time.Millisecond)
+		before := countPodsDispatches(disp)
+		sendAndDrain(t, m, keyMsg("a"))
+		if v := m.ActiveView(); v == nil || v.Kind != engine.ViewDynamicTable {
+			t.Fatalf("after countdown want previous Pods table, got %+v", v)
+		}
+		if countPodsDispatches(disp) <= before {
+			t.Fatalf("returning must refresh the restored view")
+		}
+	})
+
+	t.Run("key press during countdown pins the outcome; Esc then returns", func(t *testing.T) {
+		t.Parallel()
+		m, _ := setup(t, applied, time.Hour)
+		sendAndDrainDropConfirmTicks(t, m, keyMsg("a"))
+		if v := m.ActiveView(); v == nil || v.ConfirmOutcome != "applied" {
+			t.Fatalf("expected applied outcome on screen, got %+v", v)
+		}
+		if !strings.Contains(m.StatusMessage(), "back in") {
+			t.Fatalf("expected countdown status, got %q", m.StatusMessage())
+		}
+		sendAndDrain(t, m, keyMsg("j"))
+		if !strings.Contains(m.StatusMessage(), "Auto-return cancelled") || m.ActiveView().ConfirmOutcome != "applied" {
+			t.Fatalf("key press must pin the outcome, status=%q", m.StatusMessage())
+		}
+		sendAndDrain(t, m, keyMsg("esc"))
+		if v := m.ActiveView(); v == nil || v.Kind != engine.ViewDynamicTable {
+			t.Fatalf("Esc must return to previous view, got %+v", v)
+		}
+	})
+
+	t.Run("failure error stays on canvas until Enter", func(t *testing.T) {
+		t.Parallel()
+		m, _ := setup(t, func() (*engine.ViewSpec, error) {
+			return nil, errors.New("deployments.apps \"checkout-api\" is forbidden: exceeded quota")
+		}, 30*time.Millisecond)
+		sendAndDrain(t, m, keyMsg("a"))
+		v := m.ActiveView()
+		if v == nil || v.Kind != engine.ViewDiffConfirmation || v.ConfirmOutcome != "error" {
+			t.Fatalf("confirm error must render an error outcome on the canvas, got %+v", v)
+		}
+		if len(v.Warnings) == 0 || !strings.Contains(v.Warnings[0], "exceeded quota") {
+			t.Fatalf("error outcome must carry the error text, warnings=%v", v.Warnings)
+		}
+		sendAndDrain(t, m, keyMsg("ctrl+t")) // close the Kopilot drawer: the canvas alone must show the error
+		if m.DrawerOpen() {
+			t.Fatalf("drawer still open")
+		}
+		plain := tui.SanitizeMultiline(m.View().Content)
+		if !strings.Contains(plain, "exceeded quota") {
+			t.Fatalf("canvas must show the error text:\n%s", plain)
+		}
+		if !strings.Contains(m.StatusMessage(), "Esc/Enter back") || !strings.Contains(m.StatusMessage(), "ctrl+y copy") {
+			t.Fatalf("sticky failure hint missing, status=%q", m.StatusMessage())
+		}
+		time.Sleep(60 * time.Millisecond)
+		sendAndDrain(t, m, keyMsg("j"))
+		if m.ActiveView().ConfirmOutcome != "error" {
+			t.Fatalf("failure outcome must not auto-return")
+		}
+		sendAndDrain(t, m, keyMsg("enter"))
+		if v := m.ActiveView(); v == nil || v.Kind != engine.ViewDynamicTable {
+			t.Fatalf("Enter must return to previous view, got %+v", v)
+		}
+	})
+
+	t.Run("denied outcome is sticky and a follow-up pending step never auto-returns", func(t *testing.T) {
+		t.Parallel()
+		m, _ := setup(t, func() (*engine.ViewSpec, error) {
+			return &engine.ViewSpec{Kind: engine.ViewDiffConfirmation, Title: "Denied", Tier: engine.TierSystem2Deep, ConfirmOutcome: "denied"}, nil
+		}, 30*time.Millisecond)
+		sendAndDrain(t, m, keyMsg("a"))
+		if m.ActiveView().ConfirmOutcome != "denied" || !strings.Contains(m.StatusMessage(), "Esc/Enter back") {
+			t.Fatalf("denied must be sticky, view=%+v status=%q", m.ActiveView(), m.StatusMessage())
+		}
+
+		next := makePendingDiffView("conf-2", "sess-1", "dev-gke", false)
+		m2, _ := setup(t, func() (*engine.ViewSpec, error) {
+			cp := *next
+			cp.ConfirmOutcome = "applied"
+			return &cp, nil
+		}, 30*time.Millisecond)
+		sendAndDrain(t, m2, keyMsg("a"))
+		if m2.ActiveView() == nil || m2.ActiveView().PendingConfirmation == nil {
+			t.Fatalf("multi-step pending confirmation must stay on screen, got %+v", m2.ActiveView())
+		}
+	})
+}
+
+// sendAndDrainDropConfirmTicks drains like sendAndDrain but drops the self-rescheduling
+// confirm-return countdown ticks so long countdowns can be inspected mid-flight.
+func sendAndDrainDropConfirmTicks(t *testing.T, m *tui.Model, msg tea.Msg) {
+	t.Helper()
+	queue := []tea.Msg{msg}
+	for steps := 0; len(queue) > 0; steps++ {
+		if steps > 512 {
+			t.Fatalf("sendAndDrainDropConfirmTicks exceeded 512 messages")
+		}
+		cur := queue[0]
+		queue = queue[1:]
+		if strings.HasSuffix(fmt.Sprintf("%T", cur), "confirmReturnTickMsg") {
+			continue
+		}
+		next, cmd := m.Update(cur)
+		if next != nil {
+			m = next.(*tui.Model)
+		}
+		queue = append(queue, execCmd(t, cmd)...)
+	}
+}

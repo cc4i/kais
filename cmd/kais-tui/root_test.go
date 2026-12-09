@@ -2418,3 +2418,96 @@ remote:
 		t.Fatalf("expected remoteMgr.CloseAll() called once on error exit, got %d", got)
 	}
 }
+
+func TestTUIRootRestoresSessionStateWithFlagPrecedence(t *testing.T) {
+	isolateTUIEnv(t)
+
+	const state = `version: 1
+lastContext: prod-gke
+contexts:
+  prod-gke:
+    policy: propose
+    namespace: payments
+    view: ":no"
+`
+	run := func(t *testing.T, lastCtx string, args ...string) (string, string) {
+		t.Helper()
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "cfg")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, config.StateFileName), []byte(strings.Replace(state, "lastContext: prod-gke", "lastContext: "+lastCtx, 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var override string
+		var captured *tui.Model
+		cmd := newRootCmd(tuiDeps{
+			stdout:     io.Discard,
+			stderr:     io.Discard,
+			auditPath:  filepath.Join(tmp, "audit.jsonl"),
+			sessionDir: filepath.Join(tmp, "sessions"),
+			contextManagerFactory: func(_ string, ctxOverride string) (engine.ContextManager, error) {
+				override = ctxOverride
+				switch ctxOverride {
+				case "", "dev-gke":
+					return k8s.NewStaticContextManager("dev-gke",
+						k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: newFakeTUIReader()},
+						k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: newFakeTUIReader()}), nil
+				case "prod-gke":
+					return k8s.NewStaticContextManager("prod-gke",
+						k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: newFakeTUIReader()},
+						k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: newFakeTUIReader()}), nil
+				default:
+					return nil, fmt.Errorf("context %q not found", ctxOverride)
+				}
+			},
+			runProgram: func(model tea.Model) error {
+				captured = model.(*tui.Model)
+				captured, _ = driveModel(t, captured, 160, 40)
+				return nil
+			},
+		})
+		cmd.SetArgs(append([]string{"--config", cfgDir}, args...))
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute(%v): %v", args, err)
+		}
+		return override, tui.SanitizeMultiline(captured.View().Content)
+	}
+
+	t.Run("restores context namespace view policy", func(t *testing.T) {
+		override, plain := run(t, "prod-gke")
+		if override != "prod-gke" {
+			t.Fatalf("context override = %q, want prod-gke", override)
+		}
+		for _, want := range []string{"Context: prod-gke", "Policy: Propose", "Nodes"} {
+			if !strings.Contains(plain, want) {
+				t.Errorf("view missing %q:\n%s", want, plain)
+			}
+		}
+	})
+	t.Run("explicit flags win", func(t *testing.T) {
+		override, plain := run(t, "prod-gke", "--context", "dev-gke", "--view", ":po", "-n", "all")
+		if override != "dev-gke" || !strings.Contains(plain, "Context: dev-gke") || !strings.Contains(plain, "Pods (all)") {
+			t.Fatalf("explicit flags lost: override=%q\n%s", override, plain)
+		}
+	})
+	t.Run("stale saved context falls back", func(t *testing.T) {
+		override, plain := run(t, "gone-gke")
+		if override != "" || !strings.Contains(plain, "Context: dev-gke") {
+			t.Fatalf("stale context fallback: override=%q\n%s", override, plain)
+		}
+	})
+	t.Run("readonly skips policy", func(t *testing.T) {
+		_, plain := run(t, "prod-gke", "--readonly")
+		if !strings.Contains(plain, "Policy: Observe (RO)") {
+			t.Fatalf("--readonly must ignore saved policy:\n%s", plain)
+		}
+	})
+	t.Run("no-restore ignores state", func(t *testing.T) {
+		override, plain := run(t, "prod-gke", "--no-restore")
+		if override != "" || !strings.Contains(plain, "Context: dev-gke") || !strings.Contains(plain, "Pods") || strings.Contains(plain, "Policy: Propose") {
+			t.Fatalf("--no-restore applied state: override=%q\n%s", override, plain)
+		}
+	})
+}

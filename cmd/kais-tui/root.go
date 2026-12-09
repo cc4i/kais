@@ -69,6 +69,7 @@ type tuiFlags struct {
 	mouse      bool
 	view       string
 	session    string
+	noRestore  bool
 }
 
 func newRootCmd(deps tuiDeps) *cobra.Command {
@@ -101,6 +102,7 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 	root.Flags().BoolVar(&flags.mouse, "mouse", true, "enable terminal mouse mode (overrides ui.mouse)")
 	root.Flags().StringVar(&flags.view, "view", ":po", "initial Tier-0 view command (overridden to :ctx if current-context is unset)")
 	root.Flags().StringVarP(&flags.session, "session", "s", "", "Kopilot JSONL session ID to resume (or \"last\" for most recent)")
+	root.Flags().BoolVar(&flags.noRestore, "no-restore", false, "ignore saved session state (context, namespace, view, policy, models) for this run")
 	root.Flags().SetNormalizeFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 		switch name {
 		case "session-id", "session_id":
@@ -221,6 +223,14 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		return err
 	}
 
+	// Session state (state.yaml) is always recorded; --no-restore only skips applying it.
+	stateStore, stateWarns := config.LoadStateStore(cfg.ConfigDir)
+	var savedState config.SessionState
+	if !flags.noRestore {
+		savedState = stateStore.Snapshot()
+	}
+	restoredNotices := config.ApplyPersistedConfig(cfg, savedState, flags.readOnly)
+
 	scrubber, err := redact.NewScrubber(redact.Options{
 		Mode:             cfg.Redaction.Mode,
 		AllowDeepContext: cfg.Redaction.AllowDeepContext,
@@ -261,7 +271,9 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		ctxOpts.PortForwardManager = pfMgr
 	}
 
-	mgr, reader, ctxName, cleanup, err := resolveTUICluster(deps, flags, ctxOpts)
+	explicitContext := cmd.Flags().Changed("context")
+	var savedCtxNotice string
+	mgr, reader, ctxName, cleanup, err := resolveRestoredTUICluster(deps, flags, ctxOpts, savedState.LastContext, explicitContext, &savedCtxNotice)
 	if err != nil {
 		return err
 	}
@@ -326,6 +338,27 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 
 	kaisViews, k9sViews, viewWarns := config.LoadEffectiveViews(cfg)
 	appendNotice(viewWarns...)
+	appendNotice(stateWarns...)
+	appendNotice(savedCtxNotice)
+
+	restoredWS := config.RestoreWorkspace(savedState, ctxName, config.RestoreOptions{
+		ReadOnly:     flags.readOnly,
+		ExplicitNS:   cmd.Flags().Changed("namespace"),
+		ExplicitView: cmd.Flags().Changed("view"),
+	})
+	startNS := flags.namespace
+	if restoredWS.HasNS {
+		startNS = restoredWS.Namespace
+	}
+	var restoredParts []string
+	if !explicitContext && savedState.LastContext != "" && savedState.LastContext == ctxName {
+		restoredParts = append(restoredParts, "ctx "+ctxName)
+	}
+	restoredParts = append(restoredParts, restoredWS.Notices...)
+	restoredParts = append(restoredParts, restoredNotices...)
+	if len(restoredParts) > 0 {
+		appendNotice("Restored: " + strings.Join(restoredParts, ", ") + " (state.yaml; --no-restore to skip)")
+	}
 
 	switch {
 	case mgrErr == nil:
@@ -356,16 +389,20 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		PolicyGate:         gate,
 		Scrubber:           scrubber,
 		ClusterContext:     ctxName,
-		Namespace:          flags.namespace,
+		Namespace:          startNS,
 		ViewsConfig:        kaisViews,
 		K9sViews:           k9sViews,
 		ViewsDir:           cfg.ConfigDir,
 		RemoteExecutor:     remoteExec,
 		PortForwardManager: pfMgr,
 		DefaultDebugImage:  cfg.Remote.DefaultDebugImage,
+		StateStore:         stateStore,
 	})
 
 	initialView := strings.TrimSpace(flags.view)
+	if restoredWS.View != "" {
+		initialView = restoredWS.View
+	}
 	if initialView == "" {
 		initialView = ":po"
 	}
@@ -431,6 +468,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		StartupNotice:         startupNotice,
 		AsyncEnrichment:       cfg.AI.AsyncEnrichment,
 		AutoRefreshInterval:   tui.DefaultLiveRefreshInterval,
+		ConfirmReturnDelay:    tui.DefaultConfirmReturnDelay,
 		BaseCtx:               cmd.Context(),
 		MouseEnabled:          mouseEnabled,
 		InitialSessionID:      initSessionID,
@@ -476,6 +514,22 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		}
 	}
 	return nil
+}
+
+// resolveRestoredTUICluster starts in the saved lastContext when --context was not given, falling
+// back to kubeconfig current-context (with a notice) when the saved context no longer loads.
+func resolveRestoredTUICluster(deps tuiDeps, flags tuiFlags, ctxOpts k8s.KubeContextOptions, savedCtx string, explicit bool, notice *string) (engine.ContextManager, engine.ClusterReader, string, func(), error) {
+	savedCtx = strings.TrimSpace(savedCtx)
+	if explicit || savedCtx == "" {
+		return resolveTUICluster(deps, flags, ctxOpts)
+	}
+	restored := flags
+	restored.context = savedCtx
+	if mgr, reader, name, cleanup, err := resolveTUICluster(deps, restored, ctxOpts); err == nil {
+		return mgr, reader, name, cleanup, nil
+	}
+	*notice = fmt.Sprintf("Saved context %q unavailable; using kubeconfig current-context", savedCtx)
+	return resolveTUICluster(deps, flags, ctxOpts)
 }
 
 func resolveTUICluster(deps tuiDeps, flags tuiFlags, ctxOpts k8s.KubeContextOptions) (engine.ContextManager, engine.ClusterReader, string, func(), error) {

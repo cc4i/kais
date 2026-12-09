@@ -691,6 +691,9 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 			if partial != "" {
 				errMsg = partial + "\n\nError: " + errMsg
 			}
+			if wasConfirm && !clusterChanged {
+				m.canvasErrorOutcome(msg.err)
+			}
 			m.appendChatEntry(chatEntry{
 				id:        fmt.Sprintf("turn-%d-err", msg.reqID),
 				role:      "system",
@@ -703,6 +706,10 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 		}
 		if clusterChanged {
 			m.clearStaleCanvas()
+			return m, nil
+		}
+		if wasConfirm && !errors.Is(msg.err, context.Canceled) {
+			return m, m.armConfirmReturn()
 		}
 		return m, nil
 	}
@@ -783,6 +790,9 @@ func (m *Model) handleAIDone(msg aiDoneMsg) (tea.Model, tea.Cmd) {
 		m.statusMsg = warnNotice
 	} else {
 		m.statusMsg = SanitizeInline(msg.view.Title)
+	}
+	if wasConfirm && !clusterChanged {
+		return m, m.armConfirmReturn()
 	}
 	return m, nil
 }

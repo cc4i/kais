@@ -2723,6 +2723,15 @@ func prepareDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme The
 	if outcomeLine := formatDiffOutcomeLine(view, theme); outcomeLine != "" {
 		body = append(body, outcomeLine)
 	}
+	if isStickyConfirmOutcome(strings.ToLower(strings.TrimSpace(view.ConfirmOutcome))) && view.PendingConfirmation == nil {
+		for _, w := range view.Warnings {
+			if clean := strings.TrimSpace(SanitizeInline(w)); clean != "" {
+				for _, line := range wrapTextPreserveIndent(clean, max(width-2, 24)) {
+					body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(line))
+				}
+			}
+		}
+	}
 
 	if pending := view.PendingConfirmation; pending != nil {
 		if hint := strings.TrimSpace(SanitizeInline(pending.Hint)); hint != "" {

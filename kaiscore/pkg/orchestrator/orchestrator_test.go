@@ -4564,3 +4564,83 @@ func TestExpandSelectedTargetCommand(t *testing.T) {
 		t.Fatalf("free-form query must be unchanged, got %q", got)
 	}
 }
+
+func TestOrchestratorRecordsAndRestoresSessionState(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	newOrch := func() (*orchestrator.Orchestrator, *config.StateStore, *fakeCtxMgr, *fakeModelManager) {
+		store, warns := config.LoadStateStore(dir)
+		if len(warns) != 0 {
+			t.Fatalf("LoadStateStore warns=%v", warns)
+		}
+		cm := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": newTestFixtureReader("dev"), "prod-gke": newTestFixtureReader("prod")})
+		mm := &fakeModelManager{
+			kopilotProf: "gemini", kopilotModel: "gemini-x", kopilotStatus: "active", kopilotAgent: &stubDeepAgent{},
+			routerProf: "", routerModel: "off", routerStatus: "disabled",
+			models: []engine.ModelProfileInfo{
+				{Profile: "gemini", Role: engine.ModelRoleKopilot, Model: "gemini-x"},
+				{Profile: "claude", Role: engine.ModelRoleKopilot, Model: "claude-x"},
+				{Profile: "router-a", Role: engine.ModelRoleRouter, Model: "router-x"},
+			},
+		}
+		gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, nil)
+		orch := orchestrator.New(orchestrator.Dependencies{ContextManager: cm, ModelManager: mm, PolicyGate: gate, StateStore: store})
+		return orch, store, cm, mm
+	}
+	dispatch := func(o *orchestrator.Orchestrator, in string) *engine.ViewSpec {
+		t.Helper()
+		v, err := o.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: in}, nil)
+		if err != nil {
+			t.Fatalf("Dispatch(%q): %v", in, err)
+		}
+		return v
+	}
+
+	orch, store, _, _ := newOrch()
+	dispatch(orch, ":ctx prod-gke")
+	dispatch(orch, ":policy propose")
+	dispatch(orch, ":ns prod")
+	dispatch(orch, ":deploy")
+	dispatch(orch, ":describe po/checkout-api-1") // never recorded as a view
+	dispatch(orch, ":model kopilot claude")
+	dispatch(orch, ":model router router-a")
+	v := dispatch(orch, ":policy auto-safe")
+	if !strings.Contains(strings.Join(v.Warnings, ";"), "auto-safe is session-only") {
+		t.Fatalf("auto-safe must warn it is session-only, warnings=%v", v.Warnings)
+	}
+
+	snap := store.Snapshot()
+	cs := snap.Contexts["prod-gke"]
+	if snap.LastContext != "prod-gke" || cs.Policy != engine.PolicyPropose || cs.Namespace != "prod" || cs.View != ":deploy" ||
+		snap.KopilotProfile != "claude" || snap.RouterProfile != "router-a" {
+		t.Fatalf("recorded state = %+v", snap)
+	}
+
+	// Switching to a context and back restores that context's saved namespace mid-session.
+	dispatch(orch, ":ctx dev-gke")
+	dispatch(orch, ":ns kube-system")
+	dispatch(orch, ":ctx prod-gke")
+	if ns := orch.Workspace().Namespace; ns != "prod" {
+		t.Fatalf(":ctx prod-gke restored namespace %q, want prod", ns)
+	}
+	dispatch(orch, ":ctx dev-gke")
+	if ns := orch.Workspace().Namespace; ns != "kube-system" {
+		t.Fatalf(":ctx dev-gke restored namespace %q, want kube-system", ns)
+	}
+	dispatch(orch, ":model router off")
+	if got := store.Snapshot().RouterProfile; got != "off" {
+		t.Fatalf("router off recorded as %q", got)
+	}
+
+	// A fresh store from disk sees the same values (persisted, not just in memory).
+	reloaded, _ := config.LoadStateStore(dir)
+	if r := reloaded.Snapshot(); r.LastContext != "dev-gke" || r.Contexts["prod-gke"].Policy != engine.PolicyPropose || r.Contexts["dev-gke"].Namespace != "kube-system" {
+		t.Fatalf("persisted state = %+v", r)
+	}
+
+	// A nil StateStore keeps the orchestrator fully functional.
+	plain := orchestrator.New(orchestrator.Dependencies{ContextManager: newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": newTestFixtureReader("dev")}), PolicyGate: policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, nil)})
+	dispatch(plain, ":policy propose")
+	dispatch(plain, ":ns prod")
+}

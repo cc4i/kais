@@ -71,6 +71,9 @@ type Dependencies struct {
 	RemoteExecutor     engine.RemoteExecutor
 	PortForwardManager engine.PortForwardManager
 	DefaultDebugImage  string
+	// StateStore, when non-nil, persists session choices (context, namespace, view, policy,
+	// Kopilot/router profiles) for restore on the next TUI launch.
+	StateStore *config.StateStore
 }
 
 // Orchestrator owns the single shared WorkspaceState and unified Action dispatch bus.
@@ -292,6 +295,11 @@ func (o *Orchestrator) SetActiveResource(ref *engine.ResourceRef) {
 // SetNamespace normalizes ns ("all"/"-" -> "") and clears ActiveResource when it changes.
 func (o *Orchestrator) SetNamespace(ns string) {
 	norm := normalizeNamespace(ns)
+	o.applyNamespace(norm)
+	_ = o.deps.StateStore.SetContextNamespace(o.liveContext(), norm)
+}
+
+func (o *Orchestrator) applyNamespace(norm string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if norm != o.workspace.Namespace {
@@ -487,12 +495,16 @@ func (o *Orchestrator) syncContext() bool {
 	name := o.deps.ContextManager.CurrentContext()
 	epoch := o.liveContextEpoch()
 	mode := o.policyFor(name)
+	savedNS := ""
+	if saved := o.deps.StateStore.Context(name).Namespace; saved != "" {
+		savedNS = normalizeNamespace(saved)
+	}
 	o.mu.Lock()
 	changed := name != o.workspace.ClusterContext || epoch != o.contextEpoch
 	if changed {
 		o.workspace.ClusterContext = name
 		o.contextEpoch = epoch
-		o.workspace.Namespace = ""
+		o.workspace.Namespace = savedNS
 		o.workspace.ActiveResource = nil
 		o.workspace.ViewStack = nil
 		o.workspace.ActiveView = ""
@@ -511,6 +523,7 @@ func (o *Orchestrator) syncContext() bool {
 	if changed {
 		o.resetAgentOutbound()
 		o.invalidatePendingIfStale(name, epoch)
+		_ = o.deps.StateStore.SetLastContext(name)
 	}
 	return changed
 }
@@ -763,6 +776,7 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 	if execErr != nil {
 		return nil, execErr
 	}
+	o.recordStartupView(ctxName, cmd, view)
 	o.refreshServerVersionIfNeeded(ctx, ctxName, reader)
 	return view, nil
 }
@@ -984,7 +998,7 @@ func (o *Orchestrator) handleModelsList(input string) (*engine.ViewSpec, error) 
 	models := o.deps.ModelManager.ListModels()
 	kp, km, _ := o.deps.ModelManager.ActiveKopilot()
 	_, rm, _ := o.deps.ModelManager.ActiveRouter()
-	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | Session-only", nonEmptyModelLabel(kp, km), km, rm)
+	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | %s", nonEmptyModelLabel(kp, km), km, rm, o.modelPersistenceLabel())
 	view := engine.FormatModelsView("AI Models", subtitle, models, engine.TierLocalFast, tier0Mode)
 	o.syncWorkspaceView(view)
 	return view, nil
@@ -1060,6 +1074,7 @@ func (o *Orchestrator) switchKopilotAndView(ctx context.Context, profile string)
 		return nil, err
 	}
 	afterProf, afterModel, afterStatus := o.deps.ModelManager.ActiveKopilot()
+	_ = o.deps.StateStore.SetKopilotProfile(afterProf)
 	changed := prevProf != afterProf || prevModel != afterModel || prevStatus != afterStatus
 	o.mu.Lock()
 	o.workspace.ActiveKopilotProfile = afterProf
@@ -1074,7 +1089,7 @@ func (o *Orchestrator) switchKopilotAndView(ctx context.Context, profile string)
 	}
 
 	_, rm, _ := o.deps.ModelManager.ActiveRouter()
-	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | Session-only", nonEmptyModelLabel(afterProf, afterModel), afterModel, rm)
+	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | %s", nonEmptyModelLabel(afterProf, afterModel), afterModel, rm, o.modelPersistenceLabel())
 	view := engine.FormatModelsView("AI Models", subtitle, o.deps.ModelManager.ListModels(), engine.TierLocalFast, tier0Mode)
 	o.syncWorkspaceView(view)
 	return view, nil
@@ -1084,13 +1099,17 @@ func (o *Orchestrator) switchRouterAndView(target string) (*engine.ViewSpec, err
 	if err := o.deps.ModelManager.SwitchRouter(target); err != nil {
 		return nil, err
 	}
-	_, rm, _ := o.deps.ModelManager.ActiveRouter()
+	rp, rm, _ := o.deps.ModelManager.ActiveRouter()
+	if strings.TrimSpace(rp) == "" {
+		rp = "off"
+	}
+	_ = o.deps.StateStore.SetRouterProfile(rp)
 	kp, km, _ := o.deps.ModelManager.ActiveKopilot()
 	o.mu.Lock()
 	o.workspace.ActiveRouterModel = rm
 	o.mu.Unlock()
 
-	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | Session-only", nonEmptyModelLabel(kp, km), km, rm)
+	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | %s", nonEmptyModelLabel(kp, km), km, rm, o.modelPersistenceLabel())
 	view := engine.FormatModelsView("AI Models", subtitle, o.deps.ModelManager.ListModels(), engine.TierLocalFast, tier0Mode)
 	o.syncWorkspaceView(view)
 	return view, nil
@@ -1133,6 +1152,17 @@ func (o *Orchestrator) handlePolicyCommand(input string) (*engine.ViewSpec, erro
 		o.invalidatePending("policy-changed")
 	}
 	view := engine.FormatPolicyView("Policy Modes", "", activeCtx, newEff, o.deps.PolicyGate.ReadOnly(), engine.TierLocalFast, tier0Mode)
+	if o.deps.StateStore != nil {
+		if targetMode == engine.PolicyAutoSafe {
+			restore := "the kais.yaml policy"
+			if saved := o.deps.StateStore.Context(activeCtx).Policy; saved != "" {
+				restore = string(saved)
+			}
+			view.Warnings = append(view.Warnings, fmt.Sprintf("auto-safe is session-only; restart restores %s", restore))
+		} else if err := o.deps.StateStore.SetContextPolicy(activeCtx, targetMode); err != nil {
+			view.Warnings = append(view.Warnings, o.deps.Scrubber.ScrubText(fmt.Sprintf("policy mode applied for this session but not saved: %v", err)))
+		}
+	}
 	o.syncWorkspaceView(view)
 	return view, nil
 }
@@ -1663,4 +1693,11 @@ func confirmOutcomeFallbackTitle(kind engine.ConfirmationKind, outcome string) s
 		return fmt.Sprintf("%s %s", label, strings.ToUpper(strings.TrimSpace(outcome)))
 	}
 	return label + " Confirmation"
+}
+
+func (o *Orchestrator) modelPersistenceLabel() string {
+	if o.deps.StateStore != nil {
+		return "Saved for next launch"
+	}
+	return "Session-only"
 }
