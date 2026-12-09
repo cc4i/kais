@@ -2010,3 +2010,305 @@ users:
 		t.Fatalf("remote.Manager leaked client-go Warning headers to os.Stderr:\n%s", leaked)
 	}
 }
+
+type sliceSizeQueue struct {
+	ch chan engine.TTYSize
+}
+
+func (q *sliceSizeQueue) Next() *engine.TTYSize {
+	sz, ok := <-q.ch
+	if !ok {
+		return nil
+	}
+	return &sz
+}
+
+func TestRemoteWireProtocolsWebSocketExitCodeResizeAndPF(t *testing.T) {
+	t.Parallel()
+
+	t.Run("WebSocket v5 exec sends stdin, close frame, resize frame, and decodes non-zero exit status", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			gotStdin  bytes.Buffer
+			gotResize []byte
+			gotClose  bool
+			mu        sync.Mutex
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upgrader := gwebsocket.Upgrader{
+				Subprotocols: []string{"v5.channel.k8s.io"},
+				CheckOrigin:  func(*http.Request) bool { return true },
+			}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			for {
+				mt, msg, rErr := conn.ReadMessage()
+				if rErr != nil || mt != gwebsocket.BinaryMessage || len(msg) == 0 {
+					break
+				}
+				mu.Lock()
+				switch msg[0] {
+				case 0: // stdin
+					gotStdin.Write(msg[1:])
+				case 4: // resize
+					gotResize = append([]byte(nil), msg[1:]...)
+				case 255: // v5 close
+					if len(msg) == 2 && msg[1] == 0 {
+						gotClose = true
+					}
+				}
+				done := gotClose && len(gotResize) > 0
+				mu.Unlock()
+				if done {
+					break
+				}
+			}
+
+			_ = conn.WriteMessage(gwebsocket.BinaryMessage, append([]byte{1}, []byte("out-ok\n")...))
+			statusJSON := `{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"42"}]}}`
+			_ = conn.WriteMessage(gwebsocket.BinaryMessage, append([]byte{3}, []byte(statusJSON)...))
+			_ = conn.WriteMessage(gwebsocket.CloseMessage, gwebsocket.FormatCloseMessage(gwebsocket.CloseNormalClosure, ""))
+		}))
+		defer srv.Close()
+
+		sizeCh := make(chan engine.TTYSize, 1)
+		sizeCh <- engine.TTYSize{Width: 120, Height: 40}
+		close(sizeCh)
+
+		var stdout bytes.Buffer
+		err := remote.ExecWithRESTConfig(context.Background(), &rest.Config{Host: srv.URL}, engine.ExecRequest{
+			Namespace: "prod",
+			Pod:       "api-0",
+			TTY:       true,
+			Command:   []string{"/bin/sh"},
+		}, engine.TTYStreams{
+			Stdin:     strings.NewReader("echo hi\n"),
+			Stdout:    &stdout,
+			SizeQueue: &sliceSizeQueue{ch: sizeCh},
+		}, redact.DefaultScrubber())
+
+		if err == nil || !strings.Contains(err.Error(), "exit code 42") {
+			t.Fatalf("expected exit code 42 error, got %v", err)
+		}
+		if stdout.String() != "out-ok\n" {
+			t.Fatalf("stdout = %q, want out-ok\\n", stdout.String())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if gotStdin.String() != "echo hi\n" {
+			t.Fatalf("server received stdin %q, want echo hi\\n", gotStdin.String())
+		}
+		if !gotClose {
+			t.Fatal("expected v5 close frame [255, 0] after stdin EOF")
+		}
+		if !strings.Contains(string(gotResize), `"Width":120`) || !strings.Contains(string(gotResize), `"Height":40`) {
+			t.Fatalf("unexpected resize payload: %q", string(gotResize))
+		}
+	})
+
+	t.Run("SPDY-over-WebSocket portforward primary succeeds without SPDY fallback", func(t *testing.T) {
+		t.Parallel()
+
+		var wsUpgrades atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasSuffix(r.URL.Path, "/portforward") {
+				http.NotFound(w, r)
+				return
+			}
+			wsUpgrades.Add(1)
+			upgrader := gwebsocket.Upgrader{
+				Subprotocols: []string{"SPDY/3.1+portforward.k8s.io"},
+				CheckOrigin:  func(*http.Request) bool { return true },
+			}
+			wsConn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = wsConn.Close() }()
+
+			netConn := &testWSSPDYConn{conn: wsConn}
+			var streamMu sync.Mutex
+			errStreams := map[string]httpstream.Stream{}
+			spdyConn, err := streamspdy.NewServerConnection(netConn, func(s httpstream.Stream, replySent <-chan struct{}) error {
+				reqID := s.Headers().Get(corev1.PortForwardRequestIDHeader)
+				switch s.Headers().Get(corev1.StreamType) {
+				case corev1.StreamTypeError:
+					streamMu.Lock()
+					errStreams[reqID] = s
+					streamMu.Unlock()
+				case corev1.StreamTypeData:
+					go func() {
+						<-replySent
+						defer func() {
+							_ = s.Close()
+							streamMu.Lock()
+							if es := errStreams[reqID]; es != nil {
+								_ = es.Close()
+								delete(errStreams, reqID)
+							}
+							streamMu.Unlock()
+						}()
+						_, _ = s.Write([]byte("ws-spdy-pf-ok"))
+					}()
+				}
+				return nil
+			})
+			if err != nil {
+				return
+			}
+			defer func() { _ = spdyConn.Close() }()
+			<-spdyConn.CloseChan()
+		}))
+		defer srv.Close()
+
+		sup := remote.NewPortForwardSupervisor(remote.PortForwardSupervisorOptions{
+			ConfigResolver: func(string) (*rest.Config, error) { return &rest.Config{Host: srv.URL}, nil },
+			StartTimeout:   5 * time.Second,
+			Scrubber:       redact.DefaultScrubber(),
+		})
+		defer sup.CloseAll()
+
+		info, err := sup.Start(context.Background(), engine.PortForwardRequest{
+			ContextName: "prod",
+			Namespace:   "prod",
+			TargetKind:  "pods",
+			TargetName:  "web-0",
+			LocalPort:   0,
+			RemotePort:  8080,
+		})
+		if err != nil {
+			t.Fatalf("Start WS portforward failed: %v", err)
+		}
+		if wsUpgrades.Load() != 1 {
+			t.Fatalf("expected 1 WS upgrade, got %d", wsUpgrades.Load())
+		}
+		c, err := net.DialTimeout("tcp", info.LocalAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial local PF: %v", err)
+		}
+		got, _ := io.ReadAll(c)
+		_ = c.Close()
+		if string(got) != "ws-spdy-pf-ok" {
+			t.Fatalf("got %q, want ws-spdy-pf-ok", string(got))
+		}
+	})
+}
+
+type testWSSPDYConn struct {
+	conn   *gwebsocket.Conn
+	inProg io.Reader
+}
+
+func (c *testWSSPDYConn) Read(p []byte) (int, error) {
+	for {
+		if c.inProg == nil {
+			_, r, err := c.conn.NextReader()
+			if err != nil {
+				return 0, io.EOF
+			}
+			c.inProg = r
+		}
+		n, err := c.inProg.Read(p)
+		if n == 0 && errors.Is(err, io.EOF) {
+			c.inProg = nil
+			continue
+		}
+		return n, err
+	}
+}
+
+func (c *testWSSPDYConn) Write(p []byte) (int, error) {
+	if err := c.conn.WriteMessage(gwebsocket.BinaryMessage, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *testWSSPDYConn) Close() error                       { return c.conn.Close() }
+func (c *testWSSPDYConn) LocalAddr() net.Addr                { return c.conn.LocalAddr() }
+func (c *testWSSPDYConn) RemoteAddr() net.Addr               { return c.conn.RemoteAddr() }
+func (c *testWSSPDYConn) SetDeadline(t time.Time) error      { return c.conn.SetReadDeadline(t) }
+func (c *testWSSPDYConn) SetReadDeadline(t time.Time) error  { return c.conn.SetReadDeadline(t) }
+func (c *testWSSPDYConn) SetWriteDeadline(t time.Time) error { return c.conn.SetWriteDeadline(t) }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+// Blocker #5 + Important #6/#7: Verify early stdout write failure does not deadlock
+// WebSocket readDemuxLoop, and SPDY dial honors caller context cancellation.
+func TestRemoteWireEarlyStdoutErrorAndSPDYDialCancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("WebSocket v5 drains stdout pipe on early writer failure without deadlock", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upgrader := gwebsocket.Upgrader{
+				Subprotocols: []string{"v5.channel.k8s.io"},
+				CheckOrigin:  func(*http.Request) bool { return true },
+			}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			for i := 0; i < 8; i++ {
+				_ = conn.WriteMessage(gwebsocket.BinaryMessage, append([]byte{1}, bytes.Repeat([]byte("A"), 2048)...))
+			}
+			_ = conn.WriteMessage(gwebsocket.BinaryMessage, []byte{3})
+			_ = conn.WriteMessage(gwebsocket.CloseMessage, gwebsocket.FormatCloseMessage(gwebsocket.CloseNormalClosure, ""))
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		err := remote.ExecWithRESTConfig(ctx, &rest.Config{Host: srv.URL}, engine.ExecRequest{
+			Namespace: "prod",
+			Pod:       "api-0",
+			Command:   []string{"/bin/sh"},
+		}, engine.TTYStreams{Stdout: failingWriter{}}, redact.DefaultScrubber())
+		if err != nil {
+			t.Fatalf("expected clean exit without deadlock when stdout writer errors, got %v", err)
+		}
+	})
+
+	t.Run("SPDY exec dial aborts promptly when caller context is canceled", func(t *testing.T) {
+		t.Parallel()
+		unblock := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		}))
+		defer srv.Close()
+		defer close(unblock)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		// Install custom restCfg.Dial so exec routes directly over SPDY.
+		cfg := &rest.Config{
+			Host: srv.URL,
+			Dial: (&net.Dialer{}).DialContext,
+		}
+		err := remote.ExecWithRESTConfig(ctx, cfg, engine.ExecRequest{
+			Namespace: "prod",
+			Pod:       "api-0",
+			Command:   []string{"/bin/sh"},
+		}, engine.TTYStreams{Stdout: io.Discard}, redact.DefaultScrubber())
+		if err == nil {
+			t.Fatal("expected context cancellation error on hung SPDY dial")
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("SPDY dial ignored ctx cancellation (elapsed %v)", elapsed)
+		}
+	})
+}

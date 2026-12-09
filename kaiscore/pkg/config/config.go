@@ -34,8 +34,21 @@ const (
 	MCPPresetPagerDuty  = "pagerduty"
 	MCPPresetHubble     = "hubble"
 
+	// Managed Google Cloud MCP presets (internal/managed connectors only; not allowed on mcp.servers[].preset).
+	MCPPresetGCPGKE        = "gcp-gke"
+	MCPPresetGCPMonitoring = "gcp-monitoring"
+	MCPPresetGCPLogging    = "gcp-logging"
+	MCPPresetGCPCompute    = "gcp-compute"
+
+	// Managed Google Cloud MCP activation modes.
+	GCPMCPModeAuto     = "auto"
+	GCPMCPModeEnabled  = "enabled"
+	GCPMCPModeDisabled = "disabled"
+
 	// DefaultMCPTimeoutSeconds is the default per-call MCP request timeout.
 	DefaultMCPTimeoutSeconds = 15
+	// DefaultLocalExecTimeoutSeconds is the default per-command local CLI execution timeout.
+	DefaultLocalExecTimeoutSeconds = 15
 
 	// Default auto-bootstrap models and local Ollama endpoints (used only when LoadOptions.AutoBootstrap is enabled).
 	DefaultAutoGeminiModel    = "gemini-3.8-flash"
@@ -124,9 +137,49 @@ type MCPServerConfig struct {
 	TimeoutSeconds int               `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
 }
 
+// GCPMCPConfig configures Google Cloud's default 4-pack managed remote Streamable HTTP MCP servers.
+type GCPMCPConfig struct {
+	Mode           string   `json:"mode,omitempty" yaml:"mode,omitempty"`
+	Project        string   `json:"project,omitempty" yaml:"project,omitempty"`
+	Services       []string `json:"services,omitempty" yaml:"services,omitempty"`
+	TimeoutSeconds int      `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
+}
+
+// LocalExecConfig configures policy-gated direct-argv execution of allowlisted local SRE CLI binaries.
+type LocalExecConfig struct {
+	Enabled         bool     `json:"enabled" yaml:"enabled"`
+	AllowedBinaries []string `json:"allowedBinaries,omitempty" yaml:"allowedBinaries,omitempty"`
+	TimeoutSeconds  int      `json:"timeoutSeconds,omitempty" yaml:"timeoutSeconds,omitempty"`
+}
+
+// DefaultGCPMCPServices returns the canonical default 4-pack Google Cloud managed MCP service names.
+func DefaultGCPMCPServices() []string {
+	return []string{"gke", "monitoring", "logging", "compute"}
+}
+
+// DefaultLocalExecAllowedBinaries returns the canonical 6-binary allowlist for run_local_command.
+func DefaultLocalExecAllowedBinaries() []string {
+	return []string{"kubectl", "gcloud", "helm", "istioctl", "cilium", "hubble"}
+}
+
+// IsReservedMCPServerName reports whether sanitized collides with a managed built-in MCP connector.
+func IsReservedMCPServerName(sanitized string) bool {
+	switch strings.ToLower(strings.TrimSpace(sanitized)) {
+	case "devknowledge",
+		"gcp_gke", "gcp-gke",
+		"gcp_monitoring", "gcp-monitoring",
+		"gcp_logging", "gcp-logging",
+		"gcp_compute", "gcp-compute":
+		return true
+	default:
+		return false
+	}
+}
+
 // MCPConfig configures external MCP documentation and diagnostic toolsets.
 type MCPConfig struct {
 	DeveloperKnowledge DeveloperKnowledgeConfig `json:"developerKnowledge" yaml:"developerKnowledge"`
+	GCP                GCPMCPConfig             `json:"gcp" yaml:"gcp"`
 	Servers            []MCPServerConfig        `json:"servers,omitempty" yaml:"servers,omitempty"`
 }
 
@@ -226,6 +279,7 @@ type Config struct {
 	Redaction   RedactionConfig
 	AI          AIConfig
 	MCP         MCPConfig
+	LocalExec   LocalExecConfig
 	K9sFallback K9sFallbackConfig
 	UI          UIConfig
 	Remote      RemoteConfig

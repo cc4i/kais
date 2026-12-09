@@ -68,6 +68,11 @@ func (g *Gate) WithScrubber(s *redact.Scrubber) *Gate {
 	return g
 }
 
+// Scrubber returns the active redaction Scrubber attached to the Gate.
+func (g *Gate) Scrubber() *redact.Scrubber {
+	return g.activeScrubber()
+}
+
 // ReadOnly reports whether the Gate was constructed with --readonly enforcement.
 func (g *Gate) ReadOnly() bool {
 	g.mu.RLock()
@@ -442,6 +447,62 @@ func (g *Gate) RecordDecision(
 		Approved:        false,
 		DryRunPassed:    false,
 		Error:           cleanReason,
+	}
+	if err := g.store.Append(rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// RecordActionDecision appends a scrubbed non-patch HITL or policy audit decision
+// ("proposed", "applied", "rejected", "denied", "invalidated", or "error") for local CLI
+// commands ("local-exec:<binary>") and managed MCP calls ("mcp-call:<server>/<tool>").
+// PreApplyYAML is intentionally omitted so :audit displays the record with Rollbackable=false
+// (Reason="no-snapshot" for applied records) and UndoForContext refuses rollback.
+func (g *Gate) RecordActionDecision(
+	clusterContext, action string,
+	target engine.ResourceRef,
+	detail, modelName, decision, reason string,
+) (*AuditRecord, error) {
+	act := strings.TrimSpace(action)
+	if act == "" {
+		return nil, errors.New("action decision action must not be empty")
+	}
+	switch decision {
+	case "proposed", "applied", "rejected", "denied", "invalidated", "error":
+	default:
+		return nil, fmt.Errorf("unsupported action audit decision %q", decision)
+	}
+	scrubber := g.activeScrubber()
+	scrub := func(s string) string {
+		s = strings.TrimSpace(redact.StripANSI(s))
+		if s == "" {
+			return ""
+		}
+		return scrubber.ScrubText(scrubber.ScrubInlineKV(s))
+	}
+	cleanDetail := scrub(detail)
+	if len(cleanDetail) > 4096 {
+		cleanDetail = cleanDetail[:4096] + "...(truncated)"
+	}
+	cleanReason := scrub(reason)
+	cleanTarget := target
+	cleanTarget.Namespace = scrub(cleanTarget.Namespace)
+	cleanTarget.Name = scrub(cleanTarget.Name)
+	rec := AuditRecord{
+		APIVersion:   AuditAPIVersion,
+		ID:           newAuditID(),
+		Timestamp:    time.Now().UTC(),
+		Context:      strings.TrimSpace(clusterContext),
+		PolicyMode:   g.EffectiveMode(clusterContext),
+		Action:       scrub(act),
+		Target:       cleanTarget,
+		AppliedPatch: cleanDetail,
+		Model:        strings.TrimSpace(modelName),
+		Decision:     decision,
+		Approved:     decision == "applied" || decision == "error",
+		DryRunPassed: false,
+		Error:        cleanReason,
 	}
 	if err := g.store.Append(rec); err != nil {
 		return nil, err

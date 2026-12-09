@@ -288,16 +288,18 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	}
 
 	modelMgr, mgrErr := agent.NewModelManager(cmd.Context(), agent.ModelManagerConfig{
-		AIConfig:       cfg.AI,
-		MCPConfig:      cfg.MCP,
-		Airgapped:      cfg.Airgapped,
-		ContextManager: mgr,
-		Reader:         reader,
-		PolicyGate:     gate,
-		Scrubber:       scrubber,
-		ClusterContext: ctxName,
-		SessionDir:     sessDir,
-		UserSkillsDir:  userSkills,
+		AIConfig:        cfg.AI,
+		MCPConfig:       cfg.MCP,
+		LocalExecConfig: cfg.LocalExec,
+		Airgapped:       cfg.Airgapped,
+		ContextManager:  mgr,
+		Reader:          reader,
+		PolicyGate:      gate,
+		Scrubber:        scrubber,
+		ClusterContext:  ctxName,
+		KubeconfigPath:  flags.kubeconfig,
+		SessionDir:      sessDir,
+		UserSkillsDir:   userSkills,
 	})
 	if modelMgr != nil {
 		prevCleanup := cleanup

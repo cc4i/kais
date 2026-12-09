@@ -607,18 +607,46 @@ type ConfirmationDecision struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
+// ConfirmationKind classifies the HITL confirmation payload type.
+type ConfirmationKind string
+
+const (
+	// ConfirmKindPatch represents a Kubernetes JSON merge patch or Tier-0 cluster mutation.
+	ConfirmKindPatch ConfirmationKind = "patch"
+	// ConfirmKindLocalCommand represents a policy-gated allowlisted local CLI invocation.
+	ConfirmKindLocalCommand ConfirmationKind = "local-command"
+	// ConfirmKindMCPCall represents a non-destructive mutating managed GCP MCP tool call.
+	ConfirmKindMCPCall ConfirmationKind = "mcp-call"
+)
+
+// NormalizeConfirmationKind maps empty strings to ConfirmKindPatch for backward compatibility.
+func NormalizeConfirmationKind(k ConfirmationKind) ConfirmationKind {
+	if k == "" {
+		return ConfirmKindPatch
+	}
+	return k
+}
+
 // PendingConfirmation represents an active, single-use, in-process HITL confirmation request.
 type PendingConfirmation struct {
-	ID              string      `json:"id"`
-	SessionID       string      `json:"sessionId,omitempty"`
-	Context         string      `json:"context"`
-	Target          ResourceRef `json:"target"`
-	ResourceVersion string      `json:"resourceVersion,omitempty"`
-	HasPDBBlocker   bool        `json:"hasPDBBlocker,omitempty"`
-	PDBWarnings     []string    `json:"pdbWarnings,omitempty"`
-	Hint            string      `json:"hint,omitempty"`
-	AuditPreviewID  string      `json:"auditPreviewId,omitempty"`
-	CreatedAt       time.Time   `json:"createdAt,omitempty"`
+	ID              string           `json:"id"`
+	Kind            ConfirmationKind `json:"kind,omitempty"`
+	SessionID       string           `json:"sessionId,omitempty"`
+	Context         string           `json:"context"`
+	Target          ResourceRef      `json:"target"`
+	ResourceVersion string           `json:"resourceVersion,omitempty"`
+	HasPDBBlocker   bool             `json:"hasPDBBlocker,omitempty"`
+	PDBWarnings     []string         `json:"pdbWarnings,omitempty"`
+	Hint            string           `json:"hint,omitempty"`
+	AuditPreviewID  string           `json:"auditPreviewId,omitempty"`
+	CreatedAt       time.Time        `json:"createdAt,omitempty"`
+	CommandPreview  string           `json:"commandPreview,omitempty"`
+	TimeoutSeconds  int              `json:"timeoutSeconds,omitempty"`
+	MCPServer       string           `json:"mcpServer,omitempty"`
+	MCPEndpoint     string           `json:"mcpEndpoint,omitempty"`
+	MCPTool         string           `json:"mcpTool,omitempty"`
+	GCPProject      string           `json:"gcpProject,omitempty"`
+	ArgsSummary     string           `json:"argsSummary,omitempty"`
 }
 
 // RolloutStatus reports bounded post-apply workload rollout readiness state.
@@ -785,6 +813,7 @@ type ViewSpec struct {
 	Narrative           string                `json:"narrative,omitempty"`
 	Chips               []ActionChip          `json:"chips,omitempty"`
 	AuditID             string                `json:"auditId,omitempty"`
+	ConfirmKind         ConfirmationKind      `json:"confirmKind,omitempty"`
 	ConfirmOutcome      string                `json:"confirmOutcome,omitempty"`
 	Warnings            []string              `json:"warnings,omitempty"`
 	TableMeta           *TableMetadata        `json:"tableMeta,omitempty"`

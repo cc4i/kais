@@ -157,6 +157,7 @@ type Model struct {
 	aiCancel               context.CancelFunc
 	aiCh                   <-chan tea.Msg
 	confirmInFlight        bool
+	confirmInFlightKind    engine.ConfirmationKind
 	confirmCancelRequested bool
 
 	enrichReqID  uint64
@@ -996,7 +997,8 @@ func (m *Model) handlePendingConfirmKey(action KeyAction, msg tea.KeyPressMsg) (
 		next, cmd := m.dispatchConfirm(true, false, "approved in TUI")
 		return true, next, cmd
 	case k == "f":
-		if !m.canvas.currentView.PendingConfirmation.HasPDBBlocker {
+		pending := m.canvas.currentView.PendingConfirmation
+		if engine.NormalizeConfirmationKind(pending.Kind) != engine.ConfirmKindPatch || !pending.HasPDBBlocker {
 			return true, m, nil
 		}
 		next, cmd := m.dispatchConfirm(true, true, "force-approved in TUI")
@@ -1047,7 +1049,14 @@ func (m *Model) handleCtrlC() (tea.Model, tea.Cmd) {
 			if m.aiCancel != nil {
 				m.aiCancel()
 			}
-			m.statusMsg = "Cancelling rollout watch (press Ctrl-C again to force escape)..."
+			switch m.confirmInFlightKind {
+			case engine.ConfirmKindLocalCommand:
+				m.statusMsg = "Cancelling local command (press Ctrl-C again to force escape)..."
+			case engine.ConfirmKindMCPCall:
+				m.statusMsg = "Cancelling GCP MCP call (press Ctrl-C again to force escape)..."
+			default:
+				m.statusMsg = "Cancelling rollout watch (press Ctrl-C again to force escape)..."
+			}
 			return m, nil
 		}
 		m.cancelBothLanes(false)
@@ -1224,13 +1233,33 @@ func (m *Model) dispatchAI(act engine.Action) (tea.Model, tea.Cmd) {
 	if act.Kind == engine.ActionConfirm {
 		m.confirmInFlight = true
 		m.confirmCancelRequested = false
+		kind := engine.ConfirmKindPatch
+		if m.canvas.currentView != nil && m.canvas.currentView.PendingConfirmation != nil {
+			kind = engine.NormalizeConfirmationKind(m.canvas.currentView.PendingConfirmation.Kind)
+		}
+		m.confirmInFlightKind = kind
 		if act.Confirm != nil && act.Confirm.Approved {
-			m.statusMsg = "Applying approved patch & watching rollout..."
+			switch kind {
+			case engine.ConfirmKindLocalCommand:
+				m.statusMsg = "Running approved local command..."
+			case engine.ConfirmKindMCPCall:
+				m.statusMsg = "Executing approved GCP MCP tool..."
+			default:
+				m.statusMsg = "Applying approved patch & watching rollout..."
+			}
 		} else {
-			m.statusMsg = "Rejecting pending patch..."
+			switch kind {
+			case engine.ConfirmKindLocalCommand:
+				m.statusMsg = "Rejecting pending local command..."
+			case engine.ConfirmKindMCPCall:
+				m.statusMsg = "Rejecting pending GCP MCP tool..."
+			default:
+				m.statusMsg = "Rejecting pending patch..."
+			}
 		}
 	} else {
 		m.confirmInFlight = false
+		m.confirmInFlightKind = ""
 		m.confirmCancelRequested = false
 		m.scrubPendingConfirmations()
 		m.statusMsg = "Kopilot streaming..."

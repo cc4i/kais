@@ -1568,3 +1568,110 @@ func TestWriteStarterConfigRejectsSymlinkTargetAndSymlinkConfigDir(t *testing.T)
 		t.Fatalf("WriteStarterConfig(force) must reject symlink leaf config directory")
 	}
 }
+
+func TestLoadGCPMCPAndLocalExecDefaultsValidationAndReservedNames(t *testing.T) {
+	t.Parallel()
+
+	// Defaults on empty config dir.
+	cfg, err := config.Load(config.LoadOptions{ConfigDir: t.TempDir(), K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfg.MCP.GCP.Mode != config.GCPMCPModeAuto {
+		t.Errorf("MCP.GCP.Mode = %q, want %q", cfg.MCP.GCP.Mode, config.GCPMCPModeAuto)
+	}
+	if len(cfg.MCP.GCP.Services) != 4 || cfg.MCP.GCP.TimeoutSeconds != config.DefaultMCPTimeoutSeconds {
+		t.Errorf("unexpected MCP.GCP defaults: %+v", cfg.MCP.GCP)
+	}
+	if !cfg.LocalExec.Enabled || len(cfg.LocalExec.AllowedBinaries) != 6 || cfg.LocalExec.TimeoutSeconds != config.DefaultLocalExecTimeoutSeconds {
+		t.Errorf("unexpected LocalExec defaults: %+v", cfg.LocalExec)
+	}
+
+	// Explicit valid mcp.gcp + localExec + non-reserved user gcp-billing server.
+	dir := t.TempDir()
+	validYAML := `apiVersion: kais.io/v1alpha1
+mcp:
+  gcp:
+    mode: enabled
+    project: my-prod-project-1
+    services:
+      - gke
+      - monitoring
+    timeoutSeconds: 25
+  servers:
+    - name: gcp-billing
+      url: https://cloudbilling.googleapis.com/mcp
+      readOnly: true
+localExec:
+  enabled: false
+  allowedBinaries:
+    - kubectl
+    - helm
+  timeoutSeconds: 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "kais.yaml"), []byte(validYAML), 0o600); err != nil {
+		t.Fatalf("write valid kais.yaml: %v", err)
+	}
+	cfg, err = config.Load(config.LoadOptions{ConfigDir: dir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load valid mcp.gcp/localExec: %v", err)
+	}
+	if cfg.MCP.GCP.Mode != config.GCPMCPModeEnabled || cfg.MCP.GCP.Project != "my-prod-project-1" || cfg.MCP.GCP.TimeoutSeconds != 25 || len(cfg.MCP.GCP.Services) != 2 {
+		t.Errorf("unexpected parsed MCP.GCP: %+v", cfg.MCP.GCP)
+	}
+	if cfg.LocalExec.Enabled || cfg.LocalExec.TimeoutSeconds != 30 || len(cfg.LocalExec.AllowedBinaries) != 2 {
+		t.Errorf("unexpected parsed LocalExec: %+v", cfg.LocalExec)
+	}
+	if len(cfg.MCP.Servers) != 1 || cfg.MCP.Servers[0].Name != "gcp-billing" {
+		t.Errorf("expected non-reserved user server gcp-billing to be allowed, got %+v", cfg.MCP.Servers)
+	}
+
+	// Reserved exact 8 GCP managed connector names must be rejected in mcp.servers.
+	for _, reserved := range []string{
+		"gcp_gke", "gcp-gke", "gcp_monitoring", "gcp-monitoring",
+		"gcp_logging", "gcp-logging", "gcp_compute", "gcp-compute",
+	} {
+		rDir := t.TempDir()
+		raw := "apiVersion: kais.io/v1alpha1\nmcp:\n  servers:\n    - name: " + reserved + "\n      url: https://example.com/mcp\n"
+		if err := os.WriteFile(filepath.Join(rDir, "kais.yaml"), []byte(raw), 0o600); err != nil {
+			t.Fatalf("write %s: %v", reserved, err)
+		}
+		if _, err := config.Load(config.LoadOptions{ConfigDir: rDir, K9sConfigDir: t.TempDir()}); err == nil {
+			t.Errorf("reserved server name %q should fail validation", reserved)
+		}
+	}
+
+	// Invalid enum / project / binary / readOnly=false cases must fail schema validation.
+	invalids := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "invalid mcp.gcp.mode",
+			yaml: "apiVersion: kais.io/v1alpha1\nmcp:\n  gcp:\n    mode: always\n",
+		},
+		{
+			name: "invalid mcp.gcp.project uppercase",
+			yaml: "apiVersion: kais.io/v1alpha1\nmcp:\n  gcp:\n    project: Bad_Project\n",
+		},
+		{
+			name: "invalid localExec binary sh",
+			yaml: "apiVersion: kais.io/v1alpha1\nlocalExec:\n  allowedBinaries: [sh]\n",
+		},
+		{
+			name: "mcp.servers readOnly=false still rejected",
+			yaml: "apiVersion: kais.io/v1alpha1\nmcp:\n  servers:\n    - name: custom-rw\n      url: https://example.com/mcp\n      readOnly: false\n",
+		},
+	}
+	for _, tc := range invalids {
+		t.Run(tc.name, func(t *testing.T) {
+			iDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(iDir, "kais.yaml"), []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("write invalid yaml: %v", err)
+			}
+			if _, err := config.Load(config.LoadOptions{ConfigDir: iDir, K9sConfigDir: t.TempDir()}); err == nil {
+				t.Errorf("%s: expected validation error, got nil", tc.name)
+			}
+		})
+	}
+}

@@ -33,6 +33,18 @@ type mcpPresetMeta interface {
 	mcpPreset() string
 }
 
+// managedGCPMCPTool is an unforgeable package-private marker implemented only by
+// default Google Cloud managed remote MCP tools (gcp_gke, gcp_monitoring, gcp_logging, gcp_compute).
+// User-configured mcp.servers[] tools never implement this interface and stay unconditionally read-only.
+type managedGCPMCPTool interface {
+	mcpToolMeta
+	mcpPresetMeta
+	gcpManagedMarker()
+	gcpServerName() string
+	gcpEndpoint() string
+	gcpIsReadOnly() bool
+}
+
 type mcpToolsetCloser interface {
 	Close() error
 	Warnings() []string
@@ -58,6 +70,71 @@ var unsafeMCPToolTokens = map[string]struct{}{
 	"downgrade": {}, "evict": {}, "clean": {}, "clear": {}, "flush": {},
 	"expire": {}, "destroy": {}, "wipe": {}, "run": {}, "invoke": {},
 	"shell": {}, "bash": {}, "sh": {}, "eval": {}, "cmd": {}, "command": {}, "cli": {},
+	"resize": {}, "insert": {}, "alter": {}, "grant": {}, "revoke": {},
+	"attach": {}, "detach": {}, "recreate": {}, "repair": {}, "rotate": {},
+	"migrate": {}, "abandon": {},
+}
+
+var (
+	gcpDestructiveMCPTokens = map[string]struct{}{
+		"delete": {}, "destroy": {}, "remove": {}, "purge": {}, "wipe": {},
+		"drop": {}, "reset": {}, "terminate": {}, "revoke": {}, "abandon": {},
+		"recreate": {}, "decommission": {}, "deregister": {}, "truncate": {},
+		"evict": {}, "kill": {}, "flush": {}, "clear": {},
+	}
+	gcpReadOnlyLeadingVerbs = map[string]struct{}{
+		"list": {}, "get": {}, "describe": {}, "query": {}, "read": {},
+		"search": {}, "fetch": {}, "diagnose": {}, "check": {}, "inspect": {},
+		"show": {}, "view": {}, "explain": {}, "count": {}, "summarize": {},
+		"validate": {}, "analyze": {}, "preview": {}, "diff": {}, "status": {},
+		"history": {}, "aggregate": {}, "lookup": {}, "resolve": {},
+	}
+)
+
+// isDestructiveGCPMCPTool reports whether a managed GCP MCP remote tool name or its
+// annotations indicate a destructive operation (unconditionally hard-blocked in all modes).
+func isDestructiveGCPMCPTool(remoteName string, ann *mcpToolAnnotations) bool {
+	if strings.TrimSpace(remoteName) == "" || hasNonASCIIOrControl(remoteName) {
+		return true
+	}
+	if config.SanitizeMCPIdentifier(remoteName) == "" {
+		return true
+	}
+	if ann != nil && ann.DestructiveHint != nil && *ann.DestructiveHint {
+		return true
+	}
+	tokens := tokenizeMCPName(remoteName)
+	if len(tokens) == 0 {
+		return true
+	}
+	for _, tok := range tokens {
+		if _, destructive := gcpDestructiveMCPTokens[tok]; destructive {
+			return true
+		}
+	}
+	return false
+}
+
+// isReadOnlyGCPMCPTool classifies managed GCP MCP tools using a strict 4-part closed check:
+// (1) not destructive, (2) passes isUnsafeMCPToolForPreset, (3) ReadOnlyHint is not false
+// (ReadOnlyHint=true never overrides verb classification), and (4) leading verb is in the
+// closed 24-verb gcpReadOnlyLeadingVerbs allowlist.
+func isReadOnlyGCPMCPTool(remoteName string, ann *mcpToolAnnotations, preset string) bool {
+	if isDestructiveGCPMCPTool(remoteName, ann) {
+		return false
+	}
+	if ann != nil && ann.ReadOnlyHint != nil && !*ann.ReadOnlyHint {
+		return false
+	}
+	if isUnsafeMCPToolForPreset(remoteName, ann, preset) {
+		return false
+	}
+	tokens := tokenizeMCPName(remoteName)
+	if len(tokens) == 0 {
+		return false
+	}
+	_, ok := gcpReadOnlyLeadingVerbs[tokens[0]]
+	return ok
 }
 
 var (

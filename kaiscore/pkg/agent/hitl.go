@@ -29,25 +29,37 @@ const (
 )
 
 type pendingPatchState struct {
-	id             string
-	adkConfirmID   string
-	functionCallID string
-	sessionID      string
-	contextName    string
-	contextEpoch   uint64
-	gvr            engine.GVR
-	namespace      string
-	name           string
-	target         engine.ResourceRef
-	pinnedPatch    []byte
-	patchType      engine.PatchType
-	expectedRV     string
-	preview        *engine.PatchPreview
-	hasPDBBlocker  bool
-	pdbWarnings    []string
-	hint           string
-	auditPreviewID string
-	createdAt      time.Time
+	id                string
+	kind              engine.ConfirmationKind
+	adkConfirmID      string
+	functionCallID    string
+	sessionID         string
+	contextName       string
+	contextEpoch      uint64
+	gvr               engine.GVR
+	namespace         string
+	name              string
+	target            engine.ResourceRef
+	pinnedPatch       []byte
+	patchType         engine.PatchType
+	expectedRV        string
+	preview           *engine.PatchPreview
+	hasPDBBlocker     bool
+	pdbWarnings       []string
+	hint              string
+	auditPreviewID    string
+	createdAt         time.Time
+	commandPreview    string
+	timeoutSeconds    int
+	mcpServer         string
+	mcpEndpoint       string
+	mcpTool           string
+	gcpProject        string
+	argsSummary       string
+	explicitNamespace string
+	pinnedLocalCmd    *validatedLocalCmd
+	pinnedMCPArgs     map[string]any
+	pinnedMCPTool     tool.Tool
 }
 
 func (p *pendingPatchState) snapshot() *engine.PendingConfirmation {
@@ -56,6 +68,7 @@ func (p *pendingPatchState) snapshot() *engine.PendingConfirmation {
 	}
 	return &engine.PendingConfirmation{
 		ID:              p.id,
+		Kind:            engine.NormalizeConfirmationKind(p.kind),
 		SessionID:       p.sessionID,
 		Context:         p.contextName,
 		Target:          p.target,
@@ -65,6 +78,13 @@ func (p *pendingPatchState) snapshot() *engine.PendingConfirmation {
 		Hint:            p.hint,
 		AuditPreviewID:  p.auditPreviewID,
 		CreatedAt:       p.createdAt,
+		CommandPreview:  p.commandPreview,
+		TimeoutSeconds:  p.timeoutSeconds,
+		MCPServer:       p.mcpServer,
+		MCPEndpoint:     p.mcpEndpoint,
+		MCPTool:         p.mcpTool,
+		GCPProject:      p.gcpProject,
+		ArgsSummary:     p.argsSummary,
 	}
 }
 
@@ -159,25 +179,42 @@ func buildPendingView(p *pendingPatchState, scrubber *redact.Scrubber) *engine.V
 	if p == nil {
 		return nil
 	}
-	var preview *engine.PatchPreview
-	if p.preview != nil {
-		cp := *p.preview
-		cp.PDBWarnings = append([]string(nil), p.pdbWarnings...)
-		preview = &cp
-	}
+	kind := engine.NormalizeConfirmationKind(p.kind)
 	target := p.target
+	var preview *engine.PatchPreview
+	var title, subtitle, narrative string
+	switch kind {
+	case engine.ConfirmKindLocalCommand:
+		title = fmt.Sprintf("Confirm Local Command: %s", p.target.Name)
+		subtitle = fmt.Sprintf("Context=%s | Timeout=%ds | PreviewAudit=%s", p.contextName, p.timeoutSeconds, p.auditPreviewID)
+		narrative = p.commandPreview
+	case engine.ConfirmKindMCPCall:
+		title = fmt.Sprintf("Confirm GCP MCP Tool: %s/%s", p.mcpServer, p.mcpTool)
+		subtitle = fmt.Sprintf("Context=%s | Project=%s | PreviewAudit=%s", p.contextName, p.gcpProject, p.auditPreviewID)
+		narrative = p.argsSummary
+	default:
+		if p.preview != nil {
+			cp := *p.preview
+			cp.PDBWarnings = append([]string(nil), p.pdbWarnings...)
+			preview = &cp
+		}
+		title = fmt.Sprintf("Confirm Patch: %s", p.target.FQN())
+		subtitle = fmt.Sprintf("Context=%s | RV=%s | PreviewAudit=%s", p.contextName, p.expectedRV, p.auditPreviewID)
+	}
 	view := &engine.ViewSpec{
 		Kind:                engine.ViewDiffConfirmation,
 		SubMode:             engine.ViewSubModeDiffConfirm,
 		Target:              &target,
 		Scope:               strings.TrimSpace(target.Namespace),
-		Title:               fmt.Sprintf("Confirm Patch: %s", p.target.FQN()),
-		Subtitle:            fmt.Sprintf("Context=%s | RV=%s | PreviewAudit=%s", p.contextName, p.expectedRV, p.auditPreviewID),
+		Title:               title,
+		Subtitle:            subtitle,
+		Narrative:           narrative,
 		Tier:                engine.TierSystem2Deep,
 		DiffPreview:         preview,
 		PendingConfirmation: p.snapshot(),
 		AuditID:             p.auditPreviewID,
 		ConfirmOutcome:      "pending",
+		ConfirmKind:         kind,
 	}
 	scrubViewSpec(view, scrubber)
 	return view
@@ -187,15 +224,22 @@ func (b *hitlBridge) recordInvalidated(p *pendingPatchState, reason string) stri
 	if b == nil || p == nil || b.gate == nil {
 		return ""
 	}
-	rec, err := b.gate.RecordDecision(
-		p.contextName, p.gvr, p.namespace, p.name,
-		p.pinnedPatch, p.patchType, p.expectedRV, b.modelName,
-		"invalidated", reason,
-	)
-	if err != nil || rec == nil {
-		return ""
+	return recordDecisionID(b.gate, p, b.modelName, "invalidated", reason)
+}
+
+func (b *hitlBridge) latchedGCPMCPTool() tool.Tool {
+	if b == nil {
+		return nil
 	}
-	return rec.ID
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.activeTurn2 != nil && b.activeTurn2.pending != nil && b.activeTurn2.pending.pinnedMCPTool != nil {
+		return b.activeTurn2.pending.pinnedMCPTool
+	}
+	if b.pending != nil && b.pending.pinnedMCPTool != nil {
+		return b.pending.pinnedMCPTool
+	}
+	return nil
 }
 
 func (b *hitlBridge) invalidate(reason string) bool {
@@ -470,9 +514,16 @@ func handleApplyPatchTurn2(ctx adkagent.Context, d toolDeps) map[string]any {
 	if actions := ctx.Actions(); actions != nil {
 		actions.SkipSummarization = true
 	}
+	tc := ctx.ToolConfirmation()
+	if tc == nil || !tc.Confirmed {
+		return map[string]any{"status": "rejected", "message": "operator rejected patch confirmation"}
+	}
 	exec := d.hitl.currentTurn2()
-	if exec == nil || exec.pending == nil {
+	if exec == nil || exec.pending == nil || engine.NormalizeConfirmationKind(exec.pending.kind) != engine.ConfirmKindPatch {
 		return map[string]any{"status": "invalidated", "message": "no active confirmation execution context"}
+	}
+	if exec.pending.functionCallID != "" && ctx.FunctionCallID() != "" && exec.pending.functionCallID != ctx.FunctionCallID() {
+		return map[string]any{"status": "invalidated", "message": "confirmation function call ID mismatch"}
 	}
 	exec.handlerRan = true
 	p := exec.pending
@@ -684,15 +735,46 @@ func recordDecisionID(gate *policy.Gate, p *pendingPatchState, model, decision, 
 	if gate == nil || p == nil {
 		return ""
 	}
-	rec, err := gate.RecordDecision(
-		p.contextName, p.gvr, p.namespace, p.name,
-		p.pinnedPatch, p.patchType, p.expectedRV, model,
-		decision, reason,
-	)
-	if err != nil || rec == nil {
-		return ""
+	switch engine.NormalizeConfirmationKind(p.kind) {
+	case engine.ConfirmKindLocalCommand:
+		rec, err := gate.RecordActionDecision(
+			p.contextName,
+			"local-exec:"+p.target.Name,
+			p.target,
+			p.commandPreview,
+			model,
+			decision,
+			reason,
+		)
+		if err != nil || rec == nil {
+			return ""
+		}
+		return rec.ID
+	case engine.ConfirmKindMCPCall:
+		rec, err := gate.RecordActionDecision(
+			p.contextName,
+			"mcp-call:"+p.mcpServer+"/"+p.mcpTool,
+			p.target,
+			p.argsSummary,
+			model,
+			decision,
+			reason,
+		)
+		if err != nil || rec == nil {
+			return ""
+		}
+		return rec.ID
+	default:
+		rec, err := gate.RecordDecision(
+			p.contextName, p.gvr, p.namespace, p.name,
+			p.pinnedPatch, p.patchType, p.expectedRV, model,
+			decision, reason,
+		)
+		if err != nil || rec == nil {
+			return ""
+		}
+		return rec.ID
 	}
-	return rec.ID
 }
 
 func buildConfirmOutcomeView(
@@ -703,20 +785,39 @@ func buildConfirmOutcomeView(
 	chips []engine.ActionChip,
 	scrubber *redact.Scrubber,
 ) *engine.ViewSpec {
+	kind := engine.ConfirmKindPatch
 	titleTarget := ""
 	var target *engine.ResourceRef
 	scope := ""
 	var preview *engine.PatchPreview
 	if p != nil {
+		kind = engine.NormalizeConfirmationKind(p.kind)
 		titleTarget = p.target.FQN()
 		targetCopy := p.target
 		target = &targetCopy
 		scope = strings.TrimSpace(targetCopy.Namespace)
-		if p.preview != nil {
+		if kind == engine.ConfirmKindPatch && p.preview != nil {
 			cp := *p.preview
 			cp.PDBWarnings = append([]string(nil), p.pdbWarnings...)
 			preview = &cp
 		}
+	}
+	var title string
+	switch kind {
+	case engine.ConfirmKindLocalCommand:
+		label := titleTarget
+		if p != nil && strings.TrimSpace(p.target.Name) != "" {
+			label = p.target.Name
+		}
+		title = fmt.Sprintf("Command %s: %s", strings.ToUpper(outcome), label)
+	case engine.ConfirmKindMCPCall:
+		label := titleTarget
+		if p != nil && p.mcpServer != "" && p.mcpTool != "" {
+			label = p.mcpServer + "/" + p.mcpTool
+		}
+		title = fmt.Sprintf("MCP Call %s: %s", strings.ToUpper(outcome), label)
+	default:
+		title = fmt.Sprintf("Patch %s: %s", strings.ToUpper(outcome), titleTarget)
 	}
 	sub := fmt.Sprintf("Outcome=%s", outcome)
 	if auditID != "" {
@@ -730,7 +831,7 @@ func buildConfirmOutcomeView(
 		SubMode:             engine.ViewSubModeDiffConfirm,
 		Target:              target,
 		Scope:               scope,
-		Title:               fmt.Sprintf("Patch %s: %s", strings.ToUpper(outcome), titleTarget),
+		Title:               title,
 		Subtitle:            sub,
 		Tier:                engine.TierSystem2Deep,
 		DiffPreview:         preview,
@@ -740,6 +841,7 @@ func buildConfirmOutcomeView(
 		Chips:               chips,
 		AuditID:             auditID,
 		ConfirmOutcome:      outcome,
+		ConfirmKind:         kind,
 	}
 	scrubViewSpec(v, scrubber)
 	return v
@@ -863,18 +965,38 @@ func (r *Runtime) ConfirmPending(
 	r.session.setPatchLatched(r.cfg.PolicyGate != nil && !r.cfg.PolicyGate.ReadOnly())
 	defer r.session.setPatchLatched(false)
 
+	kind := engine.NormalizeConfirmationKind(p.kind)
+
 	// Branch 1: Explicit rejection.
 	if !decision.Approved {
 		reason := strings.TrimSpace(decision.Reason)
 		if reason == "" {
-			reason = "operator rejected patch confirmation"
+			switch kind {
+			case engine.ConfirmKindLocalCommand:
+				reason = "operator rejected local command confirmation"
+			case engine.ConfirmKindMCPCall:
+				reason = "operator rejected GCP MCP confirmation"
+			default:
+				reason = "operator rejected patch confirmation"
+			}
 		}
 		auditID := recordDecisionID(r.cfg.PolicyGate, p, r.activeProfile.Model, "rejected", reason)
+		// Temporarily expose latched MCP tool (if any) during confirmation closure; Turn-2 sees Confirmed=false -> 0 exec.
+		r.hitl.setTurn2(&turn2ExecState{pending: p})
 		_ = r.resumeADKConfirmation(context.WithoutCancel(ctx), sessID, p.adkConfirmID, false)
+		r.hitl.setTurn2(nil)
 		if onDelta != nil {
 			onDelta(engine.StreamDelta{Done: true})
 		}
-		narrative := scrubTextFull(fmt.Sprintf("Rejected patch for %s (audit=%s).", p.target.FQN(), auditID), r.cfg.Scrubber)
+		var narrative string
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			narrative = scrubTextFull(fmt.Sprintf("Rejected command `%s` (audit=%s).", p.commandPreview, auditID), r.cfg.Scrubber)
+		case engine.ConfirmKindMCPCall:
+			narrative = scrubTextFull(fmt.Sprintf("Rejected GCP MCP tool %s/%s (audit=%s).", p.mcpServer, p.mcpTool, auditID), r.cfg.Scrubber)
+		default:
+			narrative = scrubTextFull(fmt.Sprintf("Rejected patch for %s (audit=%s).", p.target.FQN(), auditID), r.cfg.Scrubber)
+		}
 		view := buildConfirmOutcomeView(p, "rejected", auditID, nil, narrative, nil, r.cfg.Scrubber)
 		return &engine.DeepAnalysisResult{
 			Narrative:      narrative,
@@ -890,8 +1012,21 @@ func (r *Runtime) ConfirmPending(
 		}, nil
 	}
 
-	// Branch 2: Unforced PDB blocker detected at Turn 1 -> consume, audit "denied", close ADK cleanly.
-	if p.hasPDBBlocker && !decision.Force {
+	// Branch 1.5: Live policy gate check — if context policy downgraded to observe or --readonly before approval,
+	// invalidate cleanly without executing any mutation.
+	if r.cfg.PolicyGate == nil || r.cfg.PolicyGate.ReadOnly() || activePolicy == engine.PolicyObserve {
+		auditID := r.hitl.recordInvalidated(p, "policy is observe or --readonly before confirmation execution")
+		r.hitl.setTurn2(&turn2ExecState{pending: p})
+		_ = r.resumeADKConfirmation(context.WithoutCancel(ctx), sessID, p.adkConfirmID, false)
+		r.hitl.setTurn2(nil)
+		if onDelta != nil {
+			onDelta(engine.StreamDelta{Done: true})
+		}
+		return r.invalidatedResult(p, auditID, "Pending confirmation invalidated because active policy is read-only/observe.", activeCtx, activePolicy), nil
+	}
+
+	// Branch 2: Unforced PDB blocker detected at Turn 1 (patch kind only) -> consume, audit "denied", close ADK cleanly.
+	if kind == engine.ConfirmKindPatch && p.hasPDBBlocker && !decision.Force {
 		reason := "blocked by PodDisruptionBudget (disruptionsAllowed=0); explicit force required"
 		if len(p.pdbWarnings) > 0 {
 			reason = p.pdbWarnings[0]
@@ -917,12 +1052,12 @@ func (r *Runtime) ConfirmPending(
 		}, nil
 	}
 
-	// Branch 3: Approved (or Force-approved) -> resume ADK Turn 2 under context.WithoutCancel(ctx)
-	// while threading cancellable ctx into pre-apply checks and WatchRolloutReadiness.
+	// Branch 3: Approved (or Force-approved for patch) -> resume ADK Turn 2 under context.WithoutCancel(ctx)
+	// while threading cancellable ctx into pre-apply checks and execution.
 	exec := &turn2ExecState{
 		pending:   p,
 		callerCtx: ctx,
-		force:     decision.Force,
+		force:     kind == engine.ConfirmKindPatch && decision.Force,
 		onDelta:   onDelta,
 	}
 	r.hitl.setTurn2(exec)
@@ -940,7 +1075,15 @@ func (r *Runtime) ConfirmPending(
 		if runErr != nil {
 			return nil, runErr
 		}
-		narrative := scrubTextFull(fmt.Sprintf("Patch denied by policy before live apply for %s.", p.target.FQN()), r.cfg.Scrubber)
+		var narrative string
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			narrative = scrubTextFull(fmt.Sprintf("Local command denied by policy before execution: `%s`.", p.commandPreview), r.cfg.Scrubber)
+		case engine.ConfirmKindMCPCall:
+			narrative = scrubTextFull(fmt.Sprintf("GCP MCP tool denied by policy before execution: %s/%s.", p.mcpServer, p.mcpTool), r.cfg.Scrubber)
+		default:
+			narrative = scrubTextFull(fmt.Sprintf("Patch denied by policy before live apply for %s.", p.target.FQN()), r.cfg.Scrubber)
+		}
 		view := buildConfirmOutcomeView(p, "denied", "", nil, narrative, nil, r.cfg.Scrubber)
 		return &engine.DeepAnalysisResult{
 			Narrative:      narrative,

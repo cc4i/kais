@@ -13,7 +13,6 @@ import (
 	"golang.org/x/term"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/client-go/transport/spdy"
 	"k8s.io/streaming/pkg/httpstream"
 	streamspdy "k8s.io/streaming/pkg/httpstream/spdy"
@@ -26,21 +25,6 @@ var (
 	reK8sLabel     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	reK8sSubdomain = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`)
 )
-
-type sizeQueueAdapter struct {
-	q engine.TTYSizeQueue
-}
-
-func (a sizeQueueAdapter) Next() *remotecommand.TerminalSize {
-	if a.q == nil {
-		return nil
-	}
-	sz := a.q.Next()
-	if sz == nil {
-		return nil
-	}
-	return &remotecommand.TerminalSize{Width: sz.Width, Height: sz.Height}
-}
 
 type fdProvider interface {
 	Fd() uintptr
@@ -67,7 +51,7 @@ func ExecWithRESTConfig(ctx context.Context, restCfg *rest.Config, req engine.Ex
 		return scrubRemoteErr(scrubber, err)
 	}
 
-	streamOpts := remotecommand.StreamOptions{
+	streamOpts := execStreamOptions{
 		Stdin:  streams.Stdin,
 		Stdout: streams.Stdout,
 		Stderr: streams.Stderr,
@@ -88,7 +72,7 @@ func ExecWithRESTConfig(ctx context.Context, restCfg *rest.Config, req engine.Ex
 		}
 
 		if streams.SizeQueue != nil {
-			streamOpts.TerminalSizeQueue = sizeQueueAdapter{q: streams.SizeQueue}
+			streamOpts.TerminalSizeQueue = streams.SizeQueue
 		} else if fd, ok := detectTerminalFD(streams); ok {
 			rq, stopResize := newTerminalResizeQueue(ctx, fd)
 			defer stopResize()
@@ -163,8 +147,8 @@ func buildPodSubresourceURL(restCfg *rest.Config, ns, pod string, attachOnly boo
 	return u, nil
 }
 
-func buildRemoteCommandExecutor(restCfg *rest.Config, endpointURL *url.URL) (remotecommand.Executor, error) {
-	spdyExec, err := buildSPDYExecutor(restCfg, endpointURL)
+func buildRemoteCommandExecutor(restCfg *rest.Config, endpointURL *url.URL) (remoteCommandExecutor, error) {
+	spdyExec, err := newSPDYCommandExecutor(restCfg, endpointURL)
 	if err != nil {
 		return nil, err
 	}
@@ -175,22 +159,15 @@ func buildRemoteCommandExecutor(restCfg *rest.Config, endpointURL *url.URL) (rem
 		return spdyExec, nil
 	}
 
-	wsExec, err := remotecommand.NewWebSocketExecutor(restCfg, http.MethodGet, endpointURL.String())
+	wsExec, err := newWSCommandExecutor(restCfg, endpointURL)
 	if err != nil {
 		return nil, err
 	}
-	return remotecommand.NewFallbackExecutor(wsExec, spdyExec, shouldFallbackToSPDY)
-}
-
-func buildSPDYExecutor(restCfg *rest.Config, endpointURL *url.URL) (remotecommand.Executor, error) {
-	if restCfg.Dial == nil {
-		return remotecommand.NewSPDYExecutor(restCfg, http.MethodPost, endpointURL)
-	}
-	wrapper, upgrader, err := buildSPDYRoundTripperWithDial(restCfg)
-	if err != nil {
-		return nil, err
-	}
-	return remotecommand.NewSPDYExecutorForTransports(wrapper, upgrader, http.MethodPost, endpointURL)
+	return &fallbackCommandExecutor{
+		primary:        wsExec,
+		secondary:      spdyExec,
+		shouldFallback: shouldFallbackToSPDY,
+	}, nil
 }
 
 func buildSPDYRoundTripperWithDial(restCfg *rest.Config) (http.RoundTripper, spdy.Upgrader, error) {

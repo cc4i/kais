@@ -257,12 +257,14 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			rt, rErr := agent.NewRuntime(ctx, agent.RuntimeConfig{
 				AIConfig:            cfg.AI,
 				MCPConfig:           cfg.MCP,
+				LocalExecConfig:     cfg.LocalExec,
 				Airgapped:           cfg.Airgapped,
 				ContextManager:      mgr,
 				Reader:              reader,
 				PolicyGate:          gate,
 				Scrubber:            scrubber,
 				ClusterContext:      ctxName,
+				KubeconfigPath:      flags.kubeconfig,
 				SessionDir:          sessDir,
 				SessionService:      sessSvc,
 				UserSkillsDir:       userSkills,
@@ -1645,26 +1647,42 @@ func handleCLIPendingConfirmation(
 		return rejectAndRender("rejected via --no", nil)
 	}
 
+	kind := engine.NormalizeConfirmationKind(pending.Kind)
 	if hf.yes {
 		if startCtx != "" && pending.Context != startCtx {
 			return rejectAndRender("context changed mid-turn under --yes",
 				fmt.Errorf("refusing --yes: pending context %q differs from starting context %q", pending.Context, startCtx))
 		}
-		targetGVR := engine.GVR{Group: pending.Target.Group, Version: pending.Target.Version, Resource: pending.Target.Resource}
-		if normNS := effectiveCLINamespace(flags); normNS != "" && !engine.IsClusterScopedGVR(targetGVR) && pending.Target.Namespace != normNS {
-			return rejectAndRender("target namespace outside -n scope under --yes",
-				fmt.Errorf("refusing --yes: target %s is outside requested namespace %q", pending.Target.FQN(), normNS))
+		normNS := effectiveCLINamespace(flags)
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			if normNS != "" && strings.TrimSpace(pending.Target.Namespace) != normNS {
+				return rejectAndRender("local command namespace outside -n scope under --yes",
+					fmt.Errorf("refusing --yes: local command namespace %q does not match requested namespace %q", pending.Target.Namespace, normNS))
+			}
+		case engine.ConfirmKindMCPCall:
+			if normNS != "" && strings.TrimSpace(pending.Target.Namespace) != normNS {
+				return rejectAndRender("GCP MCP namespace outside -n scope under --yes",
+					fmt.Errorf("refusing --yes: MCP call namespace %q does not match requested namespace %q", pending.Target.Namespace, normNS))
+			}
+		default:
+			targetGVR := engine.GVR{Group: pending.Target.Group, Version: pending.Target.Version, Resource: pending.Target.Resource}
+			if normNS != "" && !engine.IsClusterScopedGVR(targetGVR) && pending.Target.Namespace != normNS {
+				return rejectAndRender("target namespace outside -n scope under --yes",
+					fmt.Errorf("refusing --yes: target %s is outside requested namespace %q", pending.Target.FQN(), normNS))
+			}
+			if pending.HasPDBBlocker && !hf.force {
+				return rejectAndRender("PDB blocker requires --force under --yes",
+					fmt.Errorf("refusing --yes: PDB blocker active on %s (re-run with --yes --force to override)", pending.Target.FQN()))
+			}
 		}
-		if pending.HasPDBBlocker && !hf.force {
-			return rejectAndRender("PDB blocker requires --force under --yes",
-				fmt.Errorf("refusing --yes: PDB blocker active on %s (re-run with --yes --force to override)", pending.Target.FQN()))
-		}
-		return approveAndRender(hf.force, "approved via --yes")
+		allowForce := kind == engine.ConfirmKindPatch && hf.force
+		return approveAndRender(allowForce, "approved via --yes")
 	}
 
 	if isJSON || !isStdinTTY(deps) {
 		return rejectAndRender("non-interactive confirmation refused",
-			errors.New("refusing pending patch: non-interactive stdin or --format json requires --yes or --no"))
+			errors.New("refusing pending confirmation: non-interactive stdin or --format json requires --yes or --no"))
 	}
 
 	writeCLIPrompt(deps.stderr, pendingView)
@@ -1680,7 +1698,7 @@ func handleCLIPendingConfirmation(
 	}
 
 	ans := strings.ToLower(strings.TrimSpace(line))
-	if pending.HasPDBBlocker {
+	if kind == engine.ConfirmKindPatch && pending.HasPDBBlocker {
 		if ans == "f" || ans == "force" {
 			return approveAndRender(true, "force-approved via interactive prompt")
 		}
@@ -1697,21 +1715,41 @@ func writeCLIPrompt(w io.Writer, view *engine.ViewSpec) {
 		return
 	}
 	pending := view.PendingConfirmation
-	_, _ = fmt.Fprintf(w, "\nPending Patch Confirmation: %s (context=%s)\n", pending.Target.FQN(), pending.Context)
-	if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
-		_, _ = fmt.Fprintf(w, "%s\n", view.DiffPreview.UnifiedDiff)
-	}
-	if warnings := viewPDBWarnings(view); len(warnings) > 0 {
-		_, _ = fmt.Fprintln(w, "PDB Warnings:")
-		for _, warn := range warnings {
-			_, _ = fmt.Fprintf(w, "- %s\n", sanitizeCLIStatus(warn))
-		}
-	}
-	if pending.HasPDBBlocker {
-		_, _ = fmt.Fprintf(w, "PDB blocker active! Plain 'y' rejects. Force-apply patch to %s? [f/N]: ", pending.Target.FQN())
+	switch engine.NormalizeConfirmationKind(pending.Kind) {
+	case engine.ConfirmKindLocalCommand:
+		_, _ = fmt.Fprintf(w, "\nPending Local Command Confirmation (context=%s, timeout=%ds)\n", sanitizeCLIStatus(pending.Context), max(pending.TimeoutSeconds, 1))
+		_, _ = fmt.Fprintf(w, "Command: %s\n", sanitizeCLIStatus(pending.CommandPreview))
+		_, _ = fmt.Fprint(w, "Run local command? [y/N]: ")
 		return
+	case engine.ConfirmKindMCPCall:
+		_, _ = fmt.Fprintf(w, "\nPending GCP MCP Confirmation: %s/%s (context=%s, project=%s)\n",
+			sanitizeCLIStatus(pending.MCPServer), sanitizeCLIStatus(pending.MCPTool),
+			sanitizeCLIStatus(pending.Context), sanitizeCLIStatus(pending.GCPProject))
+		if pending.MCPEndpoint != "" {
+			_, _ = fmt.Fprintf(w, "Endpoint: %s\n", sanitizeCLIStatus(pending.MCPEndpoint))
+		}
+		if strings.TrimSpace(pending.ArgsSummary) != "" {
+			_, _ = fmt.Fprintf(w, "Arguments:\n%s\n", sanitizeCLIStatus(pending.ArgsSummary))
+		}
+		_, _ = fmt.Fprintf(w, "Execute GCP MCP tool %s/%s? [y/N]: ", sanitizeCLIStatus(pending.MCPServer), sanitizeCLIStatus(pending.MCPTool))
+		return
+	default:
+		_, _ = fmt.Fprintf(w, "\nPending Patch Confirmation: %s (context=%s)\n", pending.Target.FQN(), pending.Context)
+		if view.DiffPreview != nil && view.DiffPreview.UnifiedDiff != "" {
+			_, _ = fmt.Fprintf(w, "%s\n", view.DiffPreview.UnifiedDiff)
+		}
+		if warnings := viewPDBWarnings(view); len(warnings) > 0 {
+			_, _ = fmt.Fprintln(w, "PDB Warnings:")
+			for _, warn := range warnings {
+				_, _ = fmt.Fprintf(w, "- %s\n", sanitizeCLIStatus(warn))
+			}
+		}
+		if pending.HasPDBBlocker {
+			_, _ = fmt.Fprintf(w, "PDB blocker active! Plain 'y' rejects. Force-apply patch to %s? [f/N]: ", pending.Target.FQN())
+			return
+		}
+		_, _ = fmt.Fprintf(w, "Apply patch to %s? [y/N]: ", pending.Target.FQN())
 	}
-	_, _ = fmt.Fprintf(w, "Apply patch to %s? [y/N]: ", pending.Target.FQN())
 }
 
 func checkConfirmExitError(view *engine.ViewSpec, approved bool) error {
@@ -1722,9 +1760,11 @@ func checkConfirmExitError(view *engine.ViewSpec, approved bool) error {
 	case "conflict":
 		return fmt.Errorf("patch not applied: resourceVersion conflict (audit=%s)", view.AuditID)
 	case "denied":
-		return fmt.Errorf("patch denied by policy or PDB guard (audit=%s)", view.AuditID)
+		return fmt.Errorf("action denied by policy or guard (audit=%s)", view.AuditID)
 	case "invalidated":
 		return fmt.Errorf("pending confirmation invalidated (audit=%s)", view.AuditID)
+	case "error":
+		return fmt.Errorf("confirmed action execution failed (audit=%s)", view.AuditID)
 	case "applied":
 		if view.Rollout != nil && (view.Rollout.State == "degraded" || view.Rollout.State == "timed-out") {
 			return fmt.Errorf("patch applied (audit=%s) but rollout %s: %s", view.AuditID, view.Rollout.State, view.Rollout.Message)
@@ -1732,7 +1772,7 @@ func checkConfirmExitError(view *engine.ViewSpec, approved bool) error {
 		return nil
 	case "rejected":
 		if approved {
-			return fmt.Errorf("patch rejected (audit=%s)", view.AuditID)
+			return fmt.Errorf("action rejected (audit=%s)", view.AuditID)
 		}
 		return nil
 	default:

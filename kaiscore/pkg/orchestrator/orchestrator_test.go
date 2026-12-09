@@ -4385,3 +4385,75 @@ func TestOrchestratorViewSpecSubModesAcrossTier0AndAITurns(t *testing.T) {
 		}
 	}
 }
+
+// CI-3 (Orchestrator half): Verify kind-aware fallback titles for local-command and mcp-call
+// and :policy switch invalidation.
+func TestConfirmKindAwareTitlesNarrativesAndTUIStatusStrings(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	reader := newTestFixtureReader("prod")
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, nil)
+	agentStub := &stubConfirmAgentForSession{}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         reader,
+		DeepAgent:      agentStub,
+		PolicyGate:     gate,
+		ClusterContext: "gke_proj-a_us-central1_c1",
+	})
+
+	// 1. Local command pending fallback title (when CapturedView is nil).
+	agentStub.result = &engine.DeepAnalysisResult{
+		Narrative: "Ready to run command.",
+		Provider:  engine.ProviderGemini,
+		Model:     "gemini-3.8-flash",
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:             "conf-cli-1",
+			Kind:           engine.ConfirmKindLocalCommand,
+			Context:        "gke_proj-a_us-central1_c1",
+			Target:         engine.ResourceRef{Resource: "local-command", Namespace: "prod", Name: "kubectl"},
+			CommandPreview: "kubectl --context=gke_proj-a_us-central1_c1 rollout restart deploy/api -n prod",
+			TimeoutSeconds: 15,
+		},
+	}
+	vCLI, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "restart api"}, nil)
+	if err != nil {
+		t.Fatalf("NL local-command: %v", err)
+	}
+	if vCLI.ConfirmKind != engine.ConfirmKindLocalCommand || !strings.Contains(vCLI.Title, "Confirm Local Command: kubectl") {
+		t.Errorf("local-command fallback view = (kind=%q, title=%q), want ConfirmKindLocalCommand + 'Confirm Local Command: kubectl'", vCLI.ConfirmKind, vCLI.Title)
+	}
+
+	// 2. GCP MCP call pending fallback title.
+	agentStub.result = &engine.DeepAnalysisResult{
+		Narrative: "Ready to resize node pool.",
+		Provider:  engine.ProviderGemini,
+		Model:     "gemini-3.8-flash",
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:          "conf-mcp-1",
+			Kind:        engine.ConfirmKindMCPCall,
+			Context:     "gke_proj-a_us-central1_c1",
+			Target:      engine.ResourceRef{Resource: "mcp-call", Name: "gcp_gke/resize_node_pool"},
+			MCPServer:   "gcp_gke",
+			MCPEndpoint: "https://container.googleapis.com/mcp",
+			MCPTool:     "resize_node_pool",
+			GCPProject:  "proj-a",
+			ArgsSummary: `{"nodeCount":4}`,
+		},
+	}
+	vMCP, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "resize pool"}, nil)
+	if err != nil {
+		t.Fatalf("NL mcp-call: %v", err)
+	}
+	if vMCP.ConfirmKind != engine.ConfirmKindMCPCall || !strings.Contains(vMCP.Title, "Confirm GCP MCP Tool: gcp_gke/resize_node_pool") {
+		t.Errorf("mcp-call fallback view = (kind=%q, title=%q), want ConfirmKindMCPCall + 'Confirm GCP MCP Tool: gcp_gke/resize_node_pool'", vMCP.ConfirmKind, vMCP.Title)
+	}
+
+	// 3. :policy observe invalidates pending confirmation.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":policy observe"}, nil); err != nil {
+		t.Fatalf(":policy observe: %v", err)
+	}
+	if agentStub.invalidatedWith != "policy-changed" {
+		t.Errorf(":policy observe invalidation reason = %q, want policy-changed", agentStub.invalidatedWith)
+	}
+}

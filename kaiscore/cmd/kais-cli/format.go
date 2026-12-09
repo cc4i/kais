@@ -182,6 +182,30 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		renderAlignedCLITable(ew, view.Columns, view.Rows, activeSortSpec(view))
 	}
 
+	if pc := view.PendingConfirmation; pc != nil {
+		switch engine.NormalizeConfirmationKind(pc.Kind) {
+		case engine.ConfirmKindLocalCommand:
+			if pc.CommandPreview != "" {
+				ew.printf("Command: %s\n", pc.CommandPreview)
+			}
+			if pc.TimeoutSeconds > 0 {
+				ew.printf("Timeout: %ds\n", pc.TimeoutSeconds)
+			}
+		case engine.ConfirmKindMCPCall:
+			if pc.MCPServer != "" || pc.MCPTool != "" {
+				ew.printf("MCP Tool: %s/%s\n", pc.MCPServer, pc.MCPTool)
+			}
+			if pc.MCPEndpoint != "" {
+				ew.printf("Endpoint: %s\n", pc.MCPEndpoint)
+			}
+			if pc.GCPProject != "" {
+				ew.printf("Project: %s\n", pc.GCPProject)
+			}
+			if pc.ArgsSummary != "" {
+				ew.printf("Arguments:\n%s\n", pc.ArgsSummary)
+			}
+		}
+	}
 	if view.ConfirmOutcome != "" {
 		ew.printf("Outcome: %s\n", view.ConfirmOutcome)
 	}
@@ -433,6 +457,30 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 		}
 		ew.println()
 	}
+	if pc := view.PendingConfirmation; pc != nil {
+		switch engine.NormalizeConfirmationKind(pc.Kind) {
+		case engine.ConfirmKindLocalCommand:
+			if pc.CommandPreview != "" {
+				ew.printf("**Command**: `%s`\n\n", pc.CommandPreview)
+			}
+			if pc.TimeoutSeconds > 0 {
+				ew.printf("**Timeout**: `%ds`\n\n", pc.TimeoutSeconds)
+			}
+		case engine.ConfirmKindMCPCall:
+			if pc.MCPServer != "" || pc.MCPTool != "" {
+				ew.printf("**MCP Tool**: `%s/%s`\n\n", pc.MCPServer, pc.MCPTool)
+			}
+			if pc.MCPEndpoint != "" {
+				ew.printf("**Endpoint**: `%s`\n\n", pc.MCPEndpoint)
+			}
+			if pc.GCPProject != "" {
+				ew.printf("**Project**: `%s`\n\n", pc.GCPProject)
+			}
+			if pc.ArgsSummary != "" {
+				ew.printf("**Arguments**:\n```json\n%s\n```\n\n", pc.ArgsSummary)
+			}
+		}
+	}
 	if view.ConfirmOutcome != "" {
 		ew.printf("**Outcome**: `%s`\n\n", view.ConfirmOutcome)
 	}
@@ -536,6 +584,12 @@ func viewPDBWarnings(view *engine.ViewSpec) []string {
 
 func viewUndoCommand(view *engine.ViewSpec) string {
 	if view == nil {
+		return ""
+	}
+	if engine.NormalizeConfirmationKind(view.ConfirmKind) != engine.ConfirmKindPatch {
+		return ""
+	}
+	if view.PendingConfirmation != nil && engine.NormalizeConfirmationKind(view.PendingConfirmation.Kind) != engine.ConfirmKindPatch {
 		return ""
 	}
 	for _, ch := range view.Chips {

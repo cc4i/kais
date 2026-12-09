@@ -62,9 +62,16 @@ type rawConfig struct {
 	Redaction   rawRedactionConfig   `yaml:"redaction"`
 	AI          rawAIConfig          `yaml:"ai"`
 	MCP         rawMCPConfig         `yaml:"mcp"`
+	LocalExec   rawLocalExecConfig   `yaml:"localExec"`
 	K9sFallback rawK9sFallbackConfig `yaml:"k9sFallback"`
 	UI          rawUIConfig          `yaml:"ui"`
 	Remote      rawRemoteConfig      `yaml:"remote"`
+}
+
+type rawLocalExecConfig struct {
+	Enabled         *bool    `yaml:"enabled"`
+	AllowedBinaries []string `yaml:"allowedBinaries"`
+	TimeoutSeconds  *int     `yaml:"timeoutSeconds"`
 }
 
 type rawUIConfig struct {
@@ -100,7 +107,15 @@ type rawRemoteContextConfig struct {
 
 type rawMCPConfig struct {
 	DeveloperKnowledge rawDevKnowledgeConfig `yaml:"developerKnowledge"`
+	GCP                rawGCPMCPConfig       `yaml:"gcp"`
 	Servers            []rawMCPServerConfig  `yaml:"servers"`
+}
+
+type rawGCPMCPConfig struct {
+	Mode           string   `yaml:"mode"`
+	Project        string   `yaml:"project"`
+	Services       []string `yaml:"services"`
+	TimeoutSeconds *int     `yaml:"timeoutSeconds"`
 }
 
 type rawDevKnowledgeConfig struct {
@@ -226,6 +241,16 @@ func defaultConfig() *Config {
 				Endpoint:  DefaultDeveloperKnowledgeMCPEndpoint,
 				APIKeyEnv: DefaultDeveloperKnowledgeAPIKeyEnv,
 			},
+			GCP: GCPMCPConfig{
+				Mode:           GCPMCPModeAuto,
+				Services:       DefaultGCPMCPServices(),
+				TimeoutSeconds: DefaultMCPTimeoutSeconds,
+			},
+		},
+		LocalExec: LocalExecConfig{
+			Enabled:         true,
+			AllowedBinaries: DefaultLocalExecAllowedBinaries(),
+			TimeoutSeconds:  DefaultLocalExecTimeoutSeconds,
 		},
 		K9sFallback: K9sFallbackConfig{
 			Enabled: true,
@@ -325,6 +350,64 @@ func parseAndValidateYAML(data []byte, cfg *Config) error {
 	if strings.TrimSpace(raw.MCP.DeveloperKnowledge.APIKeyEnv) != "" {
 		cfg.MCP.DeveloperKnowledge.APIKeyEnv = strings.TrimSpace(raw.MCP.DeveloperKnowledge.APIKeyEnv)
 	}
+	if mode := strings.ToLower(strings.TrimSpace(raw.MCP.GCP.Mode)); mode != "" {
+		switch mode {
+		case GCPMCPModeAuto, GCPMCPModeEnabled, GCPMCPModeDisabled:
+			cfg.MCP.GCP.Mode = mode
+		default:
+			return &ValidationError{Field: "mcp.gcp.mode", Message: fmt.Sprintf("unsupported mode %q", raw.MCP.GCP.Mode)}
+		}
+	}
+	if proj := strings.TrimSpace(raw.MCP.GCP.Project); proj != "" {
+		cfg.MCP.GCP.Project = proj
+	}
+	if raw.MCP.GCP.Services != nil {
+		svcs := make([]string, 0, len(raw.MCP.GCP.Services))
+		seen := make(map[string]struct{}, len(raw.MCP.GCP.Services))
+		for _, s := range raw.MCP.GCP.Services {
+			clean := strings.ToLower(strings.TrimSpace(s))
+			if clean == "" {
+				continue
+			}
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			seen[clean] = struct{}{}
+			svcs = append(svcs, clean)
+		}
+		cfg.MCP.GCP.Services = svcs
+	}
+	if raw.MCP.GCP.TimeoutSeconds != nil {
+		if *raw.MCP.GCP.TimeoutSeconds < 1 || *raw.MCP.GCP.TimeoutSeconds > 60 {
+			return &ValidationError{Field: "mcp.gcp.timeoutSeconds", Message: "must be between 1 and 60"}
+		}
+		cfg.MCP.GCP.TimeoutSeconds = *raw.MCP.GCP.TimeoutSeconds
+	}
+	if raw.LocalExec.Enabled != nil {
+		cfg.LocalExec.Enabled = *raw.LocalExec.Enabled
+	}
+	if raw.LocalExec.AllowedBinaries != nil {
+		bins := make([]string, 0, len(raw.LocalExec.AllowedBinaries))
+		seen := make(map[string]struct{}, len(raw.LocalExec.AllowedBinaries))
+		for _, b := range raw.LocalExec.AllowedBinaries {
+			clean := strings.ToLower(strings.TrimSpace(b))
+			if clean == "" {
+				continue
+			}
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			seen[clean] = struct{}{}
+			bins = append(bins, clean)
+		}
+		cfg.LocalExec.AllowedBinaries = bins
+	}
+	if raw.LocalExec.TimeoutSeconds != nil {
+		if *raw.LocalExec.TimeoutSeconds < 1 || *raw.LocalExec.TimeoutSeconds > 60 {
+			return &ValidationError{Field: "localExec.timeoutSeconds", Message: "must be between 1 and 60"}
+		}
+		cfg.LocalExec.TimeoutSeconds = *raw.LocalExec.TimeoutSeconds
+	}
 	if len(raw.MCP.Servers) > 0 {
 		servers, err := parseAndValidateMCPServers(raw.MCP.Servers, cfg.AI.Profiles, cfg.MCP.DeveloperKnowledge.APIKeyEnv)
 		if err != nil {
@@ -370,8 +453,8 @@ func parseAndValidateMCPServers(rawServers []rawMCPServerConfig, profiles map[st
 		if sanitized == "" {
 			return nil, &ValidationError{Field: prefix + ".name", Message: "server name sanitizes to empty identifier"}
 		}
-		if sanitized == "devknowledge" {
-			return nil, &ValidationError{Field: prefix + ".name", Message: `server name "devknowledge" is reserved`}
+		if IsReservedMCPServerName(sanitized) {
+			return nil, &ValidationError{Field: prefix + ".name", Message: fmt.Sprintf("server name %q is reserved", sanitized)}
 		}
 		if _, dup := seenNames[sanitized]; dup {
 			return nil, &ValidationError{Field: prefix + ".name", Message: fmt.Sprintf("duplicate sanitized server name %q", sanitized)}

@@ -43,9 +43,9 @@ type Options struct {
 	Timeout               time.Duration
 }
 
-// Run executes the 9 canonical bounded read-only pre-flight checks in order
+// Run executes the 10 canonical bounded read-only pre-flight checks in order
 // (config, kubeconfig, cluster-access, metrics-server, kubelet-proxy, ai-profiles,
-// mcp-servers, skills, accelerators) and scrubs every summary and hint against secrets and URL credentials.
+// mcp-servers, skills, accelerators, local-cli) and scrubs every summary and hint against secrets and URL credentials.
 func Run(ctx context.Context, opts Options) *engine.DoctorReport {
 	if ctx == nil {
 		ctx = context.Background()
@@ -59,7 +59,7 @@ func Run(ctx context.Context, opts Options) *engine.DoctorReport {
 
 	rep := &engine.DoctorReport{
 		GeneratedAt: time.Now().UTC(),
-		Checks:      make([]engine.DoctorCheck, 0, 9),
+		Checks:      make([]engine.DoctorCheck, 0, 10),
 	}
 
 	// 1. config
@@ -75,7 +75,7 @@ func Run(ctx context.Context, opts Options) *engine.DoctorReport {
 	exactSecrets := collectDoctorSecrets(cfg, opts.APIKeys)
 
 	// 2. kubeconfig
-	reader, cleanup, kubeCheck := checkKubeconfig(opts, effectiveAirgapped)
+	reader, activeCtx, cleanup, kubeCheck := checkKubeconfig(opts, effectiveAirgapped)
 	defer cleanup()
 	rep.Checks = append(rep.Checks, kubeCheck)
 
@@ -93,13 +93,16 @@ func Run(ctx context.Context, opts Options) *engine.DoctorReport {
 	rep.Checks = append(rep.Checks, checkAIProfiles(runCtx, cfg, effectiveAirgapped, opts))
 
 	// 7. mcp-servers
-	rep.Checks = append(rep.Checks, checkMCPServers(runCtx, cfg, effectiveAirgapped, opts, scrubber))
+	rep.Checks = append(rep.Checks, checkMCPServers(runCtx, cfg, activeCtx, effectiveAirgapped, opts, scrubber))
 
 	// 8. skills
 	rep.Checks = append(rep.Checks, checkSkills(cfg, opts.ConfigDir))
 
 	// 9. accelerators
 	rep.Checks = append(rep.Checks, checkAccelerators(runCtx, reader, caps, cfg))
+
+	// 10. local-cli
+	rep.Checks = append(rep.Checks, checkLocalCLI(cfg, effectiveAirgapped))
 
 	// Final scrubbing pass across every check summary and hint.
 	for i := range rep.Checks {
@@ -169,11 +172,11 @@ func checkConfig(opts Options) (*config.Config, engine.DoctorCheck) {
 	}
 }
 
-func checkKubeconfig(opts Options, airgapped bool) (engine.ClusterReader, func(), engine.DoctorCheck) {
+func checkKubeconfig(opts Options, airgapped bool) (engine.ClusterReader, string, func(), engine.DoctorCheck) {
 	noop := func() {}
 
 	// Helper to inspect an initialized ContextManager safely without exposing server URLs/tokens/certs.
-	inspectManager := func(mgr engine.ContextManager) (engine.ClusterReader, func(), engine.DoctorCheck) {
+	inspectManager := func(mgr engine.ContextManager) (engine.ClusterReader, string, func(), engine.DoctorCheck) {
 		if ac, ok := mgr.(engine.AirgapConfigurable); ok {
 			ac.SetAirgapped(airgapped)
 		}
@@ -181,14 +184,14 @@ func checkKubeconfig(opts Options, airgapped bool) (engine.ClusterReader, func()
 		activeCtx, reader, err := mgr.Current()
 		if err != nil {
 			mgr.Close()
-			return nil, noop, engine.DoctorCheck{
+			return nil, "", noop, engine.DoctorCheck{
 				Name:    "kubeconfig",
 				Status:  engine.DoctorStatusFail,
 				Summary: err.Error(),
 				Hint:    "pass --context <name> or set current-context in kubeconfig",
 			}
 		}
-		return reader, mgr.Close, engine.DoctorCheck{
+		return reader, activeCtx, mgr.Close, engine.DoctorCheck{
 			Name:    "kubeconfig",
 			Status:  engine.DoctorStatusPass,
 			Summary: fmt.Sprintf("active context %q (%d local context(s))", activeCtx, len(contexts)),
@@ -206,7 +209,7 @@ func checkKubeconfig(opts Options, airgapped bool) (engine.ClusterReader, func()
 				if ac, ok := r.(engine.AirgapConfigurable); ok {
 					ac.SetAirgapped(airgapped)
 				}
-				return r, r.Close, engine.DoctorCheck{
+				return r, strings.TrimSpace(opts.Context), r.Close, engine.DoctorCheck{
 					Name:    "kubeconfig",
 					Status:  engine.DoctorStatusPass,
 					Summary: "cluster reader initialized (in-cluster fallback)",
@@ -220,7 +223,7 @@ func checkKubeconfig(opts Options, airgapped bool) (engine.ClusterReader, func()
 		if err != nil {
 			errMsg = err.Error()
 		}
-		return nil, noop, engine.DoctorCheck{
+		return nil, "", noop, engine.DoctorCheck{
 			Name:    "kubeconfig",
 			Status:  engine.DoctorStatusFail,
 			Summary: errMsg,
@@ -235,7 +238,7 @@ func checkKubeconfig(opts Options, airgapped bool) (engine.ClusterReader, func()
 			if err != nil {
 				errMsg = err.Error()
 			}
-			return nil, noop, engine.DoctorCheck{
+			return nil, "", noop, engine.DoctorCheck{
 				Name:    "kubeconfig",
 				Status:  engine.DoctorStatusFail,
 				Summary: errMsg,
@@ -245,11 +248,12 @@ func checkKubeconfig(opts Options, airgapped bool) (engine.ClusterReader, func()
 		if ac, ok := r.(engine.AirgapConfigurable); ok {
 			ac.SetAirgapped(airgapped)
 		}
+		ctxName := strings.TrimSpace(opts.Context)
 		summary := "cluster reader initialized"
-		if ctxName := strings.TrimSpace(opts.Context); ctxName != "" {
+		if ctxName != "" {
 			summary = fmt.Sprintf("active context %q", ctxName)
 		}
-		return r, r.Close, engine.DoctorCheck{
+		return r, ctxName, r.Close, engine.DoctorCheck{
 			Name:    "kubeconfig",
 			Status:  engine.DoctorStatusPass,
 			Summary: summary,
@@ -266,14 +270,14 @@ func checkKubeconfig(opts Options, airgapped bool) (engine.ClusterReader, func()
 			if ac, ok := r.(engine.AirgapConfigurable); ok {
 				ac.SetAirgapped(airgapped)
 			}
-			return r, r.Close, engine.DoctorCheck{
+			return r, ctxName, r.Close, engine.DoctorCheck{
 				Name:    "kubeconfig",
 				Status:  engine.DoctorStatusPass,
 				Summary: fmt.Sprintf("in-cluster configuration (%s)", ctxName),
 			}
 		}
 	}
-	return nil, noop, engine.DoctorCheck{
+	return nil, "", noop, engine.DoctorCheck{
 		Name:    "kubeconfig",
 		Status:  engine.DoctorStatusFail,
 		Summary: err.Error(),
@@ -468,7 +472,7 @@ func checkAIProfiles(ctx context.Context, cfg *config.Config, airgapped bool, op
 	}
 }
 
-func checkMCPServers(ctx context.Context, cfg *config.Config, airgapped bool, opts Options, scrubber *redact.Scrubber) engine.DoctorCheck {
+func checkMCPServers(ctx context.Context, cfg *config.Config, activeCtx string, airgapped bool, opts Options, scrubber *redact.Scrubber) engine.DoctorCheck {
 	if cfg == nil {
 		return engine.DoctorCheck{
 			Name:    "mcp-servers",
@@ -574,6 +578,25 @@ func checkMCPServers(ctx context.Context, cfg *config.Config, airgapped bool, op
 		}
 	}
 
+	// 3. Default Google Cloud Managed Remote MCP 4-pack (local-only readiness check; zero live HTTP dials).
+	gcpHint := ""
+	gcpRep := agent.CheckGCPMCPReadiness(ctx, activeCtx, cfg.MCP.GCP, airgapped, scrubber)
+	if !gcpRep.Active {
+		skipCount++
+		details = append(details, fmt.Sprintf("gcp-mcp: skip (%s)", gcpRep.SkippedReason))
+	} else if gcpRep.Project == "" {
+		warnCount++
+		gcpHint = "set mcp.gcp.project in kais.yaml or run 'gcloud config set project <id>'"
+		details = append(details, fmt.Sprintf("gcp-mcp (mode=%s): warn (no valid GCP project resolved)", gcpRep.Mode))
+	} else if !gcpRep.AuthReady {
+		warnCount++
+		gcpHint = "run 'gcloud auth application-default login' (and ensure roles/mcp.toolUser on the project)"
+		details = append(details, fmt.Sprintf("gcp-mcp (%s, %s): warn (%s)", gcpRep.Project, strings.Join(gcpRep.Services, ","), gcpRep.AuthError))
+	} else {
+		passCount++
+		details = append(details, fmt.Sprintf("gcp-mcp (%s, %s): ready (%s)", gcpRep.Project, strings.Join(gcpRep.Services, ","), gcpRep.AuthSource))
+	}
+
 	summary := strings.Join(details, "; ")
 	if summary == "" {
 		summary = "no MCP servers enabled"
@@ -594,11 +617,15 @@ func checkMCPServers(ctx context.Context, cfg *config.Config, airgapped bool, op
 			Summary: summary,
 		}
 	case warnCount > 0:
+		hint := "export unset MCP envFrom variables if required by stdio servers"
+		if gcpHint != "" {
+			hint = gcpHint
+		}
 		return engine.DoctorCheck{
 			Name:    "mcp-servers",
 			Status:  engine.DoctorStatusWarn,
 			Summary: summary,
-			Hint:    "export unset MCP envFrom variables if required by stdio servers",
+			Hint:    hint,
 		}
 	default:
 		return engine.DoctorCheck{
@@ -950,4 +977,70 @@ func scrubDoctorText(s string, scrubber *redact.Scrubber, exactSecrets []string)
 	out = strings.ReplaceAll(out, "\n", " ")
 	out = strings.ReplaceAll(out, "\x00", "")
 	return strings.TrimSpace(out)
+}
+
+func checkLocalCLI(cfg *config.Config, airgapped bool) engine.DoctorCheck {
+	if cfg == nil {
+		return engine.DoctorCheck{
+			Name:    "local-cli",
+			Status:  engine.DoctorStatusSkip,
+			Summary: "skipped (config failed to load)",
+		}
+	}
+	if !cfg.LocalExec.Enabled {
+		return engine.DoctorCheck{
+			Name:    "local-cli",
+			Status:  engine.DoctorStatusSkip,
+			Summary: "disabled in config (localExec.enabled=false)",
+		}
+	}
+	allowed := cfg.LocalExec.AllowedBinaries
+	if len(allowed) == 0 {
+		allowed = config.DefaultLocalExecAllowedBinaries()
+	}
+	var found, missing, airgapBlocked []string
+	for _, bin := range allowed {
+		b := strings.TrimSpace(bin)
+		if b == "" {
+			continue
+		}
+		if b == "gcloud" && airgapped {
+			airgapBlocked = append(airgapBlocked, "gcloud (airgap-blocked)")
+			continue
+		}
+		if _, err := exec.LookPath(b); err == nil {
+			found = append(found, b)
+		} else {
+			missing = append(missing, b)
+		}
+	}
+
+	var parts []string
+	if len(found) > 0 {
+		parts = append(parts, fmt.Sprintf("available (%d): %s", len(found), strings.Join(found, ", ")))
+	}
+	if len(missing) > 0 {
+		parts = append(parts, fmt.Sprintf("missing (%d): %s", len(missing), strings.Join(missing, ", ")))
+	}
+	if len(airgapBlocked) > 0 {
+		parts = append(parts, strings.Join(airgapBlocked, ", "))
+	}
+	summary := strings.Join(parts, "; ")
+	if summary == "" {
+		summary = "no allowlisted local CLIs configured"
+	}
+
+	if len(found) > 0 {
+		return engine.DoctorCheck{
+			Name:    "local-cli",
+			Status:  engine.DoctorStatusPass,
+			Summary: summary,
+		}
+	}
+	return engine.DoctorCheck{
+		Name:    "local-cli",
+		Status:  engine.DoctorStatusWarn,
+		Summary: summary,
+		Hint:    "install kubectl or other allowlisted CLIs on PATH to enable run_local_command",
+	}
 }

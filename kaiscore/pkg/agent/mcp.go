@@ -32,16 +32,18 @@ import (
 )
 
 const (
-	mcpProtocolVersion   = "2025-03-26"
-	mcpDiscoveryTimeout  = 5 * time.Second
-	mcpDiscoveryCooldown = 30 * time.Second
-	mcpCallTimeout       = 15 * time.Second
-	maxMCPOutputBytes    = 32 * 1024
-	maxMCPSSELineBytes   = 2 * 1024 * 1024
-	maxMCPSSETotalBytes  = 4 * 1024 * 1024
-	maxMCPListPages      = 10
-	devKnowledgeName     = "devknowledge"
-	devKnowledgeEndpoint = "https://developerknowledge.googleapis.com/mcp"
+	mcpProtocolVersion    = "2025-03-26"
+	mcpDiscoveryTimeout   = 5 * time.Second
+	mcpDiscoveryCooldown  = 30 * time.Second
+	mcpCallTimeout        = 15 * time.Second
+	maxMCPOutputBytes     = 32 * 1024
+	maxMCPToolDescBytes   = 1024
+	maxMCPToolSchemaBytes = 8 * 1024
+	maxMCPSSELineBytes    = 2 * 1024 * 1024
+	maxMCPSSETotalBytes   = 4 * 1024 * 1024
+	maxMCPListPages       = 10
+	devKnowledgeName      = "devknowledge"
+	devKnowledgeEndpoint  = "https://developerknowledge.googleapis.com/mcp"
 )
 
 type mcpServerHint struct {
@@ -110,8 +112,8 @@ func buildMCPToolsets(cfg RuntimeConfig, activeProfile engine.ModelProfile) mcpB
 			addStartupWarning("MCP server skipped: server name sanitizes to empty identifier")
 			continue
 		}
-		if sanitized == devKnowledgeName {
-			addStartupWarning(`MCP server "devknowledge" skipped: reserved server name`)
+		if config.IsReservedMCPServerName(srv.Name) || config.IsReservedMCPServerName(sanitized) {
+			addStartupWarning(fmt.Sprintf("MCP server %q skipped: reserved server name", sanitized))
 			continue
 		}
 		if _, dup := seenServers[sanitized]; dup {
@@ -557,6 +559,8 @@ type streamableMCPConfig struct {
 	isDevKnowledge bool
 	endpoint       string
 	headers        map[string]string
+	headerProvider func(ctx context.Context) (map[string]string, error)
+	toolFilter     func(mt mcpListedTool) (allow bool, wrap func(*remoteMCPTool) tool.Tool)
 	exactSecrets   []string
 	timeout        time.Duration
 	airgapped      bool
@@ -566,19 +570,20 @@ type streamableMCPConfig struct {
 }
 
 type streamableMCPToolset struct {
-	cfg      streamableMCPConfig
-	client   *http.Client
-	nextID   atomic.Int64
-	mu       sync.Mutex
-	closed   bool
-	inited   bool
-	lastFail time.Time
-	sessID   string
-	cached   []tool.Tool
-	warnings []string
-	scrubber *redact.Scrubber
-	redactor *mcpSecretRedactor
-	nowFn    func() time.Time
+	cfg              streamableMCPConfig
+	client           *http.Client
+	nextID           atomic.Int64
+	mu               sync.Mutex
+	closed           bool
+	inited           bool
+	activeSessionKey string
+	failByKey        map[string]time.Time
+	sessID           string
+	cached           []tool.Tool
+	warnings         []string
+	scrubber         *redact.Scrubber
+	redactor         *mcpSecretRedactor
+	nowFn            func() time.Time
 }
 
 func newStreamableMCPToolset(cfg streamableMCPConfig) *streamableMCPToolset {
@@ -592,18 +597,34 @@ func newStreamableMCPToolset(cfg streamableMCPConfig) *streamableMCPToolset {
 	if cfg.timeout > 60*time.Second {
 		cfg.timeout = 60 * time.Second
 	}
-	// Streamable HTTP MCP toolsets enforce read-only filtering unconditionally in Tools() and BeforeToolCallback.
+	// Streamable HTTP MCP toolsets enforce read-only filtering unconditionally in Tools() and BeforeToolCallback
+	// unless an explicit managed toolFilter is supplied (e.g. policy-coupled default GCP MCPs).
 	nowFn := cfg.now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &streamableMCPToolset{
-		cfg:      cfg,
-		client:   cloneMCPHTTPClient(cfg.httpClient, cfg.endpoint, cfg.airgapped),
-		scrubber: sc,
-		redactor: newMCPSecretRedactor(sc, cfg.exactSecrets),
-		nowFn:    nowFn,
+		cfg:       cfg,
+		client:    cloneMCPHTTPClient(cfg.httpClient, cfg.endpoint, cfg.airgapped),
+		failByKey: make(map[string]time.Time),
+		scrubber:  sc,
+		redactor:  newMCPSecretRedactor(sc, cfg.exactSecrets),
+		nowFn:     nowFn,
 	}
+}
+
+// setSessionKey switches the active (endpoint, project) cache key. When the key changes,
+// MCP-Session-Id and cached tool declarations are reset while preserving per-key failure cooldowns.
+func (ts *streamableMCPToolset) setSessionKey(key string) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.activeSessionKey == key {
+		return
+	}
+	ts.activeSessionKey = key
+	ts.sessID = ""
+	ts.inited = false
+	ts.cached = nil
 }
 
 func (ts *streamableMCPToolset) Name() string {
@@ -639,7 +660,7 @@ func (ts *streamableMCPToolset) Close() error {
 	ts.sessID = ""
 	ts.mu.Unlock()
 
-	if sessID != "" {
+	if sessID != "" && ts.cfg.headerProvider == nil {
 		delCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		if req, err := http.NewRequestWithContext(delCtx, http.MethodDelete, ts.cfg.endpoint, nil); err == nil {
@@ -666,7 +687,8 @@ func (ts *streamableMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, e
 	if ts.inited {
 		return append([]tool.Tool(nil), ts.cached...), nil
 	}
-	if !ts.lastFail.IsZero() && ts.nowFn().Sub(ts.lastFail) < mcpDiscoveryCooldown {
+	key := ts.activeSessionKey
+	if lastFail := ts.failByKey[key]; !lastFail.IsZero() && ts.nowFn().Sub(lastFail) < mcpDiscoveryCooldown {
 		return nil, nil
 	}
 
@@ -675,13 +697,13 @@ func (ts *streamableMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, e
 	defer cancel()
 
 	if err := ts.initializeLocked(discCtx); err != nil {
-		ts.lastFail = ts.nowFn()
+		ts.failByKey[key] = ts.nowFn()
 		ts.recordWarningLocked(fmt.Sprintf("MCP server %q discovery failed: %s", ts.cfg.name, err.Error()))
 		return nil, nil
 	}
 	listed, err := ts.listToolsLocked(discCtx)
 	if err != nil {
-		ts.lastFail = ts.nowFn()
+		ts.failByKey[key] = ts.nowFn()
 		ts.recordWarningLocked(fmt.Sprintf("MCP server %q tools/list failed: %s", ts.cfg.name, err.Error()))
 		return nil, nil
 	}
@@ -689,7 +711,14 @@ func (ts *streamableMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, e
 	tools := make([]tool.Tool, 0, len(listed))
 	seenExposed := make(map[string]struct{}, len(listed))
 	for _, mt := range listed {
-		if isUnsafeMCPToolForPreset(mt.Name, mt.Annotations, ts.cfg.preset) {
+		var wrapFn func(*remoteMCPTool) tool.Tool
+		if ts.cfg.toolFilter != nil {
+			var allow bool
+			allow, wrapFn = ts.cfg.toolFilter(mt)
+			if !allow {
+				continue
+			}
+		} else if isUnsafeMCPToolForPreset(mt.Name, mt.Annotations, ts.cfg.preset) {
 			continue
 		}
 		exposedName, ok := formatMCPToolName(ts.cfg.name, ts.cfg.isDevKnowledge, mt.Name)
@@ -702,10 +731,10 @@ func (ts *streamableMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, e
 		}
 		seenExposed[exposedName] = struct{}{}
 
-		cleanDesc := ts.redactor.ScrubString(mt.Description)
+		cleanDesc := truncateUTF8Bytes(redact.StripANSI(ts.redactor.ScrubString(mt.Description)), maxMCPToolDescBytes, "...")
 		var cleanSchema any
 		if mt.InputSchema != nil {
-			cleanSchema = deepScrubValue(mt.InputSchema, ts.scrubber, ts.redactor)
+			cleanSchema = capMCPToolSchema(deepScrubValue(mt.InputSchema, ts.scrubber, ts.redactor))
 		}
 		decl := &genai.FunctionDeclaration{
 			Name:        exposedName,
@@ -714,7 +743,7 @@ func (ts *streamableMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, e
 		if cleanSchema != nil {
 			decl.ParametersJsonSchema = cleanSchema
 		}
-		tools = append(tools, &remoteMCPTool{
+		baseTool := &remoteMCPTool{
 			name:        exposedName,
 			remoteName:  mt.Name,
 			preset:      ts.cfg.preset,
@@ -722,11 +751,16 @@ func (ts *streamableMCPToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, e
 			annotations: mt.Annotations,
 			decl:        decl,
 			caller:      ts,
-		})
+		}
+		if wrapFn != nil {
+			tools = append(tools, wrapFn(baseTool))
+		} else {
+			tools = append(tools, baseTool)
+		}
 	}
 	ts.cached = tools
 	ts.inited = true
-	ts.lastFail = time.Time{}
+	delete(ts.failByKey, key)
 	return append([]tool.Tool(nil), ts.cached...), nil
 }
 
@@ -938,10 +972,31 @@ func decodeMCPCallResult(raw json.RawMessage, redactor *mcpSecretRedactor) (map[
 	return map[string]any{"output": scrubAndTruncateMCPOutput(text, redactor)}, nil
 }
 
+func capMCPToolSchema(schema any) any {
+	if schema == nil {
+		return nil
+	}
+	raw, err := json.Marshal(schema)
+	if err != nil || len(raw) > maxMCPToolSchemaBytes {
+		return map[string]any{"type": "object"}
+	}
+	return schema
+}
+
 func (ts *streamableMCPToolset) applyHeaders(req *http.Request, sessID string) {
-	// Apply user/auth headers FIRST so MCP protocol framing headers always take precedence.
+	ts.applyHeadersWithDynamic(req, sessID, nil)
+}
+
+func (ts *streamableMCPToolset) applyHeadersWithDynamic(req *http.Request, sessID string, dynHeaders map[string]string) {
+	// Apply static and dynamic auth headers FIRST so MCP protocol framing headers always take precedence.
 	for k, v := range ts.cfg.headers {
 		if config.IsForbiddenMCPHeader(k) {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	for k, v := range dynHeaders {
+		if config.IsForbiddenMCPHeader(k) || hasCRLFNUL(k) || hasCRLFNUL(v) {
 			continue
 		}
 		req.Header.Set(k, v)
@@ -955,6 +1010,14 @@ func (ts *streamableMCPToolset) applyHeaders(req *http.Request, sessID string) {
 }
 
 func (ts *streamableMCPToolset) postJSONRPC(ctx context.Context, payload map[string]any, reqID int64, expectReply bool, sessID string) (json.RawMessage, string, error) {
+	var dynHeaders map[string]string
+	if ts.cfg.headerProvider != nil {
+		var hErr error
+		dynHeaders, hErr = ts.cfg.headerProvider(ctx)
+		if hErr != nil {
+			return nil, "", hErr
+		}
+	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, "", err
@@ -963,7 +1026,7 @@ func (ts *streamableMCPToolset) postJSONRPC(ctx context.Context, payload map[str
 	if err != nil {
 		return nil, "", err
 	}
-	ts.applyHeaders(req, sessID)
+	ts.applyHeadersWithDynamic(req, sessID, dynHeaders)
 
 	resp, err := ts.client.Do(req)
 	if err != nil {

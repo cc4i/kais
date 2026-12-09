@@ -27,7 +27,7 @@ const (
 
 	kopilotSkillSystemInstruction = `You have access to specialized Kubernetes SRE and cloud SKILL.md runbooks via list_skills, load_skill, and load_skill_resource.
 - Invoke load_skill only AFTER the user's symptom, workload, or technical task is clear. If a request is ambiguous or open-ended (such as "help me troubleshoot"), ask concise clarifying questions first instead of loading runbooks or running cluster scans.
-- Execute runbook steps strictly through your declared read-only diagnostic and policy-gated Kopilot tools (for example get_resource, get_pod_logs, list_resources, get_workload_perf, get_cluster_health, get_blast_radius, run_upgrade_check, get_dataplane_signals, get_network_flows, get_accelerator_signals, or propose_resource_patch / apply_resource_patch). Never assume local command-line or shell execution.`
+- Execute runbook steps strictly through your declared read-only diagnostic, MCP, and policy-gated Kopilot tools (for example get_resource, get_pod_logs, list_resources, get_workload_perf, get_cluster_health, get_blast_radius, run_upgrade_check, get_dataplane_signals, get_network_flows, get_accelerator_signals, active GCP/user MCP connectors, propose_resource_patch / apply_resource_patch, or policy-gated run_local_command for allowlisted local CLIs). Never assume unrestricted shell execution.`
 )
 
 // SkillsOptions configures optional skill bundles merged into Kopilot's ADK-Go v2 SkillToolset.

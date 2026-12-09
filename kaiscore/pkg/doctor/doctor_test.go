@@ -191,8 +191,8 @@ func TestDoctorEnforcesAirgapSkipsStdioExecAndRedactsAllSecrets(t *testing.T) {
 		Timeout:    5 * time.Second,
 	})
 
-	// 1. Canonical 9 checks in exact order.
-	wantOrder := []string{"config", "kubeconfig", "cluster-access", "metrics-server", "kubelet-proxy", "ai-profiles", "mcp-servers", "skills", "accelerators"}
+	// 1. Canonical 10 checks in exact order.
+	wantOrder := []string{"config", "kubeconfig", "cluster-access", "metrics-server", "kubelet-proxy", "ai-profiles", "mcp-servers", "skills", "accelerators", "local-cli"}
 	if len(rep.Checks) != len(wantOrder) {
 		t.Fatalf("got %d checks (%+v), want %d", len(rep.Checks), rep.Checks, len(wantOrder))
 	}
@@ -554,5 +554,121 @@ func TestDoctorAcceleratorsCheckSkipPassWarnAndAirgap(t *testing.T) {
 	}
 	if dialed.Load() != 0 {
 		t.Errorf("airgapped doctor dialed network %d times, want 0", dialed.Load())
+	}
+}
+
+func TestDoctorGCPMCPReadinessActiveCtxAmbientIsolationAndLocalCLICheck(t *testing.T) {
+	// Export ambient GOOGLE_CLOUD_PROJECT to verify non-GKE mode="auto" STILL skips with 0 dials/warnings.
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "ambient-proj-should-ignore")
+	t.Setenv(config.DefaultDeveloperKnowledgeAPIKeyEnv, "")
+	t.Setenv(config.FallbackDeveloperKnowledgeAPIKeyEnv, "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "nonexistent-adc.json"))
+
+	var dialed atomic.Int32
+	guardedHTTP := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			dialed.Add(1)
+			return nil, errors.New("doctor must perform zero live HTTP dials for local GCP MCP readiness")
+		}),
+	}
+
+	// 1. Non-GKE context + default mode="auto" -> mcp-servers skips cleanly (0 dials, not warn/fail).
+	nonGKECfg := &config.Config{
+		Policy:    config.PolicyConfig{DefaultMode: engine.PolicyObserve},
+		MCP:       config.MCPConfig{GCP: config.GCPMCPConfig{Mode: config.GCPMCPModeAuto, Services: config.DefaultGCPMCPServices()}},
+		LocalExec: config.LocalExecConfig{Enabled: false},
+	}
+	repNonGKE := doctor.Run(context.Background(), doctor.Options{
+		ConfigDir:  t.TempDir(),
+		Config:     nonGKECfg,
+		HTTPClient: guardedHTTP,
+		ContextManagerFactory: func(_, _ string) (engine.ContextManager, error) {
+			return &fakeDoctorCtxMgr{
+				ctxName: "kind-local",
+				reader:  &fakeDoctorReader{caps: &engine.ServerCapabilities{ServerVersion: "v1.34.0"}},
+			}, nil
+		},
+	})
+	if len(repNonGKE.Checks) != 10 {
+		t.Fatalf("expected 10 checks, got %d", len(repNonGKE.Checks))
+	}
+	mcpNonGKE := findCheck(t, repNonGKE, "mcp-servers")
+	if mcpNonGKE.Status != engine.DoctorStatusSkip || !strings.Contains(mcpNonGKE.Summary, "gcp-mcp: skip") {
+		t.Errorf("non-GKE mcp-servers = (%q, %q), want skip with gcp-mcp: skip", mcpNonGKE.Status, mcpNonGKE.Summary)
+	}
+	cliDisabled := findCheck(t, repNonGKE, "local-cli")
+	if cliDisabled.Status != engine.DoctorStatusSkip {
+		t.Errorf("local-cli with enabled=false = (%q, %q), want skip", cliDisabled.Status, cliDisabled.Summary)
+	}
+
+	// 2. GKE context with valid local ADC JSON file -> mcp-servers reports ready (pass), 0 HTTP dials!
+	adcPath := filepath.Join(t.TempDir(), "adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"type":"authorized_user","client_id":"c","client_secret":"s","refresh_token":"r"}`), 0o600); err != nil {
+		t.Fatalf("write adc: %v", err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+	gkeCfg := &config.Config{
+		Policy:    config.PolicyConfig{DefaultMode: engine.PolicyObserve},
+		MCP:       config.MCPConfig{GCP: config.GCPMCPConfig{Mode: config.GCPMCPModeAuto, Services: config.DefaultGCPMCPServices()}},
+		LocalExec: config.LocalExecConfig{Enabled: true, AllowedBinaries: config.DefaultLocalExecAllowedBinaries()},
+	}
+	repGKE := doctor.Run(context.Background(), doctor.Options{
+		ConfigDir:  t.TempDir(),
+		Config:     gkeCfg,
+		HTTPClient: guardedHTTP,
+		ContextManagerFactory: func(_, _ string) (engine.ContextManager, error) {
+			return &fakeDoctorCtxMgr{
+				ctxName: "gke_prod-fleet-1_us-central1_primary",
+				reader:  &fakeDoctorReader{caps: &engine.ServerCapabilities{ServerVersion: "v1.34.0"}},
+			}, nil
+		},
+	})
+	mcpGKE := findCheck(t, repGKE, "mcp-servers")
+	if mcpGKE.Status != engine.DoctorStatusPass || !strings.Contains(mcpGKE.Summary, "prod-fleet-1") || !strings.Contains(mcpGKE.Summary, "ready") {
+		t.Errorf("GKE mcp-servers with ADC = (%q, %q), want pass with prod-fleet-1 ready", mcpGKE.Status, mcpGKE.Summary)
+	}
+
+	// 3. GKE context with empty PATH (no gcloud, no local CLIs) + missing ADC ->
+	// mcp-servers reports WARN (not fail), local-cli reports WARN (never fail), airgap annotates gcloud!
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "missing.json"))
+	t.Setenv("PATH", t.TempDir())
+	repMissing := doctor.Run(context.Background(), doctor.Options{
+		ConfigDir:  t.TempDir(),
+		Config:     gkeCfg,
+		HTTPClient: guardedHTTP,
+		ContextManagerFactory: func(_, _ string) (engine.ContextManager, error) {
+			return &fakeDoctorCtxMgr{
+				ctxName: "gke_prod-fleet-1_us-central1_primary",
+				reader:  &fakeDoctorReader{caps: &engine.ServerCapabilities{ServerVersion: "v1.34.0"}},
+			}, nil
+		},
+	})
+	mcpMissing := findCheck(t, repMissing, "mcp-servers")
+	if mcpMissing.Status != engine.DoctorStatusWarn {
+		t.Errorf("GKE mcp-servers missing auth in auto = (%q, %q), want warn (not fail)", mcpMissing.Status, mcpMissing.Summary)
+	}
+	cliMissing := findCheck(t, repMissing, "local-cli")
+	if cliMissing.Status != engine.DoctorStatusWarn {
+		t.Errorf("local-cli with 0 binaries on PATH = (%q, %q), want warn (never fail)", cliMissing.Status, cliMissing.Summary)
+	}
+
+	// Airgapped local-cli annotates gcloud as airgap-blocked.
+	repAir := doctor.Run(context.Background(), doctor.Options{
+		ConfigDir:  t.TempDir(),
+		Airgapped:  true,
+		Config:     gkeCfg,
+		HTTPClient: guardedHTTP,
+		ReaderFactory: func(_, _ string) (engine.ClusterReader, error) {
+			return &fakeDoctorReader{caps: &engine.ServerCapabilities{ServerVersion: "v1.34.0"}}, nil
+		},
+	})
+	cliAir := findCheck(t, repAir, "local-cli")
+	if !strings.Contains(cliAir.Summary, "gcloud (airgap-blocked)") {
+		t.Errorf("airgapped local-cli summary missing gcloud airgap note: %q", cliAir.Summary)
+	}
+	if dialed.Load() != 0 {
+		t.Errorf("local GCP doctor checks made %d HTTP dials, want 0", dialed.Load())
 	}
 }

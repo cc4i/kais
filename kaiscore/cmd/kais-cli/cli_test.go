@@ -21,8 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
+	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 )
 
@@ -2456,7 +2458,7 @@ func TestCLIInitDoctorFlagInheritanceFormattingExitCodeAndFakeFactories(t *testi
 		t.Fatalf("factoryCalls=%d probeCalls=%d, want 1 and 1", factoryCalls.Load(), probeCalls.Load())
 	}
 	var rep engine.DoctorReport
-	if err := json.Unmarshal(docOut.Bytes(), &rep); err != nil || len(rep.Checks) != 9 || rep.HasFailures() {
+	if err := json.Unmarshal(docOut.Bytes(), &rep); err != nil || len(rep.Checks) != 10 || rep.HasFailures() {
 		t.Fatalf("unexpected healthy CLI doctor report: err=%v rep=%+v", err, rep)
 	}
 
@@ -2575,3 +2577,137 @@ func TestCLIPerfRendersNAInTableAndMarkdownWhenUnavailable(t *testing.T) {
 		t.Errorf("perf markdown should render CFS Throttle and Memory Headroom as n/a:\n%s", mdBuf.String())
 	}
 }
+
+// R2-I2 + CLI kind-aware confirmation prompt, --yes -n fail-closed, error non-zero exit,
+// rejected exit 0, and :undo suppression on non-patch kinds.
+func TestCLIConfirmYesNamespaceFailsClosedWhenLocalCommandOmitsNamespace(t *testing.T) {
+	t.Parallel()
+
+	// 1. writeCLIPrompt renders local-command and mcp-call previews cleanly.
+	var cliPromptBuf bytes.Buffer
+	writeCLIPrompt(&cliPromptBuf, &engine.ViewSpec{
+		ConfirmKind: engine.ConfirmKindLocalCommand,
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:             "c-cli-1",
+			Kind:           engine.ConfirmKindLocalCommand,
+			Context:        "gke_proj_us-central1_c1",
+			CommandPreview: "kubectl --context=gke_proj_us-central1_c1 rollout restart deploy/api -n prod",
+			TimeoutSeconds: 15,
+		},
+	})
+	if !strings.Contains(cliPromptBuf.String(), "Pending Local Command Confirmation") || !strings.Contains(cliPromptBuf.String(), "Run local command? [y/N]:") {
+		t.Errorf("unexpected local-command prompt: %q", cliPromptBuf.String())
+	}
+
+	var mcpPromptBuf bytes.Buffer
+	writeCLIPrompt(&mcpPromptBuf, &engine.ViewSpec{
+		ConfirmKind: engine.ConfirmKindMCPCall,
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:          "c-mcp-1",
+			Kind:        engine.ConfirmKindMCPCall,
+			Context:     "gke_proj_us-central1_c1",
+			MCPServer:   "gcp_gke",
+			MCPEndpoint: "https://container.googleapis.com/mcp",
+			MCPTool:     "resize_node_pool",
+			GCPProject:  "proj",
+			ArgsSummary: `{"nodeCount":4}`,
+		},
+	})
+	if !strings.Contains(mcpPromptBuf.String(), "Pending GCP MCP Confirmation: gcp_gke/resize_node_pool") || !strings.Contains(mcpPromptBuf.String(), "Execute GCP MCP tool gcp_gke/resize_node_pool? [y/N]:") {
+		t.Errorf("unexpected mcp-call prompt: %q", mcpPromptBuf.String())
+	}
+
+	// 2. checkConfirmExitError: "error" returns non-nil error; "rejected" (approved=false) returns nil (exit 0).
+	if err := checkConfirmExitError(&engine.ViewSpec{ConfirmKind: engine.ConfirmKindLocalCommand, ConfirmOutcome: "error", AuditID: "aud-e1"}, true); err == nil {
+		t.Errorf("ConfirmOutcome=error must return non-nil exit error")
+	}
+	if err := checkConfirmExitError(&engine.ViewSpec{ConfirmKind: engine.ConfirmKindLocalCommand, ConfirmOutcome: "rejected", AuditID: "aud-r1"}, false); err != nil {
+		t.Errorf("ConfirmOutcome=rejected (approved=false) must exit 0, got %v", err)
+	}
+
+	// 3. viewUndoCommand suppresses :undo on non-patch outcomes while preserving it on patch.
+	if got := viewUndoCommand(&engine.ViewSpec{ConfirmKind: engine.ConfirmKindLocalCommand, ConfirmOutcome: "applied", AuditID: "aud-cli-1"}); got != "" {
+		t.Errorf("local-command must suppress :undo hint, got %q", got)
+	}
+	if got := viewUndoCommand(&engine.ViewSpec{ConfirmKind: engine.ConfirmKindMCPCall, ConfirmOutcome: "applied", AuditID: "aud-mcp-1"}); got != "" {
+		t.Errorf("mcp-call must suppress :undo hint, got %q", got)
+	}
+	if got := viewUndoCommand(&engine.ViewSpec{ConfirmKind: engine.ConfirmKindPatch, ConfirmOutcome: "applied", AuditID: "aud-patch-1"}); got != ":undo aud-patch-1 --dry-run" {
+		t.Errorf("patch undo hint = %q, want :undo aud-patch-1 --dry-run", got)
+	}
+
+	// 4. R2-I2: handleCLIPendingConfirmation with --yes and -n prod MUST fail closed when local-command omitted -n (empty Target.Namespace).
+	var approvedSeen atomic.Bool
+	confirmStub := &cliStubConfirmAgent{
+		onConfirm: func(_ context.Context, _ string, dec engine.ConfirmationDecision) (*engine.DeepAnalysisResult, error) {
+			if dec.Approved {
+				approvedSeen.Store(true)
+			}
+			return &engine.DeepAnalysisResult{
+				ConfirmOutcome: "rejected",
+				AuditID:        "aud-rej-ns",
+				CapturedView: &engine.ViewSpec{
+					Kind:           engine.ViewDiffConfirmation,
+					ConfirmKind:    engine.ConfirmKindLocalCommand,
+					ConfirmOutcome: "rejected",
+					AuditID:        "aud-rej-ns",
+				},
+			}, nil
+		},
+	}
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, nil)
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         newCLIFixture(),
+		DeepAgent:      confirmStub,
+		PolicyGate:     gate,
+		ClusterContext: "gke_proj_us-central1_c1",
+	})
+	var outBuf, errBuf bytes.Buffer
+	pendingNoNS := &engine.ViewSpec{
+		Kind:        engine.ViewDiffConfirmation,
+		ConfirmKind: engine.ConfirmKindLocalCommand,
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:             "conf-no-ns",
+			Kind:           engine.ConfirmKindLocalCommand,
+			Context:        "gke_proj_us-central1_c1",
+			Target:         engine.ResourceRef{Resource: "local-command", Namespace: "", Name: "kubectl"},
+			CommandPreview: "kubectl --context=gke_proj_us-central1_c1 cordon node-1",
+			TimeoutSeconds: 15,
+		},
+	}
+	err := handleCLIPendingConfirmation(
+		context.Background(),
+		orch,
+		cliDeps{stdin: strings.NewReader(""), stdout: &outBuf, stderr: &errBuf},
+		globalFlags{namespace: "prod", format: "table"},
+		"gke_proj_us-central1_c1",
+		pendingNoNS,
+		hitlFlags{yes: true},
+		false,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "does not match requested namespace") {
+		t.Fatalf("R2-I2: --yes -n prod must fail closed when local-command omits namespace, got err=%v", err)
+	}
+	if approvedSeen.Load() {
+		t.Fatalf("R2-I2: handleCLIPendingConfirmation approved out-of-scope local-command!")
+	}
+}
+
+type cliStubConfirmAgent struct {
+	onConfirm func(ctx context.Context, sessionID string, decision engine.ConfirmationDecision) (*engine.DeepAnalysisResult, error)
+}
+
+func (s *cliStubConfirmAgent) Analyze(context.Context, engine.DeepAnalysisRequest, func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
+	return &engine.DeepAnalysisResult{}, nil
+}
+func (s *cliStubConfirmAgent) CheckModels(context.Context) ([]engine.ModelHealth, error) {
+	return nil, nil
+}
+func (s *cliStubConfirmAgent) LastOutboundPayload() string { return "" }
+func (s *cliStubConfirmAgent) Close() error                { return nil }
+func (s *cliStubConfirmAgent) ConfirmPending(ctx context.Context, sessionID string, decision engine.ConfirmationDecision, _ func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
+	return s.onConfirm(ctx, sessionID, decision)
+}
+func (s *cliStubConfirmAgent) InvalidatePending(string) bool                        { return false }
+func (s *cliStubConfirmAgent) InvalidatePendingIfStale(string, uint64, string) bool { return false }

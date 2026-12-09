@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/rest"
 
 	"github.com/cc4i/kais/kaiscore/pkg/config"
@@ -70,18 +69,16 @@ func DebugWithRESTConfig(ctx context.Context, restCfg *rest.Config, req engine.D
 
 	ephemeralName := generateDebugContainerName()
 	secCtx := buildDebugSecurityContext(profile)
-	ec := corev1.EphemeralContainer{
-		EphemeralContainerCommon: corev1.EphemeralContainerCommon{
-			Name:                     ephemeralName,
-			Image:                    image,
-			Command:                  req.Command,
-			Stdin:                    streams.Stdin != nil,
-			StdinOnce:                streams.Stdin != nil,
-			TTY:                      true,
-			TerminationMessagePolicy: corev1.TerminationMessageReadFile,
-			SecurityContext:          secCtx,
-		},
-		TargetContainerName: strings.TrimSpace(req.TargetContainer),
+	ec := debugEphemeralContainer{
+		Name:                     ephemeralName,
+		Image:                    image,
+		Command:                  req.Command,
+		Stdin:                    streams.Stdin != nil,
+		StdinOnce:                streams.Stdin != nil,
+		TTY:                      true,
+		TerminationMessagePolicy: "File",
+		SecurityContext:          secCtx,
+		TargetContainerName:      strings.TrimSpace(req.TargetContainer),
 	}
 
 	if err := patchEphemeralContainer(ctx, httpClient, restCfg.Host, req.Namespace, req.Pod, ec, scrubber); err != nil {
@@ -140,37 +137,66 @@ func validateDebugRequest(req engine.DebugRequest, defaultImage string) (image, 
 	return image, profile, nil
 }
 
-func buildDebugSecurityContext(profile string) *corev1.SecurityContext {
+type debugEphemeralContainer struct {
+	Name                     string                `json:"name"`
+	Image                    string                `json:"image,omitempty"`
+	Command                  []string              `json:"command,omitempty"`
+	Stdin                    bool                  `json:"stdin,omitempty"`
+	StdinOnce                bool                  `json:"stdinOnce,omitempty"`
+	TTY                      bool                  `json:"tty,omitempty"`
+	TerminationMessagePolicy string                `json:"terminationMessagePolicy,omitempty"`
+	SecurityContext          *debugSecurityContext `json:"securityContext,omitempty"`
+	TargetContainerName      string                `json:"targetContainerName,omitempty"`
+}
+
+type debugSecurityContext struct {
+	Privileged               *bool               `json:"privileged,omitempty"`
+	AllowPrivilegeEscalation *bool               `json:"allowPrivilegeEscalation,omitempty"`
+	RunAsNonRoot             *bool               `json:"runAsNonRoot,omitempty"`
+	Capabilities             *debugCapabilities  `json:"capabilities,omitempty"`
+	SeccompProfile           *debugSeccompTarget `json:"seccompProfile,omitempty"`
+}
+
+type debugCapabilities struct {
+	Add  []string `json:"add,omitempty"`
+	Drop []string `json:"drop,omitempty"`
+}
+
+type debugSeccompTarget struct {
+	Type string `json:"type"`
+}
+
+func buildDebugSecurityContext(profile string) *debugSecurityContext {
 	f := false
 	t := true
 	switch profile {
 	case "netadmin":
-		return &corev1.SecurityContext{
+		return &debugSecurityContext{
 			Privileged:               &f,
 			AllowPrivilegeEscalation: &f,
-			Capabilities: &corev1.Capabilities{
-				Drop: []corev1.Capability{"ALL"},
-				Add:  []corev1.Capability{"NET_ADMIN", "NET_RAW"},
+			Capabilities: &debugCapabilities{
+				Drop: []string{"ALL"},
+				Add:  []string{"NET_ADMIN", "NET_RAW"},
 			},
 		}
 	case "general":
-		return &corev1.SecurityContext{
+		return &debugSecurityContext{
 			Privileged:               &f,
 			AllowPrivilegeEscalation: &f,
-			Capabilities: &corev1.Capabilities{
-				Drop: []corev1.Capability{"ALL"},
+			Capabilities: &debugCapabilities{
+				Drop: []string{"ALL"},
 			},
 		}
 	default: // "restricted"
-		return &corev1.SecurityContext{
+		return &debugSecurityContext{
 			Privileged:               &f,
 			AllowPrivilegeEscalation: &f,
 			RunAsNonRoot:             &t,
-			Capabilities: &corev1.Capabilities{
-				Drop: []corev1.Capability{"ALL"},
+			Capabilities: &debugCapabilities{
+				Drop: []string{"ALL"},
 			},
-			SeccompProfile: &corev1.SeccompProfile{
-				Type: corev1.SeccompProfileTypeRuntimeDefault,
+			SeccompProfile: &debugSeccompTarget{
+				Type: "RuntimeDefault",
 			},
 		}
 	}
@@ -184,16 +210,16 @@ func generateDebugContainerName() string {
 	return "kais-debug-" + hex.EncodeToString(b[:])
 }
 
-func patchEphemeralContainer(ctx context.Context, client *http.Client, host, ns, pod string, ec corev1.EphemeralContainer, scrubber *redact.Scrubber) error {
+func patchEphemeralContainer(ctx context.Context, client *http.Client, host, ns, pod string, ec debugEphemeralContainer, scrubber *redact.Scrubber) error {
 	base := normalizeBaseHost(host)
 	endpoint := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s/ephemeralcontainers", base, url.PathEscape(strings.TrimSpace(ns)), url.PathEscape(strings.TrimSpace(pod)))
 
 	patchObj := struct {
 		Spec struct {
-			EphemeralContainers []corev1.EphemeralContainer `json:"ephemeralContainers"`
+			EphemeralContainers []debugEphemeralContainer `json:"ephemeralContainers"`
 		} `json:"spec"`
 	}{}
-	patchObj.Spec.EphemeralContainers = []corev1.EphemeralContainer{ec}
+	patchObj.Spec.EphemeralContainers = []debugEphemeralContainer{ec}
 
 	bodyBytes, err := json.Marshal(patchObj)
 	if err != nil {
@@ -277,7 +303,25 @@ func checkEphemeralContainerStatus(ctx context.Context, client *http.Client, end
 		return false, fmt.Errorf("poll pod status HTTP %d: %s", resp.StatusCode, scrubText(scrubber, string(body)))
 	}
 
-	var pod corev1.Pod
+	var pod struct {
+		Status struct {
+			EphemeralContainerStatuses []struct {
+				Name  string `json:"name"`
+				State struct {
+					Running *struct{} `json:"running"`
+					Waiting *struct {
+						Reason  string `json:"reason"`
+						Message string `json:"message"`
+					} `json:"waiting"`
+					Terminated *struct {
+						ExitCode int32  `json:"exitCode"`
+						Reason   string `json:"reason"`
+						Message  string `json:"message"`
+					} `json:"terminated"`
+				} `json:"state"`
+			} `json:"ephemeralContainerStatuses"`
+		} `json:"status"`
+	}
 	if err := json.Unmarshal(body, &pod); err != nil {
 		return false, fmt.Errorf("decode pod status: %w", err)
 	}

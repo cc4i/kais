@@ -11,15 +11,16 @@ import (
 	"syscall"
 
 	"golang.org/x/term"
-	"k8s.io/client-go/tools/remotecommand"
+
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
 type unixResizeQueue struct {
-	ch   chan remotecommand.TerminalSize
+	ch   chan engine.TTYSize
 	stop func()
 }
 
-func (q *unixResizeQueue) Next() *remotecommand.TerminalSize {
+func (q *unixResizeQueue) Next() *engine.TTYSize {
 	sz, ok := <-q.ch
 	if !ok {
 		return nil
@@ -27,8 +28,8 @@ func (q *unixResizeQueue) Next() *remotecommand.TerminalSize {
 	return &sz
 }
 
-func newTerminalResizeQueue(ctx context.Context, fd int) (remotecommand.TerminalSizeQueue, func()) {
-	ch := make(chan remotecommand.TerminalSize, 1)
+func newTerminalResizeQueue(ctx context.Context, fd int) (engine.TTYSizeQueue, func()) {
+	ch := make(chan engine.TTYSize, 1)
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGWINCH)
 
@@ -37,7 +38,7 @@ func newTerminalResizeQueue(ctx context.Context, fd int) (remotecommand.Terminal
 		if err != nil || w <= 0 || h <= 0 || w > 65535 || h > 65535 {
 			return
 		}
-		sz := remotecommand.TerminalSize{
+		sz := engine.TTYSize{
 			Width:  uint16(w), //nolint:gosec // bounded to 1..65535 above
 			Height: uint16(h), //nolint:gosec // bounded to 1..65535 above
 		}

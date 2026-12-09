@@ -7039,3 +7039,137 @@ func TestModelLiveCRDPaletteHydrationAndContextSwitchWipe(t *testing.T) {
 		t.Fatalf("Cluster A CRD leaked into Cluster B palette:\n%s", outB)
 	}
 }
+
+// CI-3 (TUI half): Verify kind-aware confirmation cards, status strings, outcome Narrative,
+// "error" styling, :undo suppression on non-patch kinds, and 'f' Force disabled on non-patch.
+func TestConfirmKindAwareTitlesNarrativesAndTUIStatusStrings(t *testing.T) {
+	t.Parallel()
+
+	disp := newFakeDispatcher("gke_proj-a_us-central1_c1", "prod")
+	disp.ws.PolicyMode = engine.PolicyPropose
+	var nextNL, nextConfirm *engine.ViewSpec
+	disp.dispatchFunc = func(_ context.Context, act engine.Action, _ func(engine.StreamDelta)) (*engine.ViewSpec, error) {
+		switch act.Kind {
+		case engine.ActionNaturalLanguage:
+			return nextNL, nil
+		case engine.ActionConfirm:
+			return nextConfirm, nil
+		default:
+			return &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Pods", Tier: engine.TierLocalFast}, nil
+		}
+	}
+
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	initAndResize(t, m, 120, 32)
+
+	// 1. Pending local-command confirmation card renders exact command + [a] Run Command, and ignores 'f'.
+	nextNL = &engine.ViewSpec{
+		Kind:             engine.ViewDiffConfirmation,
+		SubMode:          engine.ViewSubModeDiffConfirm,
+		ConfirmKind:      engine.ConfirmKindLocalCommand,
+		ConfirmOutcome:   "pending",
+		AutoSwitchCanvas: true,
+		Title:            "Confirm Local Command: kubectl",
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:             "conf-tui-cli",
+			Kind:           engine.ConfirmKindLocalCommand,
+			Context:        "gke_proj-a_us-central1_c1",
+			Target:         engine.ResourceRef{Resource: "local-command", Namespace: "prod", Name: "kubectl"},
+			CommandPreview: "kubectl --context=gke_proj-a_us-central1_c1 rollout restart deploy/api -n prod",
+			TimeoutSeconds: 15,
+			HasPDBBlocker:  false,
+			Hint:           "Run local command",
+		},
+	}
+	nextConfirm = &engine.ViewSpec{
+		Kind:             engine.ViewDiffConfirmation,
+		SubMode:          engine.ViewSubModeDiffConfirm,
+		ConfirmKind:      engine.ConfirmKindLocalCommand,
+		ConfirmOutcome:   "applied",
+		AutoSwitchCanvas: true,
+		AuditID:          "aud-cli-1",
+		Title:            "Command APPLIED: kubectl",
+		Narrative:        "Executed kubectl rollout restart\n\nstdout:\ndeployment.apps/api restarted",
+	}
+
+	// Open Kopilot and submit NL prompt to load the pending confirmation view (AutoSwitchCanvas focuses canvas automatically).
+	sendAndDrain(t, m, keyMsg("tab"))
+	sendAndDrain(t, m, tea.PasteMsg{Content: "restart api"})
+	sendAndDrain(t, m, keyMsg("enter"))
+
+	pendingRendered := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(pendingRendered, "LOCAL COMMAND") || !strings.Contains(pendingRendered, "[a] Run Command") || !strings.Contains(pendingRendered, "rollout") || !strings.Contains(pendingRendered, "restart deploy/api -n prod") {
+		t.Fatalf("pending local-command card missing expected content:\n%s", pendingRendered)
+	}
+
+	// Pressing 'f' on non-patch confirmation must NOT dispatch a force confirm!
+	sendAndDrain(t, m, keyMsg("f"))
+	disp.mu.Lock()
+	confirmCountAfterF := 0
+	for _, d := range disp.dispatches {
+		if d.act.Kind == engine.ActionConfirm {
+			confirmCountAfterF++
+		}
+	}
+	disp.mu.Unlock()
+	if confirmCountAfterF != 0 {
+		t.Fatalf("pressing 'f' on local-command confirmation must be ignored, dispatched %d confirm(s)", confirmCountAfterF)
+	}
+
+	// Pressing 'a' approves -> outcome renders Narrative cleanly with ZERO ":undo" hint and ZERO "Diff preview unavailable".
+	sendAndDrain(t, m, keyMsg("a"))
+	appliedRendered := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(appliedRendered, "deployment.apps/api restarted") {
+		t.Fatalf("applied local-command outcome missing Narrative stdout:\n%s", appliedRendered)
+	}
+	if strings.Contains(appliedRendered, ":undo") || strings.Contains(appliedRendered, "Diff preview unavailable") {
+		t.Fatalf("applied local-command outcome must suppress :undo and nil-diff warning:\n%s", appliedRendered)
+	}
+
+	// 2. Pending mcp-call confirmation card + "error" outcome view.
+	nextNL = &engine.ViewSpec{
+		Kind:             engine.ViewDiffConfirmation,
+		SubMode:          engine.ViewSubModeDiffConfirm,
+		ConfirmKind:      engine.ConfirmKindMCPCall,
+		ConfirmOutcome:   "pending",
+		AutoSwitchCanvas: true,
+		Title:            "Confirm GCP MCP Tool: gcp_gke/resize_node_pool",
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:          "conf-tui-mcp",
+			Kind:        engine.ConfirmKindMCPCall,
+			Context:     "gke_proj-a_us-central1_c1",
+			Target:      engine.ResourceRef{Resource: "mcp-call", Name: "gcp_gke/resize_node_pool"},
+			MCPServer:   "gcp_gke",
+			MCPEndpoint: "https://container.googleapis.com/mcp",
+			MCPTool:     "resize_node_pool",
+			GCPProject:  "proj-a",
+			ArgsSummary: `{"nodeCount":4}`,
+			Hint:        "Resize GKE node pool",
+		},
+	}
+	nextConfirm = &engine.ViewSpec{
+		Kind:             engine.ViewDiffConfirmation,
+		SubMode:          engine.ViewSubModeDiffConfirm,
+		ConfirmKind:      engine.ConfirmKindMCPCall,
+		ConfirmOutcome:   "error",
+		AutoSwitchCanvas: true,
+		AuditID:          "aud-mcp-err",
+		Title:            "MCP Call ERROR: gcp_gke/resize_node_pool",
+		Narrative:        "GCP MCP gcp_gke/resize_node_pool failed: quota exceeded",
+	}
+
+	sendAndDrain(t, m, keyMsg("tab"))
+	sendAndDrain(t, m, tea.PasteMsg{Content: "resize node pool"})
+	sendAndDrain(t, m, keyMsg("enter"))
+
+	mcpPending := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(mcpPending, "GCP MCP TOOL CALL") || !strings.Contains(mcpPending, "[a] Execute MCP Tool") || !strings.Contains(mcpPending, "resize_node_pool") {
+		t.Fatalf("pending mcp-call card missing expected content:\n%s", mcpPending)
+	}
+
+	sendAndDrain(t, m, keyMsg("a"))
+	mcpErr := tui.SanitizeMultiline(m.View().Content)
+	if !strings.Contains(mcpErr, "quota exceeded") || !strings.Contains(mcpErr, "Execution failed") || strings.Contains(mcpErr, ":undo") {
+		t.Fatalf("mcp-call error outcome missing error narrative/footer or leaked :undo:\n%s", mcpErr)
+	}
+}

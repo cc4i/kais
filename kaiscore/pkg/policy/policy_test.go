@@ -791,3 +791,88 @@ func TestPolicyGateSetContextModeSessionOverrideReadOnlyHardBlockAndConcurrentSa
 	}
 	wg.Wait()
 }
+
+func TestPolicyGateRecordActionDecisionAuditVisibilityUndoRefusalAndTokenScrubbing(t *testing.T) {
+	t.Parallel()
+
+	ring := redact.NewExactSecretRing()
+	liveTok := "opaque-gcp-dynamic-tok-99887766"
+	ring.Add(liveTok)
+	scrubber, err := redact.NewScrubber(redact.Options{Mode: engine.RedactionSafeProjection})
+	if err != nil {
+		t.Fatalf("NewScrubber: %v", err)
+	}
+	scrubber = scrubber.WithExactSecretRing(ring)
+
+	storePath := filepath.Join(t.TempDir(), "audit.jsonl")
+	store := policy.NewAuditStore(storePath)
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, store).WithScrubber(scrubber)
+
+	// Unsupported decision fails closed.
+	if _, err := gate.RecordActionDecision("gke_proj_us-central1_c1", "local-exec:kubectl", engine.ResourceRef{}, "cmd", "gemini", "unknown", ""); err == nil {
+		t.Fatalf("expected error on unsupported action decision")
+	}
+
+	// Record proposed, applied, rejected, and error entries containing ANSI + dynamic Bearer token.
+	target := engine.ResourceRef{Resource: "local-command", Namespace: "prod", Name: "kubectl"}
+	if _, err := gate.RecordActionDecision("gke_proj_us-central1_c1", "local-exec:kubectl", target, "staged", "gemini", "proposed", ""); err != nil {
+		t.Fatalf("RecordActionDecision(proposed): %v", err)
+	}
+	appliedRec, err := gate.RecordActionDecision(
+		"gke_proj_us-central1_c1",
+		"local-exec:kubectl",
+		target,
+		"\x1b[31mkubectl rollout restart deploy/api --token="+liveTok+"\x1b[0m",
+		"gemini",
+		"applied",
+		"Authorization: Bearer "+liveTok,
+	)
+	if err != nil {
+		t.Fatalf("RecordActionDecision(applied): %v", err)
+	}
+	if !appliedRec.Approved || appliedRec.PreApplyYAML != "" {
+		t.Fatalf("unexpected applied record: %+v", appliedRec)
+	}
+	if _, err := gate.RecordActionDecision("gke_proj_us-central1_c1", "mcp-call:gcp_gke/resize", engine.ResourceRef{Resource: "mcp-call", Name: "gcp_gke/resize"}, "args", "gemini", "rejected", "operator rejected"); err != nil {
+		t.Fatalf("RecordActionDecision(rejected): %v", err)
+	}
+	if _, err := gate.RecordActionDecision("gke_proj_us-central1_c1", "local-exec:helm", engine.ResourceRef{Resource: "local-command", Name: "helm"}, "helm rollback app 1", "gemini", "error", "exit status 1"); err != nil {
+		t.Fatalf("RecordActionDecision(error): %v", err)
+	}
+
+	// Raw audit.jsonl must never contain the Bearer token or raw ANSI escape codes.
+	rawBytes, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	rawStr := string(rawBytes)
+	if strings.Contains(rawStr, liveTok) || strings.Contains(rawStr, "\x1b[31m") {
+		t.Fatalf("audit.jsonl leaked secret or ANSI escape: %s", rawStr)
+	}
+
+	// ListUndoable must exclude "proposed", include applied/rejected/error, and mark applied as Rollbackable=false Reason="no-snapshot".
+	rows, warnings, err := gate.ListUndoable("gke_proj_us-central1_c1", 20)
+	if err != nil || len(warnings) != 0 {
+		t.Fatalf("ListUndoable: err=%v warnings=%v", err, warnings)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("len(rows) = %d, want 3 (applied, rejected, error): %+v", len(rows), rows)
+	}
+	var foundApplied bool
+	for _, r := range rows {
+		if r.ID == appliedRec.ID {
+			foundApplied = true
+			if r.Rollbackable || r.Reason != "no-snapshot" {
+				t.Errorf("applied non-patch row = (rollbackable=%v, reason=%q), want (false, no-snapshot)", r.Rollbackable, r.Reason)
+			}
+		}
+	}
+	if !foundApplied {
+		t.Fatalf("applied local-exec record missing from ListUndoable")
+	}
+
+	// UndoForContext must refuse rollback of non-patch applied records (no preApplyYAML).
+	if _, _, err := gate.UndoForContext(context.Background(), &stubReader{canIAllowed: true}, "gke_proj_us-central1_c1", appliedRec.ID, false); err == nil || !strings.Contains(err.Error(), "no preApplyYAML") {
+		t.Fatalf("UndoForContext err = %v, want 'no preApplyYAML'", err)
+	}
+}

@@ -25,9 +25,10 @@ import (
 // CallbackGuard enforces SafeProjection payload inspection (Ctrl-V), live-context policy
 // checks before mutating tools, and AfterTool scrubbing + audit logging.
 type CallbackGuard struct {
-	scrubber *redact.Scrubber
-	gate     *policy.Gate
-	session  *sessionContext
+	scrubber  *redact.Scrubber
+	gate      *policy.Gate
+	session   *sessionContext
+	localExec *localExecToolset
 
 	mu                  sync.RWMutex
 	lastOutboundPayload string
@@ -42,6 +43,12 @@ func newCallbackGuard(scrubber *redact.Scrubber, gate *policy.Gate, sc *sessionC
 		scrubber = redact.DefaultScrubber()
 	}
 	return &CallbackGuard{scrubber: scrubber, gate: gate, session: sc}
+}
+
+func (g *CallbackGuard) setLocalExec(ts *localExecToolset) {
+	if g != nil {
+		g.localExec = ts
+	}
 }
 
 // LastOutboundPayload returns the exact sanitized payload captured before the most recent LLM call.
@@ -412,11 +419,12 @@ func isMutatingToolName(name string) bool {
 	return strings.Contains(n, "patch") || strings.Contains(n, "apply") || strings.Contains(n, "delete") || strings.Contains(n, "scale")
 }
 
-// BeforeToolCallback enforces unconditional read-only MCP guards via mcpToolMeta (and
-// mcp_/devknowledge_ post-__ fallback) and enforces policy against the LIVE context for
-// built-in mutating K8s tools; it fails closed when no PolicyGate is configured.
+// BeforeToolCallback enforces unconditional read-only guards for user mcp.servers[],
+// policy-coupled guards for managed GCP MCP tools (unforgeable managedGCPMCPTool marker),
+// argv validation + policy checks for run_local_command, and live-context policy checks
+// for built-in mutating K8s tools; it fails closed when no PolicyGate is configured.
 func (g *CallbackGuard) BeforeToolCallback() llmagent.BeforeToolCallback {
-	return func(_ agent.Context, t tool.Tool, _ map[string]any) (map[string]any, error) {
+	return func(toolCtx agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {
 		if t == nil {
 			return nil, nil
 		}
@@ -425,7 +433,34 @@ func (g *CallbackGuard) BeforeToolCallback() llmagent.BeforeToolCallback {
 		if g.gate != nil {
 			mode = g.gate.EffectiveMode(live)
 		}
+		isTurn2Rejected := toolCtx != nil && toolCtx.ToolConfirmation() != nil && !toolCtx.ToolConfirmation().Confirmed
 
+		// 1. Default Google Cloud managed remote MCP tools (unforgeable package-private marker).
+		if gcpTool, ok := t.(managedGCPMCPTool); ok {
+			if isDestructiveGCPMCPTool(gcpTool.mcpRemoteName(), gcpTool.mcpAnnotations()) {
+				return nil, &policy.DeniedError{
+					Context: live,
+					Mode:    mode,
+					Action:  t.Name(),
+					Reason:  "destructive GCP MCP tools are unconditionally blocked",
+				}
+			}
+			if isReadOnlyGCPMCPTool(gcpTool.mcpRemoteName(), gcpTool.mcpAnnotations(), gcpTool.mcpPreset()) {
+				return nil, nil
+			}
+			if isTurn2Rejected {
+				return nil, nil
+			}
+			if g.gate == nil {
+				return nil, &policy.DeniedError{Context: live, Mode: engine.PolicyObserve, Action: t.Name(), Reason: "no policy gate configured; mutating GCP MCP tools fail closed"}
+			}
+			if err := g.gate.CheckMutation(live, t.Name()); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+
+		// 2. All user-configured mcp.servers[] and devknowledge tools remain unconditionally read-only.
 		if meta, ok := t.(mcpToolMeta); ok {
 			preset := config.MCPPresetCustom
 			if pm, hasPreset := t.(mcpPresetMeta); hasPreset {
@@ -455,7 +490,38 @@ func (g *CallbackGuard) BeforeToolCallback() llmagent.BeforeToolCallback {
 			return nil, nil
 		}
 
+		// 3. Policy-gated local CLI execution (run_local_command).
+		if t.Name() == localExecToolName {
+			if isTurn2Rejected {
+				return nil, nil
+			}
+			if g.localExec == nil {
+				return nil, &policy.DeniedError{Context: live, Mode: mode, Action: localExecToolName, Reason: "local CLI execution toolset is not configured"}
+			}
+			parsed, err := decodeLocalExecCallbackArgs(args)
+			if err != nil {
+				return nil, err
+			}
+			validated, err := g.localExec.validateArgs(toolCtx, parsed)
+			if err != nil {
+				return nil, err
+			}
+			if validated.readOnly {
+				return nil, nil
+			}
+			if g.gate == nil {
+				return nil, &policy.DeniedError{Context: live, Mode: engine.PolicyObserve, Action: localExecToolName + ":" + validated.binary, Reason: "no policy gate configured; mutating local CLI commands fail closed"}
+			}
+			if err := g.gate.CheckMutation(live, localExecToolName+":"+validated.binary); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+
 		if !isMutatingToolName(t.Name()) {
+			return nil, nil
+		}
+		if isTurn2Rejected {
 			return nil, nil
 		}
 		if g.gate == nil {
@@ -466,6 +532,21 @@ func (g *CallbackGuard) BeforeToolCallback() llmagent.BeforeToolCallback {
 		}
 		return nil, nil
 	}
+}
+
+func decodeLocalExecCallbackArgs(args map[string]any) (localExecToolArgs, error) {
+	if args == nil {
+		return localExecToolArgs{}, errors.New("run_local_command requires binary and args")
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return localExecToolArgs{}, errors.New("invalid run_local_command arguments")
+	}
+	var out localExecToolArgs
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return localExecToolArgs{}, errors.New("invalid run_local_command argument schema")
+	}
+	return out, nil
 }
 
 // AfterToolCallback scrubs tool output and returned errors and appends an audit entry classifying the outcome.
@@ -512,7 +593,7 @@ func (g *CallbackGuard) AfterToolCallback() llmagent.AfterToolCallback {
 		}
 
 		suppressAudit := false
-		if tName == applyResourcePatchToolName && toolCtx != nil {
+		if toolCtx != nil {
 			isTurn2 := toolCtx.ToolConfirmation() != nil
 			isTurn1Pause := toolCtx.Actions() != nil && len(toolCtx.Actions().RequestedToolConfirmations) > 0
 			if isTurn2 {
@@ -607,10 +688,19 @@ func scrubViewSpec(v *engine.ViewSpec, s *redact.Scrubber) {
 		}
 	}
 	if pc := v.PendingConfirmation; pc != nil {
-		pc.Hint = scrubTextFull(pc.Hint, s)
+		pc.Hint = redact.StripANSI(scrubTextFull(pc.Hint, s))
+		pc.CommandPreview = redact.StripANSI(scrubTextFull(pc.CommandPreview, s))
+		pc.MCPServer = redact.StripANSI(scrubTextFull(pc.MCPServer, s))
+		pc.MCPEndpoint = redact.StripANSI(scrubTextFull(redact.SanitizeURLsInText(pc.MCPEndpoint), s))
+		pc.MCPTool = redact.StripANSI(scrubTextFull(pc.MCPTool, s))
+		pc.GCPProject = redact.StripANSI(scrubTextFull(pc.GCPProject, s))
+		pc.ArgsSummary = redact.StripANSI(scrubTextFull(pc.ArgsSummary, s))
 		for i := range pc.PDBWarnings {
-			pc.PDBWarnings[i] = scrubTextFull(pc.PDBWarnings[i], s)
+			pc.PDBWarnings[i] = redact.StripANSI(scrubTextFull(pc.PDBWarnings[i], s))
 		}
+	}
+	if v.Kind == engine.ViewDiffConfirmation && v.Narrative != "" {
+		v.Narrative = redact.StripANSI(v.Narrative)
 	}
 	if r := v.Rollout; r != nil {
 		r.Message = scrubTextFull(r.Message, s)

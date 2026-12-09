@@ -34,7 +34,7 @@ var system2ToolNames = []string{
 	"list_kube_contexts", "switch_kube_context", "list_resources", "get_resource", "get_pod_logs",
 	"get_workload_perf", "get_cluster_health", "get_blast_radius", "run_upgrade_check",
 	"get_dataplane_signals", "get_network_flows", "get_accelerator_signals",
-	"propose_resource_patch", "apply_resource_patch",
+	"propose_resource_patch", "apply_resource_patch", "run_local_command",
 }
 
 // AINotConfiguredError is returned for natural-language requests (and diagnose --deep) when no
@@ -564,11 +564,11 @@ func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onD
 			return nil, &policy.DeniedError{
 				Context: liveCtx,
 				Mode:    engine.PolicyObserve,
-				Action:  "confirm-patch",
+				Action:  "confirm-action",
 				Reason:  "no policy gate configured; mutations fail closed",
 			}
 		}
-		if err := o.deps.PolicyGate.CheckMutation(liveCtx, "confirm-patch"); err != nil {
+		if err := o.deps.PolicyGate.CheckMutation(liveCtx, "confirm-action"); err != nil {
 			return nil, err
 		}
 	}
@@ -603,14 +603,16 @@ func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onD
 		cp := *res.CapturedView
 		view = &cp
 	} else {
-		title := "Patch Confirmation"
-		if res.ConfirmOutcome != "" {
-			title = fmt.Sprintf("Patch %s", strings.ToUpper(res.ConfirmOutcome))
+		confirmKind := engine.ConfirmKindPatch
+		if res.PendingConfirmation != nil {
+			confirmKind = engine.NormalizeConfirmationKind(res.PendingConfirmation.Kind)
 		}
+		title := confirmOutcomeFallbackTitle(confirmKind, res.ConfirmOutcome)
 		view = &engine.ViewSpec{
-			Kind:    engine.ViewDiffConfirmation,
-			SubMode: engine.ViewSubModeDiffConfirm,
-			Title:   title,
+			Kind:        engine.ViewDiffConfirmation,
+			SubMode:     engine.ViewSubModeDiffConfirm,
+			ConfirmKind: confirmKind,
+			Title:       title,
 		}
 	}
 	view.Kind = engine.ViewDiffConfirmation
@@ -1373,11 +1375,13 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 	if deepRes.PendingConfirmation != nil {
 		view.Kind = engine.ViewDiffConfirmation
 		view.SubMode = engine.ViewSubModeDiffConfirm
+		confirmKind := engine.NormalizeConfirmationKind(deepRes.PendingConfirmation.Kind)
+		view.ConfirmKind = confirmKind
 		cp := deepRes.PendingConfirmation.Target
 		view.Target = &cp
 		view.Scope = strings.TrimSpace(cp.Namespace)
 		if view.Title == "kais AI Response" {
-			view.Title = fmt.Sprintf("Confirm Patch: %s", deepRes.PendingConfirmation.Target.FQN())
+			view.Title = confirmPendingFallbackTitle(deepRes.PendingConfirmation)
 		}
 	} else if view.Kind == engine.ViewDiffConfirmation && view.SubMode == engine.ViewSubModeUnspecified {
 		view.SubMode = engine.ViewSubModeDiffConfirm
@@ -1612,4 +1616,43 @@ func (o *Orchestrator) updateWorkspace(view *engine.ViewSpec, active *engine.Res
 		cp := *active
 		o.workspace.ActiveResource = &cp
 	}
+}
+
+func confirmPendingFallbackTitle(pc *engine.PendingConfirmation) string {
+	if pc == nil {
+		return "Confirm Action"
+	}
+	switch engine.NormalizeConfirmationKind(pc.Kind) {
+	case engine.ConfirmKindLocalCommand:
+		name := strings.TrimSpace(pc.Target.Name)
+		if name == "" {
+			name = "command"
+		}
+		return fmt.Sprintf("Confirm Local Command: %s", name)
+	case engine.ConfirmKindMCPCall:
+		label := strings.TrimSpace(pc.MCPServer)
+		if t := strings.TrimSpace(pc.MCPTool); t != "" {
+			label = label + "/" + t
+		}
+		if label == "" {
+			label = pc.Target.FQN()
+		}
+		return fmt.Sprintf("Confirm GCP MCP Tool: %s", label)
+	default:
+		return fmt.Sprintf("Confirm Patch: %s", pc.Target.FQN())
+	}
+}
+
+func confirmOutcomeFallbackTitle(kind engine.ConfirmationKind, outcome string) string {
+	label := "Patch"
+	switch engine.NormalizeConfirmationKind(kind) {
+	case engine.ConfirmKindLocalCommand:
+		label = "Command"
+	case engine.ConfirmKindMCPCall:
+		label = "MCP Call"
+	}
+	if strings.TrimSpace(outcome) != "" {
+		return fmt.Sprintf("%s %s", label, strings.ToUpper(strings.TrimSpace(outcome)))
+	}
+	return label + " Confirmation"
 }

@@ -2701,12 +2701,23 @@ func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Them
 	return slicePreparedCanvas(prepareDiffConfirmation(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
 }
 
+func effectiveConfirmKind(view *engine.ViewSpec) engine.ConfirmationKind {
+	if view == nil {
+		return engine.ConfirmKindPatch
+	}
+	if view.PendingConfirmation != nil && view.PendingConfirmation.Kind != "" {
+		return engine.NormalizeConfirmationKind(view.PendingConfirmation.Kind)
+	}
+	return engine.NormalizeConfirmationKind(view.ConfirmKind)
+}
+
 func prepareDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]string, 0, 28)
 	pal := theme.Palette()
+	confirmKind := effectiveConfirmKind(view)
 
-	banner, bannerColor := diffPolicyBanner(state.PolicyMode, view.ConfirmOutcome, view.PendingConfirmation, theme)
+	banner, bannerColor := diffPolicyBannerForKind(state.PolicyMode, view.ConfirmOutcome, confirmKind, view.PendingConfirmation, theme)
 	body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(bannerColor)).Bold(true).Render(banner))
 
 	if outcomeLine := formatDiffOutcomeLine(view, theme); outcomeLine != "" {
@@ -2717,22 +2728,67 @@ func prepareDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme The
 		if hint := strings.TrimSpace(SanitizeInline(pending.Hint)); hint != "" {
 			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Render("Summary: "+hint))
 		}
-		if pending.HasPDBBlocker {
-			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(
-				"Actions: [f] Force Approve (override PDB)   [x / Esc] Reject   ('a' blocked by PDB)",
-			))
-		} else {
+		switch confirmKind {
+		case engine.ConfirmKindLocalCommand:
 			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
-				"Actions: [a] Approve & Apply   [x / Esc] Reject",
+				"Actions: [a] Run Command   [x / Esc] Reject",
 			))
+		case engine.ConfirmKindMCPCall:
+			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
+				"Actions: [a] Execute MCP Tool   [x / Esc] Reject",
+			))
+		default:
+			if pending.HasPDBBlocker {
+				body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(
+					"Actions: [f] Force Approve (override PDB)   [x / Esc] Reject   ('a' blocked by PDB)",
+				))
+			} else {
+				body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
+					"Actions: [a] Approve & Apply   [x / Esc] Reject",
+				))
+			}
 		}
 	}
 
 	dp := view.DiffPreview
 	pdbWarnings := diffPDBWarnings(view)
 	if dp == nil {
-		if view.Rollout == nil && view.PendingConfirmation == nil {
-			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Diff preview unavailable (nil patch preview)."))
+		cardInnerW := max(width-6, 24)
+		if pending := view.PendingConfirmation; pending != nil && confirmKind == engine.ConfirmKindLocalCommand {
+			cmdLines := wrapTextPreserveIndent("Command: "+nonEmpty(SanitizeInline(pending.CommandPreview), "(empty)"), cardInnerW)
+			cmdLines = append(cmdLines,
+				"Context: "+nonEmpty(SanitizeInline(pending.Context), "active"),
+				fmt.Sprintf("Timeout: %ds", max(pending.TimeoutSeconds, 1)),
+			)
+			body = append(body, "")
+			body = append(body, renderBoxCard("LOCAL COMMAND", cmdLines, bannerColor, theme, width)...)
+		} else if pending := view.PendingConfirmation; pending != nil && confirmKind == engine.ConfirmKindMCPCall {
+			mcpLines := []string{
+				"Server: " + nonEmpty(SanitizeInline(pending.MCPServer), "gcp-mcp"),
+			}
+			mcpLines = append(mcpLines, wrapTextPreserveIndent("Endpoint: "+nonEmpty(SanitizeInline(pending.MCPEndpoint), "managed"), cardInnerW)...)
+			mcpLines = append(mcpLines,
+				"Tool: "+nonEmpty(SanitizeInline(pending.MCPTool), "unknown"),
+				"Project: "+nonEmpty(SanitizeInline(pending.GCPProject), "unset"),
+			)
+			body = append(body, "")
+			body = append(body, renderBoxCard("GCP MCP TOOL CALL", mcpLines, bannerColor, theme, width)...)
+			if argsText := strings.TrimSpace(SanitizeMultiline(pending.ArgsSummary)); argsText != "" {
+				body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Arguments (scrubbed):"))
+				body = append(body, wrapTextPreserveIndent(argsText, max(width-2, 24))...)
+			}
+		} else if confirmKind != engine.ConfirmKindPatch {
+			if narr := strings.TrimSpace(SanitizeMultiline(view.Narrative)); narr != "" {
+				body = append(body, "")
+				body = append(body, wrapTextPreserveIndent(narr, max(width-2, 24))...)
+			}
+		} else if view.Rollout == nil && view.PendingConfirmation == nil {
+			if narr := strings.TrimSpace(SanitizeMultiline(view.Narrative)); narr != "" {
+				body = append(body, "")
+				body = append(body, wrapTextPreserveIndent(narr, max(width-2, 24))...)
+			} else {
+				body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Diff preview unavailable (nil patch preview)."))
+			}
 		} else if len(pdbWarnings) > 0 {
 			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render("PDB Warnings:"))
 			for _, w := range pdbWarnings {
@@ -2848,28 +2904,68 @@ func renderRolloutWatchCard(r *engine.RolloutStatus, theme Theme, width int) []s
 func diffOutcomeFooter(view *engine.ViewSpec) string {
 	outcome := strings.TrimSpace(SanitizeInline(view.ConfirmOutcome))
 	aid := strings.TrimSpace(SanitizeInline(view.AuditID))
+	kind := effectiveConfirmKind(view)
 	if view.PendingConfirmation != nil && (outcome == "" || outcome == "pending") {
-		if view.PendingConfirmation.HasPDBBlocker {
-			return "Pending confirmation (PDB blocker active) | Press 'f' to force apply or 'x'/Esc to reject"
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			return "Pending local command confirmation | Press 'a' to run command or 'x'/Esc to reject"
+		case engine.ConfirmKindMCPCall:
+			return "Pending GCP MCP confirmation | Press 'a' to execute MCP tool or 'x'/Esc to reject"
+		default:
+			if view.PendingConfirmation.HasPDBBlocker {
+				return "Pending confirmation (PDB blocker active) | Press 'f' to force apply or 'x'/Esc to reject"
+			}
+			return "Pending confirmation | Press 'a' to approve & apply or 'x'/Esc to reject"
 		}
-		return "Pending confirmation | Press 'a' to approve & apply or 'x'/Esc to reject"
 	}
 	switch outcome {
 	case "pending":
-		return "Pending confirmation | Press 'a' to approve & apply or 'x'/Esc to reject"
-	case "applied":
-		if aid != "" {
-			return fmt.Sprintf("Patch applied to cluster | Audit ID: %s | Run :undo %s --dry-run to rollback | Press Esc to dismiss", aid, aid)
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			return "Pending local command confirmation | Press 'a' to run command or 'x'/Esc to reject"
+		case engine.ConfirmKindMCPCall:
+			return "Pending GCP MCP confirmation | Press 'a' to execute MCP tool or 'x'/Esc to reject"
+		default:
+			return "Pending confirmation | Press 'a' to approve & apply or 'x'/Esc to reject"
 		}
-		return "Patch applied to cluster | Press Esc to dismiss"
+	case "applied":
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			if aid != "" {
+				return fmt.Sprintf("Local command completed | Audit ID: %s | Press Esc to dismiss", aid)
+			}
+			return "Local command completed | Press Esc to dismiss"
+		case engine.ConfirmKindMCPCall:
+			if aid != "" {
+				return fmt.Sprintf("GCP MCP tool executed | Audit ID: %s | Press Esc to dismiss", aid)
+			}
+			return "GCP MCP tool executed | Press Esc to dismiss"
+		default:
+			if aid != "" {
+				return fmt.Sprintf("Patch applied to cluster | Audit ID: %s | Run :undo %s --dry-run to rollback | Press Esc to dismiss", aid, aid)
+			}
+			return "Patch applied to cluster | Press Esc to dismiss"
+		}
+	case "error":
+		if aid != "" {
+			return fmt.Sprintf("Execution failed (see output above) | Audit ID: %s | Press Esc to dismiss", aid)
+		}
+		return "Execution failed (see output above) | Press Esc to dismiss"
 	case "rejected":
-		return "Patch rejected (zero cluster mutations executed) | Press Esc to dismiss"
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			return "Local command rejected (zero commands executed) | Press Esc to dismiss"
+		case engine.ConfirmKindMCPCall:
+			return "GCP MCP call rejected (zero remote mutations executed) | Press Esc to dismiss"
+		default:
+			return "Patch rejected (zero cluster mutations executed) | Press Esc to dismiss"
+		}
 	case "invalidated":
-		return "Pending confirmation invalidated (zero cluster mutations executed) | Press Esc to dismiss"
+		return "Pending confirmation invalidated (zero mutations executed) | Press Esc to dismiss"
 	case "conflict":
 		return "Patch not applied: resourceVersion conflict (zero cluster mutations executed) | Press Esc to dismiss"
 	case "denied":
-		return "Patch denied by policy or PDB guard (zero cluster mutations executed) | Press Esc to dismiss"
+		return "Action denied by policy or guard (zero mutations executed) | Press Esc to dismiss"
 	case "rollback-applied":
 		if aid != "" {
 			return fmt.Sprintf("Rollback applied to cluster | Audit ID: %s | Press Esc to dismiss", aid)
@@ -2904,7 +3000,7 @@ func formatDiffOutcomeLine(view *engine.ViewSpec, theme Theme) string {
 		color = theme.StatusAdd
 	case "rollback-preview", "pending":
 		color = theme.StatusModify
-	case "conflict", "denied":
+	case "conflict", "denied", "error":
 		color = theme.StatusError
 	}
 	parts := make([]string, 0, 2)
@@ -3002,6 +3098,14 @@ func fitANSICell(s string, width int) string {
 }
 
 func diffPolicyBanner(mode engine.PolicyMode, outcome string, pending *engine.PendingConfirmation, theme Theme) (string, string) {
+	kind := engine.ConfirmKindPatch
+	if pending != nil {
+		kind = engine.NormalizeConfirmationKind(pending.Kind)
+	}
+	return diffPolicyBannerForKind(mode, outcome, kind, pending, theme)
+}
+
+func diffPolicyBannerForKind(mode engine.PolicyMode, outcome string, kind engine.ConfirmationKind, pending *engine.PendingConfirmation, theme Theme) (string, string) {
 	modeLabel := string(mode)
 	if modeLabel == "" {
 		modeLabel = string(engine.PolicyPropose)
@@ -3010,24 +3114,37 @@ func diffPolicyBanner(mode engine.PolicyMode, outcome string, pending *engine.Pe
 	if cleanOutcome == "" && pending != nil {
 		cleanOutcome = "pending"
 	}
+	kind = engine.NormalizeConfirmationKind(kind)
+	subject := "patch"
+	switch kind {
+	case engine.ConfirmKindLocalCommand:
+		subject = "local command"
+	case engine.ConfirmKindMCPCall:
+		subject = "GCP MCP tool"
+	}
 	switch cleanOutcome {
 	case "rollback-applied":
 		return fmt.Sprintf("Policy: %s — rollback applied to cluster (Esc dismiss)", modeLabel), theme.StatusAdd
 	case "pending":
-		if pending != nil && pending.HasPDBBlocker {
+		if kind == engine.ConfirmKindPatch && pending != nil && pending.HasPDBBlocker {
 			return fmt.Sprintf("Policy: %s — PENDING CONFIRMATION (PDB BLOCKER: press 'f' to force or 'x'/Esc to reject)", modeLabel), theme.StatusError
 		}
 		return fmt.Sprintf("Policy: %s — PENDING CONFIRMATION (press 'a' to approve or 'x'/Esc to reject)", modeLabel), theme.StatusHighlight
 	case "applied":
-		return fmt.Sprintf("Policy: %s — patch applied to cluster (Esc dismiss)", modeLabel), theme.StatusAdd
+		if kind == engine.ConfirmKindPatch {
+			return fmt.Sprintf("Policy: %s — patch applied to cluster (Esc dismiss)", modeLabel), theme.StatusAdd
+		}
+		return fmt.Sprintf("Policy: %s — %s executed (Esc dismiss)", modeLabel, subject), theme.StatusAdd
+	case "error":
+		return fmt.Sprintf("Policy: %s — %s execution failed (Esc dismiss)", modeLabel, subject), theme.StatusError
 	case "rejected":
-		return fmt.Sprintf("Policy: %s — patch rejected by operator, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusHighlight
+		return fmt.Sprintf("Policy: %s — %s rejected by operator, zero mutations executed (Esc dismiss)", modeLabel, subject), theme.StatusHighlight
 	case "invalidated":
-		return fmt.Sprintf("Policy: %s — confirmation invalidated, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusHighlight
+		return fmt.Sprintf("Policy: %s — confirmation invalidated, zero mutations executed (Esc dismiss)", modeLabel), theme.StatusHighlight
 	case "conflict":
 		return fmt.Sprintf("Policy: %s — resourceVersion conflict, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusError
 	case "denied":
-		return fmt.Sprintf("Policy: %s — mutation denied by policy/PDB guard, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusError
+		return fmt.Sprintf("Policy: %s — %s denied by policy guard, zero mutations executed (Esc dismiss)", modeLabel, subject), theme.StatusError
 	}
 	switch mode {
 	case engine.PolicyPropose:
@@ -4453,9 +4570,31 @@ func extractDiffMetadataCopy(view *engine.ViewSpec) string {
 	} else if aid := strings.TrimSpace(SanitizeInline(view.AuditID)); aid != "" {
 		lines = append(lines, "Audit ID: "+aid)
 	}
-	if view.PendingConfirmation != nil {
-		if hint := strings.TrimSpace(SanitizeInline(view.PendingConfirmation.Hint)); hint != "" {
+	if pc := view.PendingConfirmation; pc != nil {
+		if hint := strings.TrimSpace(SanitizeInline(pc.Hint)); hint != "" {
 			lines = append(lines, "Summary: "+hint)
+		}
+		switch engine.NormalizeConfirmationKind(pc.Kind) {
+		case engine.ConfirmKindLocalCommand:
+			if cmd := strings.TrimSpace(SanitizeInline(pc.CommandPreview)); cmd != "" {
+				lines = append(lines, "Command: "+cmd)
+			}
+			if pc.TimeoutSeconds > 0 {
+				lines = append(lines, fmt.Sprintf("Timeout: %ds", pc.TimeoutSeconds))
+			}
+		case engine.ConfirmKindMCPCall:
+			if pc.MCPServer != "" || pc.MCPTool != "" {
+				lines = append(lines, fmt.Sprintf("MCP Tool: %s/%s", SanitizeInline(pc.MCPServer), SanitizeInline(pc.MCPTool)))
+			}
+			if pc.MCPEndpoint != "" {
+				lines = append(lines, "Endpoint: "+SanitizeInline(pc.MCPEndpoint))
+			}
+			if pc.GCPProject != "" {
+				lines = append(lines, "Project: "+SanitizeInline(pc.GCPProject))
+			}
+			if args := strings.TrimSpace(SanitizeMultiline(pc.ArgsSummary)); args != "" {
+				lines = append(lines, "Args: "+args)
+			}
 		}
 	}
 	if dp := view.DiffPreview; dp != nil {
@@ -4500,6 +4639,14 @@ func extractDiffViewCopy(view *engine.ViewSpec) string {
 				parts = append(parts, "", "Unified Diff:", diffText)
 			} else {
 				parts = append(parts, diffText)
+			}
+		}
+	} else if effectiveConfirmKind(view) != engine.ConfirmKindPatch {
+		if narr := strings.TrimSpace(SanitizeMultiline(view.Narrative)); narr != "" {
+			if len(parts) > 0 {
+				parts = append(parts, "", narr)
+			} else {
+				parts = append(parts, narr)
 			}
 		}
 	}

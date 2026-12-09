@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
 	"k8s.io/streaming/pkg/httpstream"
 
@@ -396,11 +395,13 @@ func (s *PortForwardSupervisor) startSingleAttempt(
 	}
 
 	readyCh := make(chan struct{})
-	errBuf := &cappedBuffer{max: 4096}
-	portSpec := fmt.Sprintf("%d:%d", localPort, remotePort)
-	pf, err := portforward.NewOnAddressesForStreaming(dialer, []string{bindAddr}, []string{portSpec}, stopCh, readyCh, io.Discard, errBuf)
-	if err != nil {
-		return 0, err
+	pf := &localPortForwarder{
+		dialer:     dialer,
+		bindAddr:   bindAddr,
+		localPort:  localPort,
+		remotePort: remotePort,
+		stopCh:     stopCh,
+		readyCh:    readyCh,
 	}
 
 	go func() {
@@ -412,16 +413,12 @@ func (s *PortForwardSupervisor) startSingleAttempt(
 
 	select {
 	case <-readyCh:
-		ports, pErr := pf.GetPorts()
-		if pErr != nil || len(ports) == 0 {
-			return 0, fmt.Errorf("read bound local port: %w", pErr)
+		bound := int(pf.boundPort.Load())
+		if bound <= 0 {
+			return 0, errors.New("read bound local port: port not set")
 		}
-		return int(ports[0].Local), nil
+		return bound, nil
 	case fErr := <-errCh:
-		detail := strings.TrimSpace(errBuf.String())
-		if fErr == nil && detail != "" {
-			return 0, errors.New(detail)
-		}
 		if fErr == nil {
 			return 0, errors.New("port-forward exited before becoming ready")
 		}
@@ -458,11 +455,15 @@ func buildPortForwardDialer(restCfg *rest.Config, ns, pod string) (httpstream.Di
 	}
 	spdyDialer = spdy.NewDialerForStreaming(upgrader, &http.Client{Transport: transport}, http.MethodPost, endpointURL)
 
-	wsDialer, err := portforward.NewSPDYOverWebsocketDialerForStreaming(endpointURL, restCfg)
+	wsDialer, err := newSPDYOverWSDialer(endpointURL, restCfg)
 	if err != nil {
 		return nil, err
 	}
-	return portforward.NewFallbackDialerForStreaming(wsDialer, spdyDialer, shouldFallbackToSPDY), nil
+	return &fallbackStreamDialer{
+		primary:        wsDialer,
+		secondary:      spdyDialer,
+		shouldFallback: shouldFallbackToSPDY,
+	}, nil
 }
 
 func (s *PortForwardSupervisor) resolveTarget(ctx context.Context, restCfg *rest.Config, targetKind, ns, targetName string, reqRemotePort int, avoidPod string) (podName string, resolvedPort int, err error) {
