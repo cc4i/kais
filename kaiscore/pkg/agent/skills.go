@@ -27,7 +27,7 @@ const (
 
 	kopilotSkillSystemInstruction = `You have access to specialized Kubernetes SRE and cloud SKILL.md runbooks via list_skills, load_skill, and load_skill_resource.
 - Invoke load_skill only AFTER the user's symptom, workload, or technical task is clear. If a request is ambiguous or open-ended (such as "help me troubleshoot"), ask concise clarifying questions first instead of loading runbooks or running cluster scans.
-- Execute runbook steps strictly through your declared read-only diagnostic and policy-gated Kopilot tools (for example get_resource, get_pod_logs, list_resources, get_workload_perf, get_cluster_health, get_blast_radius, run_upgrade_check, get_dataplane_signals, get_network_flows, or propose_resource_patch / apply_resource_patch). Never assume local command-line or shell execution.`
+- Execute runbook steps strictly through your declared read-only diagnostic, MCP, and policy-gated Kopilot tools (for example get_resource, get_pod_logs, list_resources, get_workload_perf, get_cluster_health, get_blast_radius, run_upgrade_check, get_dataplane_signals, get_network_flows, get_accelerator_signals, active GCP/user MCP connectors, propose_resource_patch / apply_resource_patch, or policy-gated run_local_command for allowlisted local CLIs). Never assume unrestricted shell execution.`
 )
 
 // SkillsOptions configures optional skill bundles merged into Kopilot's ADK-Go v2 SkillToolset.
@@ -37,13 +37,13 @@ type SkillsOptions struct {
 	Scrubber           *redact.Scrubber
 }
 
-// NewSkillsToolset builds an ADK-Go v2 SkillToolset combining the 5 embedded
+// NewSkillsToolset builds an ADK-Go v2 SkillToolset combining the 8 embedded
 // built-in SRE SKILL.md runbooks with optional user/org skills under userSkillsDir.
 func NewSkillsToolset(ctx context.Context, userSkillsDir string) (*skilltoolset.SkillToolset, []string, error) {
 	return NewSkillsToolsetWithOptions(ctx, SkillsOptions{UserSkillsDir: userSkillsDir})
 }
 
-// NewSkillsToolsetWithOptions builds an ADK-Go v2 SkillToolset with the 5 core SRE runbooks,
+// NewSkillsToolsetWithOptions builds an ADK-Go v2 SkillToolset with the 8 core SRE runbooks,
 // optional Developer Knowledge skill bundle (when EnableDevKnowledge is true), and optional user skills.
 func NewSkillsToolsetWithOptions(ctx context.Context, opts SkillsOptions) (*skilltoolset.SkillToolset, []string, error) {
 	ts, infos, _, err := NewSkillsToolsetWithReport(ctx, opts)
@@ -74,6 +74,26 @@ func NewSkillsToolsetWithReport(ctx context.Context, opts SkillsOptions) (*skill
 		return nil, nil, nil, err
 	}
 	return ts, src.ListSkills(), src.Warnings(), nil
+}
+
+// InspectUserSkills inspects user SKILL.md runbooks under dir using the confined os.Root
+// safe skill loader, returning sorted SkillInfo metadata and scrubbed warnings.
+func InspectUserSkills(dir string) ([]engine.SkillInfo, []string) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return nil, nil
+	}
+	s := &safeSkillSource{
+		entries:  make(map[string]loadedSkill),
+		scrubber: redact.DefaultScrubber(),
+	}
+	s.loadUserDir(trimmed)
+	s.order = make([]string, 0, len(s.entries))
+	for name := range s.entries {
+		s.order = append(s.order, name)
+	}
+	sort.Strings(s.order)
+	return s.ListSkills(), s.Warnings()
 }
 
 type loadedSkill struct {

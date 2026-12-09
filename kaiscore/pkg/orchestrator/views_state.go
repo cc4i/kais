@@ -12,6 +12,7 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
+	"github.com/cc4i/kais/kaiscore/pkg/signals"
 )
 
 const (
@@ -62,6 +63,8 @@ type tableSnapshot struct {
 	docs             []engine.ResourceDoc
 	metrics          *engine.MetricsSnapshot
 	metricsAttempted bool
+	truncated        bool
+	truncatedCount   int
 
 	wide    bool
 	hasCols bool
@@ -322,7 +325,7 @@ func (o *Orchestrator) handleFlows(ctx context.Context, cmd parsedCommand, ns, c
 	}
 
 	var snap *engine.FlowSnapshot
-	if fp, ok := reader.(engine.NetworkFlowProvider); ok {
+	if fp, ok := engine.AsNetworkFlowProvider(reader); ok {
 		got, err := fp.GetFlows(ctx, engine.FlowQuery{
 			Namespace: flowNS,
 			Pod:       pod,
@@ -377,6 +380,155 @@ func (o *Orchestrator) scrubFlowSnapshot(snap *engine.FlowSnapshot) *engine.Flow
 		}
 	}
 	return &cp
+}
+
+func (o *Orchestrator) handleAccelList(ctx context.Context, cmd parsedCommand, ns, ctxName string, reader engine.ClusterReader, mode string) (*engine.ViewSpec, error) {
+	if cmd.wide || cmd.hasCols {
+		return nil, fmt.Errorf("%s view uses fixed columns and does not support --wide or --cols", cmd.verb)
+	}
+	q := engine.AcceleratorSignalsQuery{
+		Namespace:    ns,
+		IncludeTierB: true,
+	}
+	if mode == "tpu" {
+		q.Kind = engine.AccelGoogleTPU
+	}
+	sig, err := o.collectAcceleratorSignals(ctx, reader, q)
+	if err != nil {
+		return nil, err
+	}
+	scrubbed := o.scrubAcceleratorSignals(sig)
+
+	var (
+		view    *engine.ViewSpec
+		viewKey string
+	)
+	switch mode {
+	case "gpu":
+		view = engine.FormatGPUListView(scrubbed, ns, tier0Mode)
+		viewKey = "gpu"
+	case "tpu":
+		view = engine.FormatTPUListView(scrubbed, ns, tier0Mode)
+		viewKey = "tpu"
+	default:
+		view = engine.FormatAccelListView(scrubbed, ns, tier0Mode)
+		viewKey = "accel"
+	}
+	o.scrubDashNetView(view)
+	if cmd.hasSort {
+		view = engine.SortDynamicTableView(view, engine.ParseSortSpec(cmd.sortSpec))
+	}
+	o.cacheFixedSortableView(ctxName, viewKey, view)
+	o.syncWorkspaceView(view)
+	return view, nil
+}
+
+func (o *Orchestrator) collectAcceleratorSignals(ctx context.Context, reader engine.ClusterReader, q engine.AcceleratorSignalsQuery) (*engine.AcceleratorSignals, error) {
+	if atp, ok := engine.AsAcceleratorTelemetryProvider(reader); ok {
+		sig, err := atp.AcceleratorSignals(ctx, q)
+		if err == nil {
+			return sig, nil
+		}
+		if errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		// Degrade cleanly to Tier-A inventory while preserving the scrubbed provider error.
+		fallback, fbErr := signals.CollectTierAAcceleratorSignals(ctx, reader, o.deps.Scrubber, q)
+		if fbErr != nil || fallback == nil {
+			fallback = &engine.AcceleratorSignals{
+				Namespace: q.Namespace,
+				Source:    "unavailable",
+			}
+		}
+		fallback.DegradedSources = append(fallback.DegradedSources, scrubFindingText(o.deps.Scrubber, err.Error()))
+		return fallback, nil
+	}
+	return signals.CollectTierAAcceleratorSignals(ctx, reader, o.deps.Scrubber, q)
+}
+
+func (o *Orchestrator) scrubAcceleratorSignals(sig *engine.AcceleratorSignals) *engine.AcceleratorSignals {
+	cp := engine.CloneAcceleratorSignals(sig)
+	if cp == nil {
+		return nil
+	}
+	scrub := func(s string) string {
+		return scrubFindingText(o.deps.Scrubber, s)
+	}
+	cp.Namespace = scrub(cp.Namespace)
+	cp.Source = scrub(cp.Source)
+	for k, t := range cp.Summary.ByKind {
+		for i, m := range t.Models {
+			t.Models[i] = scrub(m)
+		}
+		cp.Summary.ByKind[k] = t
+	}
+	for i := range cp.Nodes {
+		n := &cp.Nodes[i]
+		n.Name = scrub(n.Name)
+		n.Zone = scrub(n.Zone)
+		n.Model = scrub(n.Model)
+		n.MachineType = scrub(n.MachineType)
+		n.ProvisioningRequest = scrub(n.ProvisioningRequest)
+		n.TPUSlice = scrub(n.TPUSlice)
+		n.TPUTopology = scrub(n.TPUTopology)
+		n.TPUWorkerID = scrub(n.TPUWorkerID)
+		n.HealthSummary = scrub(n.HealthSummary)
+		if len(n.MIGProfiles) > 0 {
+			cleanMIG := make(map[string]int64, len(n.MIGProfiles))
+			for mk, mv := range n.MIGProfiles {
+				cleanMIG[scrub(mk)] = mv
+			}
+			n.MIGProfiles = cleanMIG
+		}
+		o.scrubTPUPartitions(n.DynamicPartitions)
+	}
+	for i := range cp.TPUSlices {
+		s := &cp.TPUSlices[i]
+		s.Slice = scrub(s.Slice)
+		s.Accelerator = scrub(s.Accelerator)
+		s.Topology = scrub(s.Topology)
+		s.ProvisioningRequest = scrub(s.ProvisioningRequest)
+		s.Status = scrub(s.Status)
+		o.scrubTPUPartitions(s.DynamicPartitions)
+	}
+	for i := range cp.Devices {
+		d := &cp.Devices[i]
+		d.Node = scrub(d.Node)
+		d.Namespace = scrub(d.Namespace)
+		d.Pod = scrub(d.Pod)
+		d.Container = scrub(d.Container)
+		d.DeviceID = scrub(d.DeviceID)
+		d.MIGProfile = scrub(d.MIGProfile)
+		d.Source = scrub(d.Source)
+		for j, tr := range d.ThrottleReasons {
+			d.ThrottleReasons[j] = scrub(tr)
+		}
+	}
+	for i := range cp.Inference {
+		inf := &cp.Inference[i]
+		inf.Namespace = scrub(inf.Namespace)
+		inf.Pod = scrub(inf.Pod)
+		inf.Runtime = scrub(inf.Runtime)
+	}
+	for i := range cp.AILogSignals {
+		cp.AILogSignals[i].Category = scrub(cp.AILogSignals[i].Category)
+		cp.AILogSignals[i].Sample = scrub(cp.AILogSignals[i].Sample)
+	}
+	for i := range cp.DegradedSources {
+		cp.DegradedSources[i] = scrub(cp.DegradedSources[i])
+	}
+	return cp
+}
+
+func (o *Orchestrator) scrubTPUPartitions(parts []engine.TPUDynamicPartition) {
+	for i := range parts {
+		parts[i].Shape = scrubFindingText(o.deps.Scrubber, parts[i].Shape)
+		parts[i].PartitionID = scrubFindingText(o.deps.Scrubber, parts[i].PartitionID)
+		parts[i].State = scrubFindingText(o.deps.Scrubber, parts[i].State)
+		for j, n := range parts[i].Nodes {
+			parts[i].Nodes[j] = scrubFindingText(o.deps.Scrubber, n)
+		}
+	}
 }
 
 func (o *Orchestrator) getSessionOverride(key sessionViewKey) (sessionViewOverride, bool) {
@@ -502,17 +654,26 @@ func (o *Orchestrator) renderResourceList(ctx context.Context, title string, gvr
 
 	var (
 		docs             []engine.ResourceDoc
+		listMeta         engine.ListMeta
 		listErr          error
 		metricsSnap      *engine.MetricsSnapshot
 		metricsAttempted bool
 	)
+	listFn := func() {
+		if br, ok := engine.AsBoundedListReader(reader); ok {
+			docs, listMeta, listErr = br.ListBounded(ctx, gvr, engine.ListOptions{Namespace: listNS})
+			return
+		}
+		docs, listErr = reader.List(ctx, gvr, engine.ListOptions{Namespace: listNS})
+		listMeta.ItemCount = len(docs)
+	}
 	if runMetrics {
 		metricsAttempted = true
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			docs, listErr = reader.List(ctx, gvr, engine.ListOptions{Namespace: listNS})
+			listFn()
 		}()
 		go func() {
 			defer wg.Done()
@@ -524,7 +685,7 @@ func (o *Orchestrator) renderResourceList(ctx context.Context, title string, gvr
 		}()
 		wg.Wait()
 	} else {
-		docs, listErr = reader.List(ctx, gvr, engine.ListOptions{Namespace: listNS})
+		listFn()
 	}
 	if listErr != nil {
 		return nil, listErr
@@ -542,6 +703,7 @@ func (o *Orchestrator) renderResourceList(ctx context.Context, title string, gvr
 		Metrics:           metricsSnap,
 		ScrubCell:         o.scrubCellFn(),
 	})
+	appendTruncationSubtitle(view, listMeta.Truncated, listMeta.ItemCount)
 
 	snap := &tableSnapshot{
 		key: tableSnapshotKey{
@@ -558,6 +720,8 @@ func (o *Orchestrator) renderResourceList(ctx context.Context, title string, gvr
 		docs:             docs,
 		metrics:          metricsSnap,
 		metricsAttempted: metricsAttempted,
+		truncated:        listMeta.Truncated,
+		truncatedCount:   listMeta.ItemCount,
 		wide:             wide,
 		hasCols:          hasCols,
 		columns:          explicitCols,
@@ -1045,7 +1209,7 @@ func (o *Orchestrator) renderCachedSnapshotOnly(_ context.Context, snap *tableSn
 			ScrubCell:  o.scrubCellFn(),
 		})
 	}
-	return engine.FormatResourceTableWithOptions(snap.title, snap.gvr, snap.docs, engine.ResourceTableOptions{
+	view := engine.FormatResourceTableWithOptions(snap.title, snap.gvr, snap.docs, engine.ResourceTableOptions{
 		Tier:              engine.TierLocalFast,
 		RouterMode:        tier0Mode,
 		AllNamespaces:     snap.allNS,
@@ -1057,6 +1221,26 @@ func (o *Orchestrator) renderCachedSnapshotOnly(_ context.Context, snap *tableSn
 		Metrics:           snap.metrics,
 		ScrubCell:         o.scrubCellFn(),
 	})
+	appendTruncationSubtitle(view, snap.truncated, snap.truncatedCount)
+	return view
+}
+
+func appendTruncationSubtitle(view *engine.ViewSpec, truncated bool, count int) {
+	if view == nil || !truncated {
+		return
+	}
+	if count <= 0 {
+		count = len(view.Rows)
+	}
+	notice := fmt.Sprintf("showing %d+ items — narrow namespace or filter", count)
+	if strings.Contains(view.Subtitle, notice) {
+		return
+	}
+	if strings.TrimSpace(view.Subtitle) == "" {
+		view.Subtitle = notice
+		return
+	}
+	view.Subtitle = view.Subtitle + " | " + notice
 }
 
 func snapshotSessionKey(snap *tableSnapshot) sessionViewKey {

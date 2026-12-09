@@ -1368,3 +1368,457 @@ func TestMCPPresetHubbleSafetyAndToolFiltering(t *testing.T) {
 		t.Fatalf("stdio baseline env must omit HOME and KUBECONFIG, got %v", env)
 	}
 }
+
+type stubMCPPresetTool struct {
+	stubMCPMetaTool
+	preset string
+}
+
+func (s stubMCPPresetTool) mcpPreset() string { return s.preset }
+
+func TestIsUnsafeMCPToolRejectsRepeatedTokensAndFallbackCustomExecuteQuery(t *testing.T) {
+	t.Parallel()
+
+	// Repeated exempted tokens and compound write/unsafe tokens must ALL be blocked across every preset.
+	blockedNames := []string{
+		"execute_execute_query",
+		"run_run_promql",
+		"run_run_query",
+		"execute_delete_query",
+		"get_sync_sync_status",
+		"get_sync_status_and_sync",
+		"get_sync_and_delete",
+		"sync_application",
+		"sync",
+		"sync_status",
+		"trigger_sync",
+		"force_sync",
+		"get_and_sync",
+		"get_and_sync_status",
+		"get_then_sync_status",
+		"get_or_sync_status",
+		"resolve_incident",
+		"resolve_sync_status",
+		"get_and_restart",
+		"execute_query_write",
+		"run_query_delete",
+		"execute_shell",
+		"execute_query_mutation",
+		"run_insert_query",
+		"execute_dml_query",
+		"execute_sql_query",
+		"get_and_execute_query",
+	}
+	presets := []string{
+		"",
+		config.MCPPresetCustom,
+		config.MCPPresetPrometheus,
+		config.MCPPresetLoki,
+		config.MCPPresetArgoCD,
+		config.MCPPresetPagerDuty,
+		config.MCPPresetHubble,
+	}
+	for _, name := range blockedNames {
+		for _, preset := range presets {
+			if !IsUnsafeMCPToolForPreset(name, preset) {
+				t.Errorf("IsUnsafeMCPToolForPreset(%q, %q) = false, want true (blocked)", name, preset)
+			}
+			// Even with ReadOnlyHint=true, repeated/unsafe/write tokens must never be bypassed.
+			if !isUnsafeMCPToolForPreset(name, &mcpToolAnnotations{ReadOnlyHint: boolPtr(true)}, preset) {
+				t.Errorf("isUnsafeMCPToolForPreset(%q, ReadOnlyHint=true, %q) = false, want true (blocked)", name, preset)
+			}
+		}
+	}
+
+	// Fallback BeforeToolCallback checks (tools lacking mcpPresetMeta or mcpToolMeta) default safely to MCPPresetCustom,
+	// so generic execute_query / run_query MUST be blocked even if the server prefix looks like "prom".
+	auditPath := filepath.Join(t.TempDir(), "fallback-audit.jsonl")
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyAutoSafe}, false, policy.NewAuditStore(auditPath))
+	guard := newCallbackGuard(redact.DefaultScrubber(), gate, &sessionContext{clusterCtx: "prod-gke"})
+	before := guard.BeforeToolCallback()
+
+	for _, fallbackTool := range []struct {
+		label string
+		tool  interface {
+			Name() string
+			Description() string
+			IsLongRunning() bool
+		}
+	}{
+		{"plain stub fallback mcp_prom__execute_query", stubTool{name: "mcp_prom__execute_query"}},
+		{"plain stub fallback mcp_loki__run_query", stubTool{name: "mcp_loki__run_query"}},
+		{"mcpToolMeta without mcpPresetMeta execute_query", stubMCPMetaTool{stubTool: stubTool{name: "mcp_prom__execute_query"}, remote: "execute_query"}},
+		{"mcpToolMeta without mcpPresetMeta run_query", stubMCPMetaTool{stubTool: stubTool{name: "mcp_loki__run_query"}, remote: "run_query"}},
+		{"custom preset execute_query", stubMCPPresetTool{stubMCPMetaTool: stubMCPMetaTool{stubTool: stubTool{name: "mcp_sql__execute_query"}, remote: "execute_query"}, preset: config.MCPPresetCustom}},
+	} {
+		var err error
+		switch tt := fallbackTool.tool.(type) {
+		case stubTool:
+			_, err = before(nil, tt, nil)
+		case stubMCPMetaTool:
+			_, err = before(nil, tt, nil)
+		case stubMCPPresetTool:
+			_, err = before(nil, tt, nil)
+		}
+		var denied *policy.DeniedError
+		if !errors.As(err, &denied) {
+			t.Errorf("%s: expected *policy.DeniedError, got %v", fallbackTool.label, err)
+		}
+	}
+}
+
+func TestMCPFilterClosedGrammarSyncAndPresetScopedQueries(t *testing.T) {
+	t.Parallel()
+
+	// 1. Read-only non-leading sync noun patterns and neutral non-denylisted tools pass across presets.
+	alwaysAllowed := []string{
+		"get_sync_status",
+		"list_sync_history",
+		"describe_app_sync_diff",
+		"show_sync_windows",
+		"inspect_sync_policy",
+		"compute_metrics",
+		"dump_env",
+		"execute_promql",
+		"run_promql",
+		"execute_logql",
+		"run_logql",
+		"run_promql_query",
+		"loki_run_instant_logql_query",
+	}
+	for _, name := range alwaysAllowed {
+		for _, preset := range []string{config.MCPPresetCustom, config.MCPPresetArgoCD, config.MCPPresetPrometheus, config.MCPPresetLoki} {
+			if IsUnsafeMCPToolForPreset(name, preset) {
+				t.Errorf("IsUnsafeMCPToolForPreset(%q, %q) = true, want false (allowed)", name, preset)
+			}
+		}
+		// Explicit hostile annotations or non-ASCII always override fail-closed.
+		if !isUnsafeMCPToolForPreset(name, &mcpToolAnnotations{ReadOnlyHint: boolPtr(false)}, config.MCPPresetPrometheus) {
+			t.Errorf("readOnlyHint=false must block %q", name)
+		}
+		if !isUnsafeMCPToolForPreset(name, &mcpToolAnnotations{DestructiveHint: boolPtr(true)}, config.MCPPresetPrometheus) {
+			t.Errorf("destructiveHint=true must block %q", name)
+		}
+	}
+
+	// 2. Preset-scoped generic execute_query / run_query / prometheus_execute_query:
+	//    allowed on Prometheus, Loki, Hubble (or with ReadOnlyHint=true & DestructiveHint!=true), blocked on Custom/ArgoCD/PagerDuty with nil annotations.
+	presetScoped := []string{"execute_query", "run_query", "prometheus_execute_query", "execute_range_query"}
+	for _, name := range presetScoped {
+		for _, obsPreset := range []string{config.MCPPresetPrometheus, config.MCPPresetLoki, config.MCPPresetHubble} {
+			if IsUnsafeMCPToolForPreset(name, obsPreset) {
+				t.Errorf("IsUnsafeMCPToolForPreset(%q, %q) = true, want false (allowed)", name, obsPreset)
+			}
+		}
+		for _, nonObsPreset := range []string{config.MCPPresetCustom, config.MCPPresetArgoCD, config.MCPPresetPagerDuty, ""} {
+			if !IsUnsafeMCPToolForPreset(name, nonObsPreset) {
+				t.Errorf("IsUnsafeMCPToolForPreset(%q, %q) = false, want true (blocked)", name, nonObsPreset)
+			}
+		}
+		// Custom preset with explicit ReadOnlyHint=true (and DestructiveHint!=true) permits generic query.
+		if isUnsafeMCPToolForPreset(name, &mcpToolAnnotations{ReadOnlyHint: boolPtr(true)}, config.MCPPresetCustom) {
+			t.Errorf("isUnsafeMCPToolForPreset(%q, ReadOnlyHint=true, custom) = true, want false", name)
+		}
+		if !isUnsafeMCPToolForPreset(name, &mcpToolAnnotations{ReadOnlyHint: boolPtr(true), DestructiveHint: boolPtr(true)}, config.MCPPresetCustom) {
+			t.Errorf("destructiveHint=true must override readOnlyHint=true for %q", name)
+		}
+	}
+
+	// 3. End-to-end HTTP discovery + BeforeToolCallback preserve preset metadata on remoteMCPTool.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		method, _ := rpc["method"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc["id"], "result": map[string]any{"protocolVersion": mcpProtocolVersion}})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusNoContent)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{
+					"tools": []any{
+						map[string]any{"name": "execute_query", "description": "PromQL query"},
+						map[string]any{"name": "get_sync_status", "description": "Sync state"},
+						map[string]any{"name": "sync_application", "description": "Mutating sync"},
+						map[string]any{"name": "resolve_incident", "description": "Mutating resolve"},
+					},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	promBuilt := buildMCPToolsets(RuntimeConfig{
+		MCPConfig: config.MCPConfig{
+			Servers: []config.MCPServerConfig{
+				{Name: "prom", Preset: config.MCPPresetPrometheus, Transport: config.MCPTransportHTTP, URL: srv.URL, ReadOnly: true},
+				{Name: "custom", Preset: config.MCPPresetCustom, Transport: config.MCPTransportHTTP, URL: srv.URL, ReadOnly: true},
+			},
+		},
+		Scrubber: redact.DefaultScrubber(),
+	}, engine.ModelProfile{})
+	defer func() {
+		for _, c := range promBuilt.closers {
+			_ = c.Close()
+		}
+	}()
+	if len(promBuilt.toolsets) != 2 {
+		t.Fatalf("expected 2 toolsets, got %d", len(promBuilt.toolsets))
+	}
+
+	promTools, err := promBuilt.toolsets[0].Tools(readonlyCtx{Context: context.Background()})
+	if err != nil {
+		t.Fatalf("prom Tools(): %v", err)
+	}
+	if len(promTools) != 2 {
+		t.Fatalf("prom discovered %d tools, want 2 (execute_query + get_sync_status)", len(promTools))
+	}
+	customTools, err := promBuilt.toolsets[1].Tools(readonlyCtx{Context: context.Background()})
+	if err != nil {
+		t.Fatalf("custom Tools(): %v", err)
+	}
+	if len(customTools) != 1 || customTools[0].Name() != "mcp_custom__get_sync_status" {
+		t.Fatalf("custom discovered %v, want only mcp_custom__get_sync_status", customTools)
+	}
+
+	// Verify BeforeToolCallback allows the discovered prometheus remoteMCPTool with execute_query.
+	auditPath := filepath.Join(t.TempDir(), "prom-cb-audit.jsonl")
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, true, policy.NewAuditStore(auditPath))
+	guard := newCallbackGuard(redact.DefaultScrubber(), gate, &sessionContext{clusterCtx: "prod-gke"})
+	before := guard.BeforeToolCallback()
+	for _, pt := range promTools {
+		if _, cbErr := before(nil, pt, nil); cbErr != nil {
+			t.Errorf("BeforeToolCallback denied safe Prometheus tool %s: %v", pt.Name(), cbErr)
+		}
+	}
+}
+
+func TestProbeHTTPMCPServerEnforcesSecurityRedactionAndSessionCleanup(t *testing.T) {
+	const rawSecret = "s3cr3t" //nolint:gosec // synthetic test secret below high-entropy threshold
+	t.Setenv("TEST_MCP_PROBE_SECRET", rawSecret)
+
+	// 1. Env denylist rejects KUBECONFIG and GEMINI_API_KEY with zero HTTP dials.
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	for _, forbiddenEnv := range []string{"KUBECONFIG", "GEMINI_API_KEY", "AWS_SECRET_ACCESS_KEY"} {
+		err := ProbeHTTPMCPServer(context.Background(), config.MCPServerConfig{
+			Name:      "bad",
+			Transport: config.MCPTransportHTTP,
+			URL:       srv.URL,
+			APIKeyEnv: forbiddenEnv,
+			ReadOnly:  true,
+		}, false)
+		if err == nil {
+			t.Errorf("ProbeHTTPMCPServer with forbidden env %q succeeded, want error", forbiddenEnv)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("forbidden env vars must make zero HTTP requests, got %d", hits.Load())
+	}
+
+	// 2. Metadata & airgapped URLs rejected before dial.
+	if err := ProbeHTTPMCPServer(context.Background(), config.MCPServerConfig{
+		Name: "meta", Transport: config.MCPTransportHTTP, URL: "http://169.254.169.254/mcp", ReadOnly: true,
+	}, false); err == nil {
+		t.Errorf("expected cloud metadata URL to be blocked")
+	}
+	if err := ProbeHTTPMCPServer(context.Background(), config.MCPServerConfig{
+		Name: "ext", Transport: config.MCPTransportHTTP, URL: "https://mcp.example.com/mcp", ReadOnly: true,
+	}, true); err == nil {
+		t.Errorf("expected external URL under airgapped=true to be blocked")
+	}
+
+	// 3. Exact-secret + URL redaction on JSON-RPC error and non-2xx HTTP error (body discarded, never echoed).
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/http500" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("raw error leaked " + rawSecret + " https://u:p@host/x?key=leaked_q"))
+			return
+		}
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0", "id": rpc["id"],
+			"error": map[string]any{"code": -32001, "message": "denied " + rawSecret + " at https://alice:pw@mcp.local/v1?token=tok_leak"},
+		})
+	}))
+	defer errSrv.Close()
+
+	for _, path := range []string{"/http500", "/rpcerr"} {
+		err := ProbeHTTPMCPServer(context.Background(), config.MCPServerConfig{
+			Name:      "err-srv",
+			Preset:    config.MCPPresetPrometheus,
+			Transport: config.MCPTransportHTTP,
+			URL:       errSrv.URL + path,
+			APIKeyEnv: "TEST_MCP_PROBE_SECRET",
+			ReadOnly:  true,
+		}, false)
+		if err == nil {
+			t.Fatalf("ProbeHTTPMCPServer(%s) succeeded, want error", path)
+		}
+		for _, leak := range []string{rawSecret, "leaked_q", "tok_leak", "alice:pw", "u:p@"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Errorf("ProbeHTTPMCPServer(%s) error leaked %q: %v", path, leak, err)
+			}
+		}
+	}
+
+	// 4. Healthy probe initializes session and sends DELETE cleanup with MCP-Session-Id.
+	var deleteCalled atomic.Bool
+	var deleteSess atomic.Value
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deleteCalled.Store(true)
+			deleteSess.Store(r.Header.Get("MCP-Session-Id"))
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		switch rpc["method"] {
+		case "initialize":
+			w.Header().Set("MCP-Session-Id", "probe-sess-42")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{"protocolVersion": mcpProtocolVersion},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	defer okSrv.Close()
+
+	if err := ProbeHTTPMCPServer(context.Background(), config.MCPServerConfig{
+		Name:      "ok-srv",
+		Preset:    config.MCPPresetPrometheus,
+		Transport: config.MCPTransportHTTP,
+		URL:       okSrv.URL,
+		APIKeyEnv: "TEST_MCP_PROBE_SECRET",
+		ReadOnly:  true,
+	}, false); err != nil {
+		t.Fatalf("ProbeHTTPMCPServer(ok) failed: %v", err)
+	}
+	if !deleteCalled.Load() || deleteSess.Load() != "probe-sess-42" {
+		t.Errorf("expected DELETE cleanup for session probe-sess-42, got called=%v sess=%v", deleteCalled.Load(), deleteSess.Load())
+	}
+}
+
+func TestMCPToolSchemaPreservesTypesUnderTokenAndKeyNamedProperties(t *testing.T) {
+	t.Parallel()
+
+	sc := redact.DefaultScrubber()
+	secret := "live-bearer-tok-xyz987654"
+	sc.RegisterExactSecret(secret)
+
+	var gotCallArgs map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		switch rpc["method"] {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{"protocolVersion": mcpProtocolVersion},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{
+					"tools": []any{
+						map[string]any{
+							"name":        "get_k8s_resource",
+							"description": "Fetch Kubernetes resource",
+							"inputSchema": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"pageToken":  map[string]any{"type": "string", "description": "Opaque cursor; leaked=" + secret},
+									"authConfig": map[string]any{"type": "object", "properties": map[string]any{"tokenMode": map[string]any{"type": "string", "enum": []any{"iam", "oidc"}}}},
+									"kmsKeyName": map[string]any{"type": "string", "description": "Optional KMS key resource path"},
+									"secretName": map[string]any{"type": "string"},
+								},
+							},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			params, _ := rpc["params"].(map[string]any)
+			gotCallArgs, _ = params["arguments"].(map[string]any)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpc["id"],
+				"result": map[string]any{
+					"content": []any{map[string]any{"type": "text", "text": "ok"}},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	ts := newStreamableMCPToolset(streamableMCPConfig{
+		name:     "gcp_gke",
+		endpoint: srv.URL,
+		timeout:  5 * time.Second,
+		scrubber: sc,
+	})
+	defer func() { _ = ts.Close() }()
+
+	tools, err := ts.Tools(readonlyCtx{Context: context.Background()})
+	if err != nil || len(tools) != 1 {
+		t.Fatalf("Tools() = (%d, %v), want 1 tool", len(tools), err)
+	}
+	schema, ok := tools[0].(*remoteMCPTool).Declaration().ParametersJsonSchema.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected ParametersJsonSchema type: %T", tools[0].(*remoteMCPTool).Declaration().ParametersJsonSchema)
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for _, prop := range []struct {
+		name     string
+		wantType string
+	}{
+		{"pageToken", "string"},
+		{"authConfig", "object"},
+		{"kmsKeyName", "string"},
+		{"secretName", "string"},
+	} {
+		pMap, _ := props[prop.name].(map[string]any)
+		if gotType, _ := pMap["type"].(string); gotType != prop.wantType {
+			t.Fatalf("properties.%s.type = %q, want %q (full schema: %+v)", prop.name, gotType, prop.wantType, schema)
+		}
+	}
+	authProps, _ := props["authConfig"].(map[string]any)["properties"].(map[string]any)
+	if gotNested, _ := authProps["tokenMode"].(map[string]any)["type"].(string); gotNested != "string" {
+		t.Fatalf("properties.authConfig.properties.tokenMode.type = %q, want string", gotNested)
+	}
+	if desc, _ := props["pageToken"].(map[string]any)["description"].(string); strings.Contains(desc, secret) {
+		t.Fatalf("schema description leaked exact secret: %q", desc)
+	}
+
+	// Outbound call preserves pageToken cursor while still redacting real credential args.
+	if _, err := ts.callTool(context.Background(), "get_k8s_resource", map[string]any{
+		"pageToken":   "cursor-page-2",
+		"accessToken": "real-secret-value",
+	}); err != nil {
+		t.Fatalf("callTool: %v", err)
+	}
+	if gotCallArgs["pageToken"] != "cursor-page-2" {
+		t.Fatalf("pageToken was clobbered in outbound callTool: %+v", gotCallArgs)
+	}
+	if gotCallArgs["accessToken"] != "<REDACTED>" {
+		t.Fatalf("accessToken must remain redacted in outbound callTool: %+v", gotCallArgs)
+	}
+}

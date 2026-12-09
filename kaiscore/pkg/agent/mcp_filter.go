@@ -29,6 +29,22 @@ type mcpToolMeta interface {
 	mcpAnnotations() *mcpToolAnnotations
 }
 
+type mcpPresetMeta interface {
+	mcpPreset() string
+}
+
+// managedGCPMCPTool is an unforgeable package-private marker implemented only by
+// default Google Cloud managed remote MCP tools (gcp_gke, gcp_monitoring, gcp_logging, gcp_compute).
+// User-configured mcp.servers[] tools never implement this interface and stay unconditionally read-only.
+type managedGCPMCPTool interface {
+	mcpToolMeta
+	mcpPresetMeta
+	gcpManagedMarker()
+	gcpServerName() string
+	gcpEndpoint() string
+	gcpIsReadOnly() bool
+}
+
 type mcpToolsetCloser interface {
 	Close() error
 	Warnings() []string
@@ -54,7 +70,95 @@ var unsafeMCPToolTokens = map[string]struct{}{
 	"downgrade": {}, "evict": {}, "clean": {}, "clear": {}, "flush": {},
 	"expire": {}, "destroy": {}, "wipe": {}, "run": {}, "invoke": {},
 	"shell": {}, "bash": {}, "sh": {}, "eval": {}, "cmd": {}, "command": {}, "cli": {},
+	"resize": {}, "insert": {}, "alter": {}, "grant": {}, "revoke": {},
+	"attach": {}, "detach": {}, "recreate": {}, "repair": {}, "rotate": {},
+	"migrate": {}, "abandon": {},
 }
+
+var (
+	gcpDestructiveMCPTokens = map[string]struct{}{
+		"delete": {}, "destroy": {}, "remove": {}, "purge": {}, "wipe": {},
+		"drop": {}, "reset": {}, "terminate": {}, "revoke": {}, "abandon": {},
+		"recreate": {}, "decommission": {}, "deregister": {}, "truncate": {},
+		"evict": {}, "kill": {}, "flush": {}, "clear": {},
+	}
+	gcpReadOnlyLeadingVerbs = map[string]struct{}{
+		"list": {}, "get": {}, "describe": {}, "query": {}, "read": {},
+		"search": {}, "fetch": {}, "diagnose": {}, "check": {}, "inspect": {},
+		"show": {}, "view": {}, "explain": {}, "count": {}, "summarize": {},
+		"validate": {}, "analyze": {}, "preview": {}, "diff": {}, "status": {},
+		"history": {}, "aggregate": {}, "lookup": {}, "resolve": {},
+	}
+)
+
+// isDestructiveGCPMCPTool reports whether a managed GCP MCP remote tool name or its
+// annotations indicate a destructive operation (unconditionally hard-blocked in all modes).
+func isDestructiveGCPMCPTool(remoteName string, ann *mcpToolAnnotations) bool {
+	if strings.TrimSpace(remoteName) == "" || hasNonASCIIOrControl(remoteName) {
+		return true
+	}
+	if config.SanitizeMCPIdentifier(remoteName) == "" {
+		return true
+	}
+	if ann != nil && ann.DestructiveHint != nil && *ann.DestructiveHint {
+		return true
+	}
+	tokens := tokenizeMCPName(remoteName)
+	if len(tokens) == 0 {
+		return true
+	}
+	for _, tok := range tokens {
+		if _, destructive := gcpDestructiveMCPTokens[tok]; destructive {
+			return true
+		}
+	}
+	return false
+}
+
+// isReadOnlyGCPMCPTool classifies managed GCP MCP tools using a strict 4-part closed check:
+// (1) not destructive, (2) passes isUnsafeMCPToolForPreset, (3) ReadOnlyHint is not false
+// (ReadOnlyHint=true never overrides verb classification), and (4) leading verb is in the
+// closed 24-verb gcpReadOnlyLeadingVerbs allowlist.
+func isReadOnlyGCPMCPTool(remoteName string, ann *mcpToolAnnotations, preset string) bool {
+	if isDestructiveGCPMCPTool(remoteName, ann) {
+		return false
+	}
+	if ann != nil && ann.ReadOnlyHint != nil && !*ann.ReadOnlyHint {
+		return false
+	}
+	if isUnsafeMCPToolForPreset(remoteName, ann, preset) {
+		return false
+	}
+	tokens := tokenizeMCPName(remoteName)
+	if len(tokens) == 0 {
+		return false
+	}
+	_, ok := gcpReadOnlyLeadingVerbs[tokens[0]]
+	return ok
+}
+
+var (
+	mcpReadLeadingVerbs = map[string]struct{}{
+		"get": {}, "list": {}, "read": {}, "show": {}, "describe": {},
+		"fetch": {}, "check": {}, "inspect": {}, "view": {}, "diff": {},
+		"status": {}, "history": {}, "explain": {},
+	}
+	mcpSyncReadNouns = map[string]struct{}{
+		"status": {}, "state": {}, "history": {}, "diff": {}, "policy": {},
+		"window": {}, "windows": {}, "info": {}, "result": {}, "summary": {},
+	}
+	mcpConjunctionTokens = map[string]struct{}{
+		"and": {}, "then": {}, "or": {},
+	}
+	mcpQueryQualifiers = map[string]struct{}{
+		"promql": {}, "logql": {}, "instant": {}, "range": {},
+		"metric": {}, "metrics": {}, "log": {}, "logs": {},
+	}
+	mcpExemptionDeniedTokens = map[string]struct{}{
+		"mutation": {}, "mutate": {}, "write": {}, "insert": {},
+		"alter": {}, "grant": {}, "revoke": {}, "ddl": {}, "dml": {},
+	}
+)
 
 func hasNonASCIIOrControl(s string) bool {
 	for _, r := range s {
@@ -65,9 +169,16 @@ func hasNonASCIIOrControl(s string) bool {
 	return false
 }
 
-// isUnsafeMCPTool reports whether a remote MCP tool must be blocked under unconditional
-// read-only enforcement using ASCII hygiene, MCP ToolAnnotations, and token-aware verb matching.
-func isUnsafeMCPTool(remoteName string, ann *mcpToolAnnotations) bool {
+// IsUnsafeMCPToolForPreset reports whether remoteName must be blocked under read-only
+// MCP enforcement for the given server preset (with nil ToolAnnotations).
+func IsUnsafeMCPToolForPreset(remoteName, preset string) bool {
+	return isUnsafeMCPToolForPreset(remoteName, nil, preset)
+}
+
+// isUnsafeMCPToolForPreset evaluates ASCII hygiene, explicit ToolAnnotations, the full
+// 98-token unsafeMCPToolTokens denylist, and the two closed read-only exemptions
+// (non-leading sync read-noun patterns and PromQL/LogQL/preset-scoped query compounds).
+func isUnsafeMCPToolForPreset(remoteName string, ann *mcpToolAnnotations, preset string) bool {
 	if strings.TrimSpace(remoteName) == "" || hasNonASCIIOrControl(remoteName) {
 		return true
 	}
@@ -82,12 +193,88 @@ func isUnsafeMCPTool(remoteName string, ann *mcpToolAnnotations) bool {
 			return true
 		}
 	}
-	for _, tok := range tokenizeMCPName(remoteName) {
+
+	tokens := tokenizeMCPName(remoteName)
+	if len(tokens) == 0 {
+		return true
+	}
+
+	var unsafeIdx []int
+	for i, tok := range tokens {
 		if _, unsafe := unsafeMCPToolTokens[tok]; unsafe {
+			unsafeIdx = append(unsafeIdx, i)
+		}
+	}
+	if len(unsafeIdx) == 0 {
+		return false
+	}
+	// Reject any tool containing multiple unsafe tokens (including repeated exempted tokens
+	// such as execute_execute_query, run_run_promql, or get_sync_sync_status).
+	if len(unsafeIdx) != 1 {
+		return true
+	}
+	for _, tok := range tokens {
+		if _, denied := mcpExemptionDeniedTokens[tok]; denied {
 			return true
 		}
 	}
-	return false
+
+	idx := unsafeIdx[0]
+	switch tokens[idx] {
+	case "sync":
+		return !isSyncReadOnlyExemption(tokens, idx)
+	case "run", "execute":
+		return !isObservabilityQueryExemption(tokens, idx, preset, ann)
+	default:
+		return true
+	}
+}
+
+func isSyncReadOnlyExemption(tokens []string, syncIdx int) bool {
+	if syncIdx <= 0 || syncIdx+1 >= len(tokens) {
+		return false
+	}
+	if _, ok := mcpReadLeadingVerbs[tokens[0]]; !ok {
+		return false
+	}
+	if _, conj := mcpConjunctionTokens[tokens[syncIdx-1]]; conj {
+		return false
+	}
+	_, ok := mcpSyncReadNouns[tokens[syncIdx+1]]
+	return ok
+}
+
+func isObservabilityQueryExemption(tokens []string, verbIdx int, preset string, ann *mcpToolAnnotations) bool {
+	if verbIdx > 0 {
+		if _, conj := mcpConjunctionTokens[tokens[verbIdx-1]]; conj {
+			return false
+		}
+	}
+	suffix := tokens[verbIdx+1:]
+	if len(suffix) == 0 {
+		return false
+	}
+	last := suffix[len(suffix)-1]
+	if last != "query" && last != "promql" && last != "logql" {
+		return false
+	}
+	hasExplicitLang := last == "promql" || last == "logql"
+	for _, q := range suffix[:len(suffix)-1] {
+		if _, ok := mcpQueryQualifiers[q]; !ok {
+			return false
+		}
+		if q == "promql" || q == "logql" {
+			hasExplicitLang = true
+		}
+	}
+	if hasExplicitLang {
+		return true
+	}
+	switch strings.TrimSpace(preset) {
+	case config.MCPPresetPrometheus, config.MCPPresetLoki, config.MCPPresetHubble:
+		return true
+	}
+	return ann != nil && ann.ReadOnlyHint != nil && *ann.ReadOnlyHint
 }
 
 // tokenizeMCPName splits a tool name on separator characters, camelCase, acronym

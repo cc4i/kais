@@ -1,4 +1,4 @@
-// Package health executes 17 RBAC/API-isolated deterministic Tier-1 analyzers
+// Package health executes 21 RBAC/API-isolated deterministic Tier-1 analyzers
 // in a bounded worker pool (0 LLM tokens) and correlates cascading incidents.
 package health
 
@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,23 @@ import (
 )
 
 const defaultConcurrency = 4
+
+var targetK8sVersionRe = regexp.MustCompile(`^v?1\.([0-9]{1,2})$`)
+
+// ParseTargetK8sVersion strictly validates a Kubernetes target minor version ("1.XX" or "v1.XX")
+// and returns major=1, minor, and normalized "v1.<minor>".
+func ParseTargetK8sVersion(raw string) (major, minor int, normalized string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	matches := targetK8sVersionRe.FindStringSubmatch(trimmed)
+	if len(matches) != 2 {
+		return 0, 0, "", fmt.Errorf("invalid target Kubernetes version %q: expected \"1.XX\" or \"v1.XX\"", raw)
+	}
+	minor, err = strconv.Atoi(matches[1])
+	if err != nil {
+		return 0, 0, "", fmt.Errorf("invalid target Kubernetes version %q: expected \"1.XX\" or \"v1.XX\"", raw)
+	}
+	return 1, minor, fmt.Sprintf("v1.%d", minor), nil
+}
 
 // Structured analyzer skip sentinels checked via errors.Is so cross-namespace or
 // optional capability checks skip cleanly without escalating to AnalyzerError.
@@ -43,7 +61,7 @@ type ReasonedAnalyzer interface {
 	AnalyzeWithReason(ctx context.Context, reader engine.ClusterReader, ns string) ([]engine.Finding, string, error)
 }
 
-// Runner executes all 17 built-in analyzers with RBAC and API-availability isolation.
+// Runner executes all 21 built-in analyzers with RBAC and API-availability isolation.
 type Runner struct {
 	reader         engine.ClusterReader
 	clusterContext string
@@ -51,7 +69,7 @@ type Runner struct {
 	analyzers      []Analyzer
 }
 
-// NewRunner constructs a Runner wired with all 17 built-in Tier-1 analyzers.
+// NewRunner constructs a Runner wired with all 21 built-in Tier-1 analyzers.
 func NewRunner(reader engine.ClusterReader, clusterContext string) *Runner {
 	return &Runner{
 		reader:         reader,
@@ -75,6 +93,10 @@ func NewRunner(reader engine.ClusterReader, clusterContext string) *Runner {
 			fqdnNetworkPolicyAuditAnalyzer{},
 			dpv2ObservabilityReadinessAnalyzer{},
 			dpv2DropAnomalyAnalyzer{},
+			accelHardwareHealthAnalyzer{},
+			accelUtilizationWasteAnalyzer{},
+			accelSchedulingQueueAnalyzer{},
+			aiWorkloadRuntimeAnalyzer{},
 		},
 	}
 }
@@ -88,21 +110,82 @@ func (r *Runner) AnalyzerNames() []string {
 	return names
 }
 
-// Run executes all 17 analyzers concurrently (bounded pool), builds BlastRadiusGraph,
+// Run executes all 21 analyzers concurrently (bounded pool), builds BlastRadiusGraph,
 // correlates incidents, and computes a 0-100 cluster health score.
 func (r *Runner) Run(ctx context.Context, ns string) (*engine.HealthReport, error) {
-	return r.runSubset(ctx, ns, r.analyzers)
+	rep, _, err := r.RunWithGraph(ctx, ns)
+	return rep, err
+}
+
+// RunWithGraph executes all 21 analyzers concurrently over an ephemeral singleflight
+// SnapshotCacheReader and returns both the HealthReport and the single built BlastRadiusGraph.
+func (r *Runner) RunWithGraph(ctx context.Context, ns string) (*engine.HealthReport, *graph.Graph, error) {
+	return r.runSubsetWithGraph(ctx, ns, r.analyzers)
+}
+
+// RunRuntime executes the runtime-focused analyzer subset for live operational triage,
+// skipping cluster-wide static posture and upgrade analyzers (k8s_upgrade_readiness,
+// security_posture, dpv2_observability_readiness).
+func (r *Runner) RunRuntime(ctx context.Context, ns string) (*engine.HealthReport, error) {
+	selected := make([]Analyzer, 0, len(r.analyzers))
+	for _, a := range r.analyzers {
+		switch a.Name() {
+		case "k8s_upgrade_readiness", "security_posture", "dpv2_observability_readiness":
+			continue
+		default:
+			selected = append(selected, a)
+		}
+	}
+	rep, _, err := r.runSubsetWithGraph(ctx, ns, selected)
+	return rep, err
 }
 
 // RunUpgradeReadiness executes Analyzer #13 (k8s_upgrade_readiness) directly.
 func (r *Runner) RunUpgradeReadiness(ctx context.Context, ns string) (*engine.HealthReport, error) {
-	return r.runSubset(ctx, ns, []Analyzer{upgradeReadinessAnalyzer{}})
+	return r.RunUpgradeReadinessWithTarget(ctx, ns, "")
+}
+
+// RunUpgradeReadinessWithTarget validates an optional target Kubernetes version ("1.XX" or "v1.XX")
+// before making any cluster calls, rejects downgrade/same-version targets when cluster minor is known,
+// and executes Analyzer #13 (k8s_upgrade_readiness) against that target minor.
+func (r *Runner) RunUpgradeReadinessWithTarget(ctx context.Context, ns, targetVersion string) (*engine.HealthReport, error) {
+	trimmed := strings.TrimSpace(targetVersion)
+	analyzer := upgradeReadinessAnalyzer{}
+	if trimmed != "" {
+		_, minor, normalized, err := ParseTargetK8sVersion(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		analyzer.targetMinor = minor
+		analyzer.targetLabel = normalized
+	}
+	if r.reader == nil {
+		return nil, fmt.Errorf("cluster reader is nil")
+	}
+	if analyzer.targetMinor > 0 {
+		if caps, cErr := r.reader.Capabilities(ctx); cErr == nil && caps != nil && caps.Minor > 0 && analyzer.targetMinor <= caps.Minor {
+			major := caps.Major
+			if major <= 0 {
+				major = 1
+			}
+			return nil, fmt.Errorf("target Kubernetes version %s is not an upgrade from current cluster version v%d.%d (downgrade or same-version target rejected)", analyzer.targetLabel, major, caps.Minor)
+		}
+	}
+	rep, _, err := r.runSubsetWithGraph(ctx, ns, []Analyzer{analyzer})
+	return rep, err
 }
 
 // RunAnalyzers executes only analyzers whose Name() matches names (or all analyzers when names is empty).
 func (r *Runner) RunAnalyzers(ctx context.Context, ns string, names ...string) (*engine.HealthReport, error) {
+	rep, _, err := r.RunAnalyzersWithGraph(ctx, ns, names...)
+	return rep, err
+}
+
+// RunAnalyzersWithGraph executes only matching analyzers (or all when names is empty) over a single
+// SnapshotCacheReader and returns both the HealthReport and the single built BlastRadiusGraph.
+func (r *Runner) RunAnalyzersWithGraph(ctx context.Context, ns string, names ...string) (*engine.HealthReport, *graph.Graph, error) {
 	if len(names) == 0 {
-		return r.Run(ctx, ns)
+		return r.RunWithGraph(ctx, ns)
 	}
 	want := make(map[string]bool, len(names))
 	for _, n := range names {
@@ -114,12 +197,20 @@ func (r *Runner) RunAnalyzers(ctx context.Context, ns string, names ...string) (
 			selected = append(selected, a)
 		}
 	}
-	return r.runSubset(ctx, ns, selected)
+	return r.runSubsetWithGraph(ctx, ns, selected)
 }
 
-func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*engine.HealthReport, error) {
+func (r *Runner) runSubsetWithGraph(ctx context.Context, ns string, list []Analyzer) (*engine.HealthReport, *graph.Graph, error) {
 	if r.reader == nil {
-		return nil, fmt.Errorf("cluster reader is nil")
+		return nil, nil, fmt.Errorf("cluster reader is nil")
+	}
+
+	// Reuse a caller-owned SnapshotCacheReader (e.g. :dash net) or wrap in an ephemeral
+	// per-run cache cleared on return so stale cluster objects never persist across runs.
+	runReader, alreadyCached := r.reader.(*engine.SnapshotCacheReader)
+	if !alreadyCached || runReader == nil {
+		runReader = engine.NewSnapshotCacheReader(r.reader)
+		defer runReader.Clear()
 	}
 
 	type result struct {
@@ -155,7 +246,7 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 				if len(candidates) == 0 {
 					continue
 				}
-				resolvedGVR, found, pErr := r.reader.PreferredGVR(ctx, candidates...)
+				resolvedGVR, found, pErr := runReader.PreferredGVR(ctx, candidates...)
 				if pErr != nil || !found {
 					sum.Status = engine.AnalyzerSkippedAPI
 					sum.Reason = fmt.Sprintf("API unavailable: %s", formatGVRGroup(candidates))
@@ -167,7 +258,7 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 				if engine.IsClusterScopedGVR(resolvedGVR) {
 					checkNS = ""
 				}
-				allowed, cErr := r.reader.CanI(ctx, checkNS, resolvedGVR, "", "list")
+				allowed, cErr := runReader.CanI(ctx, checkNS, resolvedGVR, "", "list")
 				if cErr != nil || !allowed {
 					sum.Status = engine.AnalyzerSkippedRBAC
 					sum.Reason = fmt.Sprintf("RBAC denied list on %s", resolvedGVR.String())
@@ -183,9 +274,9 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 				err        error
 			)
 			if ra, ok := a.(ReasonedAnalyzer); ok {
-				findings, passReason, err = ra.AnalyzeWithReason(ctx, r.reader, ns)
+				findings, passReason, err = ra.AnalyzeWithReason(ctx, runReader, ns)
 			} else {
-				findings, err = a.Analyze(ctx, r.reader, ns)
+				findings, err = a.Analyze(ctx, runReader, ns)
 			}
 			sum.DurationMs = time.Since(start).Milliseconds()
 			if err != nil {
@@ -236,10 +327,10 @@ func (r *Runner) runSubset(ctx context.Context, ns string, list []Analyzer) (*en
 		return report.Findings[i].ID < report.Findings[j].ID
 	})
 
-	g, _ := graph.NewBuilder(r.reader).Build(ctx, ns)
+	g, _ := graph.NewBuilder(runReader).Build(ctx, ns)
 	report.Incidents = Correlate(report.Findings, g)
 	report.Score = ComputeScore(report.Findings)
-	return report, nil
+	return report, g, nil
 }
 
 func formatGVRGroup(candidates []engine.GVR) string {
@@ -261,10 +352,23 @@ func severityRank(s engine.Severity) int {
 	}
 }
 
-func newFinding(analyzer string, sev engine.Severity, ref engine.ResourceRef, title, msg, evidence, remediation string) engine.Finding {
+func newFindingWithMeta(
+	analyzer string,
+	category engine.FindingCategory,
+	sev engine.Severity,
+	ref engine.ResourceRef,
+	observedAt *time.Time,
+	title, msg, evidence, remediation string,
+) engine.Finding {
+	var obsCopy *time.Time
+	if observedAt != nil && !observedAt.IsZero() {
+		utc := observedAt.UTC()
+		obsCopy = &utc
+	}
 	return engine.Finding{
 		ID:          fmt.Sprintf("%s:%s:%s", analyzer, ref.FQN(), strings.ReplaceAll(strings.ToLower(title), " ", "-")),
 		Analyzer:    analyzer,
+		Category:    category,
 		Severity:    sev,
 		Resource:    ref,
 		Title:       title,
@@ -272,7 +376,86 @@ func newFinding(analyzer string, sev engine.Severity, ref engine.ResourceRef, ti
 		Evidence:    evidence,
 		Remediation: remediation,
 		Timestamp:   time.Now().UTC(),
+		ObservedAt:  obsCopy,
 	}
+}
+
+func parseK8sTime(v any) *time.Time {
+	if v == nil {
+		return nil
+	}
+	switch t := v.(type) {
+	case time.Time:
+		if t.IsZero() {
+			return nil
+		}
+		utc := t.UTC()
+		return &utc
+	case *time.Time:
+		if t == nil || t.IsZero() {
+			return nil
+		}
+		utc := t.UTC()
+		return &utc
+	case string:
+		s := strings.TrimSpace(t)
+		if s == "" || s == "<nil>" {
+			return nil
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, s); err == nil && !parsed.IsZero() {
+			utc := parsed.UTC()
+			return &utc
+		}
+		if parsed, err := time.Parse(time.RFC3339, s); err == nil && !parsed.IsZero() {
+			utc := parsed.UTC()
+			return &utc
+		}
+	}
+	return nil
+}
+
+func latestK8sTime(candidates ...*time.Time) *time.Time {
+	var best *time.Time
+	for _, c := range candidates {
+		if c == nil || c.IsZero() {
+			continue
+		}
+		if best == nil || c.After(*best) {
+			cp := c.UTC()
+			best = &cp
+		}
+	}
+	return best
+}
+
+func firstK8sTime(candidates ...*time.Time) *time.Time {
+	for _, c := range candidates {
+		if c != nil && !c.IsZero() {
+			cp := c.UTC()
+			return &cp
+		}
+	}
+	return nil
+}
+
+func docCreatedAt(doc engine.ResourceDoc) *time.Time {
+	if !doc.CreatedAt.IsZero() {
+		utc := doc.CreatedAt.UTC()
+		return &utc
+	}
+	return parseK8sTime(asMap(doc.Raw, "metadata")["creationTimestamp"])
+}
+
+func latestConditionTime(status map[string]any) *time.Time {
+	var best *time.Time
+	for _, item := range asSlice(status, "conditions") {
+		cm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		best = latestK8sTime(best, parseK8sTime(cm["lastUpdateTime"]), parseK8sTime(cm["lastTransitionTime"]))
+	}
+	return best
 }
 
 func asMap(m map[string]any, key string) map[string]any {
@@ -304,22 +487,6 @@ func toInt(v any) int {
 	case string:
 		i, _ := strconv.Atoi(strings.TrimSpace(n))
 		return i
-	default:
-		return 0
-	}
-}
-
-func toFloat(v any) float64 {
-	switch n := v.(type) {
-	case float64:
-		return n
-	case int:
-		return float64(n)
-	case int64:
-		return float64(n)
-	case string:
-		f, _ := strconv.ParseFloat(strings.TrimSpace(n), 64)
-		return f
 	default:
 		return 0
 	}

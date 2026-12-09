@@ -325,3 +325,34 @@ func TestParseQuantitiesAndPercentUsageZeroAndPartialLimits(t *testing.T) {
 		t.Errorf("node-zero pct cells = %v, want [- -] on zero allocatable", got[1:])
 	}
 }
+
+func TestParseQuantityDecimal(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		raw  string
+		want float64
+		ok   bool
+	}{
+		{"10", 10, true},
+		{"1.5", 1.5, true},
+		{"500m", 0.5, true},
+		{"2k", 2000, true},
+		{"1Ki", 1024, true},
+		{"3M", 3e6, true},
+		{"0", 0, true},
+		{"-1", 0, false},
+		{"", 0, false},
+		{"bad", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := engine.ParseQuantityDecimal(tc.raw)
+		if ok != tc.ok {
+			t.Errorf("ParseQuantityDecimal(%q) ok = %v, want %v (got=%v)", tc.raw, ok, tc.ok, got)
+			continue
+		}
+		if ok && (got < tc.want-1e-6 || got > tc.want+1e-6) {
+			t.Errorf("ParseQuantityDecimal(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}

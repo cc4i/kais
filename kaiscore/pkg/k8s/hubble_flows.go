@@ -2,6 +2,9 @@ package k8s
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -9,10 +12,12 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/encoding/protowire"
 
@@ -21,12 +26,14 @@ import (
 )
 
 const (
-	defaultHubbleRelayAddr = "localhost:4245"
-	hubbleRelayEnvVar      = "KAIS_HUBBLE_RELAY_ADDR"
-	hubbleGetFlowsMethod   = "/observer.Observer/GetFlows"
+	defaultHubbleRelayAddr      = "localhost:4245"
+	hubbleRelayEnvVar           = "KAIS_HUBBLE_RELAY_ADDR"
+	hubbleGetFlowsMethod        = "/observer.Observer/GetFlows"
+	hubbleClientCertsSecretName = "hubble-relay-client-certs" //nolint:gosec // Kubernetes Secret resource name, not a credential
 
 	defaultHubbleFlowLimit = 50
 	maxHubbleFlowLimit     = 200
+	maxHubblePEMFileBytes  = 1 << 20 // 1 MiB cap on PEM cert/key files
 	hubbleCallTimeout      = 3 * time.Second
 	hubbleProbeTimeout     = 1500 * time.Millisecond
 	hubbleDialProbeTimeout = 500 * time.Millisecond
@@ -106,6 +113,9 @@ func (d *DirectReader) DetectHubbleRelay(ctx context.Context) (bool, error) {
 }
 
 // GetFlows retrieves a bounded snapshot of Hubble network flows via lean protowire gRPC.
+// Supports TLS/mTLS (MinVersion TLS 1.2, PEM files or CanI-gated in-memory client-certs Secret)
+// and lazy loopback auto-port-forwarding via engine.PortForwardManager when KAIS_HUBBLE_RELAY_ADDR
+// is unset and nothing is listening on localhost:4245.
 // L7 HTTP query strings, headers, and packet bodies are stripped at ingress.
 func (d *DirectReader) GetFlows(ctx context.Context, q engine.FlowQuery) (*engine.FlowSnapshot, error) {
 	if err := ctx.Err(); err != nil {
@@ -113,20 +123,101 @@ func (d *DirectReader) GetFlows(ctx context.Context, q engine.FlowQuery) (*engin
 	}
 
 	limit := clampFlowLimit(q.Limit)
-	addr, _ := resolveHubbleEndpoint()
-	host := extractEndpointHost(addr)
-	if d != nil && d.isAirgapped() && !config.IsAllowedAirgappedHost(host) {
-		return &engine.FlowSnapshot{
-			Available:      false,
-			Source:         "unavailable",
-			DegradedReason: fmt.Sprintf("airgapped mode blocks non-local Hubble Relay endpoint %q", addr),
-		}, nil
+
+	var (
+		hubbleCfg config.HubbleRemoteConfig
+		pfMgr     engine.PortForwardManager
+	)
+	if d != nil {
+		d.hubbleMu.Lock()
+		hubbleCfg = d.hubbleCfg
+		pfMgr = d.pfManager
+		d.hubbleMu.Unlock()
 	}
 
-	target := normalizeHubbleTarget(addr)
-	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	envAddr, envConfigured := resolveHubbleEndpoint()
+	var (
+		target        string
+		displayAddr   string
+		usedAutoPF    bool
+		relayNS       string
+		remoteSvcPort int
+		explicitTLS   bool
+	)
+
+	if envConfigured {
+		host := extractEndpointHost(envAddr)
+		if d != nil && d.isAirgapped() && !config.IsAllowedAirgappedHost(host) {
+			return &engine.FlowSnapshot{
+				Available:      false,
+				Source:         "unavailable",
+				DegradedReason: fmt.Sprintf("airgapped mode blocks non-local Hubble Relay endpoint %q", envAddr),
+			}, nil
+		}
+		target = normalizeHubbleTarget(envAddr)
+		displayAddr = envAddr
+		lower := strings.ToLower(strings.TrimSpace(envAddr))
+		explicitTLS = strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "grpcs://") || strings.HasSuffix(target, ":443")
+	} else {
+		// Check for an already-established internal auto-PF tunnel first.
+		if addr, ns, port, ok := d.activeHubbleAutoPF(pfMgr); ok {
+			target = addr
+			displayAddr = addr
+			usedAutoPF = true
+			relayNS = ns
+			remoteSvcPort = port
+		} else if probeLocalTCP(ctx, normalizeHubbleTarget(defaultHubbleRelayAddr)) {
+			target = normalizeHubbleTarget(defaultHubbleRelayAddr)
+			displayAddr = defaultHubbleRelayAddr
+		} else if d != nil && pfMgr != nil && d.dyn != nil && hubbleCfg.AutoPortForward {
+			addr, ns, port, degraded := d.ensureHubbleAutoPF(ctx, pfMgr)
+			if degraded != nil {
+				return degraded, nil
+			}
+			if addr != "" {
+				target = addr
+				displayAddr = addr
+				usedAutoPF = true
+				relayNS = ns
+				remoteSvcPort = port
+			} else {
+				target = normalizeHubbleTarget(defaultHubbleRelayAddr)
+				displayAddr = defaultHubbleRelayAddr
+			}
+		} else {
+			target = normalizeHubbleTarget(defaultHubbleRelayAddr)
+			displayAddr = defaultHubbleRelayAddr
+		}
+	}
+
+	useTLS := hubbleCfg.TLS ||
+		hubbleCfg.AutoCerts ||
+		hubbleCfg.CAFile != "" ||
+		hubbleCfg.CertFile != "" ||
+		hubbleCfg.KeyFile != "" ||
+		hubbleCfg.ServerName != "" ||
+		hubbleCfg.InsecureSkipVerify ||
+		remoteSvcPort == 443 ||
+		explicitTLS
+
+	var creds credentials.TransportCredentials
+	if useTLS {
+		var tlsErr error
+		creds, tlsErr = d.buildHubbleTLSCredentials(ctx, hubbleCfg, relayNS, usedAutoPF, usedAutoPF && remoteSvcPort == 443)
+		if tlsErr != nil {
+			return &engine.FlowSnapshot{
+				Available:      false,
+				Source:         "unavailable",
+				DegradedReason: fmt.Sprintf("hubble-relay TLS setup failed: %s", scrubK8sErrorText(tlsErr.Error())),
+			}, nil
+		}
+	} else {
+		creds = insecure.NewCredentials()
+	}
+
+	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(creds))
 	if err != nil {
-		return unavailableFlows(addr, err), nil
+		return unavailableFlows(displayAddr, useTLS, err), nil
 	}
 	defer func() { _ = conn.Close() }()
 
@@ -136,20 +227,28 @@ func (d *DirectReader) GetFlows(ctx context.Context, q engine.FlowQuery) (*engin
 	desc := &grpc.StreamDesc{StreamName: "GetFlows", ServerStreams: true}
 	stream, err := conn.NewStream(callCtx, desc, hubbleGetFlowsMethod, grpc.ForceCodec(rawProtoCodec{}))
 	if err != nil {
-		return unavailableFlows(addr, err), nil
+		return unavailableFlows(displayAddr, useTLS, err), nil
 	}
 
 	reqFrame := rawProtoFrame(encodeGetFlowsRequest(limit, q))
 	if err := stream.SendMsg(&reqFrame); err != nil {
-		return unavailableFlows(addr, err), nil
+		return unavailableFlows(displayAddr, useTLS, err), nil
 	}
 	if err := stream.CloseSend(); err != nil {
-		return unavailableFlows(addr, err), nil
+		return unavailableFlows(displayAddr, useTLS, err), nil
+	}
+
+	source := "hubble-grpc"
+	if useTLS {
+		source = "hubble-grpc+tls"
+	}
+	if usedAutoPF {
+		source += " (auto-pf)"
 	}
 
 	snap := &engine.FlowSnapshot{
 		Available: true,
-		Source:    "hubble-grpc",
+		Source:    source,
 		Flows:     make([]engine.NetworkFlow, 0, minInt(limit, 32)),
 	}
 
@@ -161,9 +260,9 @@ func (d *DirectReader) GetFlows(ctx context.Context, q engine.FlowQuery) (*engin
 		}
 		if recvErr != nil {
 			if len(snap.Flows) == 0 {
-				return unavailableFlows(addr, recvErr), nil
+				return unavailableFlows(displayAddr, useTLS, recvErr), nil
 			}
-			snap.DegradedReason = fmt.Sprintf("hubble stream interrupted after %d flow(s): %v", len(snap.Flows), recvErr)
+			snap.DegradedReason = fmt.Sprintf("hubble stream interrupted after %d flow(s): %s", len(snap.Flows), scrubK8sErrorText(recvErr.Error()))
 			break
 		}
 		flow, hasDNS, hasHTTP, ok := decodeGetFlowsResponse(respFrame)
@@ -177,11 +276,443 @@ func (d *DirectReader) GetFlows(ctx context.Context, q engine.FlowQuery) (*engin
 	return snap, nil
 }
 
-func unavailableFlows(addr string, err error) *engine.FlowSnapshot {
+func probeLocalTCP(ctx context.Context, addr string) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, hubbleDialProbeTimeout)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(probeCtx, "tcp", addr)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+func (d *DirectReader) activeHubbleAutoPF(pfMgr engine.PortForwardManager) (addr, ns string, port int, ok bool) {
+	if d == nil || pfMgr == nil {
+		return "", "", 0, false
+	}
+	d.hubbleMu.Lock()
+	id := d.hubblePFID
+	addr = d.hubblePFAddr
+	ns = d.hubblePFNamespace
+	port = d.hubblePFServicePort
+	d.hubbleMu.Unlock()
+
+	if id == "" || addr == "" {
+		return "", "", 0, false
+	}
+	for _, info := range pfMgr.List(d.contextName) {
+		if info.ID == id && !strings.EqualFold(info.Status, "Stopped") && !strings.EqualFold(info.Status, "Error") {
+			if info.LocalAddr != "" {
+				addr = info.LocalAddr
+			}
+			return addr, ns, port, true
+		}
+	}
+	d.hubbleMu.Lock()
+	if d.hubblePFID == id {
+		d.hubblePFID = ""
+		d.hubblePFAddr = ""
+		d.hubblePFNamespace = ""
+		d.hubblePFServicePort = 0
+	}
+	d.hubbleMu.Unlock()
+	return "", "", 0, false
+}
+
+func (d *DirectReader) ensureHubbleAutoPF(ctx context.Context, pfMgr engine.PortForwardManager) (addr, ns string, port int, degraded *engine.FlowSnapshot) {
+	d.hubbleMu.Lock()
+	deniedReason := d.hubblePFDeniedReason
+	d.hubbleMu.Unlock()
+	if deniedReason != "" {
+		return "", "", 0, &engine.FlowSnapshot{
+			Available:      false,
+			Source:         "unavailable",
+			DegradedReason: deniedReason,
+		}
+	}
+
+	var (
+		foundNS   string
+		foundName string
+		foundPort int
+	)
+	for _, svc := range hubbleRelayServices {
+		probeCtx, cancel := context.WithTimeout(ctx, hubbleProbeTimeout)
+		doc, err := d.Get(probeCtx, engine.GVRServices, svc.Namespace, svc.Name)
+		cancel()
+		if err == nil && doc != nil {
+			foundNS = svc.Namespace
+			foundName = svc.Name
+			foundPort = extractHubbleServicePort(doc)
+			break
+		}
+	}
+	if foundNS == "" {
+		return "", "", 0, nil
+	}
+
+	pfGVR := engine.GVR{Version: "v1", Resource: "pods/portforward"}
+	allowed, canErr := d.CanI(ctx, foundNS, pfGVR, "", "create")
+	if canErr != nil {
+		if errors.Is(canErr, engine.ErrForbidden) {
+			reason := fmt.Sprintf("hubble-relay auto-port-forward denied (RBAC pods/portforward in %s); configure MCPPresetHubble or manual port-forward", foundNS)
+			d.hubbleMu.Lock()
+			d.hubblePFDeniedReason = reason
+			d.hubbleMu.Unlock()
+			return "", "", 0, &engine.FlowSnapshot{
+				Available:      false,
+				Source:         "unavailable",
+				DegradedReason: reason,
+			}
+		}
+		return "", "", 0, &engine.FlowSnapshot{
+			Available:      false,
+			Source:         "unavailable",
+			DegradedReason: fmt.Sprintf("hubble-relay auto-port-forward RBAC check failed: %s; configure MCPPresetHubble", scrubK8sErrorText(canErr.Error())),
+		}
+	}
+	if !allowed {
+		reason := fmt.Sprintf("hubble-relay auto-port-forward denied (RBAC create pods/portforward=false in %s); configure MCPPresetHubble or manual port-forward", foundNS)
+		d.hubbleMu.Lock()
+		d.hubblePFDeniedReason = reason
+		d.hubbleMu.Unlock()
+		return "", "", 0, &engine.FlowSnapshot{
+			Available:      false,
+			Source:         "unavailable",
+			DegradedReason: reason,
+		}
+	}
+
+	info, pfErr := pfMgr.Start(ctx, engine.PortForwardRequest{
+		ContextName: d.contextName,
+		Namespace:   foundNS,
+		TargetKind:  "services",
+		TargetName:  foundName,
+		BindAddress: "127.0.0.1",
+		LocalPort:   0,
+		RemotePort:  foundPort,
+		Internal:    true,
+	})
+	if pfErr != nil {
+		if errors.Is(pfErr, engine.ErrForbidden) {
+			reason := fmt.Sprintf("hubble-relay auto-port-forward forbidden in %s; configure MCPPresetHubble", foundNS)
+			d.hubbleMu.Lock()
+			d.hubblePFDeniedReason = reason
+			d.hubbleMu.Unlock()
+			return "", "", 0, &engine.FlowSnapshot{
+				Available:      false,
+				Source:         "unavailable",
+				DegradedReason: reason,
+			}
+		}
+		return "", "", 0, &engine.FlowSnapshot{
+			Available:      false,
+			Source:         "unavailable",
+			DegradedReason: fmt.Sprintf("hubble-relay auto-port-forward failed: %s; configure MCPPresetHubble", scrubK8sErrorText(pfErr.Error())),
+		}
+	}
+
+	d.hubbleMu.Lock()
+	if d.hubblePFID != "" && d.hubblePFID != info.ID {
+		// Another concurrent call already started a tunnel; stop the redundant one.
+		existingAddr := d.hubblePFAddr
+		existingNS := d.hubblePFNamespace
+		existingPort := d.hubblePFServicePort
+		d.hubbleMu.Unlock()
+		_ = pfMgr.Stop(info.ID)
+		return existingAddr, existingNS, existingPort, nil
+	}
+	d.hubblePFID = info.ID
+	d.hubblePFAddr = info.LocalAddr
+	d.hubblePFNamespace = foundNS
+	d.hubblePFServicePort = foundPort
+	d.hubbleMu.Unlock()
+	return info.LocalAddr, foundNS, foundPort, nil
+}
+
+func extractHubbleServicePort(doc *engine.ResourceDoc) int {
+	spec, ok := mapField(doc.Raw, "spec")
+	if !ok {
+		return 80
+	}
+	ports, ok := spec["ports"].([]any)
+	if !ok || len(ports) == 0 {
+		return 80
+	}
+	firstValid := 0
+	preferred := 0
+	for _, item := range ports {
+		pm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		p64 := int64Field(pm, "port")
+		if p64 < 1 || p64 > 65535 {
+			continue
+		}
+		p := int(p64)
+		if firstValid == 0 {
+			firstValid = p
+		}
+		name := strings.ToLower(strings.TrimSpace(stringField(pm, "name")))
+		if name == "grpc" || name == "hubble-relay" || p == 443 || p == 4245 {
+			preferred = p
+			break
+		}
+	}
+	if preferred > 0 {
+		return preferred
+	}
+	if firstValid > 0 {
+		return firstValid
+	}
+	return 80
+}
+
+func (d *DirectReader) buildHubbleTLSCredentials(
+	ctx context.Context,
+	cfg config.HubbleRemoteConfig,
+	relayNS string,
+	usedAutoPF bool,
+	allowImplicitAutoCerts bool,
+) (credentials.TransportCredentials, error) {
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: strings.TrimSpace(cfg.ServerName),
+	}
+	if cfg.InsecureSkipVerify {
+		tlsCfg.InsecureSkipVerify = true //nolint:gosec // explicit opt-in from validated kais.yaml remote.hubble.insecureSkipVerify; default false
+	}
+
+	hasFileCerts := strings.TrimSpace(cfg.CAFile) != "" ||
+		strings.TrimSpace(cfg.CertFile) != "" ||
+		strings.TrimSpace(cfg.KeyFile) != ""
+
+	if hasFileCerts {
+		if (strings.TrimSpace(cfg.CertFile) == "") != (strings.TrimSpace(cfg.KeyFile) == "") {
+			return nil, errors.New("hubble mTLS requires both certFile and keyFile")
+		}
+		if strings.TrimSpace(cfg.CAFile) != "" {
+			caPEM, err := readHubblePEMFile(cfg.CAFile, false)
+			if err != nil {
+				return nil, fmt.Errorf("read CA file: %w", err)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return nil, errors.New("CA file contains no valid PEM certificates")
+			}
+			tlsCfg.RootCAs = pool
+		}
+		if strings.TrimSpace(cfg.CertFile) != "" {
+			certPEM, err := readHubblePEMFile(cfg.CertFile, false)
+			if err != nil {
+				return nil, fmt.Errorf("read client cert file: %w", err)
+			}
+			keyPEM, err := readHubblePEMFile(cfg.KeyFile, true)
+			if err != nil {
+				return nil, fmt.Errorf("read client key file: %w", err)
+			}
+			defer clear(keyPEM)
+			pair, err := tls.X509KeyPair(certPEM, keyPEM)
+			if err != nil {
+				return nil, fmt.Errorf("parse client mTLS keypair: %w", err)
+			}
+			tlsCfg.Certificates = []tls.Certificate{pair}
+		}
+	} else if cfg.AutoCerts || allowImplicitAutoCerts {
+		pool, pair, hasPair, err := d.loadHubbleClientCertsFromSecret(ctx, relayNS)
+		if err != nil {
+			if cfg.AutoCerts {
+				return nil, err
+			}
+		} else {
+			if pool != nil {
+				tlsCfg.RootCAs = pool
+			}
+			if hasPair {
+				tlsCfg.Certificates = []tls.Certificate{pair}
+			}
+		}
+	}
+
+	// When auto-port-forwarding to 127.0.0.1:<port> without an explicit serverName,
+	// verify the peer certificate chain strictly against canonical in-cluster Hubble
+	// Relay DNS SANs (never against IP 127.0.0.1, which cluster certs omit).
+	if usedAutoPF && tlsCfg.ServerName == "" && !cfg.InsecureSkipVerify && strings.TrimSpace(relayNS) != "" {
+		ns := strings.TrimSpace(relayNS)
+		canonicalDNS := []string{
+			fmt.Sprintf("hubble-relay.%s.svc.cluster.local", ns),
+			fmt.Sprintf("hubble-relay.%s.svc", ns),
+			fmt.Sprintf("hubble-relay.%s.hubble-relay.cilium.io", ns),
+			"ui.hubble-relay.cilium.io",
+		}
+		tlsCfg.ServerName = canonicalDNS[0]
+		roots := tlsCfg.RootCAs
+		tlsCfg.InsecureSkipVerify = true //nolint:gosec // custom VerifyConnection enforces full x509 chain + canonical Hubble DNS SAN verification
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("hubble-relay presented no TLS peer certificates")
+			}
+			inters := x509.NewCertPool()
+			for _, cert := range cs.PeerCertificates[1:] {
+				inters.AddCert(cert)
+			}
+			var lastErr error
+			for _, dnsName := range canonicalDNS {
+				opts := x509.VerifyOptions{
+					Roots:         roots,
+					Intermediates: inters,
+					DNSName:       dnsName,
+					KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+				}
+				_, err := cs.PeerCertificates[0].Verify(opts)
+				if err == nil {
+					return nil
+				}
+				lastErr = err
+			}
+			return lastErr
+		}
+	}
+
+	return credentials.NewTLS(tlsCfg), nil
+}
+
+func (d *DirectReader) loadHubbleClientCertsFromSecret(ctx context.Context, relayNS string) (*x509.CertPool, tls.Certificate, bool, error) {
+	if d == nil || d.dyn == nil {
+		return nil, tls.Certificate{}, false, errors.New("kubernetes client unavailable for in-memory Hubble certs")
+	}
+	namespaces := []string{relayNS}
+	if strings.TrimSpace(relayNS) == "" {
+		namespaces = []string{"gke-managed-dpv2-observability", "kube-system"}
+	}
+
+	var lastErr error
+	for _, ns := range namespaces {
+		// Live non-cached RBAC check for v1/secrets (CO-4).
+		allowed, canErr := d.CanI(ctx, ns, engine.GVRSecrets, hubbleClientCertsSecretName, "get")
+		if canErr != nil {
+			lastErr = fmt.Errorf("RBAC check for Secret %s/%s failed: %w", ns, hubbleClientCertsSecretName, canErr)
+			continue
+		}
+		if !allowed {
+			lastErr = fmt.Errorf("RBAC denied reading Secret %s/%s", ns, hubbleClientCertsSecretName)
+			continue
+		}
+		doc, err := d.Get(ctx, engine.GVRSecrets, ns, hubbleClientCertsSecretName)
+		if err != nil {
+			lastErr = fmt.Errorf("fetch Secret %s/%s: %w", ns, hubbleClientCertsSecretName, err)
+			continue
+		}
+		data, ok := mapField(doc.Raw, "data")
+		if !ok || len(data) == 0 {
+			lastErr = fmt.Errorf("secret %s/%s has no data entries", ns, hubbleClientCertsSecretName)
+			continue
+		}
+
+		var pool *x509.CertPool
+		if rawCA := stringField(data, "ca.crt"); rawCA != "" {
+			caPEM, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(rawCA))
+			if decErr != nil {
+				return nil, tls.Certificate{}, false, fmt.Errorf("decode ca.crt from Secret %s/%s: invalid base64", ns, hubbleClientCertsSecretName)
+			}
+			p := x509.NewCertPool()
+			okAppend := p.AppendCertsFromPEM(caPEM)
+			clear(caPEM)
+			if !okAppend {
+				return nil, tls.Certificate{}, false, fmt.Errorf("secret %s/%s ca.crt contains no valid PEM certificate", ns, hubbleClientCertsSecretName)
+			}
+			pool = p
+		}
+
+		rawCert := stringField(data, "tls.crt")
+		rawKey := stringField(data, "tls.key")
+		if rawCert != "" || rawKey != "" {
+			if rawCert == "" || rawKey == "" {
+				return nil, tls.Certificate{}, false, fmt.Errorf("secret %s/%s must contain both tls.crt and tls.key", ns, hubbleClientCertsSecretName)
+			}
+			certPEM, cErr := base64.StdEncoding.DecodeString(strings.TrimSpace(rawCert))
+			if cErr != nil {
+				return nil, tls.Certificate{}, false, fmt.Errorf("decode tls.crt from Secret %s/%s: invalid base64", ns, hubbleClientCertsSecretName)
+			}
+			defer clear(certPEM)
+			keyPEM, kErr := base64.StdEncoding.DecodeString(strings.TrimSpace(rawKey))
+			if kErr != nil {
+				return nil, tls.Certificate{}, false, fmt.Errorf("decode tls.key from Secret %s/%s: invalid base64", ns, hubbleClientCertsSecretName)
+			}
+			defer clear(keyPEM)
+			pair, pErr := tls.X509KeyPair(certPEM, keyPEM)
+			if pErr != nil {
+				return nil, tls.Certificate{}, false, fmt.Errorf("parse in-memory mTLS keypair from Secret %s/%s: %w", ns, hubbleClientCertsSecretName, pErr)
+			}
+			return pool, pair, true, nil
+		}
+		if pool != nil {
+			return pool, tls.Certificate{}, false, nil
+		}
+	}
+	if lastErr != nil {
+		return nil, tls.Certificate{}, false, lastErr
+	}
+	return nil, tls.Certificate{}, false, fmt.Errorf("secret %s not found", hubbleClientCertsSecretName)
+}
+
+func readHubblePEMFile(rawPath string, requirePrivate0600 bool) ([]byte, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return nil, errors.New("empty PEM path")
+	}
+	expanded := trimmed
+	if expanded == "~" || strings.HasPrefix(expanded, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("resolve home directory: %w", err)
+		}
+		if expanded == "~" {
+			expanded = home
+		} else {
+			expanded = filepath.Join(home, expanded[2:])
+		}
+	}
+	cleanPath := filepath.Clean(expanded)
+	info, err := os.Lstat(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("symlink PEM file is not permitted")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("PEM path must be a regular file")
+	}
+	if requirePrivate0600 && info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("private key has permissive mode %#o (require 0600 or stricter)", info.Mode().Perm())
+	}
+	if info.Size() > maxHubblePEMFileBytes {
+		return nil, fmt.Errorf("PEM file exceeds %d bytes cap", maxHubblePEMFileBytes)
+	}
+	f, err := os.Open(cleanPath) //nolint:gosec // validated via os.Lstat non-symlink regular file + mode 0600 check above
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(io.LimitReader(f, maxHubblePEMFileBytes+1))
+}
+
+func unavailableFlows(addr string, useTLS bool, err error) *engine.FlowSnapshot {
+	msg := scrubK8sErrorText(err.Error())
+	if useTLS {
+		return &engine.FlowSnapshot{
+			Available:      false,
+			Source:         "unavailable",
+			DegradedReason: fmt.Sprintf("hubble-relay TLS connection failed at %s (%s); verify CA/client certs or configure MCPPresetHubble", addr, msg),
+		}
+	}
 	return &engine.FlowSnapshot{
 		Available:      false,
 		Source:         "unavailable",
-		DegradedReason: fmt.Sprintf("hubble-relay unavailable at %s (%v); start port-forward or configure MCPPresetHubble", addr, err),
+		DegradedReason: fmt.Sprintf("hubble-relay unavailable at %s (%s); start port-forward or configure MCPPresetHubble", addr, msg),
 	}
 }
 

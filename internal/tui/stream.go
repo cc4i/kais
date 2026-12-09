@@ -17,8 +17,14 @@ const (
 	MaxInputPasteBytes = 4 * 1024
 	// DefaultEnrichTimeout bounds background System-1 enrichment calls.
 	DefaultEnrichTimeout = 2 * time.Second
-	// DefaultLiveRefreshInterval is the default auto-refresh cadence for :dash views.
+	// DefaultLiveRefreshInterval is the default auto-refresh cadence for live views.
 	DefaultLiveRefreshInterval = 5 * time.Second
+	// DefaultWatchDebounce coalesces bursty Informer watch notifications before refreshing.
+	DefaultWatchDebounce = 500 * time.Millisecond
+	// MaxLogRingLines bounds lines retained in the TUI live streaming log ring buffer.
+	MaxLogRingLines = 5000
+	// MaxLogRingBytes bounds total bytes retained in the TUI live streaming log ring buffer (4 MiB).
+	MaxLogRingBytes = 4 * 1024 * 1024
 
 	aiStreamBufferSize = 64
 )
@@ -76,6 +82,45 @@ type sessionHistoryLoadedMsg struct {
 	messages  []engine.SessionMessage
 	existed   bool
 	err       error
+}
+
+type logStreamOpenedMsg struct {
+	reqID uint64
+	ch    <-chan engine.LogStreamChunk
+	err   error
+}
+
+type logChunkMsg struct {
+	reqID  uint64
+	chunks []engine.LogStreamChunk
+	closed bool
+}
+
+type logStreamClosedMsg struct {
+	reqID uint64
+	err   error
+}
+
+type watchNotifyMsg struct {
+	seq uint64
+}
+
+type secretDecodeDoneMsg struct {
+	reqID  uint64
+	decode *engine.LocalSecretDecode
+	err    error
+}
+
+type secretIdleTickMsg struct {
+	seq uint64
+}
+
+type remoteExecPreparedMsg struct {
+	reqID    uint64
+	mode     RemoteExecMode
+	execReq  engine.ExecRequest
+	debugReq engine.DebugRequest
+	err      error
 }
 
 func runTier0Cmd(
@@ -225,13 +270,23 @@ func runEnrichCmd(
 	}
 }
 
-func scheduleLiveTickCmd(seq uint64, interval time.Duration) tea.Cmd {
+func scheduleLiveTickCmd(ctx context.Context, seq uint64, interval time.Duration) tea.Cmd {
 	if interval <= 0 {
 		return nil
 	}
-	return tea.Tick(interval, func(time.Time) tea.Msg {
-		return liveTickMsg{seq: seq}
-	})
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return func() tea.Msg {
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+			return liveTickMsg{seq: seq}
+		}
+	}
 }
 
 func loadSessionHistoryCmd(
@@ -264,6 +319,188 @@ func loadSessionHistoryCmd(
 			messages:  msgs,
 			existed:   existed,
 			err:       err,
+		}
+	}
+}
+
+func runDrillDownCmd(
+	reqCtx context.Context,
+	cancel context.CancelFunc,
+	reqID uint64,
+	dd DrillDownProvider,
+	target engine.ResourceRef,
+	originCmd string,
+	prevCluster string,
+) tea.Cmd {
+	return func() tea.Msg {
+		defer cancel()
+		view, err := dd.DrillDown(reqCtx, target)
+		return tier0DoneMsg{
+			reqID:        reqID,
+			view:         view,
+			err:          err,
+			originCmd:    originCmd,
+			originTarget: cloneResourceRef(&target),
+			pushHistory:  true,
+			prevCluster:  prevCluster,
+		}
+	}
+}
+
+func openLogStreamCmd(
+	streamCtx context.Context,
+	reqID uint64,
+	reader engine.LogStreamReader,
+	opts engine.LogStreamOptions,
+) tea.Cmd {
+	return func() tea.Msg {
+		ch, err := reader.StreamLogs(streamCtx, opts)
+		return logStreamOpenedMsg{
+			reqID: reqID,
+			ch:    ch,
+			err:   err,
+		}
+	}
+}
+
+const maxLogChunkBatch = 128
+
+func waitLogChunkCmd(reqID uint64, ch <-chan engine.LogStreamChunk) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		first, ok := <-ch
+		if !ok {
+			return logStreamClosedMsg{reqID: reqID}
+		}
+		batch := make([]engine.LogStreamChunk, 1, 16)
+		batch[0] = first
+		closed := false
+		for len(batch) < maxLogChunkBatch {
+			select {
+			case next, more := <-ch:
+				if !more {
+					closed = true
+					return logChunkMsg{reqID: reqID, chunks: batch, closed: closed}
+				}
+				batch = append(batch, next)
+			default:
+				return logChunkMsg{reqID: reqID, chunks: batch}
+			}
+		}
+		return logChunkMsg{reqID: reqID, chunks: batch}
+	}
+}
+
+func waitWatchNotifyCmd(ctx context.Context, seq uint64, ch <-chan struct{}, debounce time.Duration) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	if debounce <= 0 {
+		debounce = DefaultWatchDebounce
+	}
+	return func() tea.Msg {
+		select {
+		case <-ctx.Done():
+			return nil
+		case _, ok := <-ch:
+			if !ok {
+				return nil
+			}
+		}
+		timer := time.NewTimer(debounce)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case _, ok := <-ch:
+				if !ok {
+					return watchNotifyMsg{seq: seq}
+				}
+			case <-timer.C:
+				return watchNotifyMsg{seq: seq}
+			}
+		}
+	}
+}
+
+func runSecretDecodeCmd(
+	reqCtx context.Context,
+	cancel context.CancelFunc,
+	reqID uint64,
+	decoder engine.LocalSecretDecoder,
+	ns, name string,
+) tea.Cmd {
+	return func() tea.Msg {
+		defer cancel()
+		decode, err := decoder.DecodeSecretLocal(reqCtx, ns, name)
+		return secretDecodeDoneMsg{
+			reqID:  reqID,
+			decode: decode,
+			err:    err,
+		}
+	}
+}
+
+func scheduleSecretIdleTickCmd(ctx context.Context, seq uint64, ttl time.Duration) tea.Cmd {
+	if ttl <= 0 {
+		ttl = DefaultSecretOverlayIdleTTL
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return func() tea.Msg {
+		timer := time.NewTimer(ttl)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-timer.C:
+			return secretIdleTickMsg{seq: seq}
+		}
+	}
+}
+
+func runPrepareRemoteExecCmd(
+	reqCtx context.Context,
+	cancel context.CancelFunc,
+	reqID uint64,
+	prep RemoteSessionPreparer,
+	req engine.ExecRequest,
+) tea.Cmd {
+	return func() tea.Msg {
+		defer cancel()
+		mode := RemoteExecModeExec
+		if req.AttachOnly {
+			mode = RemoteExecModeAttach
+		}
+		resolved, err := prep.PrepareRemoteExec(reqCtx, req)
+		return remoteExecPreparedMsg{
+			reqID:   reqID,
+			mode:    mode,
+			execReq: resolved,
+			err:     err,
+		}
+	}
+}
+
+func runPrepareRemoteDebugCmd(
+	reqCtx context.Context,
+	cancel context.CancelFunc,
+	reqID uint64,
+	prep RemoteSessionPreparer,
+	req engine.DebugRequest,
+) tea.Cmd {
+	return func() tea.Msg {
+		defer cancel()
+		resolved, err := prep.PrepareRemoteDebug(reqCtx, req)
+		return remoteExecPreparedMsg{
+			reqID:    reqID,
+			mode:     RemoteExecModeDebug,
+			debugReq: resolved,
+			err:      err,
 		}
 	}
 }

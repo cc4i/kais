@@ -14,6 +14,16 @@ Order entries newest first. Add new post-mortems at the top with date, root caus
 
 ---
 
+## 2026-12-09 — `client-go` `warnings.go:107` & `klog` Stderr Writes Corrupting Bubble Tea v2 Alt-Screen
+
+**2026-12-09.** Running `:dash sre` against a live GKE cluster emitted raw `k8s.io/client-go/rest/warnings.go:107` deprecation warning lines directly onto `os.Stderr` while Bubble Tea v2 owned the alternate screen, desynchronizing cursor coordinates and making all TUI panes look crashed.
+
+- **Root cause:** (1) `rest.Config.{WarningHandler,WarningHandlerWithContext}` was left `nil` in `kaiscore/pkg/k8s/client.go` and `kaiscore/pkg/remote/manager.go`, so `client-go` logged every Kubernetes API `Warning: 299` header through `klog/v2` to `os.Stderr`; (2) `klog/v2` (`-logtostderr=true` by default) and stdlib `log` were never silenced during TUI execution, exposing the alt-screen TTY to `warnings.go`, informer reflector errors, and `utilruntime.HandleError`; (3) `kaiscore/pkg/health/analyzers_accel.go` and `kaiscore/pkg/graph/builder.go` passed Kueue `v1beta1` ahead of `v1beta2` and omitted `autoscaling.x-k8s.io/v1` ahead of `v1beta1`, triggering deprecation headers on clusters serving newer versions.
+- **Why tests missed it:** `internal/tui/*_test.go` exercised `Model.Update()`/`View()` in-memory with mocked dispatchers; `kaiscore/pkg/k8s/*_test.go` used `dynamic/fake` or `httptest` without `Warning: 299` headers and never asserted `0` bytes on `os.Stderr`; `cmd/kais-tui/root_test.go` substituted a fake `runProgram` instead of running `tea.NewProgram` with `os.Stderr` capture.
+- **Permanent guard:** Set `rest.NoWarnings{}` on every `rest.Config` in `pkg/k8s` and `pkg/remote`; added `k8s.SilenceClientGoLogs()` (`klog.LogToStderr(false)` + `klog.SetOutput(io.Discard)` + `klog.SetSlogLogger(slog.New(slog.DiscardHandler))` + `rest.SetDefaultWarningHandler*`) and `silenceStdLog()` in `cmd/kais-tui/root.go`; added global `Ctrl+L` (`ActionRedraw` -> `tea.ClearScreen` + `tea.RequestWindowSize`) in `internal/tui`; reversed Kueue/ProvisioningRequest GVR candidate order to `v1 > v1beta2 > v1beta1`. Regression tests: `TestClientGoWarningHeadersEmitZeroStderr`, `TestSilenceClientGoLogsBlocksKlogAndUtilRuntimeStderr` (`kaiscore/pkg/k8s/stderr_isolation_test.go`), `TestRemoteManagerSuppressesClientGoWarningHeaders` (`kaiscore/pkg/remote/remote_test.go`), `TestAccelSchedulingQueuePrefersNonDeprecatedGVRs` (`kaiscore/pkg/health/analyzers_accel_test.go`), `TestBuildGraphPrefersNonDeprecatedAIAPIVersions` (`kaiscore/pkg/graph/accel_graph_test.go`), `TestCtrlLRedrawKeyMatrixAndModelClearScreen` (`internal/tui/keymap_test.go`), and end-to-end `TestTUILiveDashSREZeroStderrCorruptionAndNonDeprecatedGVRs` (`cmd/kais-tui/tui_stderr_regression_test.go`).
+
+---
+
 ## 2026-12-03 — Milestone 005 Spec/Plan Validation Did Not Converge (8 Rounds)
 
 **2026-12-03.** Milestone 005 (HITL remediation, `kais undo`, MCP connectors) went through 8 rounds of `spec-validator`/`plan-validator` without reaching the "0 confirmed Blockers/Importants" gate. Confirmed spec findings went 23 (R6) → 18 (R7) → 19 (R8, 12 Blockers).

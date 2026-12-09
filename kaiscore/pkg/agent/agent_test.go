@@ -122,7 +122,7 @@ func TestDecisionRouterGeminiDecision1AndUnavailable(t *testing.T) {
 	}
 }
 
-func TestEmbeddedSkillsToolsetLoadsAll5Runbooks(t *testing.T) {
+func TestEmbeddedSkillsToolsetLoadsAll8Runbooks(t *testing.T) {
 	t.Parallel()
 
 	ts, names, err := agent.NewSkillsToolset(context.Background(), "")
@@ -134,7 +134,10 @@ func TestEmbeddedSkillsToolsetLoadsAll5Runbooks(t *testing.T) {
 	}
 	want := []string{
 		"crashloop-backoff",
+		"gke-tpu-slice-triage",
+		"gpu-xid-nccl-triage",
 		"k8s-upgrade-preflight",
+		"llm-inference-latency-triage",
 		"network-policy-blackhole",
 		"oomkill-triage",
 		"pending-pvc-scheduling",
@@ -1956,13 +1959,13 @@ func TestSkillsToolsetDevKnowledgeResourcesAndHygiene(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// 1. Default NewSkillsToolset and EnableDevKnowledge=false stay limited to the 5 core SRE skills.
+	// 1. Default NewSkillsToolset and EnableDevKnowledge=false stay limited to the 8 core SRE skills.
 	_, defaultNames, err := agent.NewSkillsToolset(ctx, "")
 	if err != nil {
 		t.Fatalf("NewSkillsToolset: %v", err)
 	}
-	if len(defaultNames) != 5 || slices.Contains(defaultNames, "retrieving-developer-knowledge") {
-		t.Fatalf("default skills = %v, want 5 core SRE runbooks without retrieving-developer-knowledge", defaultNames)
+	if len(defaultNames) != 8 || slices.Contains(defaultNames, "retrieving-developer-knowledge") {
+		t.Fatalf("default skills = %v, want 8 core SRE runbooks without retrieving-developer-knowledge", defaultNames)
 	}
 
 	_, disabledNames, err := agent.NewSkillsToolsetWithOptions(ctx, agent.SkillsOptions{EnableDevKnowledge: false})
@@ -2255,8 +2258,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 	// 1. Enabled + non-airgapped + DEVELOPERKNOWLEDGE_API_KEY env fallback activates skill & clean headers.
 	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "dk-fallback-key")
 	enabledRes, enabledBody := runCase(true, false, map[string]string{"gem": "gem-key"}, true)
-	if !slices.Contains(enabledRes.LoadedSkills, "retrieving-developer-knowledge") || len(enabledRes.LoadedSkills) != 6 {
-		t.Errorf("enabled LoadedSkills = %v, want 6 skills including retrieving-developer-knowledge", enabledRes.LoadedSkills)
+	if !slices.Contains(enabledRes.LoadedSkills, "retrieving-developer-knowledge") || len(enabledRes.LoadedSkills) != 9 {
+		t.Errorf("enabled LoadedSkills = %v, want 9 skills including retrieving-developer-knowledge", enabledRes.LoadedSkills)
 	}
 	if !strings.Contains(enabledBody, "retrieving-developer-knowledge") || !strings.Contains(enabledBody, "devknowledge_search_documents") {
 		t.Errorf("enabled Gemini request missing skill/tool catalog:\n%s", enabledBody)
@@ -2276,8 +2279,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 
 	// 2. Airgapped=true omits retrieving-developer-knowledge even with DEVELOPERKNOWLEDGE_API_KEY set.
 	airRes, airBody := runCase(true, true, map[string]string{"gem": "gem-key"}, false)
-	if slices.Contains(airRes.LoadedSkills, "retrieving-developer-knowledge") || len(airRes.LoadedSkills) != 5 {
-		t.Errorf("airgapped LoadedSkills = %v, want 5 core SRE skills only", airRes.LoadedSkills)
+	if slices.Contains(airRes.LoadedSkills, "retrieving-developer-knowledge") || len(airRes.LoadedSkills) != 8 {
+		t.Errorf("airgapped LoadedSkills = %v, want 8 core SRE skills only", airRes.LoadedSkills)
 	}
 	if strings.Contains(airBody, "retrieving-developer-knowledge") || strings.Contains(airBody, "devknowledge_") {
 		t.Errorf("airgapped Gemini request leaked devknowledge skill or tools")
@@ -2285,8 +2288,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 
 	// 3. Enabled=false omits retrieving-developer-knowledge.
 	disRes, disBody := runCase(false, false, map[string]string{"gem": "gem-key"}, false)
-	if slices.Contains(disRes.LoadedSkills, "retrieving-developer-knowledge") || len(disRes.LoadedSkills) != 5 {
-		t.Errorf("disabled LoadedSkills = %v, want 5 core SRE skills only", disRes.LoadedSkills)
+	if slices.Contains(disRes.LoadedSkills, "retrieving-developer-knowledge") || len(disRes.LoadedSkills) != 8 {
+		t.Errorf("disabled LoadedSkills = %v, want 8 core SRE skills only", disRes.LoadedSkills)
 	}
 	if strings.Contains(disBody, "retrieving-developer-knowledge") {
 		t.Errorf("disabled Gemini request leaked retrieving-developer-knowledge")
@@ -2295,8 +2298,8 @@ func TestRuntimeDevKnowledgeSkillConditionalLoading(t *testing.T) {
 	// 4. Empty API key omits retrieving-developer-knowledge.
 	t.Setenv("DEVELOPERKNOWLEDGE_API_KEY", "")
 	noKeyRes, noKeyBody := runCase(true, false, map[string]string{"gem": "gem-key"}, false)
-	if slices.Contains(noKeyRes.LoadedSkills, "retrieving-developer-knowledge") || len(noKeyRes.LoadedSkills) != 5 {
-		t.Errorf("unkeyed LoadedSkills = %v, want 5 core SRE skills only", noKeyRes.LoadedSkills)
+	if slices.Contains(noKeyRes.LoadedSkills, "retrieving-developer-knowledge") || len(noKeyRes.LoadedSkills) != 8 {
+		t.Errorf("unkeyed LoadedSkills = %v, want 8 core SRE skills only", noKeyRes.LoadedSkills)
 	}
 	if strings.Contains(noKeyBody, "retrieving-developer-knowledge") {
 		t.Errorf("unkeyed Gemini request leaked retrieving-developer-knowledge")
@@ -2663,7 +2666,7 @@ func TestSystem2DataplaneSignalsAndNetworkFlowsTools(t *testing.T) {
 	mgr := k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: dpv2})
 	oa := newScriptedOpenAI(t, func(n int, req map[string]any) map[string]any {
 		if n == 1 {
-			// Verify get_cluster_health advertises 17 analyzers and new DPv2 tools exist.
+			// Verify get_cluster_health advertises 21 analyzers and DPv2/accel tools exist.
 			tools, _ := req["tools"].([]any)
 			descs := make(map[string]string)
 			for _, raw := range tools {
@@ -2673,8 +2676,8 @@ func TestSystem2DataplaneSignalsAndNetworkFlowsTools(t *testing.T) {
 				desc, _ := fn["description"].(string)
 				descs[name] = desc
 			}
-			if !strings.Contains(descs["get_cluster_health"], "17") || strings.Contains(descs["get_cluster_health"], "13") {
-				t.Errorf("get_cluster_health description = %q, want 17 analyzers", descs["get_cluster_health"])
+			if !strings.Contains(descs["get_cluster_health"], "21") || strings.Contains(descs["get_cluster_health"], "13") {
+				t.Errorf("get_cluster_health description = %q, want 21 analyzers", descs["get_cluster_health"])
 			}
 			if _, ok := descs["get_dataplane_signals"]; !ok {
 				t.Errorf("missing get_dataplane_signals tool")
@@ -2784,7 +2787,10 @@ func TestEmbeddedSkillsToolAndAnalyzerAlignment(t *testing.T) {
 
 	sreSkills := []string{
 		"crashloop-backoff",
+		"gke-tpu-slice-triage",
+		"gpu-xid-nccl-triage",
 		"k8s-upgrade-preflight",
+		"llm-inference-latency-triage",
 		"network-policy-blackhole",
 		"oomkill-triage",
 		"pending-pvc-scheduling",
@@ -2909,8 +2915,8 @@ func TestInstructionProviderNaturalHistoryAndMultiStepParagraphJoins(t *testing.
 	if !slices.Equal(res.UsedSkills, []string{"oomkill-triage"}) {
 		t.Errorf("UsedSkills = %v, want [oomkill-triage]", res.UsedSkills)
 	}
-	if len(res.LoadedSkills) != 5 {
-		t.Errorf("LoadedSkills = %v, want 5 built-in SRE skills", res.LoadedSkills)
+	if len(res.LoadedSkills) != 8 {
+		t.Errorf("LoadedSkills = %v, want 8 built-in SRE skills", res.LoadedSkills)
 	}
 
 	// Second turn with no load_skill call must report empty UsedSkills while keeping LoadedSkills.
@@ -2928,8 +2934,8 @@ func TestInstructionProviderNaturalHistoryAndMultiStepParagraphJoins(t *testing.
 	if len(res2.UsedSkills) != 0 {
 		t.Errorf("UsedSkills without load_skill = %v, want empty", res2.UsedSkills)
 	}
-	if len(res2.LoadedSkills) != 5 {
-		t.Errorf("LoadedSkills = %v, want 5", res2.LoadedSkills)
+	if len(res2.LoadedSkills) != 8 {
+		t.Errorf("LoadedSkills = %v, want 8", res2.LoadedSkills)
 	}
 }
 
@@ -2945,8 +2951,8 @@ func TestSafeSkillSourceRootConfinementNoFDLeakAndResourceScrub(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSkillsToolsetWithReport(empty): %v", err)
 	}
-	if len(warnsEmpty) != 0 || len(infosEmpty) != 5 {
-		t.Fatalf("empty dir: warns=%v len(infos)=%d, want 0 warns and 5 built-in infos", warnsEmpty, len(infosEmpty))
+	if len(warnsEmpty) != 0 || len(infosEmpty) != 8 {
+		t.Fatalf("empty dir: warns=%v len(infos)=%d, want 0 warns and 8 built-in infos", warnsEmpty, len(infosEmpty))
 	}
 	_, _, warnsMissing, err := agent.NewSkillsToolsetWithReport(context.Background(), agent.SkillsOptions{
 		UserSkillsDir: filepath.Join(t.TempDir(), "does-not-exist"),
@@ -3854,5 +3860,838 @@ func TestAnthropicAndOpenAICompatSSEStreamingEdgeCasesAndFallback(t *testing.T) 
 	oaiCancel()
 	if !errors.Is(oaiCancelErr, context.Canceled) {
 		t.Fatalf("openai mid-stream cancel err = %v, want context.Canceled", oaiCancelErr)
+	}
+}
+
+func TestCheckConfiguredModelsKeylessLocalParityWithIsLocalURL(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	var (
+		mu       sync.Mutex
+		reqPaths []string
+		reqAuth  []string
+		reqXKey  []string
+		reqAnthV []string
+		reqGoog  []string
+	)
+	var redirectTargetHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqPaths = append(reqPaths, r.Method+" "+r.URL.Path)
+		reqAuth = append(reqAuth, r.Header.Get("Authorization"))
+		reqXKey = append(reqXKey, r.Header.Get("x-api-key"))
+		reqAnthV = append(reqAnthV, r.Header.Get("anthropic-version"))
+		reqGoog = append(reqGoog, r.Header.Get("x-goog-api-key"))
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/redirect/v1/models":
+			http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusFound)
+			return
+		case "/unauth/v1/models":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("raw upstream body MUST NOT BE ECHOED secret_body_leak_999"))
+			return
+		case "/forbidden/v1/models":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("forbidden_body_leak"))
+			return
+		case "/ratelimit/v1/models":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("ratelimit_body_leak"))
+			return
+		case "/servererr/v1/models":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("servererr_body_leak"))
+			return
+		case "/v1/models", "/v1beta/models":
+			// Empty-body HTTP 200 on local keyless endpoint must report Healthy=true.
+			w.WriteHeader(http.StatusOK)
+			return
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	aiCfg := config.AIConfig{
+		Profiles: map[string]engine.ModelProfile{
+			"a-local-oai":      {Name: "a-local-oai", Provider: engine.ProviderOpenAICompat, Model: "gemma-4-26b-a4b-it", BaseURL: srv.URL},
+			"b-local-anth":     {Name: "b-local-anth", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", BaseURL: srv.URL},
+			"c-local-gem":      {Name: "c-local-gem", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", BaseURL: srv.URL},
+			"d-cloud-missing":  {Name: "d-cloud-missing", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5"},
+			"e-redirect":       {Name: "e-redirect", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: srv.URL + "/redirect/v1"},
+			"f-unauth":         {Name: "f-unauth", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", BaseURL: srv.URL + "/unauth"},
+			"f2-forbidden":     {Name: "f2-forbidden", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: srv.URL + "/forbidden/v1"},
+			"f3-ratelimit":     {Name: "f3-ratelimit", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: srv.URL + "/ratelimit/v1"},
+			"f4-servererr":     {Name: "f4-servererr", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: srv.URL + "/servererr/v1"},
+			"f5-notfound":      {Name: "f5-notfound", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: srv.URL + "/missing/v1"},
+			"g-metadata-ssrf":  {Name: "g-metadata-ssrf", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: "http://169.254.169.254/v1"},
+			"h-private-nokey":  {Name: "h-private-nokey", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: "http://10.255.255.1:1/v1"},
+			"i-external-nokey": {Name: "i-external-nokey", Provider: engine.ProviderOpenAICompat, Model: "m", BaseURL: "https://api.openai.com/v1"},
+		},
+	}
+
+	// Pass an instant-fail dialer only via custom transport for 10.255.255.1 parity test?
+	// Instead test isLocalURL keyless parity directly by checking that h-private-nokey attempts network (does NOT return "missing OPENAI_API_KEY")
+	// while i-external-nokey and d-cloud-missing fail immediately with "missing <ENV>" and zero network calls.
+	customClient := &http.Client{
+		Transport: roundTripFuncTest(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "10.255.255.1" {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			}
+			return srv.Client().Transport.RoundTrip(req)
+		}),
+	}
+	res := agent.CheckConfiguredModelsWithKeys(context.Background(), aiCfg, false, map[string]string{ //nolint:gosec // synthetic test credentials
+		"e-redirect": "redirect_secret_must_not_follow",
+		"f-unauth":   "anth_key_must_not_echo",
+	}, customClient)
+
+	byProf := make(map[string]engine.ModelHealth, len(res))
+	for _, mh := range res {
+		byProf[mh.Profile] = mh
+	}
+
+	if !byProf["a-local-oai"].Healthy {
+		t.Errorf("a-local-oai (keyless loopback empty 200) should be Healthy, got %+v", byProf["a-local-oai"])
+	}
+	if !byProf["b-local-anth"].Healthy {
+		t.Errorf("b-local-anth (keyless loopback) should be Healthy, got %+v", byProf["b-local-anth"])
+	}
+	if !byProf["c-local-gem"].Healthy {
+		t.Errorf("c-local-gem (keyless loopback) should be Healthy, got %+v", byProf["c-local-gem"])
+	}
+	if byProf["d-cloud-missing"].Healthy || !strings.Contains(byProf["d-cloud-missing"].Message, "missing ANTHROPIC_API_KEY") {
+		t.Errorf("d-cloud-missing should fail with missing ANTHROPIC_API_KEY, got %+v", byProf["d-cloud-missing"])
+	}
+	if byProf["i-external-nokey"].Healthy || !strings.Contains(byProf["i-external-nokey"].Message, "missing OPENAI_API_KEY") {
+		t.Errorf("i-external-nokey should fail with missing OPENAI_API_KEY, got %+v", byProf["i-external-nokey"])
+	}
+	if !byProf["h-private-nokey"].Healthy {
+		t.Errorf("h-private-nokey (RFC1918 isLocalURL parity with BuildModel) should be allowed keyless, got %+v", byProf["h-private-nokey"])
+	}
+	if byProf["e-redirect"].Healthy {
+		t.Errorf("e-redirect (3xx) must be Healthy=false, got %+v", byProf["e-redirect"])
+	}
+	if redirectTargetHits.Load() != 0 {
+		t.Errorf("3xx redirect must NOT be followed, got %d hits on redirect target", redirectTargetHits.Load())
+	}
+	if byProf["f-unauth"].Healthy || strings.Contains(byProf["f-unauth"].Message, "secret_body_leak_999") || strings.Contains(byProf["f-unauth"].Message, "anth_key_must_not_echo") {
+		t.Errorf("f-unauth (401) must fail without echoing body or secret, got %+v", byProf["f-unauth"])
+	}
+	for _, tc := range []struct {
+		prof string
+		leak string
+	}{
+		{"f2-forbidden", "forbidden_body_leak"},
+		{"f3-ratelimit", "ratelimit_body_leak"},
+		{"f4-servererr", "servererr_body_leak"},
+		{"f5-notfound", ""},
+	} {
+		mh := byProf[tc.prof]
+		if mh.Healthy {
+			t.Errorf("%s must report Healthy=false, got %+v", tc.prof, mh)
+		}
+		if tc.leak != "" && strings.Contains(mh.Message, tc.leak) {
+			t.Errorf("%s echoed raw body %q in %q", tc.prof, tc.leak, mh.Message)
+		}
+	}
+	if byProf["g-metadata-ssrf"].Healthy {
+		t.Errorf("g-metadata-ssrf (169.254.169.254) must be blocked, got %+v", byProf["g-metadata-ssrf"])
+	}
+
+	// Verify openai-compat omitted dummy "ollama" Authorization header and anthropic sent anthropic-version: 2023-06-01.
+	mu.Lock()
+	defer mu.Unlock()
+	sawAnthropicVersion := false
+	for i, p := range reqPaths {
+		if strings.Contains(reqAuth[i], "ollama") {
+			t.Errorf("probe %s sent dummy Authorization %q; must omit dummy ollama key", p, reqAuth[i])
+		}
+		if reqAnthV[i] == "2023-06-01" {
+			sawAnthropicVersion = true
+		}
+	}
+	if !sawAnthropicVersion {
+		t.Errorf("expected anthropic probe to send anthropic-version: 2023-06-01, got %v", reqAnthV)
+	}
+}
+
+type roundTripFuncTest func(*http.Request) (*http.Response, error)
+
+func (f roundTripFuncTest) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCheckConfiguredModelsGeminiDecisionDefaultAndCustomBaseURL(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		gotPaths []string
+		gotKeys  []string
+		gotQuery []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPaths = append(gotPaths, r.Method+" "+r.URL.Path)
+		gotKeys = append(gotKeys, r.Header.Get("x-goog-api-key"))
+		gotQuery = append(gotQuery, r.URL.RawQuery)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// Route default generativelanguage.googleapis.com host to local httptest server for verification without live egress.
+	interceptClient := &http.Client{
+		Transport: roundTripFuncTest(func(req *http.Request) (*http.Response, error) {
+			cloned := req.Clone(req.Context())
+			if cloned.URL.Hostname() == "generativelanguage.googleapis.com" {
+				u := *cloned.URL
+				u.Scheme = "http"
+				u.Host = strings.TrimPrefix(srv.URL, "http://")
+				cloned.URL = &u
+			}
+			return srv.Client().Transport.RoundTrip(cloned)
+		}),
+	}
+
+	aiCfg := config.AIConfig{
+		Profiles: map[string]engine.ModelProfile{
+			"a-default":       {Name: "a-default", Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1"},
+			"b-decide-suffix": {Name: "b-decide-suffix", Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", BaseURL: srv.URL + "/v1beta/models/gemini-decision-1:decide"},
+			"c-custom-base":   {Name: "c-custom-base", Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", BaseURL: srv.URL + "/custom-router"},
+		},
+	}
+	res := agent.CheckConfiguredModelsWithKeys(context.Background(), aiCfg, false, map[string]string{
+		"a-default":       "key-default",
+		"b-decide-suffix": "key-suffix",
+		"c-custom-base":   "key-custom",
+	}, interceptClient)
+
+	if len(res) != 3 {
+		t.Fatalf("expected 3 results, got %d", len(res))
+	}
+	for _, mh := range res {
+		if !mh.Healthy {
+			t.Errorf("profile %s unhealthy: %+v", mh.Profile, mh)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantPaths := []string{"GET /v1beta/models", "GET /v1beta/models", "GET /custom-router/models"}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Errorf("probe paths = %v, want %v", gotPaths, wantPaths)
+	}
+	wantKeys := []string{"key-default", "key-suffix", "key-custom"}
+	if !slices.Equal(gotKeys, wantKeys) {
+		t.Errorf("x-goog-api-key headers = %v, want %v", gotKeys, wantKeys)
+	}
+	for i, q := range gotQuery {
+		if q != "" {
+			t.Errorf("probe[%d] must never put key in query string, got %q", i, q)
+		}
+	}
+}
+
+func TestRuntimeCheckModelsHonorsAPIKeyOverridesAndGoogleAPIKeyFallback(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "google-fallback-key-123")
+	t.Setenv("CUSTOM_UNSET_KEY", "")
+
+	var (
+		mu       sync.Mutex
+		seenKeys = make(map[string]string)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenKeys[r.URL.Path] = r.Header.Get("x-goog-api-key") + "|" + r.Header.Get("x-api-key")
+		mu.Unlock()
+		if r.Header.Get("x-goog-api-key") == "" && r.Header.Get("x-api-key") == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	aiCfg := config.AIConfig{
+		System2Profile: "override-anth",
+		Profiles: map[string]engine.ModelProfile{
+			"override-anth": {Name: "override-anth", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", BaseURL: srv.URL + "/anth"},
+			"gem-fallback":  {Name: "gem-fallback", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", APIKeyEnv: "GEMINI_API_KEY", BaseURL: srv.URL + "/gem"},                            //nolint:gosec // env var name only, no credential value
+			"gem-custom":    {Name: "gem-custom", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", APIKeyEnv: "CUSTOM_UNSET_KEY", BaseURL: "https://generativelanguage.googleapis.com"}, //nolint:gosec // env var name fixture
+		},
+	}
+
+	rt, err := agent.NewRuntime(context.Background(), agent.RuntimeConfig{
+		AIConfig:   aiCfg,
+		APIKeys:    map[string]string{"override-anth": "override-anth-key-999"}, //nolint:gosec // synthetic test API key override
+		Reader:     newAgentReader("prod"),
+		SessionDir: filepath.Join(t.TempDir(), "rt-check-models"),
+		HTTPClient: srv.Client(),
+		Scrubber:   redact.DefaultScrubber(),
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	checked, err := rt.CheckModels(context.Background())
+	if err != nil {
+		t.Fatalf("Runtime.CheckModels: %v", err)
+	}
+	byProf := make(map[string]engine.ModelHealth, len(checked))
+	for _, mh := range checked {
+		byProf[mh.Profile] = mh
+	}
+
+	if !byProf["override-anth"].Healthy {
+		t.Errorf("override-anth should succeed using RuntimeConfig.APIKeys override, got %+v", byProf["override-anth"])
+	}
+	if !byProf["gem-fallback"].Healthy {
+		t.Errorf("gem-fallback should succeed using GOOGLE_API_KEY fallback when GEMINI_API_KEY unset, got %+v", byProf["gem-fallback"])
+	}
+	if byProf["gem-custom"].Healthy || !strings.Contains(byProf["gem-custom"].Message, "missing CUSTOM_UNSET_KEY") {
+		t.Errorf("gem-custom with explicit unset APIKeyEnv must NOT fall back to GOOGLE_API_KEY, got %+v", byProf["gem-custom"])
+	}
+
+	mu.Lock()
+	anthKey := seenKeys["/anth/v1/models"]
+	gemKey := seenKeys["/gem/v1beta/models"]
+	mu.Unlock()
+	if anthKey != "|override-anth-key-999" {
+		t.Errorf("anthropic key = %q, want |override-anth-key-999", anthKey)
+	}
+	if gemKey != "google-fallback-key-123|" {
+		t.Errorf("gemini fallback key = %q, want google-fallback-key-123|", gemKey)
+	}
+
+	// Verify ModelManager.DeepAgent().CheckModels also forwards mgr.cfg.APIKeys.
+	mgr, err := agent.NewModelManager(context.Background(), agent.ModelManagerConfig{
+		AIConfig:   aiCfg,
+		APIKeys:    map[string]string{"override-anth": "override-anth-key-999"}, //nolint:gosec // synthetic test API key override
+		Reader:     newAgentReader("prod"),
+		SessionDir: filepath.Join(t.TempDir(), "mgr-check-models"),
+		HTTPClient: srv.Client(),
+		Scrubber:   redact.DefaultScrubber(),
+	})
+	if err != nil {
+		t.Fatalf("NewModelManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+	mgrChecked, err := mgr.DeepAgent().CheckModels(context.Background())
+	if err != nil {
+		t.Fatalf("managedDeepAgent.CheckModels: %v", err)
+	}
+	foundOverrideHealthy := false
+	for _, mh := range mgrChecked {
+		if mh.Profile == "override-anth" && mh.Healthy {
+			foundOverrideHealthy = true
+		}
+	}
+	if !foundOverrideHealthy {
+		t.Errorf("managedDeepAgent.CheckModels did not forward APIKeys override: %+v", mgrChecked)
+	}
+}
+
+type unavailableNodeStatsReader struct {
+	*agentReader
+}
+
+func (u *unavailableNodeStatsReader) NodeStats(context.Context, []string) (*engine.NodeStatsSnapshot, error) {
+	return &engine.NodeStatsSnapshot{
+		Timestamp:      time.Now().UTC(),
+		Available:      false,
+		DegradedReason: "kubelet nodes/proxy denied (RBAC); configure MCPPresetPrometheus for GMP PromQL",
+	}, nil
+}
+
+func TestGetWorkloadPerfToolExposesCFSAndMemoryUnavailableFlags(t *testing.T) {
+	t.Parallel()
+
+	baseReader := newAgentReader("prod")
+	// Add nodeName on pod without memory limits so NodeStatsProvider triggers CFSDataUnavailable=true and MemoryHeadroomUnavailable=true.
+	podSpec := baseReader.docs[engine.GVRPods][0].Raw["spec"].(map[string]any)
+	podSpec["nodeName"] = "prod-node-1"
+	reader := &unavailableNodeStatsReader{agentReader: baseReader}
+
+	mgr := k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: reader})
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, true, policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl")))
+
+	srv := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+		if n == 1 {
+			return toolCallMsg("tc-perf-unavail", "get_workload_perf", `{"namespace":"prod","workload":"api"}`)
+		}
+		return textMsg("CFS and memory headroom are unavailable.")
+	})
+	rt := newProviderRuntime(t, openAIProfile(srv.URL()), "", gate, mgr)
+	_, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "check perf for api",
+		Workspace: engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod", PolicyMode: engine.PolicyObserve, SessionID: "sess-perf-unavail"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+
+	rawReqs, _ := json.Marshal(srv.Requests())
+	reqStr := string(rawReqs)
+	for _, want := range []string{`\"cfsDataUnavailable\":true`, `\"memoryHeadroomUnavailable\":true`} {
+		if !strings.Contains(reqStr, want) {
+			t.Errorf("get_workload_perf tool output missing %s; requests=%s", want, reqStr)
+		}
+	}
+}
+
+type versionedAgentReader struct {
+	*agentReader
+	mu         sync.Mutex
+	rv         string
+	generation int64
+}
+
+func newVersionedAgentReader(prefix string) *versionedAgentReader {
+	return &versionedAgentReader{
+		agentReader: newAgentReader(prefix),
+		rv:          "42",
+		generation:  2,
+	}
+}
+
+func (v *versionedAgentReader) Get(ctx context.Context, gvr engine.GVR, ns, name string) (*engine.ResourceDoc, error) {
+	doc, err := v.agentReader.Get(ctx, gvr, ns, name)
+	if err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	rv := v.rv
+	gen := v.generation
+	v.mu.Unlock()
+	doc.Version = rv
+	if gvr == engine.GVRDeployments {
+		doc.Raw = map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":            name,
+				"namespace":       ns,
+				"resourceVersion": rv,
+				"generation":      gen,
+			},
+			"spec": map[string]any{
+				"replicas": int64(3),
+				"selector": map[string]any{"matchLabels": map[string]any{"app": name}},
+			},
+			"status": map[string]any{
+				"observedGeneration":  gen,
+				"replicas":            int64(3),
+				"updatedReplicas":     int64(3),
+				"readyReplicas":       int64(3),
+				"availableReplicas":   int64(3),
+				"unavailableReplicas": int64(0),
+			},
+		}
+	}
+	return doc, nil
+}
+
+func (v *versionedAgentReader) DryRunPatch(ctx context.Context, gvr engine.GVR, ns, name string, patch []byte, pt engine.PatchType) (*engine.PatchPreview, error) {
+	preview, err := v.agentReader.DryRunPatch(ctx, gvr, ns, name, patch, pt)
+	if err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	preview.ResourceVersion = v.rv
+	v.mu.Unlock()
+	preview.PreApplyYAML = fmt.Sprintf("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: %s\n  namespace: %s\nspec:\n  replicas: 2\n", name, ns)
+	preview.PostApplyYAML = fmt.Sprintf("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: %s\n  namespace: %s\nspec:\n  replicas: 3\n", name, ns)
+	return preview, nil
+}
+
+func (v *versionedAgentReader) ApplyPatch(_ context.Context, gvr engine.GVR, ns, name string, _ []byte, _ engine.PatchType) (*engine.ResourceDoc, error) {
+	v.applyCalls.Add(1)
+	v.mu.Lock()
+	v.rv = "43"
+	v.generation++
+	rv := v.rv
+	gen := v.generation
+	v.mu.Unlock()
+	return &engine.ResourceDoc{
+		APIVersion: "apps/v1",
+		Kind:       "Deployment",
+		Version:    rv,
+		Ref:        engine.ResourceRef{Group: gvr.Group, Version: gvr.Version, Resource: gvr.Resource, Namespace: ns, Name: name},
+		Raw: map[string]any{
+			"metadata": map[string]any{
+				"name":            name,
+				"namespace":       ns,
+				"resourceVersion": rv,
+				"generation":      gen,
+			},
+		},
+	}, nil
+}
+
+func TestAgentViewSpecSubModeTargetAndScopeParity(t *testing.T) {
+	t.Parallel()
+
+	wantDeployTarget := engine.ResourceRef{
+		Group:     "apps",
+		Version:   "v1",
+		Resource:  "deployments",
+		Namespace: "prod",
+		Name:      "api",
+	}
+	wantPodTarget := engine.ResourceRef{
+		Version:   "v1",
+		Resource:  "pods",
+		Namespace: "prod",
+		Name:      "api-1",
+	}
+	wantNodeTarget := engine.ResourceRef{
+		Version:  "v1",
+		Resource: "nodes",
+		Name:     "dev-node-1",
+	}
+
+	assertViewMetadata := func(t *testing.T, v *engine.ViewSpec, wantKind engine.ViewKind, wantSubMode engine.ViewSubMode, wantTarget *engine.ResourceRef, wantScope string) {
+		t.Helper()
+		if v == nil {
+			t.Fatalf("expected non-nil ViewSpec")
+		}
+		if err := v.Validate(); err != nil {
+			t.Fatalf("ViewSpec.Validate() failed: %v (view=%+v)", err, v)
+		}
+		if v.Kind != wantKind {
+			t.Errorf("Kind = %q, want %q", v.Kind, wantKind)
+		}
+		if v.SubMode != wantSubMode {
+			t.Errorf("SubMode = %q, want %q", v.SubMode, wantSubMode)
+		}
+		if v.Scope != wantScope {
+			t.Errorf("Scope = %q, want %q", v.Scope, wantScope)
+		}
+		switch {
+		case wantTarget == nil && v.Target != nil:
+			t.Errorf("Target = %+v, want nil", *v.Target)
+		case wantTarget != nil && v.Target == nil:
+			t.Errorf("Target = nil, want %+v", *wantTarget)
+		case wantTarget != nil && *v.Target != *wantTarget:
+			t.Errorf("Target = %+v, want %+v", *v.Target, *wantTarget)
+		}
+	}
+
+	toolCases := []struct {
+		name        string
+		toolName    string
+		toolArgs    string
+		workspaceNS string
+		policyMode  engine.PolicyMode
+		wantNilView bool
+		wantKind    engine.ViewKind
+		wantSubMode engine.ViewSubMode
+		wantTarget  *engine.ResourceRef
+		wantScope   string
+	}{
+		{
+			name:        "list_kube_contexts",
+			toolName:    "list_kube_contexts",
+			toolArgs:    `{}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeContextList,
+			wantScope:   "",
+		},
+		{
+			name:        "switch_kube_context",
+			toolName:    "switch_kube_context",
+			toolArgs:    `{"context":"prod-gke"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeContextList,
+			wantScope:   "",
+		},
+		{
+			name:        "list_resources_namespaced",
+			toolName:    "list_resources",
+			toolArgs:    `{"resource":"pods","namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeResourceList,
+			wantScope:   "prod",
+		},
+		{
+			name:        "list_resources_all_namespaces",
+			toolName:    "list_resources",
+			toolArgs:    `{"resource":"pods","allNamespaces":true}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeResourceList,
+			wantScope:   "all",
+		},
+		{
+			name:        "list_resources_cluster_scoped",
+			toolName:    "list_resources",
+			toolArgs:    `{"resource":"nodes"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeResourceList,
+			wantScope:   "",
+		},
+		{
+			name:        "get_resource_no_captured_view",
+			toolName:    "get_resource",
+			toolArgs:    `{"resource":"pods","namespace":"prod","name":"api-1"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantNilView: true,
+		},
+		{
+			name:        "get_pod_logs",
+			toolName:    "get_pod_logs",
+			toolArgs:    `{"pod":"api-1","namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewLogAnomaly,
+			wantSubMode: engine.ViewSubModeLogAnomaly,
+			wantTarget:  &wantPodTarget,
+			wantScope:   "prod",
+		},
+		{
+			name:        "get_workload_perf",
+			toolName:    "get_workload_perf",
+			toolArgs:    `{"workload":"api","namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewPerformanceCanvas,
+			wantSubMode: engine.ViewSubModePerf,
+			wantTarget:  &wantDeployTarget,
+			wantScope:   "prod",
+		},
+		{
+			name:        "get_cluster_health",
+			toolName:    "get_cluster_health",
+			toolArgs:    `{"namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeHealth,
+			wantScope:   "prod",
+		},
+		{
+			name:        "get_blast_radius",
+			toolName:    "get_blast_radius",
+			toolArgs:    `{"resource":"deploy","namespace":"prod","name":"api"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewTopologyGraph,
+			wantSubMode: engine.ViewSubModeBlastRadius,
+			wantTarget:  &wantDeployTarget,
+			wantScope:   "prod",
+		},
+		{
+			name:        "run_upgrade_check_cluster_wide",
+			toolName:    "run_upgrade_check",
+			toolArgs:    `{}`,
+			workspaceNS: "",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeUpgradeCheck,
+			wantScope:   "",
+		},
+		{
+			name:        "run_upgrade_check_namespaced",
+			toolName:    "run_upgrade_check",
+			toolArgs:    `{"namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeUpgradeCheck,
+			wantScope:   "prod",
+		},
+		{
+			name:        "get_network_flows",
+			toolName:    "get_network_flows",
+			toolArgs:    `{"namespace":"prod"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyObserve,
+			wantKind:    engine.ViewDynamicTable,
+			wantSubMode: engine.ViewSubModeFlows,
+			wantScope:   "prod",
+		},
+		{
+			name:        "propose_resource_patch_namespaced",
+			toolName:    "propose_resource_patch",
+			toolArgs:    `{"resource":"deployments","namespace":"prod","name":"api","patchJson":"{\"spec\":{\"replicas\":3}}"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyPropose,
+			wantKind:    engine.ViewDiffConfirmation,
+			wantSubMode: engine.ViewSubModeDiffConfirm,
+			wantTarget:  &wantDeployTarget,
+			wantScope:   "prod",
+		},
+		{
+			name:        "propose_resource_patch_cluster_scoped",
+			toolName:    "propose_resource_patch",
+			toolArgs:    `{"resource":"nodes","name":"dev-node-1","patchJson":"{\"spec\":{\"unschedulable\":true}}"}`,
+			workspaceNS: "prod",
+			policyMode:  engine.PolicyPropose,
+			wantKind:    engine.ViewDiffConfirmation,
+			wantSubMode: engine.ViewSubModeDiffConfirm,
+			wantTarget:  &wantNodeTarget,
+			wantScope:   "",
+		},
+	}
+
+	for _, tc := range toolCases {
+		t.Run("tool/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			oa := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+				if n == 1 {
+					return toolCallMsg("tc-"+tc.name, tc.toolName, tc.toolArgs)
+				}
+				return textMsg("done")
+			})
+			gate := policy.NewGate(config.PolicyConfig{DefaultMode: tc.policyMode}, false, policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl")))
+			mgr := devProdManager("dev-gke")
+			rt := newProviderRuntime(t, openAIProfile(oa.URL()), "", gate, mgr)
+			t.Cleanup(func() { _ = rt.Close() })
+
+			res, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+				Query: "run " + tc.toolName,
+				Workspace: engine.WorkspaceState{
+					ClusterContext: "dev-gke",
+					Namespace:      tc.workspaceNS,
+					PolicyMode:     tc.policyMode,
+					SessionID:      "sess-submode-" + tc.name,
+				},
+			}, nil)
+			if err != nil {
+				t.Fatalf("Analyze(%s): %v", tc.name, err)
+			}
+			if tc.wantNilView {
+				if res.CapturedView != nil {
+					t.Fatalf("expected nil CapturedView for %s, got %+v", tc.toolName, res.CapturedView)
+				}
+				return
+			}
+			assertViewMetadata(t, res.CapturedView, tc.wantKind, tc.wantSubMode, tc.wantTarget, tc.wantScope)
+		})
+	}
+
+	hitlCases := []struct {
+		name      string
+		confirmFn func(t *testing.T, rt *agent.Runtime, mgr *k8s.StaticContextManager, sessionID, confirmID string) (*engine.DeepAnalysisResult, error)
+		wantState string
+	}{
+		{
+			name: "applied",
+			confirmFn: func(_ *testing.T, rt *agent.Runtime, _ *k8s.StaticContextManager, sessionID, confirmID string) (*engine.DeepAnalysisResult, error) {
+				return rt.ConfirmPending(context.Background(), sessionID, engine.ConfirmationDecision{
+					ConfirmationID: confirmID,
+					Approved:       true,
+				}, nil)
+			},
+			wantState: "applied",
+		},
+		{
+			name: "rejected",
+			confirmFn: func(_ *testing.T, rt *agent.Runtime, _ *k8s.StaticContextManager, sessionID, confirmID string) (*engine.DeepAnalysisResult, error) {
+				return rt.ConfirmPending(context.Background(), sessionID, engine.ConfirmationDecision{
+					ConfirmationID: confirmID,
+					Approved:       false,
+					Reason:         "operator declined",
+				}, nil)
+			},
+			wantState: "rejected",
+		},
+		{
+			name: "invalidated_on_context_change",
+			confirmFn: func(t *testing.T, rt *agent.Runtime, mgr *k8s.StaticContextManager, sessionID, confirmID string) (*engine.DeepAnalysisResult, error) {
+				t.Helper()
+				if _, err := mgr.SwitchContext("prod-gke"); err != nil {
+					t.Fatalf("SwitchContext: %v", err)
+				}
+				return rt.ConfirmPending(context.Background(), sessionID, engine.ConfirmationDecision{
+					ConfirmationID: confirmID,
+					Approved:       true,
+				}, nil)
+			},
+			wantState: "invalidated",
+		},
+	}
+
+	for _, hc := range hitlCases {
+		t.Run("hitl/"+hc.name, func(t *testing.T) {
+			t.Parallel()
+			oa := newScriptedOpenAI(t, func(n int, _ map[string]any) map[string]any {
+				if n == 1 {
+					return toolCallMsg("tc-apply-"+hc.name, "apply_resource_patch", `{"resource":"deployments","namespace":"prod","name":"api","patchJson":"{\"spec\":{\"replicas\":3}}"}`)
+				}
+				return textMsg("unexpected second LLM call")
+			})
+			gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, policy.NewAuditStore(filepath.Join(t.TempDir(), "audit.jsonl")))
+			mgr := k8s.NewStaticContextManager("dev-gke",
+				k8s.StaticContext{Name: "dev-gke", Cluster: "gke-dev", Reader: newVersionedAgentReader("dev")},
+				k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: newVersionedAgentReader("prod")},
+			)
+			prof := openAIProfile(oa.URL())
+			rt, err := agent.NewRuntime(context.Background(), agent.RuntimeConfig{
+				AIConfig:            config.AIConfig{System2Profile: prof.Name, Profiles: map[string]engine.ModelProfile{prof.Name: prof}},
+				ContextManager:      mgr,
+				PolicyGate:          gate,
+				Scrubber:            redact.DefaultScrubber(),
+				SessionDir:          filepath.Join(t.TempDir(), "sessions"),
+				RolloutWatchTimeout: 100 * time.Millisecond,
+				RolloutPollInterval: 5 * time.Millisecond,
+			})
+			if err != nil {
+				t.Fatalf("NewRuntime: %v", err)
+			}
+			t.Cleanup(func() { _ = rt.Close() })
+
+			sessID := "sess-hitl-submode-" + hc.name
+			res1, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+				Query: "scale api to 3",
+				Workspace: engine.WorkspaceState{
+					ClusterContext: "dev-gke",
+					Namespace:      "prod",
+					PolicyMode:     engine.PolicyPropose,
+					SessionID:      sessID,
+				},
+			}, nil)
+			if err != nil {
+				t.Fatalf("Turn 1 Analyze: %v", err)
+			}
+			if res1.PendingConfirmation == nil || res1.ConfirmOutcome != "pending" {
+				t.Fatalf("expected pending confirmation on Turn 1, got outcome=%q pending=%+v", res1.ConfirmOutcome, res1.PendingConfirmation)
+			}
+			// Verify buildPendingView (hitl.go:168).
+			assertViewMetadata(t, res1.CapturedView, engine.ViewDiffConfirmation, engine.ViewSubModeDiffConfirm, &wantDeployTarget, "prod")
+
+			// Verify buildConfirmOutcomeView (hitl.go:706).
+			res2, err := hc.confirmFn(t, rt, mgr, sessID, res1.PendingConfirmation.ID)
+			if err != nil {
+				t.Fatalf("ConfirmPending(%s): %v", hc.name, err)
+			}
+			if res2.ConfirmOutcome != hc.wantState {
+				t.Fatalf("ConfirmOutcome = %q, want %q", res2.ConfirmOutcome, hc.wantState)
+			}
+			assertViewMetadata(t, res2.CapturedView, engine.ViewDiffConfirmation, engine.ViewSubModeDiffConfirm, &wantDeployTarget, "prod")
+		})
 	}
 }

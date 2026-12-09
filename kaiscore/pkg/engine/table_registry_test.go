@@ -595,8 +595,8 @@ func TestViewNeedsMetricsSortingAndSecretRuntimeRedaction(t *testing.T) {
 		t.Fatalf("health TableMeta unexpected: %+v", hv.TableMeta)
 	}
 	sortedHV := engine.SortDynamicTableView(hv, engine.SortSpec{Column: "RESOURCE", Ascending: false})
-	if sortedHV.Rows[0].Cells[2] != "prod/z-svc" {
-		t.Errorf("SortDynamicTableView desc RESOURCE first = %q, want prod/z-svc", sortedHV.Rows[0].Cells[2])
+	if sortedHV.Rows[0].Cells[3] != "prod/z-svc" {
+		t.Errorf("SortDynamicTableView desc RESOURCE first = %q, want prod/z-svc", sortedHV.Rows[0].Cells[3])
 	}
 	if sortedHV.TableMeta.Sort == nil || sortedHV.TableMeta.Sort.Column != "RESOURCE" || sortedHV.TableMeta.Sort.Ascending {
 		t.Errorf("SortDynamicTableView TableMeta.Sort = %+v", sortedHV.TableMeta.Sort)

@@ -57,6 +57,7 @@ func checkRootImports(relPath string, imports []string) []firewallViolation {
 	}{
 		{prefix: "github.com/cc4i/kais/kaiscore/pkg/k8s", rule: "TUI boundary (zero kaiscore/pkg/k8s in internal/tui)"},
 		{prefix: "github.com/cc4i/kais/kaiscore/pkg/agent", rule: "TUI boundary (zero kaiscore/pkg/agent in internal/tui)"},
+		{prefix: "github.com/cc4i/kais/kaiscore/pkg/remote", rule: "TUI boundary (zero kaiscore/pkg/remote in internal/tui)"},
 	}
 
 	for _, imp := range imports {
@@ -226,6 +227,12 @@ func TestRootFirewallRejectsProhibitedImports(t *testing.T) {
 			name:      "internal/tui rejects kaiscore/pkg/agent",
 			relPath:   "internal/tui/bad.go",
 			src:       `package tui; import _ "github.com/cc4i/kais/kaiscore/pkg/agent"`,
+			wantCount: 1,
+		},
+		{
+			name:      "internal/tui rejects kaiscore/pkg/remote",
+			relPath:   "internal/tui/bad.go",
+			src:       `package tui; import _ "github.com/cc4i/kais/kaiscore/pkg/remote"`,
 			wantCount: 1,
 		},
 		{

@@ -8,12 +8,21 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 )
 
 func newLocalContextManager(kubeconfigPath, contextOverride string) (engine.ContextManager, error) {
 	mgr, err := k8s.NewKubeContextManager(kubeconfigPath, contextOverride)
+	if err != nil {
+		return nil, err
+	}
+	return mgr, nil
+}
+
+func newLocalContextManagerWithOptions(kubeconfigPath, contextOverride string, opts k8s.KubeContextOptions) (engine.ContextManager, error) {
+	mgr, err := k8s.NewKubeContextManagerWithOptions(kubeconfigPath, contextOverride, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -33,10 +42,12 @@ func main() {
 	defer stop()
 
 	if err := runMain(ctx, tuiDeps{
-		stdout:                os.Stdout,
-		stderr:                os.Stderr,
-		readerFactory:         k8s.NewDirectReaderFromKubeconfig,
-		contextManagerFactory: newLocalContextManager,
+		stdout:                           os.Stdout,
+		stderr:                           os.Stderr,
+		readerFactory:                    k8s.NewDirectReaderFromKubeconfig,
+		contextManagerFactory:            newLocalContextManager,
+		contextManagerWithOptionsFactory: newLocalContextManagerWithOptions,
+		ollamaProbe:                      config.DefaultOllamaProbe,
 	}, nil); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

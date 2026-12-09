@@ -28,28 +28,80 @@ const (
 	TableSubModeSessionList
 	// TableSubModeDetailYAML represents Tier-0 describe summary rows plus YAML or pure YAML output.
 	TableSubModeDetailYAML
+	// TableSubModeContainerList represents the Pod -> Containers drill-down table.
+	TableSubModeContainerList
+	// TableSubModeHelmList represents the pure-stdlib :helm releases table.
+	TableSubModeHelmList
+	// TableSubModeHelmHistory represents a Helm release revision history & manifest inventory view.
+	TableSubModeHelmHistory
+	// TableSubModePortForwardList represents the supervised loopback :pf port-forwards table.
+	TableSubModePortForwardList
 )
 
 // CanvasState captures transient viewport state passed into RenderCanvas.
 type CanvasState struct {
-	Cursor       int
-	ScrollOffset int
-	Filter       string
-	PolicyMode   engine.PolicyMode
-	Framed       bool
-	NoWrap       bool
+	Cursor            int
+	ScrollOffset      int
+	Filter            string
+	SearchQuery       string
+	ActiveMatchIndex  int
+	PolicyMode        engine.PolicyMode
+	Framed            bool
+	NoWrap            bool
+	GraphExpanded     bool
+	GraphShowAllEdges bool
+	Truncated         bool
+	TruncatedCount    int
 }
 
 // RenderResult carries bounded ANSI-safe canvas or overlay content plus total scrollable lines.
 type RenderResult struct {
-	Content    string
-	TotalLines int
-	MaxScroll  int
+	Content        string
+	TotalLines     int
+	MaxScroll      int
+	HasSelectedRow bool
+	SelectedRowTop int
+	SelectedRowBot int
+	SearchMatches  []int
+	SearchError    string
 }
 
-// ClassifyDynamicTable determines the interaction sub-mode of view using explicit §3.4 predicates.
+// ClassifyDynamicTable determines the interaction sub-mode of view using typed ViewSpec.SubMode
+// first (closing CRD printer-column spoofing), falling back to legacy column predicates strictly
+// for untyped views without a valid resource GVR.
 func ClassifyDynamicTable(view *engine.ViewSpec) TableSubMode {
 	if view == nil {
+		return TableSubModeResourceList
+	}
+	if view.SubMode != engine.ViewSubModeUnspecified {
+		switch view.SubMode {
+		case engine.ViewSubModeContextList:
+			return TableSubModeContextList
+		case engine.ViewSubModeModelList:
+			return TableSubModeModelList
+		case engine.ViewSubModePolicyList:
+			return TableSubModePolicyList
+		case engine.ViewSubModeSkillList:
+			return TableSubModeSkillList
+		case engine.ViewSubModeSessionList:
+			return TableSubModeSessionList
+		case engine.ViewSubModeDetailYAML, engine.ViewSubModeDescribe:
+			return TableSubModeDetailYAML
+		case engine.ViewSubModeContainerList:
+			return TableSubModeContainerList
+		case engine.ViewSubModeHelmList:
+			return TableSubModeHelmList
+		case engine.ViewSubModeHelmHistory:
+			return TableSubModeHelmHistory
+		case engine.ViewSubModePortForwardList:
+			return TableSubModePortForwardList
+		case engine.ViewSubModeDashAccel, engine.ViewSubModeAccelList, engine.ViewSubModeGPUList, engine.ViewSubModeTPUList:
+			return TableSubModeResourceList
+		default:
+			return TableSubModeResourceList
+		}
+	}
+	if view.TableMeta != nil && view.TableMeta.GVR.Valid() {
 		return TableSubModeResourceList
 	}
 	if isContextListColumns(view.Columns) {
@@ -105,36 +157,22 @@ func matchExactColumnNames(cols []engine.TableColumn, want ...string) bool {
 	return true
 }
 
-// FilterTableRows returns rows matching filter case-insensitively across ID and cell values.
+// FilterTableRows returns rows matching filter using universal "/" search semantics
+// (plain substring, inverse !pat, and bounded RE2 /re/ or ~re). Use FilterTableRowsWithColumns
+// when table column headers are available for column predicates (col=val, col!=val, col~re).
 func FilterTableRows(rows []engine.TableRow, filter string) []engine.TableRow {
-	q := strings.ToLower(strings.TrimSpace(filter))
-	if q == "" {
-		return rows
-	}
-	out := make([]engine.TableRow, 0, len(rows))
-	for _, row := range rows {
-		if rowMatchesFilter(row, q) {
-			out = append(out, row)
-		}
-	}
-	return out
+	filtered, _ := FilterTableRowsWithColumns(nil, rows, filter)
+	return filtered
 }
 
-func rowMatchesFilter(row engine.TableRow, lowerQuery string) bool {
-	if strings.Contains(strings.ToLower(SanitizeInline(row.ID)), lowerQuery) {
-		return true
-	}
-	for _, cell := range row.Cells {
-		if strings.Contains(strings.ToLower(SanitizeInline(cell)), lowerQuery) {
-			return true
-		}
-	}
-	return false
-}
-
-// TableRowRef returns the ResourceRef at cursor when view is a non-empty resource-list table.
+// TableRowRef returns the ResourceRef at cursor when view is a non-empty resource or drill-down table.
 func TableRowRef(view *engine.ViewSpec, filtered []engine.TableRow, cursor int) *engine.ResourceRef {
-	if view == nil || ClassifyDynamicTable(view) != TableSubModeResourceList {
+	if view == nil {
+		return nil
+	}
+	switch ClassifyDynamicTable(view) {
+	case TableSubModeResourceList, TableSubModeContainerList, TableSubModeHelmList, TableSubModeHelmHistory:
+	default:
 		return nil
 	}
 	if cursor < 0 || cursor >= len(filtered) {
@@ -196,17 +234,35 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 	if ClassifyDynamicTable(view) == TableSubModeDetailYAML {
 		return renderDetailYAML(view, state, theme, width, height)
 	}
+	filtered, _ := FilterTableRowsWithColumns(view.Columns, view.Rows, state.Filter)
+	return renderDynamicTableWithFiltered(view, filtered, state, theme, width, height)
+}
+
+func renderDynamicTableWithFiltered(view *engine.ViewSpec, filtered []engine.TableRow, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	if ClassifyDynamicTable(view) == TableSubModeDetailYAML {
+		return renderDetailYAML(view, state, theme, width, height)
+	}
 
 	pal := theme.Palette()
 	// DynamicTableView in resource-list and context-list modes never renders System 2 Narrative on the canvas.
-	headerLines := renderViewHeader(view, state.Framed, theme, width)
+	headerLines := renderViewHeaderWithState(view, state, theme, width)
+	sq := ParseSearchQuery(state.Filter)
 	if filterText := strings.TrimSpace(state.Filter); filterText != "" {
-		headerLines = append(headerLines, SelectableLine{
-			Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
-				fitPlainCell("Filter (/): "+filterText+"  [Esc clears filter]", width),
-			),
-			WrapJoin: WrapJoinNewline,
-		})
+		if sq.Err != nil {
+			headerLines = append(headerLines, SelectableLine{
+				Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(
+					fitPlainCell("Filter (/): "+SanitizeInline(filterText)+"  [invalid: "+sq.ErrorMessage()+" — Esc clears]", width),
+				),
+				WrapJoin: WrapJoinNewline,
+			})
+		} else {
+			headerLines = append(headerLines, SelectableLine{
+				Styled: lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
+					fitPlainCell("Filter (/): "+SanitizeInline(filterText)+"  [Esc clears filter]", width),
+				),
+				WrapJoin: WrapJoinNewline,
+			})
+		}
 	}
 	if view.Cockpit != nil && len(view.Cockpit.DegradedSources) > 0 && height >= len(headerLines)+6 {
 		headerLines = append(headerLines, renderDegradedBanner(view.Cockpit.DegradedSources, theme, width, true)...)
@@ -215,7 +271,6 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 		headerLines = append(headerLines, canvasNewlineSelectableLines(cockpitLines)...)
 	}
 
-	filtered := FilterTableRows(view.Rows, state.Filter)
 	cols := view.Columns
 	if len(cols) == 0 && len(filtered) > 0 {
 		for i := range filtered[0].Cells {
@@ -235,12 +290,39 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 	if len(headerLines)+colHeaderCount >= height && height > 0 {
 		sel, content := clipSelectableLines(headerLines, width, height)
 		return sel, RenderResult{
-			Content:    content,
-			TotalLines: len(filtered),
+			Content:     content,
+			TotalLines:  len(filtered),
+			SearchError: sq.ErrorMessage(),
 		}
 	}
 
-	bodyH := max(height-len(headerLines)-colHeaderCount-dividerCount, 1)
+	// Optional Helm release revision manifest inventory section (pure-stdlib, zero values/config).
+	var helmInvLines []SelectableLine
+	if view.SubMode == engine.ViewSubModeHelmHistory && view.Tier == engine.TierLocalFast && strings.TrimSpace(view.Narrative) != "" {
+		rawInv := strings.Split(strings.TrimRight(SanitizeMultiline(view.Narrative), "\n"), "\n")
+		headStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true)
+		fgStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg))
+		hlStyle := SearchHighlightStyle(theme)
+		helmInvLines = append(helmInvLines, SelectableLine{Styled: "", WrapJoin: WrapJoinNewline})
+		for i, line := range rawInv {
+			styled := fgStyle.Render(line)
+			if i == 0 {
+				styled = headStyle.Render(line)
+			}
+			if !sq.IsEmpty() && sq.Valid() && !sq.Invert {
+				styled = sq.HighlightLine(styled, hlStyle)
+			}
+			helmInvLines = append(helmInvLines, SelectableLine{Styled: styled, WrapJoin: WrapJoinNewline})
+		}
+	}
+
+	availBodyH := max(height-len(headerLines)-colHeaderCount-dividerCount, 1)
+	invReserve := 0
+	if len(helmInvLines) > 0 && availBodyH > 3 {
+		minTableRows := min(max(len(filtered), 1), max(availBodyH/2, 2))
+		invReserve = min(len(helmInvLines), max(availBodyH-minTableRows, 0))
+	}
+	bodyH := max(availBodyH-invReserve, 1)
 	cursor := clampIndex(state.Cursor, len(filtered))
 	start := tableWindowStart(cursor, len(filtered), bodyH)
 	end := min(start+bodyH, len(filtered))
@@ -250,7 +332,7 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 		sortSpec = view.TableMeta.Sort
 	}
 	colWidths, gapStr, hasAccent := computeTableLayout(cols, sortSpec, filtered, start, end, width)
-	allLines := make([]SelectableLine, 0, len(headerLines)+colHeaderCount+dividerCount+max(end-start, 1))
+	allLines := make([]SelectableLine, 0, len(headerLines)+colHeaderCount+dividerCount+max(end-start, 1)+invReserve)
 	allLines = append(allLines, headerLines...)
 
 	if len(cols) > 0 {
@@ -297,23 +379,33 @@ func renderDynamicTable(view *engine.ViewSpec, state CanvasState, theme Theme, w
 				Render(fitPlainCell(msg, width)),
 			WrapJoin: WrapJoinNewline,
 		})
+		if invReserve > 0 {
+			allLines = append(allLines, helmInvLines[:invReserve]...)
+		}
 		sel, content := clipSelectableLines(allLines, width, height)
 		return sel, RenderResult{
-			Content:    content,
-			TotalLines: 1,
+			Content:     content,
+			TotalLines:  1,
+			SearchError: sq.ErrorMessage(),
 		}
 	}
 
 	styles := newTableStyles(theme, pal)
+	hlStyle := SearchHighlightStyle(theme)
+	matchColIdx := sq.ResolveColumnIndex(cols)
 	for idx := start; idx < end; idx++ {
-		line := formatStyledTableRow(filtered[idx], cols, colWidths, gapStr, hasAccent, idx == cursor, width, styles)
+		line := formatStyledTableRow(filtered[idx], cols, colWidths, gapStr, hasAccent, idx == cursor, width, styles, sq, matchColIdx, hlStyle)
 		allLines = append(allLines, SelectableLine{Styled: line, WrapJoin: WrapJoinNewline})
+	}
+	if invReserve > 0 {
+		allLines = append(allLines, helmInvLines[:invReserve]...)
 	}
 
 	sel, content := clipSelectableLines(allLines, width, height)
 	return sel, RenderResult{
-		Content:    content,
-		TotalLines: len(filtered),
+		Content:     content,
+		TotalLines:  len(filtered),
+		SearchError: sq.ErrorMessage(),
 	}
 }
 
@@ -336,33 +428,35 @@ const (
 	roleAllowLog
 	roleDenyLog
 	roleVerdict
+	roleLocalAddr
+	roleAccelHealth
 )
 
 func classifyColRole(name string) tableColRole {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
-	case "NAMESPACE", "NS", "NODE", "AGE", "VERSION", "UPDATED":
+	case "NAMESPACE", "NS", "NODE", "AGE", "VERSION", "UPDATED", "REVISION", "APP VERSION", "ZONE", "WAIT":
 		return roleMuted
-	case "NAME", "CONTEXT", "SKILL", "SESSION":
+	case "NAME", "CONTEXT", "SKILL", "SESSION", "TARGET", "SLICE":
 		return roleName
 	case "ACTIVE":
 		return roleActive
-	case "READY":
+	case "READY", "HOSTS":
 		return roleReady
-	case "STATUS", "PHASE":
+	case "STATUS", "PHASE", "STATE":
 		return roleStatus
-	case "RESTARTS":
+	case "RESTARTS", "RECONNECTS":
 		return roleRestarts
 	case "SEV", "SEVERITY":
 		return roleSeverity
 	case "POLICY", "MODE":
 		return rolePolicy
-	case "%CPU", "%MEM", "%CPU/R", "%CPU/L", "%MEM/R", "%MEM/L":
+	case "%CPU", "%MEM", "%CPU/R", "%CPU/L", "%MEM/R", "%MEM/L", "UTIL%", "MEM%", "DUTY/HBM":
 		return rolePercentUsage
 	case "ALLOWED":
 		return roleAllowed
 	case "TYPE":
 		return roleType
-	case "PROGRAMMED", "ACCEPTED", "RESOLVED-REFS", "CONDITION", "SYNCED":
+	case "PROGRAMMED", "ACCEPTED", "RESOLVED-REFS", "CONDITION", "SYNCED", "ADMITTED", "PROVISIONED":
 		return roleCondition
 	case "ALLOW-LOG":
 		return roleAllowLog
@@ -370,6 +464,10 @@ func classifyColRole(name string) tableColRole {
 		return roleDenyLog
 	case "VERDICT":
 		return roleVerdict
+	case "LOCAL":
+		return roleLocalAddr
+	case "HEALTH/SLICE", "XID/ECC/THROTTLE", "PARTITIONS":
+		return roleAccelHealth
 	default:
 		return roleFlex
 	}
@@ -448,27 +546,48 @@ func computeTableLayout(cols []engine.TableColumn, sortSpec *engine.SortSpec, ro
 		case upper == "READY":
 			floors[i] = min(natural[i], max(hw, 5))
 			weights[i] = 1
-		case upper == "RESTARTS":
+		case upper == "RESTARTS" || upper == "RECONNECTS":
 			floors[i] = min(natural[i], max(hw, 8))
 			weights[i] = 1
-		case upper == "STATUS" || upper == "PHASE":
+		case upper == "STATUS" || upper == "PHASE" || upper == "STATE":
 			floors[i] = min(natural[i], max(hw, 11))
 			weights[i] = 2
 		case upper == "ACTIVE":
 			floors[i] = min(natural[i], max(hw, 6))
 			weights[i] = 1
-		case upper == "AGE" || upper == "SEV" || upper == "SEVERITY" || upper == "POLICY" ||
+		case upper == "AGE" || upper == "REVISION" || upper == "REMOTE":
+			floors[i] = min(natural[i], max(hw, 6))
+			weights[i] = 1
+		case upper == "LOCAL":
+			floors[i] = min(natural[i], max(hw, 14))
+			weights[i] = 2
+		case upper == "CHART" || upper == "APP VERSION":
+			floors[i] = min(natural[i], max(hw, 8))
+			weights[i] = 2
+		case upper == "IMAGE" || upper == "DESCRIPTION":
+			floors[i] = min(natural[i], max(hw, 10))
+			weights[i] = 3
+		case upper == "MODEL/TOPOLOGY" || upper == "MODEL/MIG" || upper == "ACCELERATOR" ||
+			upper == "PARTITIONS" || upper == "HEALTH/SLICE" || upper == "XID/ECC/THROTTLE" ||
+			upper == "RESERVED-BY" || upper == "SELECTORS" || upper == "SELECTOR" ||
+			upper == "DRIVER" || upper == "CLUSTER-QUEUE" || upper == "MODEL":
+			floors[i] = min(natural[i], max(hw, 8))
+			weights[i] = 3
+		case upper == "SEV" || upper == "SEVERITY" || upper == "ANALYZER" || upper == "POLICY" ||
 			upper == "TYPE" || upper == "COUNT" || upper == "QOS" || upper == "PCT" ||
 			upper == "P95" || upper == "NS" || upper == "FIELD" ||
 			upper == "CPU" || upper == "MEM" ||
-			upper == "%CPU" || upper == "%MEM" || upper == "%CPU/R" || upper == "%CPU/L" || upper == "%MEM/R" || upper == "%MEM/L":
+			upper == "%CPU" || upper == "%MEM" || upper == "%CPU/R" || upper == "%CPU/L" || upper == "%MEM/R" || upper == "%MEM/L" ||
+			upper == "UTIL%" || upper == "MEM%" || upper == "DUTY/HBM" || upper == "CHIPS" ||
+			upper == "HOSTS" || upper == "ADMITTED" || upper == "PENDING" || upper == "PROVISIONED" ||
+			upper == "SIZE" || upper == "DEVICES" || upper == "WAIT" || upper == "TARGET-PORT":
 			floors[i] = min(natural[i], max(hw, 4))
 			weights[i] = 1
 		case upper == "RULES" || upper == "PARENTS" || upper == "PROGRAMMED" ||
 			upper == "ACCEPTED" || upper == "ATTACHED-ROUTES" || upper == "RESOLVED-REFS":
 			floors[i] = min(natural[i], max(hw, 5))
 			weights[i] = 1
-		case roles[i] == roleName:
+		case roles[i] == roleName || upper == "MESSAGE" || (i == 0 && upper == "NODE"):
 			floors[i] = min(natural[i], max(hw, 10))
 			weights[i] = 4
 		case upper == "NAMESPACE" || upper == "CLUSTER" || upper == "CONTEXT":
@@ -618,7 +737,7 @@ func newTableStyles(theme Theme, pal Palette) tableStyles {
 	}
 }
 
-func formatStyledTableRow(row engine.TableRow, cols []engine.TableColumn, widths []int, gapStr string, hasAccent, selected bool, totalWidth int, st tableStyles) string {
+func formatStyledTableRow(row engine.TableRow, cols []engine.TableColumn, widths []int, gapStr string, hasAccent, selected bool, totalWidth int, st tableStyles, sq SearchQuery, matchColIdx int, hlStyle lipgloss.Style) string {
 	var b strings.Builder
 	b.Grow(totalWidth + 64)
 	if hasAccent {
@@ -634,6 +753,7 @@ func formatStyledTableRow(row engine.TableRow, cols []engine.TableColumn, widths
 		gapRendered = st.selGap.Render(gapStr)
 	}
 
+	doHighlight := !sq.IsEmpty() && sq.Valid() && !sq.Invert && sq.Kind != SearchKindColumnNeq
 	for i, col := range cols {
 		if i > 0 {
 			b.WriteString(gapRendered)
@@ -649,7 +769,11 @@ func formatStyledTableRow(row engine.TableRow, cols []engine.TableColumn, widths
 			cellText = fitPlainCell(raw, widths[i])
 		}
 		style := styleForCell(classifyColRole(col.Name), raw, row.Severity, selected, st)
-		b.WriteString(style.Render(cellText))
+		if doHighlight {
+			b.WriteString(sq.HighlightTableCell(cellText, style, hlStyle, i, matchColIdx))
+		} else {
+			b.WriteString(style.Render(cellText))
+		}
 	}
 
 	if selected {
@@ -673,7 +797,7 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		return normal
 	}
 
-	if trim == "-" {
+	if trim == "-" || lower == "n/a" {
 		return pick(st.muted, st.selMuted)
 	}
 
@@ -689,8 +813,17 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		if trim == "*" || lower == "true" || lower == "yes" {
 			return pick(st.ok, st.selOK)
 		}
+		if lower == "false" || lower == "no" {
+			return pick(st.crit, st.selCrit)
+		}
 		return pick(st.muted, st.selMuted)
 	case roleReady:
+		if lower == "true" {
+			return pick(st.ok, st.selOK)
+		}
+		if lower == "false" {
+			return pick(st.crit, st.selCrit)
+		}
 		if a, b, ok := parseReadyPair(trim); ok && b > 0 {
 			switch a {
 			case b:
@@ -714,16 +847,29 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		}
 	case roleStatus:
 		switch lower {
-		case "running", "active", "ready", "bound", "succeeded", "healthy", "ok":
+		case "running", "active", "ready", "bound", "succeeded", "healthy", "ok", "deployed", "allocated":
 			return pick(st.ok, st.selOK)
 		case "completed":
 			return pick(st.cyan, st.selCyan)
-		case "disabled":
+		case "disabled", "stopped", "uninstalled", "suspended":
 			return pick(st.muted, st.selMuted)
-		case "pending", "terminating", "containercreating", "podinitializing", "unknown", "init:0/1":
+		case "pending", "terminating", "containercreating", "podinitializing", "unknown", "init:0/1",
+			"reconnecting", "superseded", "uninstalling", "waiting":
 			return pick(st.warn, st.selWarn)
-		case "crashloopbackoff", "oomkilled", "imagepullbackoff", "errimagepull", "error", "failed", "evicted", "notready", "createcontainerconfigerror", "backoff", "missing key", "airgap-blocked":
+		case "crashloopbackoff", "oomkilled", "imagepullbackoff", "errimagepull", "error", "failed",
+			"evicted", "notready", "createcontainerconfigerror", "backoff", "missing key", "airgap-blocked",
+			"degraded", "incomplete", "tpu_unhealthy", "unhealthy", "preempting":
 			return pick(st.crit, st.selCrit)
+		default:
+			switch {
+			case strings.HasPrefix(lower, "pending-") || strings.Contains(lower, "crashloop") ||
+				strings.Contains(lower, "oom") || strings.Contains(lower, "backoff") || strings.Contains(lower, "error") ||
+				strings.Contains(lower, "unhealthy") || strings.Contains(lower, "degraded") ||
+				strings.Contains(lower, "incomplete") || strings.Contains(lower, "preempt"):
+				return pick(st.crit, st.selCrit)
+			case strings.HasPrefix(lower, "waiting"):
+				return pick(st.warn, st.selWarn)
+			}
 		}
 	case roleSeverity:
 		switch lower {
@@ -747,16 +893,14 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 			return pick(st.ok, st.selOK)
 		}
 	case rolePercentUsage:
-		if strings.HasSuffix(trim, "%") {
-			if pct, err := strconv.ParseFloat(strings.TrimSuffix(trim, "%"), 64); err == nil {
-				switch {
-				case pct >= 90:
-					return pick(st.crit, st.selCrit)
-				case pct >= 75:
-					return pick(st.warn, st.selWarn)
-				default:
-					return pick(st.ok, st.selOK)
-				}
+		if pct, ok := parseMaxPercentCell(trim); ok {
+			switch {
+			case pct >= 90:
+				return pick(st.crit, st.selCrit)
+			case pct >= 75:
+				return pick(st.warn, st.selWarn)
+			default:
+				return pick(st.ok, st.selOK)
 			}
 		}
 	case roleAllowed:
@@ -768,18 +912,23 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 		}
 	case roleType:
 		switch lower {
-		case "warning", "warn":
+		case "warning", "warn", "init":
 			return pick(st.warn, st.selWarn)
-		case "normal":
+		case "ephemeral":
+			return pick(st.cyan, st.selCyan)
+		case "normal", "container":
 			return pick(st.muted, st.selMuted)
 		}
 	case roleCondition:
 		switch lower {
-		case "true", "error=false":
+		case "true", "error=false", "admitted=true", "provisioned=true", "accepted=true",
+			"available=true", "quotareserved=true", "finished=true", "completed", "startuppolicycompleted":
 			return pick(st.ok, st.selOK)
-		case "false", "error=true":
+		case "false", "error=true", "failed", "failed=true", "evicted=true",
+			"capacityrevoked=true", "bookingexpired=true", "available=false",
+			"admitted=false", "provisioned=false", "accepted=false":
 			return pick(st.crit, st.selCrit)
-		case "unknown", "error=unknown":
+		case "unknown", "error=unknown", "suspended", "progressing=true", "progressing=false":
 			return pick(st.warn, st.selWarn)
 		}
 	case roleAllowLog:
@@ -804,6 +953,17 @@ func styleForCell(role tableColRole, val string, sev engine.Severity, selected b
 			return pick(st.crit, st.selCrit)
 		case "audit":
 			return pick(st.warn, st.selWarn)
+		}
+	case roleLocalAddr:
+		return pick(st.cyan, st.selCyan)
+	case roleAccelHealth:
+		switch {
+		case containsAnyFold(trim, "xid:", "xid ", "ecc:", "rowremap", "preempting", "tpuunhealthy", "tpu_unhealthy", "unhealthy", "notready", "incomplete", "degraded", "failed", "evicted", "thermal", "power_brake", "throttle"):
+			return pick(st.crit, st.selCrit)
+		case containsAnyFold(trim, "unknown", "pending", "warn"):
+			return pick(st.warn, st.selWarn)
+		case lower == "ok" || lower == "ready" || lower == "healthy" || containsAnyFold(trim, ":healthy"):
+			return pick(st.ok, st.selOK)
 		}
 	}
 
@@ -832,7 +992,119 @@ func parseReadyPair(s string) (int, int, bool) {
 	return a, b, true
 }
 
+func parseMaxPercentCell(s string) (float64, bool) {
+	if strings.HasSuffix(s, "%") && !strings.Contains(s, "/") {
+		if pct, err := strconv.ParseFloat(strings.TrimSuffix(s, "%"), 64); err == nil {
+			return pct, true
+		}
+		return 0, false
+	}
+	if left, right, ok := strings.Cut(s, "/"); ok {
+		l := strings.TrimSpace(left)
+		r := strings.TrimSpace(right)
+		var best float64
+		found := false
+		for _, tok := range []string{l, r} {
+			if !strings.HasSuffix(tok, "%") {
+				continue
+			}
+			if pct, err := strconv.ParseFloat(strings.TrimSuffix(tok, "%"), 64); err == nil {
+				if !found || pct > best {
+					best = pct
+					found = true
+				}
+			}
+		}
+		return best, found
+	}
+	return 0, false
+}
+
+type preparedScrollCanvas struct {
+	header        []SelectableLine
+	body          []SelectableLine
+	bodyH         int
+	maxScroll     int
+	hasSel        bool
+	selTop        int
+	selBot        int
+	searchMatches []int
+	searchError   string
+}
+
+func makePreparedScrollCanvas(header, body []SelectableLine, height int, hasSel bool, selTop, selBot int) preparedScrollCanvas {
+	bodyH := max(height-len(header), 0)
+	maxScroll := 0
+	if len(header) < height {
+		maxScroll = max(len(body)-bodyH, 0)
+	}
+	return preparedScrollCanvas{
+		header:    header,
+		body:      body,
+		bodyH:     bodyH,
+		maxScroll: maxScroll,
+		hasSel:    hasSel,
+		selTop:    selTop,
+		selBot:    selBot,
+	}
+}
+
+func prepareWithCanvasSearch(header, body []SelectableLine, state CanvasState, theme Theme, width, height int, hasSel bool, selTop, selBot int) preparedScrollCanvas {
+	qStr := strings.TrimSpace(state.SearchQuery)
+	if qStr == "" {
+		qStr = strings.TrimSpace(state.Filter)
+	}
+	if qStr == "" {
+		return makePreparedScrollCanvas(header, body, height, hasSel, selTop, selBot)
+	}
+	hlBody, idx := ApplySearchToSelectableLines(body, qStr, state.ActiveMatchIndex, theme)
+	if bar := FormatSearchStatusBar(qStr, idx, theme, width); bar != "" {
+		header = append(slices.Clone(header), SelectableLine{Styled: bar, WrapJoin: WrapJoinNewline})
+	}
+	prep := makePreparedScrollCanvas(header, hlBody, height, hasSel, selTop, selBot)
+	prep.searchMatches = idx.Matches
+	prep.searchError = idx.Query.ErrorMessage()
+	return prep
+}
+
+func slicePreparedCanvas(prep preparedScrollCanvas, scrollOffset int, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	selLines, res := renderScrollableCanvas(prep.header, prep.body, scrollOffset, theme, width, height)
+	res.HasSelectedRow = prep.hasSel
+	res.SelectedRowTop = prep.selTop
+	res.SelectedRowBot = prep.selBot
+	res.SearchMatches = prep.searchMatches
+	res.SearchError = prep.searchError
+	return selLines, res
+}
+
+func prepareScrollableCanvasView(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) (preparedScrollCanvas, bool) {
+	if view == nil || width <= 0 || height <= 0 {
+		return preparedScrollCanvas{}, false
+	}
+	switch view.Kind {
+	case engine.ViewDynamicTable:
+		if ClassifyDynamicTable(view) == TableSubModeDetailYAML {
+			return prepareDetailYAML(view, state, theme, width, height), true
+		}
+		return preparedScrollCanvas{}, false
+	case engine.ViewPerformanceCanvas:
+		return preparePerformanceCanvas(view, state, theme, width, height), true
+	case engine.ViewTopologyGraph:
+		return prepareTopologyGraph(view, state, theme, width, height), true
+	case engine.ViewLogAnomaly:
+		return prepareLogAnomaly(view, state, theme, width, height), true
+	case engine.ViewDiffConfirmation:
+		return prepareDiffConfirmation(view, state, theme, width, height), true
+	default:
+		return preparedScrollCanvas{}, false
+	}
+}
+
 func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	return slicePreparedCanvas(prepareDetailYAML(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
+}
+
+func prepareDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]SelectableLine, 0, len(view.Rows)+32)
 
@@ -863,10 +1135,14 @@ func renderDetailYAML(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 		body = append(body, wrapOrSplitLinesWithMeta(narr, width, state.NoWrap)...)
 	}
 
-	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	return prepareWithCanvasSearch(headerLines, body, state, theme, width, height, false, 0, 0)
 }
 
 func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	return slicePreparedCanvas(preparePerformanceCanvas(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
+}
+
+func preparePerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	p := view.Performance
 	if p == nil {
@@ -874,7 +1150,7 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Performance report unavailable (nil data)."),
 			WrapJoin: WrapJoinNewline,
 		}}
-		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+		return makePreparedScrollCanvas(headerLines, body, height, false, 0, 0)
 	}
 
 	pal := theme.Palette()
@@ -884,7 +1160,20 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 	}
 
 	cfsColor := thresholdHighColor(p.CFSThrottlePct, 25, 50, theme)
+	cfsLine := fmt.Sprintf("%s %.1f%%", renderColoredBar(p.CFSThrottlePct, 12, cfsColor, theme), p.CFSThrottlePct)
+	if p.CFSDataUnavailable {
+		cfsColor = pal.MutedFg
+		cfsLine = lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("n/a")
+	}
 	memColor := thresholdHighColor(p.MemoryHeadroomPct, 75, 90, theme)
+	memLine := fmt.Sprintf("%s %.1f%%", renderColoredBar(p.MemoryHeadroomPct, 12, memColor, theme), p.MemoryHeadroomPct)
+	if p.MemoryHeadroomUnavailable {
+		memColor = pal.MutedFg
+		if p.OOMCount24h > 0 {
+			memColor = theme.StatusError
+		}
+		memLine = lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("n/a")
+	}
 	hpaColor := thresholdHighColor(p.HPASaturationPct, 80, 95, theme)
 
 	exitLine := "Exit Codes: none"
@@ -929,12 +1218,12 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 	}
 
 	cfsBody := []string{
-		fmt.Sprintf("%s %.1f%%", renderColoredBar(p.CFSThrottlePct, 12, cfsColor, theme), p.CFSThrottlePct),
+		cfsLine,
 		fmt.Sprintf("RestartVel: %.1f/hr", p.RestartVelocityPerHr),
 		exitLine,
 	}
 	memBody := []string{
-		fmt.Sprintf("%s %.1f%%", renderColoredBar(p.MemoryHeadroomPct, 12, memColor, theme), p.MemoryHeadroomPct),
+		memLine,
 		lipgloss.NewStyle().Foreground(lipgloss.Color(oomColor)).Bold(p.OOMCount24h > 0).Render(
 			fmt.Sprintf("OOMKills (24h): %d", p.OOMCount24h),
 		),
@@ -976,6 +1265,9 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 	if p.NetworkSignals != nil {
 		body = append(body, canvasNewlineSelectableLines(renderPerformanceDPv2Card(p.NetworkSignals, theme, width))...)
 	}
+	if hasPerformanceAccelSignals(p) {
+		body = append(body, canvasNewlineSelectableLines(renderPerformanceAccelCard(p.AcceleratorSignals, p.AILogSignals, theme, width))...)
+	}
 
 	if summary := strings.TrimSpace(SanitizeMultiline(p.Summary)); summary != "" {
 		body = append(body,
@@ -996,7 +1288,7 @@ func renderPerformanceCanvas(view *engine.ViewSpec, state CanvasState, theme The
 		}
 	}
 
-	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	return prepareWithCanvasSearch(headerLines, body, state, theme, width, height, false, 0, 0)
 }
 
 func thresholdHighColor(val, warnAt, critAt float64, theme Theme) string {
@@ -1011,6 +1303,10 @@ func thresholdHighColor(val, warnAt, critAt float64, theme Theme) string {
 }
 
 func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	return slicePreparedCanvas(prepareTopologyGraph(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
+}
+
+func prepareTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	g := view.Graph
 	if g == nil {
@@ -1023,11 +1319,11 @@ func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, 
 			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Topology graph unavailable (nil data)."),
 			WrapJoin: WrapJoinNewline,
 		})
-		return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+		return makePreparedScrollCanvas(headerLines, body, height, false, 0, 0)
 	}
 
 	if view.Cockpit != nil {
-		return renderLiveCockpitGraph(view, g, headerLines, state, theme, width, height)
+		return prepareLiveCockpitGraph(view, g, headerLines, state, theme, width, height)
 	}
 
 	pal := theme.Palette()
@@ -1104,10 +1400,10 @@ func renderTopologyGraph(view *engine.ViewSpec, state CanvasState, theme Theme, 
 		}
 	}
 
-	return renderScrollableCanvas(headerLines, canvasNewlineSelectableLines(body), state.ScrollOffset, theme, width, height)
+	return prepareWithCanvasSearch(headerLines, canvasNewlineSelectableLines(body), state, theme, width, height, false, 0, 0)
 }
 
-func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, headerLines []SelectableLine, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+func prepareLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, headerLines []SelectableLine, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	pal := theme.Palette()
 	body := make([]SelectableLine, 0, 32+len(g.Nodes)+len(g.Edges)+len(view.Rows))
 	availCockpitH := max(height-len(headerLines)-8, 1)
@@ -1134,14 +1430,43 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 			selStatus = " (" + SanitizeInline(n.Status) + ")"
 		}
 	}
-	selLine := fmt.Sprintf("Selected: %s%s  [j/k:node · d:desc · y:yaml · I:diag · t:dir · p:live]", selLabel, selStatus)
-	body = append(body, SelectableLine{
+	expandHint := "e:expand"
+	if state.GraphExpanded {
+		expandHint = "e:collapse"
+	}
+	edgeHint := "E:all-edges"
+	if state.GraphShowAllEdges {
+		edgeHint = "E:sel-edges"
+	}
+	selLine := fmt.Sprintf("Selected: %s%s  [%s · %s · j/k:node · d:desc · y:yaml · I:diag · t:dir · p:live]", selLabel, selStatus, expandHint, edgeHint)
+	selEntry := SelectableLine{
 		Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render(fitPlainCell(selLine, width)),
 		WrapJoin: WrapJoinNewline,
-	})
+	}
+	if height >= 6 {
+		headerLines = append(headerLines, selEntry)
+	} else {
+		body = append(body, selEntry)
+	}
 
+	var (
+		hasSelRow bool
+		selRowTop int
+		selRowBot int
+	)
 	if width >= 52 && len(g.Nodes) > 0 {
-		body = append(body, canvasNewlineSelectableLines(renderLayeredGraphDiagram(g, state.Cursor, theme, width))...)
+		availDiagramH := max(height-len(headerLines)-len(body)-2, 0)
+		diagLines, relTop, relBot, relHasSel := renderLayeredGraphDiagramWithOptions(g, state.Cursor, theme, width, graphDiagramOptions{
+			AvailHeight:  availDiagramH,
+			Expanded:     state.GraphExpanded,
+			ShowAllEdges: state.GraphShowAllEdges,
+		})
+		if relHasSel {
+			hasSelRow = true
+			selRowTop = len(body) + relTop
+			selRowBot = len(body) + relBot
+		}
+		body = append(body, canvasNewlineSelectableLines(diagLines)...)
 	} else {
 		var treeLines []string
 		treeLines = append(treeLines, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("● "+rootFQN))
@@ -1154,6 +1479,9 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 			prefix := " "
 			if i == selIdx {
 				prefix = "▸"
+				hasSelRow = true
+				selRowTop = len(body) + len(treeLines)
+				selRowBot = selRowTop
 			}
 			label := fmt.Sprintf("%s %s (%s)", prefix, nonEmpty(SanitizeInline(n.Ref.FQN()), SanitizeInline(n.ID)), SanitizeInline(n.Status))
 			st := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg))
@@ -1164,16 +1492,10 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 			}
 			treeLines = append(treeLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branch)+st.Render(label))
 		}
-		for i, e := range g.Edges {
-			branch := "├── "
-			if i == len(g.Edges)-1 {
-				branch = "└── "
-			}
-			glyph, edgeColor := edgeWireStyle(e, theme)
-			line := fmt.Sprintf("%s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
-			treeLines = append(treeLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.SubtleFg)).Render(branch)+
-				lipgloss.NewStyle().Foreground(lipgloss.Color(edgeColor)).Bold(e.Broken).Render(line))
-		}
+		treeLines = append(treeLines, renderWireFlowLines(g, selIdx, theme, graphDiagramOptions{
+			Expanded:     state.GraphExpanded,
+			ShowAllEdges: state.GraphShowAllEdges,
+		}, 0)...)
 		body = append(body, canvasNewlineSelectableLines(treeLines)...)
 	}
 
@@ -1189,7 +1511,7 @@ func renderLiveCockpitGraph(view *engine.ViewSpec, g *engine.BlastRadiusView, he
 		body = append(body, canvasNewlineSelectableLines(findingLines)...)
 	}
 
-	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	return prepareWithCanvasSearch(headerLines, body, state, theme, width, height, hasSelRow, selRowTop, selRowBot)
 }
 
 type graphTierGroup struct {
@@ -1197,9 +1519,197 @@ type graphTierGroup struct {
 	nodes []int
 }
 
-func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Theme, width int) []string {
-	if g == nil || len(g.Nodes) == 0 {
+type graphDiagramOptions struct {
+	AvailHeight  int
+	Expanded     bool
+	ShowAllEdges bool
+}
+
+func compactTierCap(availHeight int, expanded bool, nodeCount int) int {
+	if expanded {
+		return nodeCount
+	}
+	if availHeight <= 0 {
+		return min(nodeCount, 3)
+	}
+	usableH := max(availHeight-6, 10)
+	tierCap := min(max((usableH-2)/3, 3), 12)
+	return min(nodeCount, tierCap)
+}
+
+func isUnhealthyGraphNode(n engine.GraphNode) bool {
+	return n.Missing || n.ZeroEndpoints || containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/", "unready", "notready", "zero-pods", "degraded", "incomplete", "unhealthy", "preempt")
+}
+
+func selectTierWindow(tierNodes []int, g *engine.BlastRadiusView, selIdx, capLimit int) (visible []int, hiddenBefore, hiddenAfter int) {
+	if len(tierNodes) <= capLimit || capLimit <= 0 {
+		return tierNodes, 0, 0
+	}
+	picked := make([]bool, len(tierNodes))
+	count := 0
+	selPos := -1
+	for p, idx := range tierNodes {
+		if idx == selIdx {
+			selPos = p
+			picked[p] = true
+			count++
+			break
+		}
+	}
+	for p, idx := range tierNodes {
+		if count >= capLimit {
+			break
+		}
+		if !picked[p] && isUnhealthyGraphNode(g.Nodes[idx]) {
+			picked[p] = true
+			count++
+		}
+	}
+	center := selPos
+	if center < 0 {
+		center = 0
+	}
+	for dist := 0; count < capLimit && dist < len(tierNodes); dist++ {
+		if right := center + dist; right < len(tierNodes) && !picked[right] {
+			picked[right] = true
+			count++
+		}
+		if count < capLimit && dist > 0 {
+			if left := center - dist; left >= 0 && !picked[left] {
+				picked[left] = true
+				count++
+			}
+		}
+	}
+	visible = make([]int, 0, count)
+	for p, idx := range tierNodes {
+		if picked[p] {
+			visible = append(visible, idx)
+			continue
+		}
+		if selPos >= 0 && p < selPos {
+			hiddenBefore++
+		} else {
+			hiddenAfter++
+		}
+	}
+	return visible, hiddenBefore, hiddenAfter
+}
+
+func graphOverflowHint(hiddenBefore, hiddenAfter int) string {
+	total := hiddenBefore + hiddenAfter
+	if total <= 0 {
+		return ""
+	}
+	if hiddenBefore > 0 {
+		return fmt.Sprintf("+%d more · ↑%d/↓%d (e:expand)", total, hiddenBefore, hiddenAfter)
+	}
+	return fmt.Sprintf("+%d more (e:expand)", total)
+}
+
+func edgeIncidentToNode(e engine.GraphEdge, n engine.GraphNode) bool {
+	from := strings.ToLower(strings.TrimSpace(e.From))
+	to := strings.ToLower(strings.TrimSpace(e.To))
+	if from == "" && to == "" {
+		return false
+	}
+	matches := func(cand string) bool {
+		c := strings.ToLower(strings.TrimSpace(cand))
+		if c == "" {
+			return false
+		}
+		return from == c || to == c
+	}
+	if matches(n.ID) || matches(n.Ref.FQN()) || matches(n.Ref.Name) {
+		return true
+	}
+	if res := strings.TrimSpace(n.Ref.Resource); res != "" {
+		if fqn := strings.TrimSpace(n.Ref.FQN()); fqn != "" {
+			if matches(res+"/"+fqn) || matches(shortGraphKind(res)+"/"+fqn) {
+				return true
+			}
+		}
+		if name := strings.TrimSpace(n.Ref.Name); name != "" {
+			if matches(res+"/"+name) || matches(shortGraphKind(res)+"/"+name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func orderBrokenFirst(edges []engine.GraphEdge) []engine.GraphEdge {
+	out := make([]engine.GraphEdge, 0, len(edges))
+	for _, e := range edges {
+		if e.Broken {
+			out = append(out, e)
+		}
+	}
+	for _, e := range edges {
+		if !e.Broken {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func renderWireFlowLines(g *engine.BlastRadiusView, selIdx int, theme Theme, opts graphDiagramOptions, tierCap int) []string {
+	if g == nil || len(g.Edges) == 0 {
 		return nil
+	}
+	pal := theme.Palette()
+	mutedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg))
+	var lines []string
+
+	if opts.ShowAllEdges {
+		lines = append(lines, mutedStyle.Bold(true).Render(fmt.Sprintf("Wire Flow: all %d edges (E:selected)", len(g.Edges))))
+		for _, e := range orderBrokenFirst(g.Edges) {
+			glyph, wireColor := edgeWireStyle(e, theme)
+			edgeStr := fmt.Sprintf("  %s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
+			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(wireColor)).Bold(e.Broken).Render(edgeStr))
+		}
+		return lines
+	}
+
+	lines = append(lines, mutedStyle.Bold(true).Render(fmt.Sprintf("Wire Flow: selected (E:all %d)", len(g.Edges))))
+	var incident []engine.GraphEdge
+	selName := "node"
+	if len(g.Nodes) > 0 {
+		selNode := g.Nodes[clampIndex(selIdx, len(g.Nodes))]
+		selName = nonEmpty(SanitizeInline(selNode.Ref.FQN()), SanitizeInline(selNode.ID))
+		for _, e := range g.Edges {
+			if edgeIncidentToNode(e, selNode) {
+				incident = append(incident, e)
+			}
+		}
+	}
+	if len(incident) == 0 {
+		lines = append(lines, mutedStyle.Render(fmt.Sprintf("  No direct edges for %s (press E for all %d edges)", selName, len(g.Edges))))
+		return lines
+	}
+	ordered := orderBrokenFirst(incident)
+	limit := len(ordered)
+	if !opts.Expanded {
+		maxCompact := max(tierCap*2, 8)
+		if limit > maxCompact {
+			limit = maxCompact
+		}
+	}
+	for i := range limit {
+		e := ordered[i]
+		glyph, wireColor := edgeWireStyle(e, theme)
+		edgeStr := fmt.Sprintf("  %s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
+		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(wireColor)).Bold(e.Broken).Render(edgeStr))
+	}
+	if len(ordered) > limit {
+		lines = append(lines, mutedStyle.Render(fmt.Sprintf("  +%d more incident edges (e:expand · E:all %d)", len(ordered)-limit, len(g.Edges))))
+	}
+	return lines
+}
+
+func renderLayeredGraphDiagramWithOptions(g *engine.BlastRadiusView, cursor int, theme Theme, width int, opts graphDiagramOptions) (lines []string, selRowTop, selRowBot int, hasSel bool) {
+	if g == nil || len(g.Nodes) == 0 {
+		return nil, 0, 0, false
 	}
 	selIdx := clampIndex(cursor, len(g.Nodes))
 	tierNames := [4]string{"L7 INGRESS / ROUTE", "L4 SERVICE / EP", "NETPOL / POLICY", "WORKLOAD / POD"}
@@ -1214,7 +1724,7 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 		}
 	}
 	if len(tiers) == 0 {
-		return nil
+		return nil, 0, 0, false
 	}
 
 	nodeBox := func(idx int, boxW int) []string {
@@ -1227,7 +1737,7 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 			borderColor = theme.StatusError
 		case selected:
 			borderColor = theme.BorderFocus
-		case containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/", "unready", "notready", "zero-pods"):
+		case containsAnyFold(n.Status, "deny", "block", "fail", "crash", "error", "0/", "unready", "notready", "zero-pods", "degraded", "incomplete", "unhealthy", "preempt"):
 			borderColor = theme.StatusHighlight
 		}
 		marker := "·"
@@ -1269,7 +1779,7 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 	}
 
 	pal := theme.Palette()
-	var lines []string
+	maxTierCap := 0
 
 	if width >= 88 && len(tiers) >= 2 {
 		const wireW = 6
@@ -1281,13 +1791,23 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 			colLines := []string{
 				lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render(fitPlainCell(tier.label, colW)),
 			}
-			limit := min(len(tier.nodes), 3)
-			for ni := range limit {
-				colLines = append(colLines, nodeBox(tier.nodes[ni], colW)...)
+			capLimit := compactTierCap(opts.AvailHeight, opts.Expanded, len(tier.nodes))
+			if capLimit > maxTierCap {
+				maxTierCap = capLimit
 			}
-			if len(tier.nodes) > limit {
+			visible, hiddenBefore, hiddenAfter := selectTierWindow(tier.nodes, g, selIdx, capLimit)
+			for _, nodeIdx := range visible {
+				box := nodeBox(nodeIdx, colW)
+				if nodeIdx == selIdx {
+					hasSel = true
+					selRowTop = len(colLines)
+					selRowBot = len(colLines) + len(box) - 1
+				}
+				colLines = append(colLines, box...)
+			}
+			if hint := graphOverflowHint(hiddenBefore, hiddenAfter); hint != "" {
 				colLines = append(colLines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(
-					fitPlainCell(fmt.Sprintf("+%d more nodes", len(tier.nodes)-limit), colW),
+					fitPlainCell(hint, colW),
 				))
 			}
 			cols[ci] = colLines
@@ -1324,8 +1844,22 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 		boxW := min(max(width-4, 24), 60)
 		for ti, tier := range tiers {
 			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render("▸ "+tier.label))
-			for _, ni := range tier.nodes {
-				lines = append(lines, nodeBox(ni, boxW)...)
+			capLimit := compactTierCap(opts.AvailHeight, opts.Expanded, len(tier.nodes))
+			if capLimit > maxTierCap {
+				maxTierCap = capLimit
+			}
+			visible, hiddenBefore, hiddenAfter := selectTierWindow(tier.nodes, g, selIdx, capLimit)
+			for _, nodeIdx := range visible {
+				box := nodeBox(nodeIdx, boxW)
+				if nodeIdx == selIdx {
+					hasSel = true
+					selRowTop = len(lines)
+					selRowBot = len(lines) + len(box) - 1
+				}
+				lines = append(lines, box...)
+			}
+			if hint := graphOverflowHint(hiddenBefore, hiddenAfter); hint != "" {
+				lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render("  "+fitPlainCell(hint, max(boxW-2, 8))))
 			}
 			if ti < len(tiers)-1 {
 				wire := renderedTierConnector(g, tiers[ti].nodes, tiers[ti+1].nodes, theme)
@@ -1334,20 +1868,8 @@ func renderLayeredGraphDiagram(g *engine.BlastRadiusView, cursor int, theme Them
 		}
 	}
 
-	if len(g.Edges) > 0 {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Bold(true).Render("Wire Flow:"))
-		maxEdges := min(len(g.Edges), 6)
-		for i := range maxEdges {
-			e := g.Edges[i]
-			glyph, wireColor := edgeWireStyle(e, theme)
-			edgeStr := fmt.Sprintf("  %s %s [%s] %s", SanitizeInline(e.From), glyph, SanitizeInline(e.Relation), SanitizeInline(e.To))
-			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(wireColor)).Bold(e.Broken).Render(edgeStr))
-		}
-		if len(g.Edges) > maxEdges {
-			lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(fmt.Sprintf("  +%d additional edges", len(g.Edges)-maxEdges)))
-		}
-	}
-	return lines
+	lines = append(lines, renderWireFlowLines(g, selIdx, theme, opts, maxTierCap)...)
+	return lines, selRowTop, selRowBot, hasSel
 }
 
 func isAnetdGraphNode(n engine.GraphNode) bool {
@@ -1365,16 +1887,24 @@ func classifyGraphNodeTier(n engine.GraphNode) int {
 	res := strings.ToLower(strings.TrimSpace(n.Ref.Resource))
 	id := strings.ToLower(strings.TrimSpace(n.ID))
 	switch {
-	case res == "ingresses" || res == "httproutes" || res == "gateways" || res == "grpcroutes" ||
-		strings.HasPrefix(id, "ing/") || strings.HasPrefix(id, "route/") || strings.HasPrefix(id, "gw/"):
+	case res == "ingresses" || res == "httproutes" || res == "gateways" || res == "grpcroutes" || res == "inferencemodels" ||
+		strings.HasPrefix(id, "ing/") || strings.HasPrefix(id, "route/") || strings.HasPrefix(id, "gw/") ||
+		strings.HasPrefix(id, "inferencemodels/") || strings.HasPrefix(id, "infmodel/"):
 		return 0
-	case res == "services" || res == "endpoints" || res == "endpointslices" ||
-		strings.HasPrefix(id, "svc/") || strings.HasPrefix(id, "ep/"):
+	case res == "services" || res == "endpoints" || res == "endpointslices" || res == "inferencepools" ||
+		strings.HasPrefix(id, "svc/") || strings.HasPrefix(id, "ep/") ||
+		strings.HasPrefix(id, "inferencepools/") || strings.HasPrefix(id, "infpool/"):
 		return 1
 	case res == "networkpolicies" || res == "fqdnnetworkpolicies" || res == "poddisruptionbudgets" ||
+		res == "clusterqueues" || res == "localqueues" || res == "workloads" || res == "provisioningrequests" ||
+		res == "resourceclaims" || res == "resourceslices" || res == "deviceclasses" ||
 		isAnetdGraphNode(n) ||
 		strings.HasPrefix(id, "netpol/") || strings.HasPrefix(id, "fqdnnetworkpolicies/") ||
-		strings.HasPrefix(id, "fqdnnp/") || strings.HasPrefix(id, "pdb/"):
+		strings.HasPrefix(id, "fqdnnp/") || strings.HasPrefix(id, "pdb/") ||
+		strings.HasPrefix(id, "clusterqueues/") || strings.HasPrefix(id, "localqueues/") ||
+		strings.HasPrefix(id, "workloads/") || strings.HasPrefix(id, "provisioningrequests/") ||
+		strings.HasPrefix(id, "resourceclaims/") || strings.HasPrefix(id, "resourceslices/") ||
+		strings.HasPrefix(id, "deviceclasses/"):
 		return 2
 	case res == "fqdns" || strings.HasPrefix(id, "fqdns/"):
 		return 3
@@ -1417,6 +1947,48 @@ func shortGraphKind(resource string) string {
 		return "sts"
 	case "daemonsets":
 		return "ds"
+	case "replicasets":
+		return "rs"
+	case "jobs":
+		return "job"
+	case "cronjobs":
+		return "cj"
+	case "jobsets", "jobset":
+		return "jobset"
+	case "leaderworkersets", "leaderworkerset", "lws":
+		return "lws"
+	case "tpuslices", "tpuslice", "tpupartitions", "tpupartition", "tpu":
+		return "tpu"
+	case "resourceclaims", "resourceclaim", "rclaim":
+		return "rclaim"
+	case "resourceslices", "resourceslice", "rslice":
+		return "rslice"
+	case "deviceclasses", "deviceclass", "dclass":
+		return "dclass"
+	case "clusterqueues", "clusterqueue", "cq":
+		return "cq"
+	case "localqueues", "localqueue", "lq":
+		return "lq"
+	case "workloads", "workload", "wl":
+		return "wl"
+	case "provisioningrequests", "provisioningrequest", "provreq":
+		return "provreq"
+	case "inferencepools", "inferencepool", "infpool":
+		return "infpool"
+	case "inferencemodels", "inferencemodel", "infmodel":
+		return "infmodel"
+	case "helmreleases":
+		return "helm"
+	case "secrets":
+		return "sec"
+	case "configmaps":
+		return "cm"
+	case "persistentvolumeclaims":
+		return "pvc"
+	case "persistentvolumes":
+		return "pv"
+	case "endpointslices":
+		return "eps"
 	case "pods":
 		return "pod"
 	case "nodes", "":
@@ -1490,6 +2062,305 @@ func renderPerformanceDPv2Card(sig *engine.NetworkSignals, theme Theme, width in
 		body = append(body, wrapTextPreserveIndent(l, wrapW)...)
 	}
 	return renderBoxCard("DPv2 / eBPF SIGNALS", body, border, theme, max(width, 10))
+}
+
+func hasPerformanceAccelSignals(p *engine.AppPerformanceReport) bool {
+	if p == nil {
+		return false
+	}
+	if p.AcceleratorSignals != nil && p.AcceleratorSignals.Detected {
+		return true
+	}
+	if len(p.AILogSignals) > 0 {
+		return true
+	}
+	return p.AcceleratorSignals != nil && len(p.AcceleratorSignals.AILogSignals) > 0
+}
+
+func renderPerformanceAccelCard(sig *engine.AcceleratorSignals, aiLogs []engine.AILogSignal, theme Theme, width int) []string {
+	rawLines, sev := buildPerformanceAccelLines(sig, aiLogs)
+	if len(rawLines) == 0 {
+		return nil
+	}
+	border := theme.StatusAdd
+	switch sev {
+	case engine.SeverityCritical:
+		border = theme.StatusError
+	case engine.SeverityWarning:
+		border = theme.StatusHighlight
+	}
+	body := make([]string, 0, len(rawLines))
+	wrapW := max(width-4, 8)
+	for _, l := range rawLines {
+		body = append(body, wrapTextPreserveIndent(l, wrapW)...)
+	}
+	return renderBoxCard("AI ACCELERATOR SIGNALS", body, border, theme, max(width, 10))
+}
+
+func buildPerformanceAccelLines(sig *engine.AcceleratorSignals, aiLogs []engine.AILogSignal) ([]string, engine.Severity) {
+	var (
+		lines  []string
+		maxSev engine.Severity
+	)
+	escalate := func(next engine.Severity) {
+		if next == engine.SeverityCritical {
+			maxSev = engine.SeverityCritical
+		} else if next == engine.SeverityWarning && maxSev != engine.SeverityCritical {
+			maxSev = engine.SeverityWarning
+		}
+	}
+
+	if sig != nil && sig.Detected {
+		sum := sig.Summary
+		allocStr := formatPerfAccelAlloc(sum)
+		utilStr := "n/a (Tier-C/GMP)"
+		if sum.UtilizationAvailable {
+			utilStr = fmt.Sprintf("%.0f%% compute / %.0f%% HBM", sum.AvgComputeUtilPct, sum.AvgMemoryUtilPct)
+		} else {
+			escalate(engine.SeverityWarning)
+		}
+		lines = append(lines, fmt.Sprintf("Alloc: %s | Util: %s", allocStr, utilStr))
+
+		if len(sig.TPUSlices) > 0 {
+			limit := min(len(sig.TPUSlices), 2)
+			sliceParts := make([]string, 0, limit)
+			for i := range limit {
+				s := sig.TPUSlices[i]
+				hosts := fmt.Sprintf("%d/?", s.ReadyHosts)
+				if s.ExpectedHosts > 0 {
+					hosts = fmt.Sprintf("%d/%d", s.ReadyHosts, s.ExpectedHosts)
+				}
+				st := nonEmpty(SanitizeInline(s.Status), "UNKNOWN")
+				if !strings.EqualFold(st, "HEALTHY") {
+					escalate(engine.SeverityCritical)
+				}
+				var meta []string
+				if topo := strings.TrimSpace(SanitizeInline(s.Topology)); topo != "" {
+					meta = append(meta, topo)
+				}
+				meta = append(meta, hosts, st)
+				if s.DutyCycleAvailable {
+					meta = append(meta, fmt.Sprintf("duty=%.0f%% hbm=%.0f%%", s.AvgDutyCyclePct, s.AvgHBMUtilPct))
+				} else {
+					meta = append(meta, "duty/hbm=n/a")
+				}
+				if len(s.DynamicPartitions) > 0 {
+					pParts := make([]string, 0, len(s.DynamicPartitions))
+					for _, dp := range s.DynamicPartitions {
+						pState := nonEmpty(SanitizeInline(dp.State), "UNKNOWN")
+						if strings.EqualFold(pState, "DEGRADED") {
+							escalate(engine.SeverityCritical)
+						}
+						pParts = append(pParts, SanitizeInline(dp.Shape)+":"+pState)
+					}
+					meta = append(meta, "part "+strings.Join(pParts, ","))
+				}
+				sliceParts = append(sliceParts, fmt.Sprintf("%s (%s)", nonEmpty(SanitizeInline(s.Slice), "tpu"), strings.Join(meta, " ")))
+			}
+			line := "TPU Slices: " + strings.Join(sliceParts, "; ")
+			if len(sig.TPUSlices) > limit {
+				line += fmt.Sprintf(" (+%d more)", len(sig.TPUSlices)-limit)
+			}
+			lines = append(lines, line)
+		}
+
+		faults, faultSev := formatPerfAccelFaults(sig)
+		escalate(faultSev)
+		lines = append(lines, "Faults: "+faults)
+
+		if len(sig.Inference) > 0 {
+			limit := min(len(sig.Inference), 2)
+			for i := range limit {
+				inf := sig.Inference[i]
+				rt := nonEmpty(SanitizeInline(inf.Runtime), "llm")
+				if !inf.Available {
+					lines = append(lines, fmt.Sprintf("Serving (%s): n/a", rt))
+					continue
+				}
+				if inf.KVCacheUsagePct >= 90 || inf.PreemptionsTotal > 0 {
+					escalate(engine.SeverityCritical)
+				} else if inf.KVCacheUsagePct >= 80 || inf.RequestsWaiting > 0 {
+					escalate(engine.SeverityWarning)
+				}
+				m := []string{fmt.Sprintf("KV=%.1f%%", inf.KVCacheUsagePct)}
+				if inf.RequestsRunning > 0 || inf.RequestsWaiting > 0 {
+					m = append(m, fmt.Sprintf("run=%d wait=%d", inf.RequestsRunning, inf.RequestsWaiting))
+				}
+				if inf.PreemptionsTotal > 0 {
+					m = append(m, fmt.Sprintf("preempt=%d", inf.PreemptionsTotal))
+				}
+				if inf.TTFTP95Ms > 0 {
+					m = append(m, fmt.Sprintf("TTFT p95=%.0fms", inf.TTFTP95Ms))
+				}
+				if inf.TPOTP95Ms > 0 {
+					m = append(m, fmt.Sprintf("TPOT p95=%.0fms", inf.TPOTP95Ms))
+				} else if inf.ITLP95Ms > 0 {
+					m = append(m, fmt.Sprintf("ITL p95=%.0fms", inf.ITLP95Ms))
+				}
+				lines = append(lines, fmt.Sprintf("Serving (%s): %s", rt, strings.Join(m, " ")))
+			}
+		}
+	}
+
+	mergedLogs := mergeAILogSignals(aiLogs, sig)
+	if len(mergedLogs) > 0 {
+		limit := min(len(mergedLogs), 4)
+		logParts := make([]string, 0, limit)
+		for i := range limit {
+			ls := mergedLogs[i]
+			if ls.Severity == engine.SeverityCritical {
+				escalate(engine.SeverityCritical)
+			} else {
+				escalate(engine.SeverityWarning)
+			}
+			cat := nonEmpty(SanitizeInline(ls.Category), "ai_fault")
+			cnt := max(ls.Count, 1)
+			if ls.ExitCode != 0 {
+				logParts = append(logParts, fmt.Sprintf("%s (x%d, exit=%d)", cat, cnt, ls.ExitCode))
+			} else {
+				logParts = append(logParts, fmt.Sprintf("%s (x%d)", cat, cnt))
+			}
+		}
+		line := "AI Logs: " + strings.Join(logParts, ", ")
+		if len(mergedLogs) > limit {
+			line += fmt.Sprintf(" (+%d more)", len(mergedLogs)-limit)
+		}
+		lines = append(lines, line)
+	}
+
+	if sig != nil && sig.Detected && !sig.Summary.UtilizationAvailable && len(sig.DegradedSources) > 0 {
+		if hint := strings.TrimSpace(SanitizeInline(sig.DegradedSources[0])); hint != "" {
+			lines = append(lines, "Hint: "+hint)
+		}
+	}
+
+	return lines, maxSev
+}
+
+func formatPerfAccelAlloc(sum engine.AcceleratorFleetSummary) string {
+	if len(sum.ByKind) == 0 {
+		return fmt.Sprintf("%d/%d req", sum.TotalRequested, sum.TotalAllocatable)
+	}
+	order := []struct {
+		kind  engine.AcceleratorKind
+		label string
+	}{
+		{engine.AccelNVIDIAGPU, "GPU"},
+		{engine.AccelNVIDIAMIG, "MIG"},
+		{engine.AccelGoogleTPU, "TPU"},
+		{engine.AccelAMDGPU, "AMD"},
+		{engine.AccelGaudi, "Gaudi"},
+	}
+	var parts []string
+	for _, item := range order {
+		t, ok := sum.ByKind[item.kind]
+		if !ok || (t.Capacity == 0 && t.Requested == 0) {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s:%d/%d", item.label, t.Requested, t.Allocatable))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("%d/%d req", sum.TotalRequested, sum.TotalAllocatable)
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatPerfAccelFaults(sig *engine.AcceleratorSignals) (string, engine.Severity) {
+	if sig == nil {
+		return "none", ""
+	}
+	var (
+		parts    []string
+		seen     = make(map[string]bool)
+		sev      engine.Severity
+		hasXID   bool
+		hasECC   bool
+		hasThrot bool
+	)
+	add := func(tok string, nextSev engine.Severity) {
+		clean := strings.TrimSpace(SanitizeInline(tok))
+		if clean == "" || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		parts = append(parts, clean)
+		if nextSev == engine.SeverityCritical {
+			sev = engine.SeverityCritical
+		} else if nextSev == engine.SeverityWarning && sev != engine.SeverityCritical {
+			sev = engine.SeverityWarning
+		}
+	}
+	for _, d := range sig.Devices {
+		if d.XIDError > 0 {
+			hasXID = true
+			add(fmt.Sprintf("XID:%d", d.XIDError), engine.SeverityCritical)
+		}
+		if d.ECCDBECount > 0 {
+			hasECC = true
+			add(fmt.Sprintf("ECC:%d", d.ECCDBECount), engine.SeverityCritical)
+		}
+		if d.RowRemapFailure {
+			add("RowRemap", engine.SeverityCritical)
+		}
+		if d.NVLinkCRCErrors > 0 {
+			add(fmt.Sprintf("NVLinkCRC:%d", d.NVLinkCRCErrors), engine.SeverityCritical)
+		}
+		for _, r := range d.ThrottleReasons {
+			hasThrot = true
+			add(r, engine.SeverityCritical)
+		}
+	}
+	sum := sig.Summary
+	if !hasXID && sum.ActiveXIDErrors > 0 {
+		add(fmt.Sprintf("XID:%d", sum.ActiveXIDErrors), engine.SeverityCritical)
+	}
+	if !hasECC && sum.ECCDoubleBitErrors > 0 {
+		add(fmt.Sprintf("ECC:%d", sum.ECCDoubleBitErrors), engine.SeverityCritical)
+	}
+	if !hasThrot && sum.ThermalThrottleCount > 0 {
+		add(fmt.Sprintf("Throttle:%d", sum.ThermalThrottleCount), engine.SeverityCritical)
+	}
+	if sum.UnhealthyCapacity > 0 {
+		add(fmt.Sprintf("Unhealthy:%d", sum.UnhealthyCapacity), engine.SeverityCritical)
+	}
+	if sum.GangLockWastedDevices > 0 {
+		add(fmt.Sprintf("GangLock:%d", sum.GangLockWastedDevices), engine.SeverityCritical)
+	}
+	if sum.PendingRequested > 0 {
+		add(fmt.Sprintf("Pend:%d", sum.PendingRequested), engine.SeverityWarning)
+	}
+	if sum.StrandedDeviceCount > 0 {
+		add(fmt.Sprintf("Stranded:%d", sum.StrandedDeviceCount), engine.SeverityWarning)
+	}
+	if len(parts) == 0 {
+		return "none", ""
+	}
+	return strings.Join(parts, ", "), sev
+}
+
+func mergeAILogSignals(direct []engine.AILogSignal, sig *engine.AcceleratorSignals) []engine.AILogSignal {
+	var extra []engine.AILogSignal
+	if sig != nil {
+		extra = sig.AILogSignals
+	}
+	if len(direct) == 0 && len(extra) == 0 {
+		return nil
+	}
+	out := make([]engine.AILogSignal, 0, len(direct)+len(extra))
+	seen := make(map[string]bool, len(direct)+len(extra))
+	addAll := func(items []engine.AILogSignal) {
+		for _, it := range items {
+			key := strings.ToLower(strings.TrimSpace(SanitizeInline(it.Category))) + "|" + strconv.Itoa(int(it.ExitCode))
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, it)
+		}
+	}
+	addAll(direct)
+	addAll(extra)
+	return out
 }
 
 func containsAnyFold(s string, subs ...string) bool {
@@ -1721,42 +2592,11 @@ func renderKaisHeaderLogo(theme Theme, version, bgHex string) ([3]string, int) {
 	return rawLines, logoW
 }
 
-func renderKaisLogo(theme Theme, version string, maxWidth int) []string {
-	if maxWidth < 19 {
-		return nil
-	}
-	pal := theme.Palette()
-	ver := nonEmpty(SanitizeInline(version), DefaultVersion)
-	raw := []string{
-		"█ ▄▀  ▄▀▄  ▀█▀  ▄▀▀",
-		"██▄   █▀█   █   ▀▀▄",
-		"█  █  █ █  ▄█▄  ▄▄▀",
-	}
-	if maxWidth >= 36 {
-		raw[1] += "  " + ver
-		raw[2] += "  " + BrandCredit
-	} else if maxWidth >= 28 {
-		raw[2] += "  " + BrandCredit
-	}
-	colors := []string{theme.TitleFg, theme.BorderFocus, pal.AccentCyan}
-	styled := make([]string, len(raw))
-	for i, line := range raw {
-		styled[i] = lipgloss.NewStyle().Foreground(lipgloss.Color(colors[i])).Bold(true).Render(line)
-	}
-	if maxWidth >= 28 {
-		title := ""
-		if maxWidth < 36 {
-			title = ver
-		}
-		return renderBoxCard(title, styled, theme.TitleFg, theme, min(maxWidth, 38))
-	}
-	for i := range styled {
-		styled[i] = clipToWidth(styled[i], maxWidth)
-	}
-	return styled
+func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	return slicePreparedCanvas(prepareLogAnomaly(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
 }
 
-func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+func prepareLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]SelectableLine, 0, 24)
 	pal := theme.Palette()
@@ -1812,41 +2652,110 @@ func renderLogAnomaly(view *engine.ViewSpec, state CanvasState, theme Theme, wid
 		body = append(body, wrapOrSplitLinesWithMeta(tail, width, state.NoWrap)...)
 	}
 
-	return renderScrollableCanvas(headerLines, body, state.ScrollOffset, theme, width, height)
+	return prepareWithCanvasSearch(headerLines, body, state, theme, width, height, false, 0, 0)
 }
 
 func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) ([]SelectableLine, RenderResult) {
+	return slicePreparedCanvas(prepareDiffConfirmation(view, state, theme, width, height), state.ScrollOffset, theme, width, height)
+}
+
+func effectiveConfirmKind(view *engine.ViewSpec) engine.ConfirmationKind {
+	if view == nil {
+		return engine.ConfirmKindPatch
+	}
+	if view.PendingConfirmation != nil && view.PendingConfirmation.Kind != "" {
+		return engine.NormalizeConfirmationKind(view.PendingConfirmation.Kind)
+	}
+	return engine.NormalizeConfirmationKind(view.ConfirmKind)
+}
+
+func prepareDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Theme, width, height int) preparedScrollCanvas {
 	headerLines := renderViewHeader(view, state.Framed, theme, width)
 	body := make([]string, 0, 28)
 	pal := theme.Palette()
+	confirmKind := effectiveConfirmKind(view)
 
-	banner, bannerColor := diffPolicyBanner(state.PolicyMode, view.ConfirmOutcome, view.PendingConfirmation, theme)
+	banner, bannerColor := diffPolicyBannerForKind(state.PolicyMode, view.ConfirmOutcome, confirmKind, view.PendingConfirmation, theme)
 	body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(bannerColor)).Bold(true).Render(banner))
 
 	if outcomeLine := formatDiffOutcomeLine(view, theme); outcomeLine != "" {
 		body = append(body, outcomeLine)
+	}
+	if isStickyConfirmOutcome(strings.ToLower(strings.TrimSpace(view.ConfirmOutcome))) && view.PendingConfirmation == nil {
+		for _, w := range view.Warnings {
+			if clean := strings.TrimSpace(SanitizeInline(w)); clean != "" {
+				for _, line := range wrapTextPreserveIndent(clean, max(width-2, 24)) {
+					body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(line))
+				}
+			}
+		}
 	}
 
 	if pending := view.PendingConfirmation; pending != nil {
 		if hint := strings.TrimSpace(SanitizeInline(pending.Hint)); hint != "" {
 			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Fg)).Render("Summary: "+hint))
 		}
-		if pending.HasPDBBlocker {
-			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(
-				"Actions: [f] Force Approve (override PDB)   [x / Esc] Reject   ('a' blocked by PDB)",
-			))
-		} else {
+		switch confirmKind {
+		case engine.ConfirmKindLocalCommand:
 			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
-				"Actions: [a] Approve & Apply   [x / Esc] Reject",
+				"Actions: [a] Run Command   [x / Esc] Reject",
 			))
+		case engine.ConfirmKindMCPCall:
+			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
+				"Actions: [a] Execute MCP Tool   [x / Esc] Reject",
+			))
+		default:
+			if pending.HasPDBBlocker {
+				body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render(
+					"Actions: [f] Force Approve (override PDB)   [x / Esc] Reject   ('a' blocked by PDB)",
+				))
+			} else {
+				body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true).Render(
+					"Actions: [a] Approve & Apply   [x / Esc] Reject",
+				))
+			}
 		}
 	}
 
 	dp := view.DiffPreview
 	pdbWarnings := diffPDBWarnings(view)
 	if dp == nil {
-		if view.Rollout == nil && view.PendingConfirmation == nil {
-			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Diff preview unavailable (nil patch preview)."))
+		cardInnerW := max(width-6, 24)
+		if pending := view.PendingConfirmation; pending != nil && confirmKind == engine.ConfirmKindLocalCommand {
+			cmdLines := wrapTextPreserveIndent("Command: "+nonEmpty(SanitizeInline(pending.CommandPreview), "(empty)"), cardInnerW)
+			cmdLines = append(cmdLines,
+				"Context: "+nonEmpty(SanitizeInline(pending.Context), "active"),
+				fmt.Sprintf("Timeout: %ds", max(pending.TimeoutSeconds, 1)),
+			)
+			body = append(body, "")
+			body = append(body, renderBoxCard("LOCAL COMMAND", cmdLines, bannerColor, theme, width)...)
+		} else if pending := view.PendingConfirmation; pending != nil && confirmKind == engine.ConfirmKindMCPCall {
+			mcpLines := []string{
+				"Server: " + nonEmpty(SanitizeInline(pending.MCPServer), "gcp-mcp"),
+			}
+			mcpLines = append(mcpLines, wrapTextPreserveIndent("Endpoint: "+nonEmpty(SanitizeInline(pending.MCPEndpoint), "managed"), cardInnerW)...)
+			mcpLines = append(mcpLines,
+				"Tool: "+nonEmpty(SanitizeInline(pending.MCPTool), "unknown"),
+				"Project: "+nonEmpty(SanitizeInline(pending.GCPProject), "unset"),
+			)
+			body = append(body, "")
+			body = append(body, renderBoxCard("GCP MCP TOOL CALL", mcpLines, bannerColor, theme, width)...)
+			if argsText := strings.TrimSpace(SanitizeMultiline(pending.ArgsSummary)); argsText != "" {
+				body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(theme.BorderFocus)).Bold(true).Render("Arguments (scrubbed):"))
+				body = append(body, wrapTextPreserveIndent(argsText, max(width-2, 24))...)
+			}
+		} else if confirmKind != engine.ConfirmKindPatch {
+			if narr := strings.TrimSpace(SanitizeMultiline(view.Narrative)); narr != "" {
+				body = append(body, "")
+				body = append(body, wrapTextPreserveIndent(narr, max(width-2, 24))...)
+			}
+		} else if view.Rollout == nil && view.PendingConfirmation == nil {
+			if narr := strings.TrimSpace(SanitizeMultiline(view.Narrative)); narr != "" {
+				body = append(body, "")
+				body = append(body, wrapTextPreserveIndent(narr, max(width-2, 24))...)
+			} else {
+				body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Render("Diff preview unavailable (nil patch preview)."))
+			}
 		} else if len(pdbWarnings) > 0 {
 			body = append(body, lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusError)).Bold(true).Render("PDB Warnings:"))
 			for _, w := range pdbWarnings {
@@ -1904,7 +2813,7 @@ func renderDiffConfirmation(view *engine.ViewSpec, state CanvasState, theme Them
 		body = append(body, "", lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg)).Render(footer))
 	}
 
-	return renderScrollableCanvas(headerLines, canvasNewlineSelectableLines(body), state.ScrollOffset, theme, width, height)
+	return prepareWithCanvasSearch(headerLines, canvasNewlineSelectableLines(body), state, theme, width, height, false, 0, 0)
 }
 
 func diffPDBWarnings(view *engine.ViewSpec) []string {
@@ -1962,28 +2871,68 @@ func renderRolloutWatchCard(r *engine.RolloutStatus, theme Theme, width int) []s
 func diffOutcomeFooter(view *engine.ViewSpec) string {
 	outcome := strings.TrimSpace(SanitizeInline(view.ConfirmOutcome))
 	aid := strings.TrimSpace(SanitizeInline(view.AuditID))
+	kind := effectiveConfirmKind(view)
 	if view.PendingConfirmation != nil && (outcome == "" || outcome == "pending") {
-		if view.PendingConfirmation.HasPDBBlocker {
-			return "Pending confirmation (PDB blocker active) | Press 'f' to force apply or 'x'/Esc to reject"
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			return "Pending local command confirmation | Press 'a' to run command or 'x'/Esc to reject"
+		case engine.ConfirmKindMCPCall:
+			return "Pending GCP MCP confirmation | Press 'a' to execute MCP tool or 'x'/Esc to reject"
+		default:
+			if view.PendingConfirmation.HasPDBBlocker {
+				return "Pending confirmation (PDB blocker active) | Press 'f' to force apply or 'x'/Esc to reject"
+			}
+			return "Pending confirmation | Press 'a' to approve & apply or 'x'/Esc to reject"
 		}
-		return "Pending confirmation | Press 'a' to approve & apply or 'x'/Esc to reject"
 	}
 	switch outcome {
 	case "pending":
-		return "Pending confirmation | Press 'a' to approve & apply or 'x'/Esc to reject"
-	case "applied":
-		if aid != "" {
-			return fmt.Sprintf("Patch applied to cluster | Audit ID: %s | Run :undo %s --dry-run to rollback | Press Esc to dismiss", aid, aid)
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			return "Pending local command confirmation | Press 'a' to run command or 'x'/Esc to reject"
+		case engine.ConfirmKindMCPCall:
+			return "Pending GCP MCP confirmation | Press 'a' to execute MCP tool or 'x'/Esc to reject"
+		default:
+			return "Pending confirmation | Press 'a' to approve & apply or 'x'/Esc to reject"
 		}
-		return "Patch applied to cluster | Press Esc to dismiss"
+	case "applied":
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			if aid != "" {
+				return fmt.Sprintf("Local command completed | Audit ID: %s | Press Esc to dismiss", aid)
+			}
+			return "Local command completed | Press Esc to dismiss"
+		case engine.ConfirmKindMCPCall:
+			if aid != "" {
+				return fmt.Sprintf("GCP MCP tool executed | Audit ID: %s | Press Esc to dismiss", aid)
+			}
+			return "GCP MCP tool executed | Press Esc to dismiss"
+		default:
+			if aid != "" {
+				return fmt.Sprintf("Patch applied to cluster | Audit ID: %s | Run :undo %s --dry-run to rollback | Press Esc to dismiss", aid, aid)
+			}
+			return "Patch applied to cluster | Press Esc to dismiss"
+		}
+	case "error":
+		if aid != "" {
+			return fmt.Sprintf("Execution failed (see output above) | Audit ID: %s | Press Esc to dismiss", aid)
+		}
+		return "Execution failed (see output above) | Press Esc to dismiss"
 	case "rejected":
-		return "Patch rejected (zero cluster mutations executed) | Press Esc to dismiss"
+		switch kind {
+		case engine.ConfirmKindLocalCommand:
+			return "Local command rejected (zero commands executed) | Press Esc to dismiss"
+		case engine.ConfirmKindMCPCall:
+			return "GCP MCP call rejected (zero remote mutations executed) | Press Esc to dismiss"
+		default:
+			return "Patch rejected (zero cluster mutations executed) | Press Esc to dismiss"
+		}
 	case "invalidated":
-		return "Pending confirmation invalidated (zero cluster mutations executed) | Press Esc to dismiss"
+		return "Pending confirmation invalidated (zero mutations executed) | Press Esc to dismiss"
 	case "conflict":
 		return "Patch not applied: resourceVersion conflict (zero cluster mutations executed) | Press Esc to dismiss"
 	case "denied":
-		return "Patch denied by policy or PDB guard (zero cluster mutations executed) | Press Esc to dismiss"
+		return "Action denied by policy or guard (zero mutations executed) | Press Esc to dismiss"
 	case "rollback-applied":
 		if aid != "" {
 			return fmt.Sprintf("Rollback applied to cluster | Audit ID: %s | Press Esc to dismiss", aid)
@@ -2018,7 +2967,7 @@ func formatDiffOutcomeLine(view *engine.ViewSpec, theme Theme) string {
 		color = theme.StatusAdd
 	case "rollback-preview", "pending":
 		color = theme.StatusModify
-	case "conflict", "denied":
+	case "conflict", "denied", "error":
 		color = theme.StatusError
 	}
 	parts := make([]string, 0, 2)
@@ -2115,7 +3064,7 @@ func fitANSICell(s string, width int) string {
 	return c
 }
 
-func diffPolicyBanner(mode engine.PolicyMode, outcome string, pending *engine.PendingConfirmation, theme Theme) (string, string) {
+func diffPolicyBannerForKind(mode engine.PolicyMode, outcome string, kind engine.ConfirmationKind, pending *engine.PendingConfirmation, theme Theme) (string, string) {
 	modeLabel := string(mode)
 	if modeLabel == "" {
 		modeLabel = string(engine.PolicyPropose)
@@ -2124,24 +3073,37 @@ func diffPolicyBanner(mode engine.PolicyMode, outcome string, pending *engine.Pe
 	if cleanOutcome == "" && pending != nil {
 		cleanOutcome = "pending"
 	}
+	kind = engine.NormalizeConfirmationKind(kind)
+	subject := "patch"
+	switch kind {
+	case engine.ConfirmKindLocalCommand:
+		subject = "local command"
+	case engine.ConfirmKindMCPCall:
+		subject = "GCP MCP tool"
+	}
 	switch cleanOutcome {
 	case "rollback-applied":
 		return fmt.Sprintf("Policy: %s — rollback applied to cluster (Esc dismiss)", modeLabel), theme.StatusAdd
 	case "pending":
-		if pending != nil && pending.HasPDBBlocker {
+		if kind == engine.ConfirmKindPatch && pending != nil && pending.HasPDBBlocker {
 			return fmt.Sprintf("Policy: %s — PENDING CONFIRMATION (PDB BLOCKER: press 'f' to force or 'x'/Esc to reject)", modeLabel), theme.StatusError
 		}
 		return fmt.Sprintf("Policy: %s — PENDING CONFIRMATION (press 'a' to approve or 'x'/Esc to reject)", modeLabel), theme.StatusHighlight
 	case "applied":
-		return fmt.Sprintf("Policy: %s — patch applied to cluster (Esc dismiss)", modeLabel), theme.StatusAdd
+		if kind == engine.ConfirmKindPatch {
+			return fmt.Sprintf("Policy: %s — patch applied to cluster (Esc dismiss)", modeLabel), theme.StatusAdd
+		}
+		return fmt.Sprintf("Policy: %s — %s executed (Esc dismiss)", modeLabel, subject), theme.StatusAdd
+	case "error":
+		return fmt.Sprintf("Policy: %s — %s execution failed (Esc dismiss)", modeLabel, subject), theme.StatusError
 	case "rejected":
-		return fmt.Sprintf("Policy: %s — patch rejected by operator, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusHighlight
+		return fmt.Sprintf("Policy: %s — %s rejected by operator, zero mutations executed (Esc dismiss)", modeLabel, subject), theme.StatusHighlight
 	case "invalidated":
-		return fmt.Sprintf("Policy: %s — confirmation invalidated, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusHighlight
+		return fmt.Sprintf("Policy: %s — confirmation invalidated, zero mutations executed (Esc dismiss)", modeLabel), theme.StatusHighlight
 	case "conflict":
 		return fmt.Sprintf("Policy: %s — resourceVersion conflict, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusError
 	case "denied":
-		return fmt.Sprintf("Policy: %s — mutation denied by policy/PDB guard, zero cluster mutations executed (Esc dismiss)", modeLabel), theme.StatusError
+		return fmt.Sprintf("Policy: %s — %s denied by policy guard, zero mutations executed (Esc dismiss)", modeLabel, subject), theme.StatusError
 	}
 	switch mode {
 	case engine.PolicyPropose:
@@ -2166,8 +3128,8 @@ func styleDiffLine(line string, theme Theme) string {
 	}
 }
 
-// FormatPaneTitle converts raw ViewSpec titles into human-readable framed pane titles
-// without mutating orchestrator ViewSpec.Title strings or emitting raw ViewKind slugs.
+// FormatPaneTitle converts typed ViewSpec metadata (SubMode, TableMeta.GVR, Target, Scope)
+// into human-readable framed pane titles without mutating ViewSpec.Title or emitting raw ViewKind slugs.
 func FormatPaneTitle(v *engine.ViewSpec, ws engine.WorkspaceState) string {
 	if v == nil {
 		return "Workspace"
@@ -2176,8 +3138,14 @@ func FormatPaneTitle(v *engine.ViewSpec, ws engine.WorkspaceState) string {
 	if fallbackNS == "" {
 		fallbackNS = "all"
 	}
-
 	raw := strings.TrimSpace(SanitizeInline(v.Title))
+
+	if v.SubMode != engine.ViewSubModeUnspecified {
+		if title, ok := formatTypedPaneTitle(v, raw, fallbackNS); ok {
+			return title
+		}
+	}
+
 	if raw == "" {
 		return defaultPaneTitleForKind(v.Kind, fallbackNS)
 	}
@@ -2215,6 +3183,12 @@ func FormatPaneTitle(v *engine.ViewSpec, ws engine.WorkspaceState) string {
 			return fmt.Sprintf("Dash Compute (%s)", normalizePaneScope(scope))
 		}
 		return fmt.Sprintf("Dash Compute (%s)", fallbackNS)
+	}
+	if strings.HasPrefix(lowerRaw, "dash accel") {
+		if scope, ok := trailingParenScope(raw); ok {
+			return fmt.Sprintf("Dash Accel (%s)", normalizePaneScope(scope))
+		}
+		return fmt.Sprintf("Dash Accel (%s)", fallbackNS)
 	}
 
 	for _, prefix := range []struct {
@@ -2283,6 +3257,153 @@ func FormatPaneTitle(v *engine.ViewSpec, ws engine.WorkspaceState) string {
 		return fmt.Sprintf("%s (%s)", normBase, normalizePaneScope(scope))
 	}
 	return normBase
+}
+
+func formatTypedPaneTitle(v *engine.ViewSpec, raw, fallbackNS string) (string, bool) {
+	scope := paneScopeFromView(v, raw, fallbackNS)
+	switch v.SubMode {
+	case engine.ViewSubModeContextList:
+		return "Contexts", true
+	case engine.ViewSubModeModelList:
+		return "AI Models", true
+	case engine.ViewSubModePolicyList:
+		return "Policy Modes", true
+	case engine.ViewSubModeSkillList:
+		return "Kopilot Skills", true
+	case engine.ViewSubModeSessionList:
+		return "Kopilot Sessions", true
+	case engine.ViewSubModeAudit:
+		return "Audit Log", true
+	case engine.ViewSubModeHealth:
+		return "Cluster Health", true
+	case engine.ViewSubModeUpgradeCheck:
+		return "Upgrade Check", true
+	case engine.ViewSubModeDashSRE:
+		return fmt.Sprintf("Dash SRE (%s)", scope), true
+	case engine.ViewSubModeDashCompute:
+		return fmt.Sprintf("Dash Compute (%s)", scope), true
+	case engine.ViewSubModeDashNet:
+		return fmt.Sprintf("Dash Net (%s)", scope), true
+	case engine.ViewSubModeDashAccel:
+		return fmt.Sprintf("Dash Accel (%s)", scope), true
+	case engine.ViewSubModeAccelList:
+		return fmt.Sprintf("Accelerators (%s)", scope), true
+	case engine.ViewSubModeGPUList:
+		return fmt.Sprintf("GPUs (%s)", scope), true
+	case engine.ViewSubModeTPUList:
+		return fmt.Sprintf("TPU Slices (%s)", scope), true
+	case engine.ViewSubModeFlows:
+		return fmt.Sprintf("Hubble Network Flows (%s)", scope), true
+	case engine.ViewSubModeDashTopo, engine.ViewSubModeBlastRadius:
+		ref := v.Target
+		if (ref == nil || strings.TrimSpace(ref.Name) == "") && v.Graph != nil && strings.TrimSpace(v.Graph.Root.Name) != "" {
+			ref = &v.Graph.Root
+		}
+		if ref != nil && strings.TrimSpace(ref.Name) != "" {
+			return formatScopedTargetPaneTitle("Topology", "", ref, fallbackNS), true
+		}
+		if _, after, found := strings.Cut(raw, ":"); found {
+			return formatScopedTargetPaneTitle("Topology", strings.TrimSpace(after), nil, fallbackNS), true
+		}
+		return fmt.Sprintf("Topology (%s)", scope), true
+	case engine.ViewSubModePerf:
+		ref := v.Target
+		if (ref == nil || strings.TrimSpace(ref.Name) == "") && v.Performance != nil && strings.TrimSpace(v.Performance.Target.Name) != "" {
+			ref = &v.Performance.Target
+		}
+		if ref != nil && strings.TrimSpace(ref.Name) != "" {
+			return formatScopedTargetPaneTitle("Performance", "", ref, fallbackNS), true
+		}
+		return fmt.Sprintf("Performance (%s)", scope), true
+	case engine.ViewSubModeDiagnose:
+		ref := v.Target
+		if (ref == nil || strings.TrimSpace(ref.Name) == "") && v.Performance != nil && strings.TrimSpace(v.Performance.Target.Name) != "" {
+			ref = &v.Performance.Target
+		}
+		if ref != nil && strings.TrimSpace(ref.Name) != "" {
+			return formatScopedTargetPaneTitle("Diagnosis", "", ref, fallbackNS), true
+		}
+		return fmt.Sprintf("Diagnosis (%s)", scope), true
+	case engine.ViewSubModeLogAnomaly:
+		ref := v.Target
+		if (ref == nil || strings.TrimSpace(ref.Name) == "") && v.LogAnomalies != nil && strings.TrimSpace(v.LogAnomalies.Target.Name) != "" {
+			ref = &v.LogAnomalies.Target
+		}
+		if ref != nil && strings.TrimSpace(ref.Name) != "" {
+			return formatScopedTargetPaneTitle("Logs", "", ref, fallbackNS), true
+		}
+		return fmt.Sprintf("Logs (%s)", scope), true
+	case engine.ViewSubModeDescribe:
+		_, after, _ := strings.Cut(raw, ":")
+		return formatScopedTargetPaneTitle("Describe", strings.TrimSpace(after), v.Target, fallbackNS), true
+	case engine.ViewSubModeDetailYAML:
+		_, after, _ := strings.Cut(raw, ":")
+		return formatScopedTargetPaneTitle("YAML", strings.TrimSpace(after), v.Target, fallbackNS), true
+	case engine.ViewSubModeDiffConfirm:
+		if raw != "" {
+			return raw, true
+		}
+		return "Patch Review", true
+	case engine.ViewSubModeAIResponse:
+		if raw != "" {
+			return raw, true
+		}
+		return "kais AI Response", true
+	case engine.ViewSubModeContainerList:
+		if v.Target != nil && strings.TrimSpace(v.Target.Name) != "" {
+			return formatScopedTargetPaneTitle("Containers", "", v.Target, fallbackNS), true
+		}
+		if _, after, found := strings.Cut(raw, ":"); found {
+			return formatScopedTargetPaneTitle("Containers", strings.TrimSpace(after), nil, fallbackNS), true
+		}
+		return fmt.Sprintf("Containers (%s)", scope), true
+	case engine.ViewSubModeHelmList:
+		return fmt.Sprintf("Helm Releases (%s)", scope), true
+	case engine.ViewSubModeHelmHistory:
+		if v.Target != nil && strings.TrimSpace(v.Target.Name) != "" {
+			name := SanitizeInline(v.Target.Name)
+			if ns := strings.TrimSpace(SanitizeInline(v.Target.Namespace)); ns != "" {
+				return fmt.Sprintf("Helm History · %s (%s)", name, ns), true
+			}
+			return fmt.Sprintf("Helm History · %s (%s)", name, scope), true
+		}
+		if _, after, found := strings.Cut(raw, ":"); found {
+			return fmt.Sprintf("Helm History · %s", strings.TrimSpace(after)), true
+		}
+		return fmt.Sprintf("Helm History (%s)", scope), true
+	case engine.ViewSubModePortForwardList:
+		return "Port Forwards", true
+	case engine.ViewSubModeResourceList:
+		if v.TableMeta != nil && v.TableMeta.GVR.Valid() {
+			name := SanitizeInline(engine.ResourceDisplayName(v.TableMeta.GVR))
+			if engine.IsClusterScopedGVR(v.TableMeta.GVR) {
+				return name, true
+			}
+			if v.TableMeta.AllNS {
+				return fmt.Sprintf("%s (all)", name), true
+			}
+			return fmt.Sprintf("%s (%s)", name, scope), true
+		}
+	}
+	return "", false
+}
+
+func paneScopeFromView(v *engine.ViewSpec, raw, fallbackNS string) string {
+	if s := strings.TrimSpace(SanitizeInline(v.Scope)); s != "" {
+		return normalizePaneScope(s)
+	}
+	if v.TableMeta != nil {
+		if v.TableMeta.AllNS {
+			return "all"
+		}
+		if s := strings.TrimSpace(SanitizeInline(v.TableMeta.Namespace)); s != "" {
+			return normalizePaneScope(s)
+		}
+	}
+	if paren, ok := trailingParenScope(raw); ok {
+		return normalizePaneScope(paren)
+	}
+	return fallbackNS
 }
 
 func defaultPaneTitleForKind(kind engine.ViewKind, fallbackNS string) string {
@@ -2359,86 +3480,105 @@ func formatScopedTargetPaneTitle(prefix, rawTarget string, ref *engine.ResourceR
 	}
 }
 
+var legacyKnownResourceClusterScoped = map[string]bool{
+	"FQDNNetworkPolicies":          false,
+	"NetworkLoggings":              true,
+	"ServiceNetworkEndpointGroups": false,
+	"Gateways":                     false,
+	"HTTPRoutes":                   false,
+	"GRPCRoutes":                   false,
+	"ReferenceGrants":              false,
+	"GatewayClasses":               true,
+	"Pods":                         false,
+	"Deployments":                  false,
+	"Services":                     false,
+	"StatefulSets":                 false,
+	"DaemonSets":                   false,
+	"ReplicaSets":                  false,
+	"Jobs":                         false,
+	"CronJobs":                     false,
+	"Events":                       false,
+	"Ingresses":                    false,
+	"ConfigMaps":                   false,
+	"Secrets":                      false,
+	"PDBs":                         false,
+	"HPAs":                         false,
+	"Endpoints":                    false,
+	"EndpointSlices":               false,
+	"PVCs":                         false,
+	"NetworkPolicies":              false,
+	"Nodes":                        true,
+	"Namespaces":                   true,
+	"PersistentVolumes":            true,
+	"CRDs":                         true,
+	"ClusterRoles":                 true,
+	"ClusterRoleBindings":          true,
+	"StorageClasses":               true,
+	"ResourceClaims":               false,
+	"ResourceSlices":               true,
+	"DeviceClasses":                true,
+	"ClusterQueues":                true,
+	"LocalQueues":                  false,
+	"Workloads":                    false,
+	"ProvisioningRequests":         false,
+	"JobSets":                      false,
+	"LeaderWorkerSets":             false,
+	"InferencePools":               false,
+	"InferenceModels":              false,
+}
+
 func normalizeResourceTitleBase(base string) (normalized string, clusterScoped bool, knownResource bool) {
-	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(base)), ".gateway.networking.k8s.io")
-	key = strings.TrimSuffix(key, ".networking.gke.io")
-	switch key {
-	case "fqdnnp", "fqdnnetworkpolicy", "fqdnnetworkpolicies":
-		return "FQDNNetworkPolicies", false, true
-	case "netlog", "networklogging", "networkloggings":
-		return "NetworkLoggings", true, true
-	case "sneg", "servicenetworkendpointgroup", "servicenetworkendpointgroups":
-		return "ServiceNetworkEndpointGroups", false, true
-	case "flows":
-		return "Flows", false, true
-	case "gtw", "gateway", "gateways":
-		return "Gateways", false, true
-	case "httproute", "httproutes":
-		return "HTTPRoutes", false, true
-	case "grpcroute", "grpcroutes":
-		return "GRPCRoutes", false, true
-	case "refgrant", "referencegrant", "referencegrants":
-		return "ReferenceGrants", false, true
-	case "gc", "gatewayclass", "gatewayclasses":
-		return "GatewayClasses", true, true
-	case "po", "pod", "pods":
-		return "Pods", false, true
-	case "deploy", "deployment", "deployments":
-		return "Deployments", false, true
-	case "svc", "service", "services":
-		return "Services", false, true
-	case "sts", "statefulset", "statefulsets":
-		return "StatefulSets", false, true
-	case "ds", "daemonset", "daemonsets":
-		return "DaemonSets", false, true
-	case "rs", "replicaset", "replicasets":
-		return "ReplicaSets", false, true
-	case "job", "jobs":
-		return "Jobs", false, true
-	case "cj", "cronjob", "cronjobs":
-		return "CronJobs", false, true
-	case "ev", "event", "events":
-		return "Events", false, true
-	case "ing", "ingress", "ingresses":
-		return "Ingresses", false, true
-	case "cm", "configmap", "configmaps":
-		return "ConfigMaps", false, true
-	case "sec", "secret", "secrets":
-		return "Secrets", false, true
-	case "pdb", "poddisruptionbudget", "poddisruptionbudgets":
-		return "PDBs", false, true
-	case "hpa", "horizontalpodautoscaler", "horizontalpodautoscalers":
-		return "HPAs", false, true
-	case "ep", "endpoints":
-		return "Endpoints", false, true
-	case "eps", "endpointslice", "endpointslices":
-		return "EndpointSlices", false, true
-	case "pvc", "persistentvolumeclaim", "persistentvolumeclaims":
-		return "PVCs", false, true
-	case "netpol", "networkpolicy", "networkpolicies":
-		return "NetworkPolicies", false, true
-	case "no", "node", "nodes":
-		return "Nodes", true, true
-	case "ns", "namespace", "namespaces":
-		return "Namespaces", true, true
-	case "pv", "persistentvolume", "persistentvolumes":
-		return "PersistentVolumes", true, true
-	case "crd", "customresourcedefinition", "customresourcedefinitions":
-		return "CRDs", true, true
-	case "clusterrole", "clusterroles":
-		return "ClusterRoles", true, true
-	case "clusterrolebinding", "clusterrolebindings":
-		return "ClusterRoleBindings", true, true
-	case "sc", "storageclass", "storageclasses":
-		return "StorageClasses", true, true
-	default:
-		return strings.TrimSpace(base), false, false
+	key := strings.ToLower(strings.TrimSpace(base))
+	for _, suffix := range []string{
+		".gateway.networking.k8s.io",
+		".networking.gke.io",
+		".resource.k8s.io",
+		".kueue.x-k8s.io",
+		".jobset.x-k8s.io",
+		".leaderworkerset.x-k8s.io",
+		".autoscaling.x-k8s.io",
+		".inference.networking.k8s.io",
+		".inference.networking.x-k8s.io",
+	} {
+		if trimmed, ok := strings.CutSuffix(key, suffix); ok {
+			key = trimmed
+			break
+		}
 	}
+	if key == "flows" {
+		return "Flows", false, true
+	}
+	if key != "" && !strings.ContainsAny(key, " \t") {
+		disp := engine.ResourceDisplayName(engine.GVR{Resource: key})
+		if cs, ok := legacyKnownResourceClusterScoped[disp]; ok {
+			return disp, cs, true
+		}
+	}
+	return strings.TrimSpace(base), false, false
+}
+
+// FormatTruncationSubtitle builds the standard bounded-list truncation disclosure hint.
+func FormatTruncationSubtitle(itemCount int) string {
+	if itemCount > 0 {
+		return fmt.Sprintf("showing %d+ items — narrow namespace or filter", itemCount)
+	}
+	return "showing truncated items — narrow namespace or filter"
+}
+
+func viewHasTruncationNotice(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, "narrow namespace") ||
+		strings.Contains(lower, "truncated") ||
+		(strings.Contains(lower, "showing ") && strings.Contains(lower, "+ items"))
 }
 
 func renderViewHeader(view *engine.ViewSpec, framed bool, theme Theme, width int) []SelectableLine {
+	return renderViewHeaderWithState(view, CanvasState{Framed: framed}, theme, width)
+}
+
+func renderViewHeaderWithState(view *engine.ViewSpec, state CanvasState, theme Theme, width int) []SelectableLine {
 	var lines []SelectableLine
-	if !framed {
+	if !state.Framed {
 		title := SanitizeInline(view.Title)
 		if title == "" {
 			title = "kais view"
@@ -2448,9 +3588,37 @@ func renderViewHeader(view *engine.ViewSpec, framed bool, theme Theme, width int
 			WrapJoin: WrapJoinNewline,
 		})
 	}
-	if sub := strings.TrimSpace(SanitizeInline(view.Subtitle)); sub != "" {
+	sub := strings.TrimSpace(SanitizeInline(view.Subtitle))
+	truncHint := ""
+	if state.Truncated && !viewHasTruncationNotice(sub) {
+		count := state.TruncatedCount
+		if count <= 0 {
+			count = len(view.Rows)
+		}
+		truncHint = FormatTruncationSubtitle(count)
+	} else if !viewHasTruncationNotice(sub) {
+		for _, w := range view.Warnings {
+			cleanW := strings.TrimSpace(SanitizeInline(w))
+			if viewHasTruncationNotice(cleanW) {
+				truncHint = cleanW
+				break
+			}
+		}
+	}
+	if truncHint != "" {
+		if sub != "" {
+			sub = sub + " | " + truncHint
+		} else {
+			sub = truncHint
+		}
+	}
+	if sub != "" {
+		subStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().MutedFg))
+		if state.Truncated || truncHint != "" || viewHasTruncationNotice(sub) {
+			subStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true)
+		}
 		lines = append(lines, SelectableLine{
-			Styled:   lipgloss.NewStyle().Foreground(lipgloss.Color(theme.Palette().MutedFg)).Render(fitPlainCell(sub, width)),
+			Styled:   subStyle.Render(fitPlainCell(sub, width)),
 			WrapJoin: WrapJoinNewline,
 		})
 	}
@@ -2841,7 +4009,7 @@ func extractCanvasDefaultCopy(view *engine.ViewSpec, cursor int, filter string) 
 			}
 			return "", "Nothing to copy"
 		}
-		filtered := FilterTableRows(view.Rows, filter)
+		filtered, _ := FilterTableRowsWithColumns(view.Columns, view.Rows, filter)
 		if len(filtered) == 0 {
 			return "", "No table row selected to copy"
 		}
@@ -2999,6 +4167,35 @@ func extractTableRowDefaultID(cols []engine.TableColumn, row engine.TableRow, su
 				return v
 			}
 		}
+	case TableSubModeContainerList:
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+		for i, col := range cols {
+			if strings.EqualFold(strings.TrimSpace(col.Name), "NAME") && i < len(row.Cells) {
+				if v := cleanVal(row.Cells[i]); v != "" {
+					return v
+				}
+			}
+		}
+	case TableSubModePortForwardList:
+		for i, col := range cols {
+			if strings.EqualFold(strings.TrimSpace(col.Name), "LOCAL") && i < len(row.Cells) {
+				if v := cleanVal(row.Cells[i]); v != "" {
+					return v
+				}
+			}
+		}
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+	case TableSubModeHelmList, TableSubModeHelmHistory:
+		if v := cleanVal(row.ID); v != "" {
+			return v
+		}
+		if row.Ref != nil && strings.TrimSpace(row.Ref.Name) != "" {
+			return cleanVal(row.Ref.FQN())
+		}
 	default:
 		// Guard non-nil Ref with empty Name (e.g. FormatHealthView cluster findings, I-7a).
 		if row.Ref != nil && strings.TrimSpace(row.Ref.Name) != "" {
@@ -3062,7 +4259,7 @@ func extractDetailYAMLCopy(view *engine.ViewSpec) string {
 }
 
 func extractDynamicTableViewCopy(view *engine.ViewSpec, filter string) string {
-	filtered := FilterTableRows(view.Rows, filter)
+	filtered, _ := FilterTableRowsWithColumns(view.Columns, view.Rows, filter)
 	cols := view.Columns
 	if len(cols) == 0 && len(filtered) > 0 {
 		cols = make([]engine.TableColumn, len(filtered[0].Cells))
@@ -3158,7 +4355,11 @@ func extractPerformanceCopy(p *engine.AppPerformanceReport) string {
 			lines = append(lines, "Degraded Sources: "+strings.Join(cleaned, ", "))
 		}
 	}
-	lines = append(lines, fmt.Sprintf("CFS Throttling: %.1f%% | Restart Velocity: %.1f/hr", p.CFSThrottlePct, p.RestartVelocityPerHr))
+	cfsVal := fmt.Sprintf("%.1f%%", p.CFSThrottlePct)
+	if p.CFSDataUnavailable {
+		cfsVal = "n/a"
+	}
+	lines = append(lines, fmt.Sprintf("CFS Throttling: %s | Restart Velocity: %.1f/hr", cfsVal, p.RestartVelocityPerHr))
 	if len(p.ExitCodes) > 0 {
 		codes := make([]int32, 0, len(p.ExitCodes))
 		for code := range p.ExitCodes {
@@ -3171,8 +4372,12 @@ func extractPerformanceCopy(p *engine.AppPerformanceReport) string {
 		}
 		lines = append(lines, "Exit Codes: "+strings.Join(parts, "  "))
 	}
-	lines = append(lines, fmt.Sprintf("Memory Headroom: %.1f%% | OOMKills (24h): %d | Endpoints: %d/%d ready",
-		p.MemoryHeadroomPct, p.OOMCount24h, p.ReadyEndpoints, p.TotalEndpoints))
+	memVal := fmt.Sprintf("%.1f%%", p.MemoryHeadroomPct)
+	if p.MemoryHeadroomUnavailable {
+		memVal = "n/a"
+	}
+	lines = append(lines, fmt.Sprintf("Memory Headroom: %s | OOMKills (24h): %d | Endpoints: %d/%d ready",
+		memVal, p.OOMCount24h, p.ReadyEndpoints, p.TotalEndpoints))
 
 	hpaStr := "HPA: none"
 	if p.HPAMaxReplicas > 0 {
@@ -3207,6 +4412,12 @@ func extractPerformanceCopy(p *engine.AppPerformanceReport) string {
 				sig.DropRatePerS, topDrop, sig.TCPRSTRatePerS,
 				sig.EgressFlowsPerS, sig.IngressFlowsPerS, sig.ConntrackUsagePct,
 				sig.HealthyAnetdPods, sig.TotalAnetdPods, dnsText, httpText))
+		}
+	}
+
+	if hasPerformanceAccelSignals(p) {
+		if accelLines, _ := buildPerformanceAccelLines(p.AcceleratorSignals, p.AILogSignals); len(accelLines) > 0 {
+			lines = append(lines, "AI Accelerator Signals: "+strings.Join(accelLines, " | "))
 		}
 	}
 
@@ -3318,9 +4529,31 @@ func extractDiffMetadataCopy(view *engine.ViewSpec) string {
 	} else if aid := strings.TrimSpace(SanitizeInline(view.AuditID)); aid != "" {
 		lines = append(lines, "Audit ID: "+aid)
 	}
-	if view.PendingConfirmation != nil {
-		if hint := strings.TrimSpace(SanitizeInline(view.PendingConfirmation.Hint)); hint != "" {
+	if pc := view.PendingConfirmation; pc != nil {
+		if hint := strings.TrimSpace(SanitizeInline(pc.Hint)); hint != "" {
 			lines = append(lines, "Summary: "+hint)
+		}
+		switch engine.NormalizeConfirmationKind(pc.Kind) {
+		case engine.ConfirmKindLocalCommand:
+			if cmd := strings.TrimSpace(SanitizeInline(pc.CommandPreview)); cmd != "" {
+				lines = append(lines, "Command: "+cmd)
+			}
+			if pc.TimeoutSeconds > 0 {
+				lines = append(lines, fmt.Sprintf("Timeout: %ds", pc.TimeoutSeconds))
+			}
+		case engine.ConfirmKindMCPCall:
+			if pc.MCPServer != "" || pc.MCPTool != "" {
+				lines = append(lines, fmt.Sprintf("MCP Tool: %s/%s", SanitizeInline(pc.MCPServer), SanitizeInline(pc.MCPTool)))
+			}
+			if pc.MCPEndpoint != "" {
+				lines = append(lines, "Endpoint: "+SanitizeInline(pc.MCPEndpoint))
+			}
+			if pc.GCPProject != "" {
+				lines = append(lines, "Project: "+SanitizeInline(pc.GCPProject))
+			}
+			if args := strings.TrimSpace(SanitizeMultiline(pc.ArgsSummary)); args != "" {
+				lines = append(lines, "Args: "+args)
+			}
 		}
 	}
 	if dp := view.DiffPreview; dp != nil {
@@ -3365,6 +4598,14 @@ func extractDiffViewCopy(view *engine.ViewSpec) string {
 				parts = append(parts, "", "Unified Diff:", diffText)
 			} else {
 				parts = append(parts, diffText)
+			}
+		}
+	} else if effectiveConfirmKind(view) != engine.ConfirmKindPatch {
+		if narr := strings.TrimSpace(SanitizeMultiline(view.Narrative)); narr != "" {
+			if len(parts) > 0 {
+				parts = append(parts, "", narr)
+			} else {
+				parts = append(parts, narr)
 			}
 		}
 	}

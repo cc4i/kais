@@ -15,6 +15,23 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-06-customizable-table-columns-views-design.md](specs/2026-12-06-customizable-table-columns-views-design.md) | spec | approved | - |
 | [2026-12-06-customizable-table-columns-views-plan.md](plans/2026-12-06-customizable-table-columns-views-plan.md) | plan | shipped | 6cc87a7 |
 
+## daily-driver-scale-remote-accelerators
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-08-daily-driver-scale-remote-accelerators-intent.md](intent/2026-12-08-daily-driver-scale-remote-accelerators-intent.md) | intent | accepted | - |
+| [2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-design.md](specs/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-design.md) | spec | approved | - |
+| [2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md](specs/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-design.md) | spec | approved | - |
+| [2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-design.md](specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-design.md) | spec | approved | - |
+| [2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-design.md](specs/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-design.md) | spec | approved | - |
+| [2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-plan.md](plans/2026-12-08-daily-driver-scale-remote-accelerators-s1-p0-plan.md) | plan | shipped | e5f5cb0 |
+| [2026-12-09-daily-driver-scale-remote-accelerators-blast-radius-chip-fix-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-blast-radius-chip-fix-plan.md) | plan | shipped | 6b1bbe0 |
+| [2026-12-09-daily-driver-scale-remote-accelerators-help-overlay-no-logo-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-help-overlay-no-logo-plan.md) | plan | shipped | 358710a |
+| [2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-s2-tui-refactor-plan.md) | plan | shipped | 0a1c43d |
+| [2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-plan.md) | plan | shipped | 4aae680 |
+| [2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-plan.md) | plan | shipped | f87638f |
+| [2026-12-09-daily-driver-scale-remote-accelerators-tui-stderr-isolation-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-tui-stderr-isolation-plan.md) | plan | shipped | 00d9cbf |
+
 ## devknowledge-retrieval-skill
 
 | Artifact | Kind | Status | Shipped |
@@ -60,6 +77,15 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-01-llm-only-nl-local-kubectx-intent.md](intent/2026-12-01-llm-only-nl-local-kubectx-intent.md) | intent | accepted | - |
 | [2026-12-01-llm-only-nl-local-kubectx-design.md](specs/2026-12-01-llm-only-nl-local-kubectx-design.md) | spec | approved | - |
 | [2026-12-01-llm-only-nl-local-kubectx-phase-1.md](plans/2026-12-01-llm-only-nl-local-kubectx-phase-1.md) | plan | shipped | 3948d64 |
+
+## local-cli-exec-and-gcp-default-mcps
+
+| Artifact | Kind | Status | Shipped |
+|---|---|---|---|
+| [2026-12-09-local-cli-exec-and-gcp-default-mcps-intent.md](intent/2026-12-09-local-cli-exec-and-gcp-default-mcps-intent.md) | intent | accepted | - |
+| [2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md](specs/2026-12-09-local-cli-exec-and-gcp-default-mcps-design.md) | spec | approved | - |
+| [2026-12-09-local-cli-exec-and-gcp-default-mcps-plan.md](plans/2026-12-09-local-cli-exec-and-gcp-default-mcps-plan.md) | plan | shipped | 89861d1 |
+| [2026-12-09-local-cli-exec-and-gcp-default-mcps-schema-scrub-fix-plan.md](plans/2026-12-09-local-cli-exec-and-gcp-default-mcps-schema-scrub-fix-plan.md) | plan | shipped | d5df8d4 |
 
 ## phase0-kaiscore-foundation
 
@@ -126,6 +152,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-03-phase4-3-hitl-remediation-intent.md](intent/2026-12-03-phase4-3-hitl-remediation-intent.md) | intent | accepted | - |
 | [2026-12-04-phase4-3-hitl-remediation-design.md](specs/2026-12-04-phase4-3-hitl-remediation-design.md) | spec | approved | - |
 | [2026-12-04-phase4-3-hitl-remediation-plan.md](plans/2026-12-04-phase4-3-hitl-remediation-plan.md) | plan | shipped | 6b7e876 |
+| [2026-12-09-phase4-3-hitl-remediation-session-state-auto-return-plan.md](plans/2026-12-09-phase4-3-hitl-remediation-session-state-auto-return-plan.md) | plan | shipped | 08f35e9 |
 
 ## phase4-hitl-remediation-mcp
 
@@ -152,6 +179,8 @@ No design spec (`parent: none`).
 | [2026-12-04-release-pipeline-docs-audit-tidy-readme-plan.md](plans/2026-12-04-release-pipeline-docs-audit-tidy-readme-plan.md) | plan | shipped | e40dab8 |
 | [2026-12-05-release-pipeline-docs-audit-tidy-dependabot-actions-plan.md](plans/2026-12-05-release-pipeline-docs-audit-tidy-dependabot-actions-plan.md) | plan | shipped | c79bbea |
 | [2026-12-05-release-pipeline-docs-audit-tidy-lint-plan.md](plans/2026-12-05-release-pipeline-docs-audit-tidy-lint-plan.md) | plan | shipped | 2de8794 |
+| [2026-12-09-release-pipeline-docs-audit-tidy-ci-lint-flake-plan.md](plans/2026-12-09-release-pipeline-docs-audit-tidy-ci-lint-flake-plan.md) | plan | shipped | 626be0d |
+| [2026-12-09-release-pipeline-docs-audit-tidy-merge-head-reachability-plan.md](plans/2026-12-09-release-pipeline-docs-audit-tidy-merge-head-reachability-plan.md) | plan | shipped | cb2b56f |
 | [2026-12-09-release-pipeline-docs-audit-tidy-release-notes-plan.md](plans/2026-12-09-release-pipeline-docs-audit-tidy-release-notes-plan.md) | plan | shipped | 3a5e694 |
 
 ## tui-log-wrap-mouse-resize-chat-scroll

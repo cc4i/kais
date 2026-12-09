@@ -13,6 +13,7 @@ import (
 
 const (
 	defaultMarkdownStyle = "dark"
+	lightMarkdownStyle   = "light"
 	minMarkdownWrapWidth = 20
 	maxMarkdownEntries   = 256
 )
@@ -29,11 +30,12 @@ type markdownCacheEntry struct {
 }
 
 // MarkdownCache renders Markdown into SGR-styled terminal output using Glamour v2's
-// static dark style (zero environment/terminal color probing), strips non-SGR sequences
+// static dark or light style (zero environment/terminal color probing), strips non-SGR sequences
 // such as OSC 8 hyperlinks, caches outputs alongside source-anchored soft-wrap metadata,
 // and keys entries by (entryID, sha256(content), width).
 type MarkdownCache struct {
 	mu          sync.Mutex
+	style       string
 	entries     map[markdownCacheKey]markdownCacheEntry
 	order       []markdownCacheKey
 	renderers   map[int]*glamour.TermRenderer
@@ -41,12 +43,31 @@ type MarkdownCache struct {
 	renderCount int
 }
 
-// NewMarkdownCache initializes a bounded thread-safe Glamour v2 Markdown cache.
+// NewMarkdownCache initializes a bounded thread-safe Glamour v2 Markdown cache using the default dark style.
 func NewMarkdownCache() *MarkdownCache {
+	return NewMarkdownCacheForTheme(DefaultTheme())
+}
+
+// NewMarkdownCacheForTheme initializes a bounded thread-safe Glamour v2 Markdown cache selecting
+// static "light" or "dark" style strictly from theme.IsLight() (zero terminal/env probing).
+func NewMarkdownCacheForTheme(theme Theme) *MarkdownCache {
+	style := defaultMarkdownStyle
+	if theme.IsLight() {
+		style = lightMarkdownStyle
+	}
 	return &MarkdownCache{
+		style:     style,
 		entries:   make(map[markdownCacheKey]markdownCacheEntry),
 		renderers: make(map[int]*glamour.TermRenderer),
 	}
+}
+
+// Style returns the static Glamour style ("dark" or "light") configured for this cache.
+func (c *MarkdownCache) Style() string {
+	if c == nil || c.style == "" {
+		return defaultMarkdownStyle
+	}
+	return c.style
 }
 
 // Render converts Markdown content to stripped SGR output wrapped at width, returning cached
@@ -148,10 +169,14 @@ func (c *MarkdownCache) rendererForWidthLocked(wrapWidth int) (*glamour.TermRend
 	if r, ok := c.renderers[wrapWidth]; ok {
 		return r, nil
 	}
-	// Static built-in style only: WithAutoStyle and WithEnvironmentConfig are banned
-	// because terminal background queries / env styles violate SSH & SGR safety invariants.
+	style := c.style
+	if style == "" {
+		style = defaultMarkdownStyle
+	}
+	// Static built-in style only: automatic terminal background queries and env styles
+	// are prohibited because they violate SSH & SGR safety invariants.
 	r, err := glamour.NewTermRenderer(
-		glamour.WithStandardStyle(defaultMarkdownStyle),
+		glamour.WithStandardStyle(style),
 		glamour.WithWordWrap(wrapWidth),
 	)
 	if err != nil {

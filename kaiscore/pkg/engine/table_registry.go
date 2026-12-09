@@ -271,6 +271,18 @@ var viewRegistry = map[string]resourceViewDef{
 	"networking.gke.io/fqdnnetworkpolicies":          fqdnNetworkPoliciesViewDef(),
 	"networking.gke.io/networkloggings":              networkLoggingsViewDef(),
 	"networking.gke.io/servicenetworkendpointgroups": serviceNetworkEndpointGroupsViewDef(),
+	"resource.k8s.io/resourceclaims":                 resourceClaimsViewDef(),
+	"resource.k8s.io/resourceslices":                 resourceSlicesViewDef(),
+	"resource.k8s.io/deviceclasses":                  deviceClassesViewDef(),
+	"kueue.x-k8s.io/clusterqueues":                   clusterQueuesViewDef(),
+	"kueue.x-k8s.io/localqueues":                     localQueuesViewDef(),
+	"kueue.x-k8s.io/workloads":                       kueueWorkloadsViewDef(),
+	"autoscaling.x-k8s.io/provisioningrequests":      provisioningRequestsViewDef(),
+	"jobset.x-k8s.io/jobsets":                        jobSetsViewDef(),
+	"leaderworkerset.x-k8s.io/leaderworkersets":      leaderWorkerSetsViewDef(),
+	"inference.networking.k8s.io/inferencepools":     inferencePoolsViewDef(),
+	"inference.networking.x-k8s.io/inferencepools":   inferencePoolsViewDef(),
+	"inference.networking.x-k8s.io/inferencemodels":  inferenceModelsViewDef(),
 }
 
 func lookupViewDef(gvr GVR) resourceViewDef {
@@ -763,7 +775,7 @@ func podsViewDef() resourceViewDef {
 						return "-", sortValue{}
 					}
 					_, mem := podUsageTotals(pm)
-					return formatBytesCompact(mem, true), sortValue{valid: true, kind: sortKindInt, num: mem}
+					return formatBytesCompact(mem), sortValue{valid: true, kind: sortKindInt, num: mem}
 				},
 			},
 			colAge(),
@@ -850,7 +862,7 @@ func nodesViewDef() resourceViewDef {
 					if !ok {
 						return "-", sortValue{}
 					}
-					return formatBytesCompact(nm.MemoryBytes, true), sortValue{valid: true, kind: sortKindInt, num: nm.MemoryBytes}
+					return formatBytesCompact(nm.MemoryBytes), sortValue{valid: true, kind: sortKindInt, num: nm.MemoryBytes}
 				},
 			},
 			strCol("VERSION", "version", true, false, func(d ResourceDoc) string { return stringAt(d.Raw, "status", "nodeInfo", "kubeletVersion") }),
@@ -2603,6 +2615,637 @@ func serviceNetworkEndpointGroupsViewDef() resourceViewDef {
 		},
 		RowSeverity: func(d ResourceDoc) Severity {
 			return conditionPairSeverity(syncedStatus(d), "")
+		},
+	}
+}
+
+func resourceClaimsViewDef() resourceViewDef {
+	claimClasses := func(d ResourceDoc) string {
+		reqs, ok := strictSliceAt(d.Raw, "spec", "devices", "requests")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range reqs {
+			rm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			cls := strictStringAt(rm, "exact", "deviceClassName")
+			if cls == "" {
+				cls = strictStringAt(rm, "deviceClassName")
+			}
+			out = appendUnique(out, seen, cls)
+		}
+		return joinUniqueOrDash(out)
+	}
+	claimState := func(d ResourceDoc) string {
+		if valueAt(d.Raw, "status", "allocation") != nil {
+			return "Allocated"
+		}
+		return "Pending"
+	}
+	claimReserved := func(d ResourceDoc) string {
+		res, ok := strictSliceAt(d.Raw, "status", "reservedFor")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range res {
+			rm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			out = appendUnique(out, seen, strictStringAt(rm, "name"))
+		}
+		return joinUniqueOrDash(out)
+	}
+	claimDrivers := func(d ResourceDoc) string {
+		res, ok := strictSliceAt(d.Raw, "status", "allocation", "devices", "results")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, item := range res {
+			rm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			out = appendUnique(out, seen, strictStringAt(rm, "driver"))
+		}
+		return joinUniqueOrDash(out)
+	}
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			strCol("CLASS", "class", true, false, claimClasses),
+			strCol("STATE", "state", true, false, claimState),
+			strCol("RESERVED-BY", "reserved-by", true, false, claimReserved),
+			colAge(),
+			strCol("DRIVER", "driver", false, true, claimDrivers),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			if d.Raw != nil && claimState(d) == "Pending" {
+				return SeverityWarning
+			}
+			return ""
+		},
+	}
+}
+
+func resourceSlicesViewDef() resourceViewDef {
+	devCount := func(d ResourceDoc) (int64, bool) {
+		if d.Raw == nil {
+			return 0, false
+		}
+		devs, ok := strictSliceAt(d.Raw, "spec", "devices")
+		if !ok {
+			return 0, true
+		}
+		return int64(len(devs)), true
+	}
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colName(),
+			strCol("NODE", "node", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "nodeName") }),
+			strCol("DRIVER", "driver", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "driver") }),
+			strCol("POOL", "pool", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "pool", "name") }),
+			intCol("DEVICES", "devices", true, false, devCount),
+			colAge(),
+			intCol("GENERATION", "generation", false, true, func(d ResourceDoc) (int64, bool) { return toInt64(valueAt(d.Raw, "spec", "pool", "generation")) }),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			if n, ok := devCount(d); ok && n == 0 {
+				return SeverityWarning
+			}
+			return ""
+		},
+	}
+}
+
+func deviceClassesViewDef() resourceViewDef {
+	selectorsCell := func(d ResourceDoc) string {
+		sels, ok := strictSliceAt(d.Raw, "spec", "selectors")
+		if !ok || len(sels) == 0 {
+			return "-"
+		}
+		var exprs []string
+		for _, item := range sels {
+			sm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if expr := strictStringAt(sm, "cel", "expression"); expr != "" {
+				exprs = append(exprs, expr)
+			}
+		}
+		if len(exprs) == 0 {
+			return strconv.Itoa(len(sels))
+		}
+		return strings.Join(exprs, "; ")
+	}
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colName(),
+			strCol("SELECTORS", "selectors", true, false, selectorsCell),
+			colAge(),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+	}
+}
+
+func clusterQueuesViewDef() resourceViewDef {
+	cohortCell := func(d ResourceDoc) string {
+		if c := strictStringAt(d.Raw, "spec", "cohort"); c != "" {
+			return c
+		}
+		return strictStringAt(d.Raw, "spec", "cohortName")
+	}
+	accelQuota := func(d ResourceDoc) string {
+		rgs, ok := strictSliceAt(d.Raw, "spec", "resourceGroups")
+		if !ok {
+			return "-"
+		}
+		var out []string
+		for _, rg := range rgs {
+			rgm, ok := rg.(map[string]any)
+			if !ok {
+				continue
+			}
+			flavors, _ := strictSliceAt(rgm, "flavors")
+			for _, fl := range flavors {
+				fm, ok := fl.(map[string]any)
+				if !ok {
+					continue
+				}
+				resList, _ := strictSliceAt(fm, "resources")
+				for _, r := range resList {
+					rm, ok := r.(map[string]any)
+					if !ok {
+						continue
+					}
+					rName := strictStringAt(rm, "name")
+					kind, _, isAccel := AcceleratorResourceNameKind(rName)
+					if !isAccel {
+						continue
+					}
+					quota := stringAt(rm, "nominalQuota")
+					if quota != "" {
+						out = append(out, shortAccelKind(kind)+":"+quota)
+					}
+				}
+			}
+		}
+		return joinUniqueOrDash(out)
+	}
+	flavorsCell := func(d ResourceDoc) string {
+		rgs, ok := strictSliceAt(d.Raw, "spec", "resourceGroups")
+		if !ok {
+			return "-"
+		}
+		seen := make(map[string]bool)
+		var out []string
+		for _, rg := range rgs {
+			rgm, ok := rg.(map[string]any)
+			if !ok {
+				continue
+			}
+			flavors, _ := strictSliceAt(rgm, "flavors")
+			for _, fl := range flavors {
+				fm, ok := fl.(map[string]any)
+				if !ok {
+					continue
+				}
+				out = appendUnique(out, seen, strictStringAt(fm, "name"))
+			}
+		}
+		return joinUniqueOrDash(out)
+	}
+	activeCell := func(d ResourceDoc) string {
+		return strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Active")
+	}
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colName(),
+			strCol("COHORT", "cohort", true, false, cohortCell),
+			intCol("ADMITTED", "admitted", true, false, func(d ResourceDoc) (int64, bool) { return toInt64(valueAt(d.Raw, "status", "admittedWorkloads")) }),
+			intCol("PENDING", "pending", true, false, func(d ResourceDoc) (int64, bool) { return toInt64(valueAt(d.Raw, "status", "pendingWorkloads")) }),
+			strCol("ACCEL-QUOTA", "accel-quota", true, false, accelQuota),
+			strCol("ACTIVE", "active", true, false, activeCell),
+			colAge(),
+			strCol("FLAVORS", "flavors", false, true, flavorsCell),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			if activeCell(d) == "False" {
+				return SeverityCritical
+			}
+			if pend, ok := toInt64(valueAt(d.Raw, "status", "pendingWorkloads")); ok && pend > 0 {
+				return SeverityWarning
+			}
+			return ""
+		},
+	}
+}
+
+func localQueuesViewDef() resourceViewDef {
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			strCol("CLUSTER-QUEUE", "cluster-queue", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "clusterQueue") }),
+			intCol("ADMITTED", "admitted", true, false, func(d ResourceDoc) (int64, bool) { return toInt64(valueAt(d.Raw, "status", "admittedWorkloads")) }),
+			intCol("PENDING", "pending", true, false, func(d ResourceDoc) (int64, bool) { return toInt64(valueAt(d.Raw, "status", "pendingWorkloads")) }),
+			colAge(),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			if pend, ok := toInt64(valueAt(d.Raw, "status", "pendingWorkloads")); ok && pend > 0 {
+				return SeverityWarning
+			}
+			return ""
+		},
+	}
+}
+
+func kueueWorkloadsViewDef() resourceViewDef {
+	admittedCell := func(d ResourceDoc) string {
+		return strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Admitted")
+	}
+	condSummary := func(d ResourceDoc) string {
+		conds := valueAt(d.Raw, "status", "conditions")
+		for _, ct := range []string{"Evicted", "Finished", "QuotaReserved", "Admitted"} {
+			if st := strictConditionStatus(conds, ct); st != "-" {
+				return ct + "=" + st
+			}
+		}
+		return "-"
+	}
+	ownerCell := func(d ResourceDoc) string {
+		if len(d.OwnerRefs) == 0 {
+			return "-"
+		}
+		return d.OwnerRefs[0].Kind + "/" + d.OwnerRefs[0].Name
+	}
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			strCol("QUEUE", "queue", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "queueName") }),
+			strCol("ADMITTED", "admitted", true, false, admittedCell),
+			strCol("CONDITION", "condition", true, false, condSummary),
+			{
+				Name:     "WAIT",
+				Key:      "wait",
+				Align:    "right",
+				Default:  true,
+				SortKind: sortKindDuration,
+				Extract: func(ctx columnRenderCtx) (string, sortValue) {
+					if admittedCell(ctx.doc) == "True" {
+						return "-", sortValue{}
+					}
+					disp, ns, ok := formatAgeSince(EffectiveCreatedAt(ctx.doc), ctx.now)
+					return disp, durationSortVal(ns, ok)
+				},
+			},
+			colAge(),
+			intCol("PRIORITY", "priority", false, true, func(d ResourceDoc) (int64, bool) { return toInt64(valueAt(d.Raw, "spec", "priority")) }),
+			strCol("OWNER", "owner", false, true, ownerCell),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			conds := valueAt(d.Raw, "status", "conditions")
+			if strictConditionStatus(conds, "Evicted") == "True" {
+				return SeverityCritical
+			}
+			if admittedCell(d) == "False" {
+				return SeverityWarning
+			}
+			return ""
+		},
+	}
+}
+
+func provisioningRequestsViewDef() resourceViewDef {
+	provCell := func(d ResourceDoc) string {
+		return strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Provisioned")
+	}
+	accCell := func(d ResourceDoc) string {
+		return strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Accepted")
+	}
+	condCell := func(d ResourceDoc) string {
+		conds := valueAt(d.Raw, "status", "conditions")
+		for _, ct := range []string{"Failed", "CapacityRevoked", "BookingExpired", "Provisioned", "Accepted"} {
+			if st := strictConditionStatus(conds, ct); st == "True" || (ct == "Provisioned" && st != "-") {
+				return ct + "=" + st
+			}
+		}
+		return "-"
+	}
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			strCol("CLASS", "class", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "provisioningClassName") }),
+			strCol("PROVISIONED", "provisioned", true, false, provCell),
+			strCol("ACCEPTED", "accepted", true, false, accCell),
+			strCol("CONDITION", "condition", true, false, condCell),
+			colAge(),
+			intCol("PODSETS", "podsets", false, true, func(d ResourceDoc) (int64, bool) {
+				ps, ok := strictSliceAt(d.Raw, "spec", "podSets")
+				if !ok {
+					return 0, false
+				}
+				return int64(len(ps)), true
+			}),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			conds := valueAt(d.Raw, "status", "conditions")
+			for _, bad := range []string{"Failed", "CapacityRevoked", "BookingExpired"} {
+				if strictConditionStatus(conds, bad) == "True" {
+					return SeverityCritical
+				}
+			}
+			if provCell(d) == "False" {
+				return SeverityWarning
+			}
+			return ""
+		},
+	}
+}
+
+func jobSetsViewDef() resourceViewDef {
+	jobSetReadyDesired := func(d ResourceDoc) (ready, desired int64, ok bool) {
+		rjobs, hasSpec := strictSliceAt(d.Raw, "spec", "replicatedJobs")
+		if !hasSpec {
+			return 0, 0, false
+		}
+		for _, rj := range rjobs {
+			rm, ok := rj.(map[string]any)
+			if !ok {
+				continue
+			}
+			rep, repOK := toInt64(rm["replicas"])
+			if !repOK {
+				rep = 1
+			}
+			desired += rep
+		}
+		if statuses, hasSt := strictSliceAt(d.Raw, "status", "replicatedJobsStatus"); hasSt {
+			for _, st := range statuses {
+				sm, ok := st.(map[string]any)
+				if !ok {
+					continue
+				}
+				if r, rOK := toInt64(sm["ready"]); rOK {
+					ready += r
+				}
+			}
+		}
+		return ready, desired, true
+	}
+	condCell := func(d ResourceDoc) string {
+		conds := valueAt(d.Raw, "status", "conditions")
+		for _, ct := range []string{"Failed", "Completed", "Suspended", "StartupPolicyCompleted"} {
+			if st := strictConditionStatus(conds, ct); st == "True" {
+				return ct
+			}
+		}
+		return "-"
+	}
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			intCol("REPLICATED-JOBS", "replicated-jobs", true, false, func(d ResourceDoc) (int64, bool) {
+				rjobs, ok := strictSliceAt(d.Raw, "spec", "replicatedJobs")
+				if !ok {
+					return 0, false
+				}
+				return int64(len(rjobs)), true
+			}),
+			{
+				Name:     "READY",
+				Key:      "ready",
+				Align:    "right",
+				Default:  true,
+				SortKind: sortKindRatio,
+				Extract: func(ctx columnRenderCtx) (string, sortValue) {
+					r, des, ok := jobSetReadyDesired(ctx.doc)
+					if !ok {
+						return "-", sortValue{}
+					}
+					disp := fmt.Sprintf("%d/%d", r, des)
+					return disp, ratioSortVal(r, des, disp)
+				},
+			},
+			strCol("CONDITION", "condition", true, false, condCell),
+			colAge(),
+			strCol("SUSPENDED", "suspended", false, true, func(d ResourceDoc) string {
+				if b, ok := valueAt(d.Raw, "spec", "suspend").(bool); ok {
+					return strconv.FormatBool(b)
+				}
+				return "false"
+			}),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			if strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Failed") == "True" {
+				return SeverityCritical
+			}
+			if r, des, ok := jobSetReadyDesired(d); ok && des > 0 && r < des {
+				return SeverityWarning
+			}
+			return ""
+		},
+	}
+}
+
+func leaderWorkerSetsViewDef() resourceViewDef {
+	lwsReadyDesired := func(d ResourceDoc) (ready, desired int64, ok bool) {
+		des, hasDes := toInt64(valueAt(d.Raw, "spec", "replicas"))
+		if !hasDes {
+			return 0, 0, false
+		}
+		r, _ := toInt64(valueAt(d.Raw, "status", "readyReplicas"))
+		return r, des, true
+	}
+	condCell := func(d ResourceDoc) string {
+		conds := valueAt(d.Raw, "status", "conditions")
+		for _, ct := range []string{"Available", "Progressing"} {
+			if st := strictConditionStatus(conds, ct); st != "-" {
+				return ct + "=" + st
+			}
+		}
+		return "-"
+	}
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			{
+				Name:     "READY",
+				Key:      "ready",
+				Align:    "right",
+				Default:  true,
+				SortKind: sortKindRatio,
+				Extract: func(ctx columnRenderCtx) (string, sortValue) {
+					r, des, ok := lwsReadyDesired(ctx.doc)
+					if !ok {
+						return "-", sortValue{}
+					}
+					disp := fmt.Sprintf("%d/%d", r, des)
+					return disp, ratioSortVal(r, des, disp)
+				},
+			},
+			intCol("SIZE", "size", true, false, func(d ResourceDoc) (int64, bool) {
+				return toInt64(valueAt(d.Raw, "spec", "leaderWorkerTemplate", "size"))
+			}),
+			strCol("CONDITION", "condition", true, false, condCell),
+			colAge(),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			r, des, ok := lwsReadyDesired(d)
+			if !ok || des <= 0 {
+				return ""
+			}
+			if r == 0 {
+				return SeverityCritical
+			}
+			if r < des {
+				return SeverityWarning
+			}
+			return ""
+		},
+	}
+}
+
+func inferencePoolsViewDef() resourceViewDef {
+	selectorCell := func(d ResourceDoc) string {
+		sel, ok := valueAt(d.Raw, "spec", "selector", "matchLabels").(map[string]any)
+		if !ok {
+			sel, ok = valueAt(d.Raw, "spec", "selector").(map[string]any)
+		}
+		if !ok || len(sel) == 0 {
+			return "-"
+		}
+		keys := make([]string, 0, len(sel))
+		for k := range sel {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			if s, ok := sel[k].(string); ok {
+				parts = append(parts, k+"="+s)
+			}
+		}
+		return joinUniqueOrDash(parts)
+	}
+	targetPortCell := func(d ResourceDoc) (int64, bool) {
+		if p, ok := toInt64(valueAt(d.Raw, "spec", "targetPortNumber")); ok && p > 0 {
+			return p, true
+		}
+		if ports, ok := strictSliceAt(d.Raw, "spec", "targetPorts"); ok && len(ports) > 0 {
+			if pm, ok := ports[0].(map[string]any); ok {
+				if p, pOK := toInt64(pm["number"]); pOK && p > 0 {
+					return p, true
+				}
+			}
+		}
+		return 0, false
+	}
+	eppCell := func(d ResourceDoc) string {
+		if name := strictStringAt(d.Raw, "spec", "endpointPickerRef", "name"); name != "" {
+			return name
+		}
+		if name := strictStringAt(d.Raw, "spec", "extensionRef", "name"); name != "" {
+			return name
+		}
+		return "-"
+	}
+	acceptedCell := func(d ResourceDoc) string {
+		if st := aggregateParentCondition(d.Raw, "Accepted"); st != "-" {
+			return st
+		}
+		return strictConditionStatus(valueAt(d.Raw, "status", "conditions"), "Accepted")
+	}
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			strCol("SELECTOR", "selector", true, false, selectorCell),
+			intCol("TARGET-PORT", "target-port", true, false, targetPortCell),
+			strCol("EPP", "epp", true, false, eppCell),
+			strCol("ACCEPTED", "accepted", true, false, acceptedCell),
+			colAge(),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
+		},
+		RowSeverity: func(d ResourceDoc) Severity {
+			if d.Raw == nil {
+				return ""
+			}
+			if acceptedCell(d) == "False" || eppCell(d) == "-" {
+				return SeverityCritical
+			}
+			return ""
+		},
+	}
+}
+
+func inferenceModelsViewDef() resourceViewDef {
+	targetsCell := func(d ResourceDoc) string {
+		tgts, ok := strictSliceAt(d.Raw, "spec", "targetModels")
+		if !ok || len(tgts) == 0 {
+			return "-"
+		}
+		var out []string
+		for _, item := range tgts {
+			tm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			name := strictStringAt(tm, "name")
+			if name == "" {
+				continue
+			}
+			if w, ok := toInt64(tm["weight"]); ok {
+				out = append(out, fmt.Sprintf("%s:%d", name, w))
+			} else {
+				out = append(out, name)
+			}
+		}
+		return joinUniqueOrDash(out)
+	}
+	return resourceViewDef{
+		DefaultSort: SortSpec{Column: "NAME", Ascending: true},
+		Columns: []columnDef{
+			colNS(),
+			colName(),
+			strCol("MODEL", "model", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "modelName") }),
+			strCol("POOL", "pool", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "poolRef", "name") }),
+			strCol("CRITICALITY", "criticality", true, false, func(d ResourceDoc) string { return strictStringAt(d.Raw, "spec", "criticality") }),
+			colAge(),
+			strCol("TARGETS", "targets", false, true, targetsCell),
+			strCol("LABELS", "labels", false, true, func(d ResourceDoc) string { return joinLabelsMap(d.Labels) }),
 		},
 	}
 }

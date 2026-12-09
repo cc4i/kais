@@ -30,6 +30,8 @@ func keyMsg(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: 'j', Mod: tea.ModCtrl}
 	case "ctrl+y":
 		return tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl}
+	case "ctrl+l":
+		return tea.KeyPressMsg{Code: 'l', Mod: tea.ModCtrl}
 	case "esc":
 		return tea.KeyPressMsg{Code: tea.KeyEscape}
 	case "enter":
@@ -62,6 +64,8 @@ func keyMsg(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: 'b', Mod: tea.ModAlt}
 	case "alt+f":
 		return tea.KeyPressMsg{Code: 'f', Mod: tea.ModAlt}
+	case "shift+e":
+		return tea.KeyPressMsg{Code: 'e', Mod: tea.ModShift}
 	case "shift+i":
 		return tea.KeyPressMsg{Code: 'i', Mod: tea.ModShift}
 	case "shift+g":
@@ -76,6 +80,20 @@ func keyMsg(s string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: 's', Mod: tea.ModShift}
 	case "shift+r":
 		return tea.KeyPressMsg{Code: 'r', Mod: tea.ModShift}
+	case "shift+n":
+		return tea.KeyPressMsg{Code: 'n', Mod: tea.ModShift}
+	case "shift+b":
+		return tea.KeyPressMsg{Code: 'b', Mod: tea.ModShift}
+	case "shift+f":
+		return tea.KeyPressMsg{Code: 'f', Mod: tea.ModShift}
+	case "shift+d":
+		return tea.KeyPressMsg{Code: 'd', Mod: tea.ModShift}
+	case "shift+c":
+		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModShift}
+	case "shift+u":
+		return tea.KeyPressMsg{Code: 'u', Mod: tea.ModShift}
+	case "shift+t":
+		return tea.KeyPressMsg{Code: 't', Mod: tea.ModShift}
 	default:
 		r := []rune(s)[0]
 		return tea.KeyPressMsg{Code: r, Text: s}
@@ -105,7 +123,9 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 		km.CtrlC, km.OverlayPayload, km.ToggleDrawer, km.CanvasEsc, km.Enter,
 		km.SwitchFocus, km.PageUp, km.PageDown, km.ScrollDown, km.ScrollUp,
 		km.ScrollTop, km.ScrollBottom, km.Logs, km.Describe, km.YAML,
-		km.Diagnose, km.ToggleTopo, km.ToggleLive, km.Refresh, km.Chip1, km.Chip2, km.Chip3,
+		km.Diagnose, km.ToggleTopo, km.ToggleGraphExpand, km.ToggleGraphEdges,
+		km.ToggleWrap, km.OpenColumns, km.ToggleWide, km.CycleSort, km.AllNamespaces,
+		km.ToggleLive, km.Refresh, km.Chip1, km.Chip2, km.Chip3,
 		km.Chip4, km.OpenCommand, km.OpenFilter, km.FocusChat, km.OverlayHelp, km.Quit,
 		km.ResizeLeft, km.ResizeRight, km.CanvasResizeLeft, km.CanvasResizeRight, km.ResizeReset,
 		km.Copy,
@@ -360,8 +380,8 @@ func TestKeyMapZeroCollisionMatrix(t *testing.T) {
 	}
 
 	sections := tui.HelpSections(km)
-	if len(sections) != 4 {
-		t.Errorf("HelpSections count = %d, want 4 (Navigation, Inspection, Kopilot, Overlays)", len(sections))
+	if len(sections) != 5 {
+		t.Errorf("HelpSections count = %d, want 5 (Navigation, Inspection & Topology, Kopilot, Operations & Remote, Overlays)", len(sections))
 	}
 }
 
@@ -788,10 +808,10 @@ func TestKeyMapCtrlYAllSevenModesIncludingOverlayColumns(t *testing.T) {
 		}
 	}
 
-	// HelpSections stays at exact 40/40 lines with merged enter/shift+enter and ctrl+y in Kopilot.
+	// Uncapped scrollable HelpSections includes e/E topology keys, merged enter/shift+enter, and ctrl+y.
 	sections := tui.HelpSections(km)
 	totalLines := 0
-	var foundMerged, foundCopy bool
+	var foundMerged, foundCopy, foundExpand, foundEdges bool
 	for i, sec := range sections {
 		if i > 0 {
 			totalLines++
@@ -808,16 +828,28 @@ func TestKeyMapCtrlYAllSevenModesIncludingOverlayColumns(t *testing.T) {
 					foundCopy = true
 				}
 			}
+			if h.Key == "e" && strings.Contains(strings.ToLower(h.Desc), "topology") {
+				foundExpand = true
+			}
+			if h.Key == "E" && strings.Contains(strings.ToLower(h.Desc), "edge") {
+				foundEdges = true
+			}
 		}
 	}
-	if totalLines != 40 {
-		t.Errorf("HelpSections total lines = %d, want exact 40", totalLines)
+	if totalLines <= 40 {
+		t.Errorf("HelpSections total lines = %d, want > 40 (uncapped scrollable Help)", totalLines)
 	}
 	if !foundMerged {
 		t.Errorf("Kopilot HelpSection missing merged enter/shift+enter binding with key len <= 18")
 	}
 	if !foundCopy {
 		t.Errorf("Kopilot HelpSection missing ctrl+y Copy binding")
+	}
+	if !foundExpand {
+		t.Errorf("HelpSections missing 'e' topology expand/collapse binding")
+	}
+	if !foundEdges {
+		t.Errorf("HelpSections missing 'E' wire edges toggle binding")
 	}
 }
 
@@ -1045,4 +1077,615 @@ func TestMarkdownCacheRenderSelectableSoftWrapMetadata(t *testing.T) {
 				foundHeading, foundProse, foundQuote, foundNum1, foundNum2, foundCmd1, foundCmd2, foundRow1, foundRow2, logical)
 		}
 	})
+}
+
+// TestLoadThemeRejectsEscapingSymlinksViaOpenRoot verifies CO-1:
+// LoadTheme opens skinsDir strictly via os.OpenRoot + root.Lstat, rejecting symlinks
+// (both escaping and intra-directory) and non-regular files while falling back safely.
+func TestLoadThemeRejectsEscapingSymlinksViaOpenRoot(t *testing.T) {
+	t.Parallel()
+
+	def := tui.DefaultTheme()
+	externalSkin := "k9s:\n  body:\n    fgColor: \"#112233\"\n    bgColor: \"#f8fafc\"\n"
+
+	t.Run("rejects default.yaml symlink escaping outside skinsDir", func(t *testing.T) {
+		t.Parallel()
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "secret-skin.yaml")
+		if err := os.WriteFile(outsideFile, []byte(externalSkin), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		skinsDir := t.TempDir()
+		if err := os.Symlink(outsideFile, filepath.Join(skinsDir, "default.yaml")); err != nil {
+			t.Skipf("symlink unsupported on host: %v", err)
+		}
+		if got := tui.LoadTheme(skinsDir); got != def {
+			t.Errorf("escaping default.yaml symlink was followed: got %+v, want DefaultTheme", got)
+		}
+	})
+
+	t.Run("rejects symlinked default.yaml without falling through to alpha.yaml", func(t *testing.T) {
+		t.Parallel()
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "escape.yaml")
+		if err := os.WriteFile(outsideFile, []byte(externalSkin), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		skinsDir := t.TempDir()
+		if err := os.Symlink(outsideFile, filepath.Join(skinsDir, "default.yaml")); err != nil {
+			t.Skipf("symlink unsupported on host: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(skinsDir, "alpha.yaml"), []byte("k9s:\n  body:\n    fgColor: \"#abcdef\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := tui.LoadTheme(skinsDir); got != def {
+			t.Errorf("tampered symlink default.yaml fell through: got %+v, want DefaultTheme", got)
+		}
+	})
+
+	t.Run("skips escaping alphabetical yaml symlink and loads next regular yaml", func(t *testing.T) {
+		t.Parallel()
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "escape.yaml")
+		if err := os.WriteFile(outsideFile, []byte(externalSkin), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		skinsDir := t.TempDir()
+		if err := os.Symlink(outsideFile, filepath.Join(skinsDir, "000-escape.yaml")); err != nil {
+			t.Skipf("symlink unsupported on host: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(skinsDir, "beta.yaml"), []byte("k9s:\n  body:\n    fgColor: \"#654321\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := tui.LoadTheme(skinsDir)
+		if got.Fg != "#654321" {
+			t.Errorf("expected regular beta.yaml after skipping symlink, got Fg=%q", got.Fg)
+		}
+	})
+
+	t.Run("rejects lone escaping yaml symlink and intra-directory symlink", func(t *testing.T) {
+		t.Parallel()
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "outside.yaml")
+		if err := os.WriteFile(outsideFile, []byte(externalSkin), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		skinsDir := t.TempDir()
+		if err := os.Symlink(outsideFile, filepath.Join(skinsDir, "escape.yaml")); err != nil {
+			t.Skipf("symlink unsupported on host: %v", err)
+		}
+		if got := tui.LoadTheme(skinsDir); got != def {
+			t.Errorf("lone escaping symlink followed: got %+v, want DefaultTheme", got)
+		}
+
+		intraDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(intraDir, "target.txt"), []byte(externalSkin), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("target.txt", filepath.Join(intraDir, "default.yaml")); err != nil {
+			t.Skipf("symlink unsupported on host: %v", err)
+		}
+		if got := tui.LoadTheme(intraDir); got != def {
+			t.Errorf("intra-directory symlink followed: got %+v, want DefaultTheme", got)
+		}
+	})
+
+	t.Run("rejects malformed and ANSI-injected skin color tokens without modifying skinsDir", func(t *testing.T) {
+		t.Parallel()
+		skinsDir := t.TempDir()
+		malformed := "k9s:\n  body:\n    fgColor: \"\\x1b[31mred\"\n    bgColor: \"rgb(1,2,3)\"\n  frame:\n    border:\n      focusColor: \"javascript:alert(1)\"\n"
+		if err := os.WriteFile(filepath.Join(skinsDir, "default.yaml"), []byte(malformed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := tui.LoadTheme(skinsDir)
+		if got != def {
+			t.Errorf("malformed color tokens accepted: got %+v, want DefaultTheme", got)
+		}
+		entries, err := os.ReadDir(skinsDir)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "default.yaml" {
+			t.Errorf("LoadTheme modified skinsDir entries: %v (err=%v)", entries, err)
+		}
+	})
+}
+
+func TestThemePaletteDerivesLightAndDarkSurfacesAndPreservesDefault(t *testing.T) {
+	t.Parallel()
+
+	// 1. DefaultTheme().Palette() preserves exact legacy hex values bit-for-bit.
+	def := tui.DefaultTheme()
+	wantDefPal := tui.Palette{
+		MutedFg:    "#94a3b8",
+		SubtleFg:   "#64748b",
+		SurfaceBg:  "#0b1220",
+		CardBg:     "#162032",
+		SelectedBg: "#1e3a5f",
+		AccentCyan: "#22d3ee",
+		BadgeBg:    "#1e293b",
+		PrimaryBg:  "#2563eb",
+	}
+	if def.IsLight() {
+		t.Errorf("DefaultTheme().IsLight() = true, want false")
+	}
+	if got := def.Palette(); got != wantDefPal {
+		t.Errorf("DefaultTheme().Palette() = %+v, want exact %+v", got, wantDefPal)
+	}
+
+	// 2. Partial custom light k9s skin derives light surfaces (zero hardcoded dark slate).
+	lightSkin := def
+	lightSkin.Bg = "#f8fafc"
+	lightSkin.Fg = "#0f172a"
+	lightSkin.TableCursorBg = "#2563eb"
+	lightSkin.TableCursorFg = "#ffffff"
+	if !lightSkin.IsLight() {
+		t.Fatalf("lightSkin.IsLight() = false, want true")
+	}
+	lightPal := lightSkin.Palette()
+	for name, val := range map[string]string{
+		"SurfaceBg":  lightPal.SurfaceBg,
+		"CardBg":     lightPal.CardBg,
+		"SelectedBg": lightPal.SelectedBg,
+		"BadgeBg":    lightPal.BadgeBg,
+		"SubtleFg":   lightPal.SubtleFg,
+		"MutedFg":    lightPal.MutedFg,
+		"AccentCyan": lightPal.AccentCyan,
+		"PrimaryBg":  lightPal.PrimaryBg,
+	} {
+		if val == "" {
+			t.Errorf("lightSkin.Palette().%s is empty", name)
+		}
+		if val == "#0b1220" || val == "#162032" || val == "#1e293b" {
+			t.Errorf("lightSkin.Palette().%s leaked hardcoded dark slate %q", name, val)
+		}
+	}
+	if lightPal.SurfaceBg == lightPal.CardBg {
+		t.Errorf("lightSkin SurfaceBg (%q) and CardBg (%q) should be distinct", lightPal.SurfaceBg, lightPal.CardBg)
+	}
+	// Check derived light surfaces are themselves light.
+	for name, bg := range map[string]string{
+		"SurfaceBg":  lightPal.SurfaceBg,
+		"CardBg":     lightPal.CardBg,
+		"BadgeBg":    lightPal.BadgeBg,
+		"SelectedBg": lightPal.SelectedBg,
+	} {
+		probe := tui.Theme{Bg: bg}
+		if !probe.IsLight() {
+			t.Errorf("lightSkin.Palette().%s = %q is not light", name, bg)
+		}
+	}
+
+	// 3. Custom dark k9s skin derives distinct dark surfaces from skin tokens.
+	darkSkin := def
+	darkSkin.Bg = "#1a1b26"
+	darkSkin.Fg = "#c0caf5"
+	darkSkin.BorderFocus = "#7aa2f7"
+	if darkSkin.IsLight() {
+		t.Errorf("darkSkin.IsLight() = true, want false")
+	}
+	darkPal := darkSkin.Palette()
+	if darkPal.SurfaceBg == "#0b1220" || darkPal.CardBg == "#162032" {
+		t.Errorf("darkSkin.Palette() fell back to hardcoded DefaultTheme slate: %+v", darkPal)
+	}
+	if darkPal.AccentCyan != "#7aa2f7" || darkPal.PrimaryBg != "#7aa2f7" {
+		t.Errorf("darkSkin accents = (%q, %q), want #7aa2f7", darkPal.AccentCyan, darkPal.PrimaryBg)
+	}
+
+	// 4. ANSI 256 numeric colors map cleanly to luminance and valid Palette tokens.
+	ansiLight := def
+	ansiLight.Bg = "255"
+	ansiLight.Fg = "16"
+	ansiLight.BorderFocus = "33"
+	if !ansiLight.IsLight() {
+		t.Errorf("ANSI 255 Bg should be light")
+	}
+	ansiLightPal := ansiLight.Palette()
+	if ansiLightPal.SurfaceBg == "#0b1220" || ansiLightPal.CardBg == "#162032" || ansiLightPal.AccentCyan != "33" {
+		t.Errorf("unexpected ANSI-256 light palette: %+v", ansiLightPal)
+	}
+
+	for _, tc := range []struct {
+		bg   string
+		want bool
+	}{
+		{"15", true},
+		{"231", true},
+		{"255", true},
+		{"0", false},
+		{"16", false},
+		{"235", false},
+		{"", false},
+		{"invalid", false},
+	} {
+		if got := (tui.Theme{Bg: tc.bg}).IsLight(); got != tc.want {
+			t.Errorf("Theme{Bg:%q}.IsLight() = %v, want %v", tc.bg, got, tc.want)
+		}
+	}
+
+	// 5. Extracted input/textarea style builders disable blink and honor light skins.
+	tiStyles := tui.BuildTextInputStyles(lightSkin)
+	if tiStyles.Cursor.Blink {
+		t.Errorf("BuildTextInputStyles cursor blink should be disabled")
+	}
+	taStyles := tui.BuildTextAreaStyles(lightSkin)
+	if taStyles.Cursor.Blink {
+		t.Errorf("BuildTextAreaStyles cursor blink should be disabled")
+	}
+	if got := taStyles.Focused.Base.GetBackground(); got == nil {
+		t.Errorf("BuildTextAreaStyles Focused.Base missing background")
+	}
+}
+
+func TestThemeIsLightAndNewMarkdownCacheForThemeRespectsASTBan(t *testing.T) {
+	t.Parallel()
+
+	darkTheme := tui.DefaultTheme()
+	lightTheme := tui.DefaultTheme()
+	lightTheme.Bg = "#f8fafc"
+	lightTheme.Fg = "#0f172a"
+
+	darkCache := tui.NewMarkdownCacheForTheme(darkTheme)
+	lightCache := tui.NewMarkdownCacheForTheme(lightTheme)
+
+	if darkCache.Style() != "dark" {
+		t.Errorf("darkCache.Style() = %q, want \"dark\"", darkCache.Style())
+	}
+	if lightCache.Style() != "light" {
+		t.Errorf("lightCache.Style() = %q, want \"light\"", lightCache.Style())
+	}
+	if defCache := tui.NewMarkdownCache(); defCache.Style() != "dark" {
+		t.Errorf("NewMarkdownCache().Style() = %q, want \"dark\"", defCache.Style())
+	}
+
+	md := "# Cluster Report\n\nInspect **payments-api** and `kubectl get po` with [link](https://example.com)."
+	darkOut := darkCache.Render("id-1", md, 72)
+	lightOut := lightCache.Render("id-1", md, 72)
+
+	for name, out := range map[string]string{"dark": darkOut, "light": lightOut} {
+		plain := tui.SanitizeMultiline(out)
+		if !strings.Contains(plain, "Cluster Report") || !strings.Contains(plain, "payments-api") {
+			t.Errorf("%s markdown missing expected text: %q", name, plain)
+		}
+		if !strings.Contains(out, "\x1b[") {
+			t.Errorf("%s markdown missing SGR styling: %q", name, out)
+		}
+		if strings.Contains(out, "\x1b]8;") {
+			t.Errorf("%s markdown leaked OSC 8 hyperlink: %q", name, out)
+		}
+		assertNoUnsafeTerminalBytes(t, out, true, true)
+	}
+	if darkOut == lightOut {
+		t.Errorf("expected distinct static SGR styling between dark and light Glamour styles")
+	}
+	// Cache hit check on light cache.
+	if lightOut2 := lightCache.Render("id-1", md, 72); lightOut2 != lightOut || lightCache.CacheHits() != 1 || lightCache.RenderCount() != 1 {
+		t.Errorf("light cache hit check failed: hits=%d renders=%d", lightCache.CacheHits(), lightCache.RenderCount())
+	}
+}
+
+func TestResolveKeyGraphExpandAndEdgesIsolatedToCanvas(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+
+	// Active in FocusCanvas with OverlayNone.
+	if got := tui.ResolveKey(tui.OverlayNone, tui.FocusCanvas, keyMsg("e"), km); got != tui.ActionToggleGraphExpand {
+		t.Errorf("FocusCanvas 'e' = %v, want ActionToggleGraphExpand", got)
+	}
+	for _, k := range []string{"E", "shift+e"} {
+		if got := tui.ResolveKey(tui.OverlayNone, tui.FocusCanvas, keyMsg(k), km); got != tui.ActionToggleGraphEdges {
+			t.Errorf("FocusCanvas %q = %v, want ActionToggleGraphEdges", k, got)
+		}
+	}
+
+	// Never hijack input modes (Command, Filter, Chat).
+	for _, focus := range []tui.FocusMode{tui.FocusCommand, tui.FocusFilter, tui.FocusChat} {
+		for _, k := range []string{"e", "E", "shift+e"} {
+			if got := tui.ResolveKey(tui.OverlayNone, focus, keyMsg(k), km); got != tui.ActionDelegateInput {
+				t.Errorf("ResolveKey(OverlayNone, %v, %q) = %v, want ActionDelegateInput", focus, k, got)
+			}
+		}
+	}
+
+	// Never hijack modal overlays.
+	for _, ov := range []tui.OverlayKind{tui.OverlayHelp, tui.OverlayPayload, tui.OverlayColumns} {
+		for _, k := range []string{"e", "E", "shift+e"} {
+			if got := tui.ResolveKey(ov, tui.FocusCanvas, keyMsg(k), km); got != tui.ActionIgnore {
+				t.Errorf("ResolveKey(%v, FocusCanvas, %q) = %v, want ActionIgnore", ov, k, got)
+			}
+		}
+	}
+}
+
+func TestRenderHelpOverlayUncappedScrollableProgressAndDegenerateBounds(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+	theme := tui.DefaultTheme()
+
+	// 1. Wide 132x34 (innerW >= 92): uncapped 2-column merge with scroll progress & e/E bindings.
+	wideTop := tui.RenderHelpOverlayWithVersion(km, 0, "v0.3.0", theme, 132, 34)
+	if wideTop.TotalLines <= 40 {
+		t.Fatalf("wide 132x34 TotalLines = %d, want > 40 (uncapped)", wideTop.TotalLines)
+	}
+	if wideTop.MaxScroll <= 0 {
+		t.Fatalf("wide 132x34 MaxScroll = %d, want > 0", wideTop.MaxScroll)
+	}
+	plainTop := tui.SanitizeMultiline(wideTop.Content)
+	for _, want := range []string{"Navigation", "Inspection", "expand/collapse topology", "all/selected wire edges", "Commands (:)", "AI & Policy", "Lines 1-"} {
+		if !strings.Contains(plainTop, want) {
+			t.Errorf("wide 132x34 top missing %q in:\n%s", want, plainTop)
+		}
+	}
+
+	wideBot := tui.RenderHelpOverlayWithVersion(km, wideTop.MaxScroll, "v0.3.0", theme, 132, 34)
+	plainBot := tui.SanitizeMultiline(wideBot.Content)
+	for _, want := range []string{"Overlays", "ctrl+v"} {
+		if !strings.Contains(plainBot, want) {
+			t.Errorf("wide 132x34 bottom missing %q in:\n%s", want, plainBot)
+		}
+	}
+	for _, want := range []string{"Resources", "refgrant"} {
+		found := false
+		for off := 0; off <= wideTop.MaxScroll && !found; off++ {
+			found = strings.Contains(tui.SanitizeMultiline(tui.RenderHelpOverlayWithVersion(km, off, "v0.3.0", theme, 132, 34).Content), want)
+		}
+		if !found {
+			t.Errorf("wide 132x34 missing %q across scroll range", want)
+		}
+	}
+
+	// 2. Narrow 76x24 (innerW < 92): stacked uncapped layout with scroll progress.
+	narrowTop := tui.RenderHelpOverlayWithVersion(km, 0, "v0.3.0", theme, 76, 24)
+	if narrowTop.MaxScroll <= 0 || narrowTop.TotalLines <= 70 {
+		t.Fatalf("narrow 76x24 expected uncapped stacked lines > 70 and MaxScroll > 0, got total=%d maxScroll=%d", narrowTop.TotalLines, narrowTop.MaxScroll)
+	}
+	narrowBot := tui.RenderHelpOverlayWithVersion(km, narrowTop.MaxScroll, "v0.3.0", theme, 76, 24)
+	plainNarrowBot := tui.SanitizeMultiline(narrowBot.Content)
+	for _, want := range []string{"Resources", "refgrant", "sneg"} {
+		if !strings.Contains(plainNarrowBot, want) {
+			t.Errorf("narrow 76x24 bottom missing %q in:\n%s", want, plainNarrowBot)
+		}
+	}
+
+	// 3. Tall 132x60 fits without scroll (MaxScroll == 0).
+	tall := tui.RenderHelpOverlayWithVersion(km, 0, "v0.3.0", theme, 132, 60)
+	if tall.MaxScroll != 0 {
+		t.Errorf("tall 132x60 MaxScroll = %d, want 0 (total=%d)", tall.MaxScroll, tall.TotalLines)
+	}
+
+	// 4. Degenerate viewports, out-of-range scroll offsets, and ANSI-injected version string.
+	if zero := tui.RenderHelpOverlayWithVersion(km, 0, "v0.3.0", theme, 0, 0); zero.Content != "" {
+		t.Errorf("0x0 expected empty content, got %q", zero.Content)
+	}
+	for _, tc := range []struct {
+		w, h, scroll int
+		ver          string
+	}{
+		{40, 10, -5, "v0.3.0"},
+		{40, 10, 9999, "\x1b[2J\x1b]52;c;pwn\x07v0.3.0"},
+		{20, 6, 0, "v0.3.0"},
+		{10, 3, 2, "v0.3.0"},
+	} {
+		res := tui.RenderHelpOverlayWithVersion(km, tc.scroll, tc.ver, theme, tc.w, tc.h)
+		assertNoUnsafeTerminalBytes(t, res.Content, true, true)
+		lines := strings.Split(res.Content, "\n")
+		if len(lines) > tc.h {
+			t.Errorf("%dx%d lines = %d > %d", tc.w, tc.h, len(lines), tc.h)
+		}
+	}
+}
+
+// TestOverlayHelpAndPayloadSearchKeyRoutingAndEscPrecedence verifies CO-6:
+// OverlayHelp and OverlayPayload route "/" and "n"/"N" cleanly, delegate typing while
+// search input is active, and clear active search on Esc before closing the overlay.
+func TestOverlayHelpAndPayloadSearchKeyRoutingAndEscPrecedence(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+
+	for _, ov := range []tui.OverlayKind{tui.OverlayHelp, tui.OverlayPayload} {
+		// Base ResolveKey routes "/", "n", "N", "shift+n" inside OverlayHelp and OverlayPayload.
+		for k, want := range map[string]tui.KeyAction{
+			"/":       tui.ActionOpenFilter,
+			"n":       tui.ActionSearchNext,
+			"N":       tui.ActionSearchPrev,
+			"shift+n": tui.ActionSearchPrev,
+		} {
+			if got := tui.ResolveKey(ov, tui.FocusCanvas, keyMsg(k), km); got != want {
+				t.Errorf("ResolveKey(%v, FocusCanvas, %q) = %v, want %v", ov, k, got, want)
+			}
+		}
+
+		// Opening OverlayPayload/OverlayHelp from canvas FocusFilter must NOT break overlay Esc/q/scroll.
+		if got := tui.ResolveKey(ov, tui.FocusFilter, keyMsg("esc"), km); got != tui.ActionOverlayClose {
+			t.Errorf("ResolveKey(%v, FocusFilter, esc) = %v, want ActionOverlayClose", ov, got)
+		}
+		if got := tui.ResolveKey(ov, tui.FocusFilter, keyMsg("j"), km); got != tui.ActionScrollDown {
+			t.Errorf("ResolveKey(%v, FocusFilter, j) = %v, want ActionScrollDown", ov, got)
+		}
+
+		// While typing inside overlay "/" search bar (searchInputActive=true):
+		// printable keys delegate to input, Enter submits, Esc cancels input without closing overlay.
+		for k, want := range map[string]tui.KeyAction{
+			"ctrl+c": tui.ActionCtrlC,
+			"esc":    tui.ActionCancelInput,
+			"enter":  tui.ActionSubmit,
+			"q":      tui.ActionDelegateInput,
+			"?":      tui.ActionDelegateInput,
+			"j":      tui.ActionDelegateInput,
+			"n":      tui.ActionDelegateInput,
+			"N":      tui.ActionDelegateInput,
+			"/":      tui.ActionDelegateInput,
+		} {
+			if got := tui.ResolveOverlayKeyWithSearch(ov, keyMsg(k), km, true, false); got != want {
+				t.Errorf("ResolveOverlayKeyWithSearch(%v, %q, inputActive=true) = %v, want %v", ov, k, got, want)
+			}
+		}
+
+		// With an active committed search query (searchInputActive=false, searchQueryActive=true):
+		// 1st Esc clears search (ActionOverlayClearSearch) instead of closing the overlay.
+		if got := tui.ResolveOverlayKeyWithSearch(ov, keyMsg("esc"), km, false, true); got != tui.ActionOverlayClearSearch {
+			t.Errorf("ResolveOverlayKeyWithSearch(%v, esc, queryActive=true) = %v, want ActionOverlayClearSearch", ov, got)
+		}
+		if got := tui.ResolveOverlayKeyWithSearch(ov, keyMsg("n"), km, false, true); got != tui.ActionSearchNext {
+			t.Errorf("ResolveOverlayKeyWithSearch(%v, n, queryActive=true) = %v, want ActionSearchNext", ov, got)
+		}
+		if got := tui.ResolveOverlayKeyWithSearch(ov, keyMsg("N"), km, false, true); got != tui.ActionSearchPrev {
+			t.Errorf("ResolveOverlayKeyWithSearch(%v, N, queryActive=true) = %v, want ActionSearchPrev", ov, got)
+		}
+
+		// After search is cleared (searchInputActive=false, searchQueryActive=false):
+		// 2nd Esc closes the overlay.
+		if got := tui.ResolveOverlayKeyWithSearch(ov, keyMsg("esc"), km, false, false); got != tui.ActionOverlayClose {
+			t.Errorf("ResolveOverlayKeyWithSearch(%v, esc, queryActive=false) = %v, want ActionOverlayClose", ov, got)
+		}
+	}
+
+	// OverlayColumns and OverlaySecretDecode do NOT intercept "/" or "n"/"N".
+	for _, ov := range []tui.OverlayKind{tui.OverlayColumns, tui.OverlaySecretDecode} {
+		for _, k := range []string{"/", "n", "N", "shift+n"} {
+			if got := tui.ResolveKey(ov, tui.FocusCanvas, keyMsg(k), km); got != tui.ActionIgnore {
+				t.Errorf("ResolveKey(%v, FocusCanvas, %q) = %v, want ActionIgnore", ov, k, got)
+			}
+		}
+	}
+}
+
+func TestKeyMapS3BindingsZeroCollisionAndSecretOverlayMatrix(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+
+	// Assert zero duplicate keys across ALL FocusCanvas bindings including S3 additions.
+	allCanvasBindings := []key.Binding{
+		km.CtrlC, km.OverlayPayload, km.ToggleDrawer, km.CanvasEsc, km.Enter,
+		km.SwitchFocus, km.PageUp, km.PageDown, km.ScrollDown, km.ScrollUp,
+		km.ScrollTop, km.ScrollBottom, km.Logs, km.LogFollow, km.Describe, km.YAML,
+		km.SecretDecode, km.Diagnose, km.ToggleTopo, km.ToggleGraphExpand, km.ToggleGraphEdges,
+		km.ToggleWrap, km.OpenColumns, km.ToggleWide, km.CycleSort, km.AllNamespaces,
+		km.ToggleLive, km.Refresh, km.Chip1, km.Chip2, km.Chip3,
+		km.Chip4, km.OpenCommand, km.OpenFilter, km.SearchNext, km.SearchPrev,
+		km.FocusChat, km.OverlayHelp, km.Quit,
+		km.ResizeLeft, km.ResizeRight, km.CanvasResizeLeft, km.CanvasResizeRight, km.ResizeReset,
+		km.Copy,
+		km.ExecShell, km.DebugPod, km.PortForward,
+		km.RolloutRestart, km.DeleteResource, km.CordonNode, km.UncordonNode, km.TriggerCronJob,
+	}
+	seen := make(map[string]string, len(allCanvasBindings)*2)
+	for _, b := range allCanvasBindings {
+		desc := b.Help().Key + " " + b.Help().Desc
+		for _, k := range b.Keys() {
+			if prev, dup := seen[k]; dup {
+				t.Errorf("FocusCanvas duplicate key %q across %q and %q", k, prev, desc)
+			}
+			seen[k] = desc
+		}
+	}
+
+	// Verify every S3 FocusCanvas key resolves to its expected KeyAction.
+	s3Canvas := map[string]tui.KeyAction{
+		"n":       tui.ActionSearchNext,
+		"N":       tui.ActionSearchPrev,
+		"shift+n": tui.ActionSearchPrev,
+		"f":       tui.ActionToggleLogFollow,
+		"x":       tui.ActionSecretDecode,
+		"S":       tui.ActionExecShell,
+		"shift+s": tui.ActionExecShell,
+		"B":       tui.ActionDebugPod,
+		"shift+b": tui.ActionDebugPod,
+		"F":       tui.ActionPortForward,
+		"shift+f": tui.ActionPortForward,
+		"R":       tui.ActionRolloutRestart,
+		"shift+r": tui.ActionRolloutRestart,
+		"D":       tui.ActionDeleteResource,
+		"shift+d": tui.ActionDeleteResource,
+		"C":       tui.ActionCordonNode,
+		"shift+c": tui.ActionCordonNode,
+		"U":       tui.ActionUncordonNode,
+		"shift+u": tui.ActionUncordonNode,
+		"T":       tui.ActionTriggerCronJob,
+		"shift+t": tui.ActionTriggerCronJob,
+	}
+	for k, want := range s3Canvas {
+		if got := tui.ResolveKey(tui.OverlayNone, tui.FocusCanvas, keyMsg(k), km); got != want {
+			t.Errorf("FocusCanvas %q = %v, want %v", k, got, want)
+		}
+		// Never hijack input typing modes.
+		for _, focus := range []tui.FocusMode{tui.FocusCommand, tui.FocusFilter, tui.FocusChat} {
+			if got := tui.ResolveKey(tui.OverlayNone, focus, keyMsg(k), km); got != tui.ActionDelegateInput {
+				t.Errorf("focus %v key %q = %v, want ActionDelegateInput", focus, k, got)
+			}
+		}
+	}
+
+	// OverlaySecretDecode modal key matrix (zero ctrl+y copy egress).
+	secretCases := map[string]tui.KeyAction{
+		"ctrl+c": tui.ActionCtrlC,
+		"esc":    tui.ActionOverlayClose,
+		"q":      tui.ActionOverlayClose,
+		"x":      tui.ActionOverlayClose,
+		"space":  tui.ActionSecretToggleReveal,
+		"r":      tui.ActionSecretToggleReveal,
+		"j":      tui.ActionScrollDown,
+		"k":      tui.ActionScrollUp,
+		"pgup":   tui.ActionPageUp,
+		"pgdown": tui.ActionPageDown,
+		"g":      tui.ActionScrollTop,
+		"G":      tui.ActionScrollBottom,
+		"ctrl+y": tui.ActionIgnore,
+		"ctrl+v": tui.ActionIgnore,
+		"S":      tui.ActionIgnore,
+		"B":      tui.ActionIgnore,
+		"F":      tui.ActionIgnore,
+		"D":      tui.ActionIgnore,
+	}
+	for k, want := range secretCases {
+		if got := tui.ResolveKey(tui.OverlaySecretDecode, tui.FocusCanvas, keyMsg(k), km); got != want {
+			t.Errorf("OverlaySecretDecode %q = %v, want %v", k, got, want)
+		}
+	}
+
+	// Verify HelpSections documents S3 keys clearly.
+	var helpJoined strings.Builder
+	for _, sec := range tui.HelpSections(km) {
+		for _, b := range sec.Bindings {
+			h := b.Help()
+			helpJoined.WriteString(h.Key + " " + h.Desc + "\n")
+		}
+	}
+	helpText := helpJoined.String()
+	for _, want := range []string{"n/N", "decode secret", "log follow", "exec", "debug", "port-forward", "ctrl+l", "redraw screen"} {
+		if !strings.Contains(strings.ToLower(helpText), strings.ToLower(want)) {
+			t.Errorf("HelpSections missing %q in:\n%s", want, helpText)
+		}
+	}
+}
+
+func TestCtrlLRedrawKeyMatrixAndModelClearScreen(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+	for _, overlay := range []tui.OverlayKind{tui.OverlayNone, tui.OverlayHelp, tui.OverlayPayload, tui.OverlayColumns, tui.OverlaySecretDecode} {
+		for _, focus := range []tui.FocusMode{tui.FocusCanvas, tui.FocusChat, tui.FocusCommand, tui.FocusFilter} {
+			if got := tui.ResolveKey(overlay, focus, keyMsg("ctrl+l"), km); got != tui.ActionRedraw {
+				t.Errorf("ResolveKey(overlay=%v, focus=%v, ctrl+l) = %v, want ActionRedraw", overlay, focus, got)
+			}
+		}
+	}
+	if got := tui.ResolveOverlayKeyWithSearch(tui.OverlayHelp, keyMsg("ctrl+l"), km, true, true); got != tui.ActionRedraw {
+		t.Errorf("ResolveOverlayKeyWithSearch(ctrl+l) = %v, want ActionRedraw", got)
+	}
+
+	m := tui.NewModel(tui.Options{
+		Dispatcher:  newFakeDispatcher("gke-test", "prod"),
+		InitialView: ":po",
+	})
+	initAndResize(t, m, 120, 36)
+	_, cmd := m.Update(keyMsg("ctrl+l"))
+	if cmd == nil {
+		t.Fatal("expected Ctrl+L to return non-nil Bubble Tea redraw command")
+	}
+	msgs := execCmd(t, cmd)
+	if len(msgs) < 2 {
+		t.Fatalf("expected Ctrl+L redraw batch to emit ClearScreen + RequestWindowSize messages, got %d (%#v)", len(msgs), msgs)
+	}
 }

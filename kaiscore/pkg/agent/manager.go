@@ -20,6 +20,7 @@ import (
 type ModelManagerConfig struct {
 	AIConfig            config.AIConfig
 	MCPConfig           config.MCPConfig
+	LocalExecConfig     config.LocalExecConfig
 	Airgapped           bool
 	APIKeys             map[string]string
 	ContextManager      engine.ContextManager
@@ -27,6 +28,7 @@ type ModelManagerConfig struct {
 	PolicyGate          *policy.Gate
 	Scrubber            *redact.Scrubber
 	ClusterContext      string
+	KubeconfigPath      string
 	SessionDir          string
 	UserSkillsDir       string
 	HTTPClient          *http.Client
@@ -159,6 +161,7 @@ func (m *ModelManager) runtimeConfigForProfile(profileName string) RuntimeConfig
 	return RuntimeConfig{
 		AIConfig:            aiCfg,
 		MCPConfig:           m.cfg.MCPConfig,
+		LocalExecConfig:     m.cfg.LocalExecConfig,
 		Airgapped:           m.cfg.Airgapped,
 		APIKeys:             m.cfg.APIKeys,
 		ContextManager:      m.cfg.ContextManager,
@@ -166,6 +169,7 @@ func (m *ModelManager) runtimeConfigForProfile(profileName string) RuntimeConfig
 		PolicyGate:          m.cfg.PolicyGate,
 		Scrubber:            m.cfg.Scrubber,
 		ClusterContext:      m.cfg.ClusterContext,
+		KubeconfigPath:      m.cfg.KubeconfigPath,
 		SessionDir:          m.cfg.SessionDir,
 		SessionService:      m.sharedSessSvc,
 		UserSkillsDir:       m.cfg.UserSkillsDir,
@@ -647,7 +651,7 @@ func (a *managedDeepAgent) Analyze(ctx context.Context, req engine.DeepAnalysisR
 func (a *managedDeepAgent) CheckModels(ctx context.Context) ([]engine.ModelHealth, error) {
 	rt := a.mgr.currentRT()
 	if rt == nil {
-		return CheckConfiguredModels(ctx, a.mgr.cfg.AIConfig, a.mgr.cfg.Airgapped, a.mgr.cfg.HTTPClient), nil
+		return CheckConfiguredModelsWithKeys(ctx, a.mgr.cfg.AIConfig, a.mgr.cfg.Airgapped, a.mgr.cfg.APIKeys, a.mgr.cfg.HTTPClient), nil
 	}
 	return rt.CheckModels(ctx)
 }

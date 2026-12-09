@@ -61,3 +61,12 @@ linters:
               desc: "Rule 3: only kaiscore/pkg/agent/** may import google.golang.org/adk."
             - pkg: "google.golang.org/genai"
               desc: "Rule 3: only kaiscore/pkg/agent/** may import google.golang.org/genai."
+
+  exclusions:
+    rules:
+      # Test fixtures only: fake credentials in redaction tests (G101), t.TempDir file reads (G304),
+      # and deliberately loose permissions under test (G306). Production code keeps full gosec coverage.
+      - path: _test\.go
+        linters:
+          - gosec
+        text: "G101|G304|G306"

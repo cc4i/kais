@@ -32,6 +32,20 @@ func ExtractLogMetrics(
 	target engine.ResourceRef,
 	windowMinutes float64,
 ) (*engine.LogAnomalyReport, []string, error) {
+	rep, samples, _, err := ExtractLogMetricsWithAI(r, scrubber, target, windowMinutes, 0)
+	return rep, samples, err
+}
+
+// ExtractLogMetricsWithAI streams container logs through Scrubber (including URL credential
+// sanitization) before extracting error rates, latency percentiles, normalized anomaly clusters,
+// bounded redacted samples, and post-scrub AI accelerator fault signals.
+func ExtractLogMetricsWithAI(
+	r io.Reader,
+	scrubber *redact.Scrubber,
+	target engine.ResourceRef,
+	windowMinutes float64,
+	exitCode int32,
+) (*engine.LogAnomalyReport, []string, []engine.AILogSignal, error) {
 	if scrubber == nil {
 		scrubber = redact.DefaultScrubber()
 	}
@@ -40,7 +54,7 @@ func ExtractLogMetrics(
 	}
 	report := &engine.LogAnomalyReport{Target: target}
 	if r == nil {
-		return report, nil, nil
+		return report, nil, nil, nil
 	}
 
 	var latencies []float64
@@ -51,17 +65,18 @@ func ExtractLogMetrics(
 		maxRecentBytes = 8 * 1024
 	)
 	clusterMap := make(map[string]*engine.LogAnomalyCluster)
+	aiAcc := make(map[string]*engine.AILogSignal)
 
 	reader := bufio.NewReaderSize(r, 64*1024)
 	for {
 		rawLine, err := reader.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		trimmed := strings.TrimRight(rawLine, "\r\n")
 		if strings.TrimSpace(trimmed) != "" {
-			// Scrub every line BEFORE extracting samples, recent tail lines, or metrics.
-			line := scrubber.ScrubInlineKV(scrubber.ScrubText(trimmed))
+			// Scrub every line (inline KV + secret patterns + URL userinfo/query) BEFORE classification or samples.
+			line := scrubTextLine(scrubber, trimmed)
 			report.TotalLines++
 			recent = append(recent, line)
 			if len(recent) > maxRecentLines {
@@ -71,6 +86,8 @@ func ExtractLogMetrics(
 			if ms, ok := parseLatencyMs(line); ok {
 				latencies = append(latencies, ms)
 			}
+
+			accumulateScrubbedAILine(aiAcc, line, exitCode, 1)
 
 			if isErrorLine(line) {
 				report.ErrorLines++
@@ -116,11 +133,11 @@ func ExtractLogMetrics(
 		return clusters[i].Signature < clusters[j].Signature
 	})
 	report.Clusters = clusters
-	return report, samples, nil
+	return report, samples, finalizeAILogSignals(aiAcc), nil
 }
 
 func isErrorLine(line string) bool {
-	return reHTTP5xx.MatchString(line) || reErrorWord.MatchString(line)
+	return reHTTP5xx.MatchString(line) || reErrorWord.MatchString(line) || matchesAnyAILogClassifier(line)
 }
 
 func parseLatencyMs(line string) (float64, bool) {

@@ -3,12 +3,188 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
+
+var reANSIResourceDisplay = regexp.MustCompile(`\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])`)
+
+var canonicalResourceDisplayNames = map[string]string{
+	"fqdnnp":                       "FQDNNetworkPolicies",
+	"fqdnnetworkpolicy":            "FQDNNetworkPolicies",
+	"fqdnnetworkpolicies":          "FQDNNetworkPolicies",
+	"netlog":                       "NetworkLoggings",
+	"networklogging":               "NetworkLoggings",
+	"networkloggings":              "NetworkLoggings",
+	"sneg":                         "ServiceNetworkEndpointGroups",
+	"servicenetworkendpointgroup":  "ServiceNetworkEndpointGroups",
+	"servicenetworkendpointgroups": "ServiceNetworkEndpointGroups",
+	"gtw":                          "Gateways",
+	"gateway":                      "Gateways",
+	"gateways":                     "Gateways",
+	"gc":                           "GatewayClasses",
+	"gatewayclass":                 "GatewayClasses",
+	"gatewayclasses":               "GatewayClasses",
+	"httproute":                    "HTTPRoutes",
+	"httproutes":                   "HTTPRoutes",
+	"grpcroute":                    "GRPCRoutes",
+	"grpcroutes":                   "GRPCRoutes",
+	"refgrant":                     "ReferenceGrants",
+	"referencegrant":               "ReferenceGrants",
+	"referencegrants":              "ReferenceGrants",
+	"po":                           "Pods",
+	"pod":                          "Pods",
+	"pods":                         "Pods",
+	"deploy":                       "Deployments",
+	"deployment":                   "Deployments",
+	"deployments":                  "Deployments",
+	"svc":                          "Services",
+	"service":                      "Services",
+	"services":                     "Services",
+	"sts":                          "StatefulSets",
+	"statefulset":                  "StatefulSets",
+	"statefulsets":                 "StatefulSets",
+	"ds":                           "DaemonSets",
+	"daemonset":                    "DaemonSets",
+	"daemonsets":                   "DaemonSets",
+	"rs":                           "ReplicaSets",
+	"replicaset":                   "ReplicaSets",
+	"replicasets":                  "ReplicaSets",
+	"job":                          "Jobs",
+	"jobs":                         "Jobs",
+	"cj":                           "CronJobs",
+	"cronjob":                      "CronJobs",
+	"cronjobs":                     "CronJobs",
+	"ev":                           "Events",
+	"event":                        "Events",
+	"events":                       "Events",
+	"ing":                          "Ingresses",
+	"ingress":                      "Ingresses",
+	"ingresses":                    "Ingresses",
+	"cm":                           "ConfigMaps",
+	"configmap":                    "ConfigMaps",
+	"configmaps":                   "ConfigMaps",
+	"sec":                          "Secrets",
+	"secret":                       "Secrets",
+	"secrets":                      "Secrets",
+	"pdb":                          "PDBs",
+	"poddisruptionbudget":          "PDBs",
+	"poddisruptionbudgets":         "PDBs",
+	"hpa":                          "HPAs",
+	"horizontalpodautoscaler":      "HPAs",
+	"horizontalpodautoscalers":     "HPAs",
+	"ep":                           "Endpoints",
+	"endpoint":                     "Endpoints",
+	"endpoints":                    "Endpoints",
+	"eps":                          "EndpointSlices",
+	"endpointslice":                "EndpointSlices",
+	"endpointslices":               "EndpointSlices",
+	"pvc":                          "PVCs",
+	"persistentvolumeclaim":        "PVCs",
+	"persistentvolumeclaims":       "PVCs",
+	"netpol":                       "NetworkPolicies",
+	"networkpolicy":                "NetworkPolicies",
+	"networkpolicies":              "NetworkPolicies",
+	"no":                           "Nodes",
+	"node":                         "Nodes",
+	"nodes":                        "Nodes",
+	"ns":                           "Namespaces",
+	"namespace":                    "Namespaces",
+	"namespaces":                   "Namespaces",
+	"pv":                           "PersistentVolumes",
+	"persistentvolume":             "PersistentVolumes",
+	"persistentvolumes":            "PersistentVolumes",
+	"crd":                          "CRDs",
+	"customresourcedefinition":     "CRDs",
+	"customresourcedefinitions":    "CRDs",
+	"clusterrole":                  "ClusterRoles",
+	"clusterroles":                 "ClusterRoles",
+	"clusterrolebinding":           "ClusterRoleBindings",
+	"clusterrolebindings":          "ClusterRoleBindings",
+	"sc":                           "StorageClasses",
+	"storageclass":                 "StorageClasses",
+	"storageclasses":               "StorageClasses",
+	"serviceaccount":               "ServiceAccounts",
+	"serviceaccounts":              "ServiceAccounts",
+	"resourcequota":                "ResourceQuotas",
+	"resourcequotas":               "ResourceQuotas",
+	"limitrange":                   "LimitRanges",
+	"limitranges":                  "LimitRanges",
+	"rclaim":                       "ResourceClaims",
+	"resourceclaim":                "ResourceClaims",
+	"resourceclaims":               "ResourceClaims",
+	"rslice":                       "ResourceSlices",
+	"resourceslice":                "ResourceSlices",
+	"resourceslices":               "ResourceSlices",
+	"dclass":                       "DeviceClasses",
+	"deviceclass":                  "DeviceClasses",
+	"deviceclasses":                "DeviceClasses",
+	"cq":                           "ClusterQueues",
+	"clusterqueue":                 "ClusterQueues",
+	"clusterqueues":                "ClusterQueues",
+	"lq":                           "LocalQueues",
+	"localqueue":                   "LocalQueues",
+	"localqueues":                  "LocalQueues",
+	"wl":                           "Workloads",
+	"workload":                     "Workloads",
+	"workloads":                    "Workloads",
+	"provreq":                      "ProvisioningRequests",
+	"provisioningrequest":          "ProvisioningRequests",
+	"provisioningrequests":         "ProvisioningRequests",
+	"jobset":                       "JobSets",
+	"jobsets":                      "JobSets",
+	"lws":                          "LeaderWorkerSets",
+	"leaderworkerset":              "LeaderWorkerSets",
+	"leaderworkersets":             "LeaderWorkerSets",
+	"infpool":                      "InferencePools",
+	"inferencepool":                "InferencePools",
+	"inferencepools":               "InferencePools",
+	"infmodel":                     "InferenceModels",
+	"inferencemodel":               "InferenceModels",
+	"inferencemodels":              "InferenceModels",
+}
+
+// ResourceDisplayName returns the canonical sanitized human-readable display name for gvr
+// (e.g. "Pods", "NetworkPolicies", "HTTPRoutes", or Title-cased CRD plural).
+func ResourceDisplayName(gvr GVR) string {
+	cleaned := reANSIResourceDisplay.ReplaceAllString(gvr.Resource, "")
+	cleaned = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, cleaned)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return "Resources"
+	}
+	lower := strings.ToLower(cleaned)
+	if name, ok := canonicalResourceDisplayNames[lower]; ok {
+		return name
+	}
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	capNext := true
+	for _, r := range cleaned {
+		if r == '-' || r == '_' || r == '.' || r == ' ' {
+			b.WriteRune(r)
+			capNext = true
+			continue
+		}
+		if capNext {
+			b.WriteRune(unicode.ToUpper(r))
+			capNext = false
+		} else {
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
+}
 
 // ResourceTableOptions configures customizable column resolution, metrics, sorting, and scrubbing.
 type ResourceTableOptions struct {
@@ -54,6 +230,9 @@ var clusterScopedResources = map[string]bool{
 	"csinodes":                        true,
 	"runtimeclasses":                  true,
 	"volumeattachments":               true,
+	"deviceclasses":                   true,
+	"resourceslices":                  true,
+	"clusterqueues":                   true,
 }
 
 // IsClusterScopedGVR reports whether gvr names a cluster-scoped Kubernetes resource,
@@ -62,7 +241,7 @@ func IsClusterScopedGVR(gvr GVR) bool {
 	return clusterScopedResources[strings.ToLower(strings.TrimSpace(gvr.Resource))]
 }
 
-// FormatResourceTable renders a resource-aware DynamicTableView using the prebaked 29-kind registry
+// FormatResourceTable renders a resource-aware DynamicTableView using the prebaked 40-kind registry
 // and auto-hides NAMESPACE when all rows share a single namespace or the GVR is cluster-scoped.
 func FormatResourceTable(title string, gvr GVR, docs []ResourceDoc, tier RoutingTier) *ViewSpec {
 	return FormatResourceTableWithOptions(title, gvr, docs, ResourceTableOptions{
@@ -189,8 +368,19 @@ func FormatResourceTableWithOptions(title string, gvr GVR, docs []ResourceDoc, o
 		}
 	}
 
+	scope := ""
+	if !clusterScoped {
+		if allNS {
+			scope = "all"
+		} else {
+			scope = strings.TrimSpace(opts.Namespace)
+		}
+	}
+
 	return &ViewSpec{
 		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModeResourceList,
+		Scope:      scope,
 		Title:      title,
 		Subtitle:   fmt.Sprintf("%s (%d item(s))", gvr.String(), len(rows)),
 		Tier:       opts.Tier,
@@ -473,6 +663,7 @@ func FormatAuditTableWithOptions(activeCtx string, auditRows []AuditSummaryRow, 
 
 	return &ViewSpec{
 		Kind:       ViewDynamicTable,
+		SubMode:    ViewSubModeAudit,
 		Title:      "Audit Log",
 		Subtitle:   subtitle,
 		Tier:       TierLocalFast,
@@ -553,6 +744,9 @@ func parseDynamicCellSortValue(col TableColumn, cell string) sortValue {
 		return sortValue{}
 	}
 	colKey := strings.ToLower(col.Key)
+	if colKey == "age" && strings.EqualFold(trimmed, "static") {
+		return sortValue{}
+	}
 	if colKey == "severity" || colKey == "sev" {
 		switch strings.ToLower(trimmed) {
 		case "critical":

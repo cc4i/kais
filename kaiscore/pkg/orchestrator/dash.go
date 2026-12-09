@@ -19,24 +19,79 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 
 	switch sub {
 	case "sre":
-		rep, err := health.NewRunner(reader, ctxName).Run(ctx, ns)
+		snap := engine.NewSnapshotCacheReader(reader)
+		defer snap.Clear()
+		runner := health.NewRunner(snap, ctxName)
+		var (
+			rep *engine.HealthReport
+			err error
+		)
+		opts := engine.DashSREOptions{IncludeAll: cmd.includeAll}
+		if cmd.includeAll {
+			rep, err = runner.Run(ctx, ns)
+		} else {
+			rep, err = runner.RunRuntime(ctx, ns)
+		}
 		if err != nil {
 			return nil, err
 		}
-		pods, _ := reader.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: ns})
-		view := engine.FormatDashSREView(rep, len(pods), tier0Mode)
+		if !cmd.includeAll && rep != nil {
+			runtimeFindings := make([]engine.Finding, 0, len(rep.Findings))
+			hidden := 0
+			for _, f := range rep.Findings {
+				if engine.EffectiveFindingCategory(f) != engine.FindingCategoryRuntime {
+					hidden++
+					continue
+				}
+				runtimeFindings = append(runtimeFindings, f)
+			}
+			if hidden > 0 {
+				rep.Findings = runtimeFindings
+				rep.Score = health.ComputeScore(rep.Findings)
+				if len(rep.Incidents) > 0 {
+					filteredInc := make([]engine.Incident, 0, len(rep.Incidents))
+					for _, inc := range rep.Incidents {
+						rtIncFindings := make([]engine.Finding, 0, len(inc.Findings))
+						for _, f := range inc.Findings {
+							if engine.EffectiveFindingCategory(f) == engine.FindingCategoryRuntime {
+								rtIncFindings = append(rtIncFindings, f)
+							}
+						}
+						if len(rtIncFindings) > 0 {
+							inc.Findings = rtIncFindings
+							filteredInc = append(filteredInc, inc)
+						}
+					}
+					rep.Incidents = filteredInc
+				}
+				opts.HiddenAdvisories = hidden
+			}
+		}
+		o.scrubHealthReport(rep)
+		pods, _ := snap.List(ctx, engine.GVRPods, engine.ListOptions{Namespace: ns})
+		view := engine.FormatDashSREViewWithOptions(rep, len(pods), opts, tier0Mode)
 		o.cacheFixedSortableView(ctxName, "dash-sre", view)
 		o.syncWorkspaceView(view)
 		return view, nil
 
 	case "compute":
-		rep, err := signals.NewCollector(reader, o.deps.Scrubber).AnalyzeNamespaceCompute(ctx, ns)
+		snap := engine.NewSnapshotCacheReader(reader)
+		defer snap.Clear()
+		rep, err := signals.NewCollector(snap, o.deps.Scrubber).AnalyzeNamespaceCompute(ctx, ns)
 		if err != nil {
 			return nil, err
 		}
 		rows := make([]engine.TableRow, 0, len(rep.Rows))
 		for _, r := range rep.Rows {
 			ref := r.Target
+			cfsVal := fmt.Sprintf("%.1f%%", r.CFSThrottlePct)
+			if r.CFSDataUnavailable {
+				cfsVal = "n/a"
+			}
+			memVal := fmt.Sprintf("%.1f%%", r.MemoryHeadroomPct)
+			if r.MemoryHeadroomUnavailable {
+				memVal = "n/a"
+			}
 			hpaVal := "-"
 			if r.HPAMax > 0 {
 				hpaVal = fmt.Sprintf("%.0f%% (%d/%d)", r.HPASaturationPct, r.HPACurrent, r.HPAMax)
@@ -49,8 +104,8 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 				ID: r.Target.FQN(),
 				Cells: []string{
 					r.Target.FQN(),
-					fmt.Sprintf("%.1f%%", r.CFSThrottlePct),
-					fmt.Sprintf("%.1f%%", r.MemoryHeadroomPct),
+					cfsVal,
+					memVal,
 					fmt.Sprintf("%d", r.OOMCount24h),
 					hpaVal,
 					pdbVal,
@@ -59,23 +114,37 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 				Severity: r.Severity,
 			})
 		}
+		cfsKPI := engine.CockpitKPI{
+			Label:    "AVG CFS THROTTLE",
+			Value:    fmt.Sprintf("%.1f%%", rep.AvgCFSThrottlePct),
+			Detail:   fmt.Sprintf("%d workload(s)", len(rep.Rows)),
+			Pct:      rep.AvgCFSThrottlePct,
+			HasBar:   true,
+			Severity: computeDashSev(rep.AvgCFSThrottlePct >= 50, rep.AvgCFSThrottlePct >= 25),
+		}
+		if rep.CFSDataUnavailable {
+			cfsKPI.Value = "n/a"
+			cfsKPI.Pct = 0
+			cfsKPI.HasBar = false
+			cfsKPI.Severity = engine.SeverityInfo
+		}
+		memKPI := engine.CockpitKPI{
+			Label:    "MIN MEM HEADROOM",
+			Value:    fmt.Sprintf("%.1f%%", rep.MinMemoryHeadroomPct),
+			Detail:   "lowest container",
+			Pct:      100 - rep.MinMemoryHeadroomPct,
+			HasBar:   true,
+			Severity: computeDashSev(rep.MinMemoryHeadroomPct <= 15, rep.MinMemoryHeadroomPct <= 30),
+		}
+		if rep.MemoryHeadroomUnavailable {
+			memKPI.Value = "n/a"
+			memKPI.Pct = 0
+			memKPI.HasBar = false
+			memKPI.Severity = engine.SeverityInfo
+		}
 		kpis := []engine.CockpitKPI{
-			{
-				Label:    "AVG CFS THROTTLE",
-				Value:    fmt.Sprintf("%.1f%%", rep.AvgCFSThrottlePct),
-				Detail:   fmt.Sprintf("%d workload(s)", len(rep.Rows)),
-				Pct:      rep.AvgCFSThrottlePct,
-				HasBar:   true,
-				Severity: computeDashSev(rep.AvgCFSThrottlePct >= 50, rep.AvgCFSThrottlePct >= 25),
-			},
-			{
-				Label:    "MIN MEM HEADROOM",
-				Value:    fmt.Sprintf("%.1f%%", rep.MinMemoryHeadroomPct),
-				Detail:   "lowest container",
-				Pct:      100 - rep.MinMemoryHeadroomPct,
-				HasBar:   true,
-				Severity: computeDashSev(rep.MinMemoryHeadroomPct <= 15, rep.MinMemoryHeadroomPct <= 30),
-			},
+			cfsKPI,
+			memKPI,
 			{
 				Label:    "OOMKILLS (24H)",
 				Value:    fmt.Sprintf("%d", rep.TotalOOM24h),
@@ -91,19 +160,23 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 				Severity: computeDashSev(rep.MaxHPASaturationPct >= 95, rep.MaxHPASaturationPct >= 80),
 			},
 		}
-		view := engine.FormatDashComputeView(ns, rows, kpis, rep.DegradedSources, tier0Mode)
+		accelSig := o.collectDashComputeAccelSignals(ctx, snap, ns)
+		view := engine.FormatDashComputeViewWithAccel(ns, rows, kpis, rep.DegradedSources, accelSig, tier0Mode)
+		o.scrubDashNetView(view)
 		o.syncWorkspaceView(view)
 		return view, nil
 
 	case "topo":
-		g, err := graph.NewBuilder(reader).Build(ctx, ns)
-		if err != nil {
-			return nil, err
-		}
 		var bv *engine.BlastRadiusView
 		var targetRef *engine.ResourceRef
 		if len(cmd.extraTargets) > 0 {
-			subCmd := parsedCommand{verb: "topo", target: cmd.extraTargets[0], bottomUp: cmd.bottomUp}
+			subCmd := parsedCommand{
+				verb:         "topo",
+				target:       cmd.extraTargets[0],
+				bottomUp:     cmd.bottomUp,
+				namespace:    cmd.namespace,
+				hasNamespace: cmd.hasNamespace,
+			}
 			resolved, rawTarget, err := o.resolveTarget(ctx, reader, act, subCmd, ns, "deployments", false)
 			if err != nil {
 				return nil, err
@@ -111,12 +184,21 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 			bareDefault := rawTarget != "" && !strings.Contains(rawTarget, "/")
 			resolved = resolveNamespacedRefIfEmpty(ctx, reader, resolved, bareDefault)
 			targetRef = &resolved
+			// Build the graph in the resolved target's namespace (not the workspace namespace).
+			g, err := graph.NewBuilder(reader).Build(ctx, resolved.Namespace)
+			if err != nil {
+				return nil, err
+			}
 			if cmd.bottomUp {
 				bv = g.BottomUp(resolved)
 			} else {
 				bv = g.TopDown(resolved)
 			}
 		} else {
+			g, err := graph.NewBuilder(reader).Build(ctx, ns)
+			if err != nil {
+				return nil, err
+			}
 			bv = g.Overview(ns)
 			if cmd.bottomUp {
 				bv = g.BottomUp(bv.Root)
@@ -131,7 +213,9 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		return view, nil
 
 	case "net":
-		rep, err := health.NewRunner(reader, ctxName).RunAnalyzers(
+		snap := engine.NewSnapshotCacheReader(reader)
+		defer snap.Clear()
+		rep, g, err := health.NewRunner(snap, ctxName).RunAnalyzersWithGraph(
 			ctx,
 			ns,
 			"networking_policy",
@@ -144,45 +228,79 @@ func (o *Orchestrator) handleDash(ctx context.Context, act engine.Action, cmd pa
 		if err != nil {
 			return nil, err
 		}
-		g, err := graph.NewBuilder(reader).Build(ctx, ns)
-		if err != nil {
-			return nil, err
+		o.scrubHealthReport(rep)
+		if g == nil {
+			g, err = graph.NewBuilder(snap).Build(ctx, ns)
+			if err != nil {
+				return nil, err
+			}
 		}
 		bv := g.NetworkOverview(ns)
 		if cmd.bottomUp {
 			bv = g.BottomUp(bv.Root)
 		}
 
-		sig := o.collectDashNetSignals(ctx, reader, ns, bv)
-		hubbleAvailable := o.detectDashNetHubble(ctx, reader)
+		sig := o.collectDashNetSignals(ctx, snap, ns)
+		hubbleAvailable := o.detectDashNetHubble(ctx, snap)
 		view := engine.FormatDashNetViewWithSignals(rep, bv, sig, hubbleAvailable, tier0Mode)
 		o.scrubDashNetView(view)
 		o.syncWorkspaceView(view)
 		return view, nil
 
+	case "accel", "accelerators":
+		if cmd.wide || cmd.hasCols {
+			return nil, fmt.Errorf("dash accel uses fixed columns and does not support --wide or --cols")
+		}
+		snap := engine.NewSnapshotCacheReader(reader)
+		defer snap.Clear()
+		sig, err := o.collectAcceleratorSignals(ctx, snap, engine.AcceleratorSignalsQuery{
+			Namespace:    ns,
+			IncludeTierB: true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		scrubbed := o.scrubAcceleratorSignals(sig)
+		view := engine.FormatDashAccelView(scrubbed, ns, tier0Mode)
+		o.scrubDashNetView(view)
+		if cmd.hasSort {
+			view = engine.SortDynamicTableView(view, engine.ParseSortSpec(cmd.sortSpec))
+		}
+		o.cacheFixedSortableView(ctxName, "dash-accel", view)
+		o.syncWorkspaceView(view)
+		return view, nil
+
 	default:
-		return nil, fmt.Errorf("unknown dashboard %q (supported: sre, compute, topo, net)", sub)
+		return nil, fmt.Errorf("unknown dashboard %q (supported: sre, compute, topo, net, accel)", sub)
 	}
 }
 
-func (o *Orchestrator) collectDashNetSignals(ctx context.Context, reader engine.ClusterReader, ns string, bv *engine.BlastRadiusView) *engine.NetworkSignals {
-	sigProv, ok := reader.(engine.NetworkTelemetryProvider)
+func (o *Orchestrator) collectDashComputeAccelSignals(ctx context.Context, reader engine.ClusterReader, ns string) *engine.AcceleratorSignals {
+	q := engine.AcceleratorSignalsQuery{
+		Namespace:    ns,
+		IncludeTierB: false, // CO-2: :dash compute MUST stay strictly Tier-A only (0 pods/proxy calls).
+	}
+	if atp, ok := engine.AsAcceleratorTelemetryProvider(reader); ok {
+		sig, err := atp.AcceleratorSignals(ctx, q)
+		if err != nil || sig == nil || !sig.Detected {
+			return nil
+		}
+		return o.scrubAcceleratorSignals(sig)
+	}
+	sig, err := signals.CollectTierAAcceleratorSignals(ctx, reader, o.deps.Scrubber, q)
+	if err != nil || sig == nil || !sig.Detected {
+		return nil
+	}
+	return o.scrubAcceleratorSignals(sig)
+}
+
+func (o *Orchestrator) collectDashNetSignals(ctx context.Context, reader engine.ClusterReader, ns string) *engine.NetworkSignals {
+	sigProv, ok := engine.AsNetworkTelemetryProvider(reader)
 	if !ok {
 		return nil
 	}
-	var nodeNames []string
-	if bv != nil {
-		seen := make(map[string]bool)
-		for _, n := range bv.Nodes {
-			if strings.EqualFold(n.Ref.Resource, "nodes") && strings.TrimSpace(n.Ref.Name) != "" && !seen[n.Ref.Name] {
-				seen[n.Ref.Name] = true
-				nodeNames = append(nodeNames, n.Ref.Name)
-			}
-		}
-	}
 	sig, err := sigProv.NetworkSignals(ctx, engine.NetworkSignalsQuery{
 		Namespace: ns,
-		NodeNames: nodeNames,
 	})
 	if err != nil {
 		sig = &engine.NetworkSignals{
@@ -195,11 +313,11 @@ func (o *Orchestrator) collectDashNetSignals(ctx context.Context, reader engine.
 		return nil
 	}
 	cp := *sig
-	cp.DegradedReason = o.scrubInline(cp.DegradedReason)
+	cp.DegradedReason = scrubFindingText(o.deps.Scrubber, cp.DegradedReason)
 	if len(sig.TopDropReasons) > 0 {
 		cp.TopDropReasons = make([]engine.DropReasonCount, len(sig.TopDropReasons))
 		for i, dr := range sig.TopDropReasons {
-			dr.Reason = o.scrubInline(dr.Reason)
+			dr.Reason = scrubFindingText(o.deps.Scrubber, dr.Reason)
 			cp.TopDropReasons[i] = dr
 		}
 	}
@@ -210,7 +328,7 @@ func (o *Orchestrator) detectDashNetHubble(ctx context.Context, reader engine.Cl
 	if caps, err := reader.Capabilities(ctx); err == nil && caps != nil && caps.HubbleRelay {
 		return true
 	}
-	if hp, ok := reader.(engine.HubbleProbeProvider); ok {
+	if hp, ok := engine.AsHubbleProbeProvider(reader); ok {
 		if okProbe, err := hp.DetectHubbleRelay(ctx); err == nil && okProbe {
 			return true
 		}
@@ -222,10 +340,10 @@ func (o *Orchestrator) scrubDashNetView(view *engine.ViewSpec) {
 	if view == nil {
 		return
 	}
-	view.Subtitle = o.scrubInline(view.Subtitle)
+	view.Subtitle = scrubFindingText(o.deps.Scrubber, view.Subtitle)
 	if view.Cockpit != nil {
 		for i := range view.Cockpit.DegradedSources {
-			view.Cockpit.DegradedSources[i] = o.scrubInline(view.Cockpit.DegradedSources[i])
+			view.Cockpit.DegradedSources[i] = scrubFindingText(o.deps.Scrubber, view.Cockpit.DegradedSources[i])
 		}
 	}
 }

@@ -550,3 +550,43 @@ func TestSanitizeBlocksRedactedPrefixBypassCRDSecretsLargeBinaryDataAndPreserves
 		t.Fatalf("oversized >1 MiB binaryData must fail closed as potential secret: (%v, %v)", has, err)
 	}
 }
+
+func TestBuildUnifiedDiffOrderedSwapAndJSONPatchHandling(t *testing.T) {
+	t.Parallel()
+
+	scrubber := redact.DefaultScrubber()
+	before := "ports:\n  - containerPort: 8080\n    name: http-rpc\n  - containerPort: 8090\n    name: http-metrics\n"
+	after := "ports:\n  - containerPort: 8080\n    name: http-metrics\n  - containerPort: 8090\n    name: http-rpc\n"
+
+	diff := policy.BuildUnifiedDiff(before, after, scrubber)
+	if strings.TrimSpace(diff) == "" {
+		t.Fatal("BuildUnifiedDiff returned empty diff on swapped port names")
+	}
+	if !strings.Contains(diff, "-     name: http-rpc") || !strings.Contains(diff, "+     name: http-rpc") {
+		t.Fatalf("expected ordered swap hunk in diff, got:\n%s", diff)
+	}
+
+	// RFC 6902 JSON Patch RV pinning prepends atomic test op.
+	rawJP := []byte(`[{"op":"add","path":"/spec/template/spec/volumes/-","value":{"name":"audit-cache","emptyDir":{}}}]`)
+	pinned, err := policy.InjectResourceVersion(rawJP, "12345")
+	if err != nil {
+		t.Fatalf("InjectResourceVersion(json patch): %v", err)
+	}
+	if !strings.HasPrefix(string(pinned), `[{"op":"test","path":"/metadata/resourceVersion","value":"12345"},`) {
+		t.Fatalf("unexpected RV-pinned JSON patch: %s", string(pinned))
+	}
+
+	// JSON Patch structural secret check and audit scrubbing.
+	secretJP := []byte(`[{"op":"replace","path":"/data/password","value":"supersecret123"}]`)
+	if has, err := policy.PatchHasStructuralSecret(engine.GVRConfigMaps, secretJP, scrubber); err != nil || !has {
+		t.Fatalf("expected PatchHasStructuralSecret=true for sensitive JSON Patch path, got (%v, %v)", has, err)
+	}
+	cleanJP := []byte(`[{"op":"add","path":"/spec/template/spec/volumes/-","value":{"name":"cache","emptyDir":{}}}]`)
+	if has, err := policy.PatchHasStructuralSecret(engine.GVRDeployments, cleanJP, scrubber); err != nil || has {
+		t.Fatalf("expected clean JSON Patch to pass secret check, got (%v, %v)", has, err)
+	}
+	scrubbedJP := policy.ScrubPatchForAudit(engine.GVRConfigMaps, []byte(`[{"op":"replace","path":"/data/note","value":"token=ghp_1234567890abcdefghij1234567890ab"}]`), scrubber)
+	if strings.Contains(scrubbedJP, "ghp_1234567890") {
+		t.Fatalf("ScrubPatchForAudit leaked secret in JSON patch: %s", scrubbedJP)
+	}
+}

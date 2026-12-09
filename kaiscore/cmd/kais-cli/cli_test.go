@@ -21,8 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
+	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 )
 
@@ -34,6 +36,7 @@ func TestMain(m *testing.M) {
 		"DEVELOPERKNOWLEDGE_API_KEY",
 		"GOOGLE_API_KEY",
 		"GEMINI_API_KEY",
+		"ANTHROPIC_API_KEY",
 	} {
 		_ = os.Unsetenv(key)
 	}
@@ -339,8 +342,8 @@ ai:
 	if err := json.Unmarshal([]byte(outJSON), &healthView); err != nil {
 		t.Fatalf("invalid health JSON: %v\n%s", err, outJSON)
 	}
-	if healthView.Health == nil || len(healthView.Health.Analyzers) != 17 {
-		t.Errorf("expected 17 analyzers in health JSON, got %+v", healthView.Health)
+	if healthView.Health == nil || len(healthView.Health.Analyzers) != 21 {
+		t.Errorf("expected 21 analyzers in health JSON, got %+v", healthView.Health)
 	}
 	if strings.Contains(healthView.Subtitle, "[tier0-local") {
 		t.Errorf("JSON subtitle must not carry rendered routing metadata: %q", healthView.Subtitle)
@@ -1813,7 +1816,7 @@ func (d *dpv2CLIFakeReader) GetFlows(_ context.Context, q engine.FlowQuery) (*en
 	return &engine.FlowSnapshot{Available: false, Source: "unavailable"}, nil
 }
 
-func TestHealthAnalyzers17CountAndCLIJSON(t *testing.T) {
+func TestHealthAnalyzers21CountAndCLIJSON(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
@@ -1838,7 +1841,7 @@ func TestHealthAnalyzers17CountAndCLIJSON(t *testing.T) {
 	h.ctxFactory = func(_, _ string) (engine.ContextManager, error) {
 		return k8s.NewStaticContextManager("prod-gke", k8s.StaticContext{Name: "prod-gke", Cluster: "gke-prod", Reader: rd}), nil
 	}
-	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-h17"), "")
+	cfgDir := writeKaisYAML(t, filepath.Join(h.tmp, "cli-h21"), "")
 
 	outJSON, err := h.run(cfgDir, "health", "-n", "prod", "--format", "json")
 	if err != nil {
@@ -1848,16 +1851,19 @@ func TestHealthAnalyzers17CountAndCLIJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(outJSON), &hv); err != nil {
 		t.Fatalf("unmarshal health JSON: %v", err)
 	}
-	if hv.Health == nil || len(hv.Health.Analyzers) != 17 {
-		t.Fatalf("expected 17 analyzers in health JSON, got %+v", hv.Health)
+	if hv.Health == nil || len(hv.Health.Analyzers) != 21 {
+		t.Fatalf("expected 21 analyzers in health JSON, got %+v", hv.Health)
 	}
 	seen := make(map[string]bool)
 	for _, a := range hv.Health.Analyzers {
 		seen[a.Name] = true
 	}
-	for _, wantName := range []string{"anetd_datapath_health", "fqdn_network_policy_audit", "dpv2_observability_readiness", "dpv2_drop_anomaly"} {
+	for _, wantName := range []string{
+		"anetd_datapath_health", "fqdn_network_policy_audit", "dpv2_observability_readiness", "dpv2_drop_anomaly",
+		"accel_hardware_health", "accel_utilization_waste", "accel_scheduling_queue", "ai_workload_runtime",
+	} {
 		if !seen[wantName] {
-			t.Errorf("health JSON missing DPv2 analyzer %q: %+v", wantName, hv.Health.Analyzers)
+			t.Errorf("health JSON missing analyzer %q: %+v", wantName, hv.Health.Analyzers)
 		}
 	}
 
@@ -1865,8 +1871,8 @@ func TestHealthAnalyzers17CountAndCLIJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("--help failed: %v", err)
 	}
-	if !strings.Contains(outHelp, "17") {
-		t.Errorf("CLI help should advertise 17 health analyzers:\n%s", outHelp)
+	if !strings.Contains(outHelp, "21") {
+		t.Errorf("CLI help should advertise 21 health analyzers:\n%s", outHelp)
 	}
 }
 
@@ -2316,3 +2322,392 @@ ai:
 		t.Fatalf("Open in TUI must never emit unsupported -A flag for kais binary:\n%s", stderrAllNS)
 	}
 }
+
+func TestCLIUpgradeCheckTargetVersionPropagatesNormalizedTargetWithoutDoubleSubtitlePrefix(t *testing.T) {
+	t.Parallel()
+
+	cfgDir := writeKaisYAML(t, t.TempDir(), "apiVersion: kais.io/v1alpha1\n")
+
+	// 1. Valid --target-version 1.35 -> normalized Target v1.35 appearing ONCE (zero double prefix).
+	h := newHarness(t)
+	out, err := h.run(cfgDir, "upgrade-check", "-n", "prod", "--target-version", "1.35", "--format", "json")
+	if err != nil {
+		t.Fatalf("upgrade-check --target-version 1.35 failed: %v\n%s", err, out)
+	}
+	var view engine.ViewSpec
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		t.Fatalf("decode upgrade-check JSON: %v", err)
+	}
+	if strings.Count(view.Subtitle, "Target ") != 1 || !strings.Contains(view.Subtitle, "Target v1.35") {
+		t.Fatalf("upgrade-check Subtitle = %q, want exactly one 'Target v1.35' prefix", view.Subtitle)
+	}
+
+	// 2. Malformed --target-version fails BEFORE calling contextManagerFactory or readerFactory.
+	var clusterCalls atomic.Int32
+	var stdout, stderr bytes.Buffer
+	cmdBad := newRootCmd(cliDeps{
+		stdin:  strings.NewReader(""),
+		stdout: &stdout,
+		stderr: &stderr,
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			clusterCalls.Add(1)
+			return nil, errors.New("must not be called")
+		},
+		readerFactory: func(string, string) (engine.ClusterReader, string, error) {
+			clusterCalls.Add(1)
+			return nil, "", errors.New("must not be called")
+		},
+	})
+	cmdBad.SetArgs([]string{"--config", cfgDir, "upgrade-check", "--target-version", "bad"})
+	if err := cmdBad.Execute(); err == nil || !strings.Contains(err.Error(), `expected "1.XX" or "v1.XX"`) {
+		t.Fatalf("malformed --target-version err = %v, want expected \"1.XX\" or \"v1.XX\"", err)
+	}
+	if clusterCalls.Load() != 0 {
+		t.Fatalf("malformed --target-version made %d cluster calls, want 0", clusterCalls.Load())
+	}
+
+	// 3. Downgrade --target-version 1.33 against v1.34.0 cluster fails cleanly.
+	if _, err := h.run(cfgDir, "upgrade-check", "--target-version", "1.33"); err == nil {
+		t.Fatalf("expected downgrade --target-version 1.33 to fail against v1.34.0 cluster")
+	}
+}
+
+func TestCLIDashAllScopedStrictlyToSREWithZeroClusterCallsOnMismatch(t *testing.T) {
+	t.Parallel()
+
+	cfgDir := writeKaisYAML(t, t.TempDir(), "apiVersion: kais.io/v1alpha1\n")
+
+	for _, kind := range []string{"compute", "topo", "net"} {
+		t.Run("reject_"+kind, func(t *testing.T) {
+			var clusterCalls atomic.Int32
+			cmd := newRootCmd(cliDeps{
+				stdin:  strings.NewReader(""),
+				stdout: io.Discard,
+				stderr: io.Discard,
+				contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+					clusterCalls.Add(1)
+					return nil, errors.New("must not dial")
+				},
+				readerFactory: func(string, string) (engine.ClusterReader, string, error) {
+					clusterCalls.Add(1)
+					return nil, "", errors.New("must not dial")
+				},
+			})
+			cmd.SetArgs([]string{"--config", cfgDir, "dash", kind, "--all"})
+			if err := cmd.Execute(); err == nil {
+				t.Fatalf("expected dash %s --all to fail", kind)
+			}
+			if clusterCalls.Load() != 0 {
+				t.Fatalf("dash %s --all made %d cluster calls, want 0", kind, clusterCalls.Load())
+			}
+		})
+	}
+
+	// dash sre --all succeeds and omits runtime-scope/hidden suffix.
+	h := newHarness(t)
+	outAll, err := h.run(cfgDir, "dash", "sre", "--all", "--format", "json")
+	if err != nil {
+		t.Fatalf("dash sre --all failed: %v\n%s", err, outAll)
+	}
+	var view engine.ViewSpec
+	if err := json.Unmarshal([]byte(outAll), &view); err != nil {
+		t.Fatalf("decode dash sre --all JSON: %v", err)
+	}
+	if strings.Contains(view.Subtitle, "runtime scope") || strings.Contains(view.Subtitle, "hidden") {
+		t.Fatalf("dash sre --all Subtitle = %q, should omit runtime/hidden suffix", view.Subtitle)
+	}
+}
+
+func TestCLIInitDoctorFlagInheritanceFormattingExitCodeAndFakeFactories(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "nonexistent-kubeconfig.yaml"))
+
+	cfgDir := filepath.Join(t.TempDir(), "cli-init-cfg")
+	var out bytes.Buffer
+	cmdInit := newRootCmd(cliDeps{stdin: strings.NewReader(""), stdout: &out, stderr: io.Discard})
+	cmdInit.SetArgs([]string{"--config", cfgDir, "init"})
+	if err := cmdInit.Execute(); err != nil {
+		t.Fatalf("kais-cli init failed: %v", err)
+	}
+	wantLine := fmt.Sprintf("Wrote %s (0600). Export GEMINI_API_KEY or ANTHROPIC_API_KEY and run 'kais doctor'.", filepath.Join(cfgDir, "kais.yaml"))
+	if !strings.Contains(out.String(), wantLine) {
+		t.Fatalf("kais-cli init stdout = %q, want %q", out.String(), wantLine)
+	}
+
+	// doctor with healthy injected fake factory + ollamaProbe on an airgap-clean config dir passes without touching real kubeconfig/Ollama.
+	doctorCfgDir := t.TempDir()
+	var factoryCalls, probeCalls atomic.Int32
+	var docOut bytes.Buffer
+	cmdDoc := newRootCmd(cliDeps{
+		stdin:  strings.NewReader(""),
+		stdout: &docOut,
+		stderr: io.Discard,
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			factoryCalls.Add(1)
+			return k8s.NewStaticContextManager("fake-cli", k8s.StaticContext{Name: "fake-cli", Cluster: "c", Reader: newCLIFixture()}), nil
+		},
+		ollamaProbe: func(context.Context) (string, bool) {
+			probeCalls.Add(1)
+			return "", false
+		},
+	})
+	cmdDoc.SetArgs([]string{"--config", doctorCfgDir, "--airgapped", "--format", "json", "doctor"})
+	if err := cmdDoc.Execute(); err != nil {
+		t.Fatalf("kais-cli doctor failed: %v\n%s", err, docOut.String())
+	}
+	if factoryCalls.Load() != 1 || probeCalls.Load() != 1 {
+		t.Fatalf("factoryCalls=%d probeCalls=%d, want 1 and 1", factoryCalls.Load(), probeCalls.Load())
+	}
+	var rep engine.DoctorReport
+	if err := json.Unmarshal(docOut.Bytes(), &rep); err != nil || len(rep.Checks) != 10 || rep.HasFailures() {
+		t.Fatalf("unexpected healthy CLI doctor report: err=%v rep=%+v", err, rep)
+	}
+
+	// Failing doctor check renders pure JSON stdout first AND returns non-nil error.
+	var failOut bytes.Buffer
+	cmdFail := newRootCmd(cliDeps{
+		stdin:  strings.NewReader(""),
+		stdout: &failOut,
+		stderr: io.Discard,
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return nil, errors.New("fake kubeconfig failure")
+		},
+	})
+	cmdFail.SetArgs([]string{"--config", cfgDir, "--airgapped", "--format", "json", "doctor"})
+	if err := cmdFail.Execute(); err == nil {
+		t.Fatalf("expected non-nil error on failing doctor checks")
+	}
+	var failRep engine.DoctorReport
+	if err := json.Unmarshal(failOut.Bytes(), &failRep); err != nil || !failRep.HasFailures() {
+		t.Fatalf("expected clean JSON stdout with failure on failing doctor: err=%v out=%q", err, failOut.String())
+	}
+}
+
+func TestCLIModelsCheckVsNoCheckAutoBootstrapIsolation(t *testing.T) {
+	cfgDir := t.TempDir()
+	var probeCalls atomic.Int32
+
+	// --check=false must NOT invoke ollamaProbe or auto-bootstrap.
+	var outNoCheck bytes.Buffer
+	cmdNoCheck := newRootCmd(cliDeps{
+		stdin:  strings.NewReader(""),
+		stdout: &outNoCheck,
+		stderr: io.Discard,
+		ollamaProbe: func(context.Context) (string, bool) {
+			probeCalls.Add(1)
+			return "gemma-4-26b-a4b-it", true
+		},
+	})
+	cmdNoCheck.SetArgs([]string{"--config", cfgDir, "--airgapped", "--format", "json", "models", "--check=false"})
+	if err := cmdNoCheck.Execute(); err != nil {
+		t.Fatalf("models --check=false failed: %v", err)
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("models --check=false called ollamaProbe %d times, want 0", probeCalls.Load())
+	}
+	var mhNoCheck []engine.ModelHealth
+	if err := json.Unmarshal(outNoCheck.Bytes(), &mhNoCheck); err != nil || len(mhNoCheck) != 0 {
+		t.Fatalf("models --check=false on empty config should return 0 profiles, got err=%v mh=%+v", err, mhNoCheck)
+	}
+
+	// --check=true invokes ollamaProbe and reports auto-ollama.
+	var outCheck bytes.Buffer
+	cmdCheck := newRootCmd(cliDeps{
+		stdin:  strings.NewReader(""),
+		stdout: &outCheck,
+		stderr: io.Discard,
+		ollamaProbe: func(context.Context) (string, bool) {
+			probeCalls.Add(1)
+			return "gemma-4-26b-a4b-it", true
+		},
+	})
+	cmdCheck.SetArgs([]string{"--config", cfgDir, "--airgapped", "--format", "json", "models", "--check=true"})
+	if err := cmdCheck.Execute(); err != nil {
+		t.Fatalf("models --check=true failed: %v", err)
+	}
+	if probeCalls.Load() != 1 {
+		t.Fatalf("models --check=true called ollamaProbe %d times, want 1", probeCalls.Load())
+	}
+	var mhCheck []engine.ModelHealth
+	if err := json.Unmarshal(outCheck.Bytes(), &mhCheck); err != nil || len(mhCheck) != 1 || mhCheck[0].Profile != "auto-ollama" {
+		t.Fatalf("models --check=true expected auto-ollama profile, got err=%v mh=%+v", err, mhCheck)
+	}
+}
+
+func TestCLIPerfRendersNAInTableAndMarkdownWhenUnavailable(t *testing.T) {
+	t.Parallel()
+
+	view := &engine.ViewSpec{
+		Kind:       engine.ViewPerformanceCanvas,
+		Title:      "Performance: prod/checkout-api",
+		Tier:       engine.TierLocalFast,
+		RouterMode: "tier0-local",
+		Performance: &engine.AppPerformanceReport{
+			Target:                    engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+			CFSDataUnavailable:        true,
+			MemoryHeadroomUnavailable: true,
+		},
+	}
+
+	var tblBuf, mdBuf bytes.Buffer
+	if err := renderViewSpec(&tblBuf, view, "table"); err != nil {
+		t.Fatalf("renderViewSpec table: %v", err)
+	}
+	var sawCFS, sawMem bool
+	for _, line := range strings.Split(tblBuf.String(), "\n") {
+		if strings.HasPrefix(line, "CFS Throttle") {
+			sawCFS = true
+			if !strings.Contains(line, "n/a") || strings.Contains(line, "%") {
+				t.Errorf("CFS Throttle line = %q, want n/a without %%", line)
+			}
+		}
+		if strings.HasPrefix(line, "Memory Headroom") {
+			sawMem = true
+			if !strings.Contains(line, "n/a") || strings.Contains(line, "%") {
+				t.Errorf("Memory Headroom line = %q, want n/a without %%", line)
+			}
+		}
+	}
+	if !sawCFS || !sawMem {
+		t.Errorf("perf table missing CFS Throttle (%v) or Memory Headroom (%v):\n%s", sawCFS, sawMem, tblBuf.String())
+	}
+	if err := renderViewSpec(&mdBuf, view, "md"); err != nil {
+		t.Fatalf("renderViewSpec md: %v", err)
+	}
+	if !strings.Contains(mdBuf.String(), "| CFS Throttle | n/a |") || !strings.Contains(mdBuf.String(), "| Memory Headroom | n/a |") {
+		t.Errorf("perf markdown should render CFS Throttle and Memory Headroom as n/a:\n%s", mdBuf.String())
+	}
+}
+
+// R2-I2 + CLI kind-aware confirmation prompt, --yes -n fail-closed, error non-zero exit,
+// rejected exit 0, and :undo suppression on non-patch kinds.
+func TestCLIConfirmYesNamespaceFailsClosedWhenLocalCommandOmitsNamespace(t *testing.T) {
+	t.Parallel()
+
+	// 1. writeCLIPrompt renders local-command and mcp-call previews cleanly.
+	var cliPromptBuf bytes.Buffer
+	writeCLIPrompt(&cliPromptBuf, &engine.ViewSpec{
+		ConfirmKind: engine.ConfirmKindLocalCommand,
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:             "c-cli-1",
+			Kind:           engine.ConfirmKindLocalCommand,
+			Context:        "gke_proj_us-central1_c1",
+			CommandPreview: "kubectl --context=gke_proj_us-central1_c1 rollout restart deploy/api -n prod",
+			TimeoutSeconds: 15,
+		},
+	})
+	if !strings.Contains(cliPromptBuf.String(), "Pending Local Command Confirmation") || !strings.Contains(cliPromptBuf.String(), "Run local command? [y/N]:") {
+		t.Errorf("unexpected local-command prompt: %q", cliPromptBuf.String())
+	}
+
+	var mcpPromptBuf bytes.Buffer
+	writeCLIPrompt(&mcpPromptBuf, &engine.ViewSpec{
+		ConfirmKind: engine.ConfirmKindMCPCall,
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:          "c-mcp-1",
+			Kind:        engine.ConfirmKindMCPCall,
+			Context:     "gke_proj_us-central1_c1",
+			MCPServer:   "gcp_gke",
+			MCPEndpoint: "https://container.googleapis.com/mcp",
+			MCPTool:     "resize_node_pool",
+			GCPProject:  "proj",
+			ArgsSummary: `{"nodeCount":4}`,
+		},
+	})
+	if !strings.Contains(mcpPromptBuf.String(), "Pending GCP MCP Confirmation: gcp_gke/resize_node_pool") || !strings.Contains(mcpPromptBuf.String(), "Execute GCP MCP tool gcp_gke/resize_node_pool? [y/N]:") {
+		t.Errorf("unexpected mcp-call prompt: %q", mcpPromptBuf.String())
+	}
+
+	// 2. checkConfirmExitError: "error" returns non-nil error; "rejected" (approved=false) returns nil (exit 0).
+	if err := checkConfirmExitError(&engine.ViewSpec{ConfirmKind: engine.ConfirmKindLocalCommand, ConfirmOutcome: "error", AuditID: "aud-e1"}, true); err == nil {
+		t.Errorf("ConfirmOutcome=error must return non-nil exit error")
+	}
+	if err := checkConfirmExitError(&engine.ViewSpec{ConfirmKind: engine.ConfirmKindLocalCommand, ConfirmOutcome: "rejected", AuditID: "aud-r1"}, false); err != nil {
+		t.Errorf("ConfirmOutcome=rejected (approved=false) must exit 0, got %v", err)
+	}
+
+	// 3. viewUndoCommand suppresses :undo on non-patch outcomes while preserving it on patch.
+	if got := viewUndoCommand(&engine.ViewSpec{ConfirmKind: engine.ConfirmKindLocalCommand, ConfirmOutcome: "applied", AuditID: "aud-cli-1"}); got != "" {
+		t.Errorf("local-command must suppress :undo hint, got %q", got)
+	}
+	if got := viewUndoCommand(&engine.ViewSpec{ConfirmKind: engine.ConfirmKindMCPCall, ConfirmOutcome: "applied", AuditID: "aud-mcp-1"}); got != "" {
+		t.Errorf("mcp-call must suppress :undo hint, got %q", got)
+	}
+	if got := viewUndoCommand(&engine.ViewSpec{ConfirmKind: engine.ConfirmKindPatch, ConfirmOutcome: "applied", AuditID: "aud-patch-1"}); got != ":undo aud-patch-1 --dry-run" {
+		t.Errorf("patch undo hint = %q, want :undo aud-patch-1 --dry-run", got)
+	}
+
+	// 4. R2-I2: handleCLIPendingConfirmation with --yes and -n prod MUST fail closed when local-command omitted -n (empty Target.Namespace).
+	var approvedSeen atomic.Bool
+	confirmStub := &cliStubConfirmAgent{
+		onConfirm: func(_ context.Context, _ string, dec engine.ConfirmationDecision) (*engine.DeepAnalysisResult, error) {
+			if dec.Approved {
+				approvedSeen.Store(true)
+			}
+			return &engine.DeepAnalysisResult{
+				ConfirmOutcome: "rejected",
+				AuditID:        "aud-rej-ns",
+				CapturedView: &engine.ViewSpec{
+					Kind:           engine.ViewDiffConfirmation,
+					ConfirmKind:    engine.ConfirmKindLocalCommand,
+					ConfirmOutcome: "rejected",
+					AuditID:        "aud-rej-ns",
+				},
+			}, nil
+		},
+	}
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, nil)
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         newCLIFixture(),
+		DeepAgent:      confirmStub,
+		PolicyGate:     gate,
+		ClusterContext: "gke_proj_us-central1_c1",
+	})
+	var outBuf, errBuf bytes.Buffer
+	pendingNoNS := &engine.ViewSpec{
+		Kind:        engine.ViewDiffConfirmation,
+		ConfirmKind: engine.ConfirmKindLocalCommand,
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:             "conf-no-ns",
+			Kind:           engine.ConfirmKindLocalCommand,
+			Context:        "gke_proj_us-central1_c1",
+			Target:         engine.ResourceRef{Resource: "local-command", Namespace: "", Name: "kubectl"},
+			CommandPreview: "kubectl --context=gke_proj_us-central1_c1 cordon node-1",
+			TimeoutSeconds: 15,
+		},
+	}
+	err := handleCLIPendingConfirmation(
+		context.Background(),
+		orch,
+		cliDeps{stdin: strings.NewReader(""), stdout: &outBuf, stderr: &errBuf},
+		globalFlags{namespace: "prod", format: "table"},
+		"gke_proj_us-central1_c1",
+		pendingNoNS,
+		hitlFlags{yes: true},
+		false,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "does not match requested namespace") {
+		t.Fatalf("R2-I2: --yes -n prod must fail closed when local-command omits namespace, got err=%v", err)
+	}
+	if approvedSeen.Load() {
+		t.Fatalf("R2-I2: handleCLIPendingConfirmation approved out-of-scope local-command!")
+	}
+}
+
+type cliStubConfirmAgent struct {
+	onConfirm func(ctx context.Context, sessionID string, decision engine.ConfirmationDecision) (*engine.DeepAnalysisResult, error)
+}
+
+func (s *cliStubConfirmAgent) Analyze(context.Context, engine.DeepAnalysisRequest, func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
+	return &engine.DeepAnalysisResult{}, nil
+}
+func (s *cliStubConfirmAgent) CheckModels(context.Context) ([]engine.ModelHealth, error) {
+	return nil, nil
+}
+func (s *cliStubConfirmAgent) LastOutboundPayload() string { return "" }
+func (s *cliStubConfirmAgent) Close() error                { return nil }
+func (s *cliStubConfirmAgent) ConfirmPending(ctx context.Context, sessionID string, decision engine.ConfirmationDecision, _ func(engine.StreamDelta)) (*engine.DeepAnalysisResult, error) {
+	return s.onConfirm(ctx, sessionID, decision)
+}
+func (s *cliStubConfirmAgent) InvalidatePending(string) bool                        { return false }
+func (s *cliStubConfirmAgent) InvalidatePendingIfStale(string, uint64, string) bool { return false }

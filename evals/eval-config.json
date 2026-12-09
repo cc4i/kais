@@ -81,7 +81,10 @@
         "kaiscore/skills/crashloop-backoff/SKILL.md",
         "kaiscore/skills/pending-pvc-scheduling/SKILL.md",
         "kaiscore/skills/k8s-upgrade-preflight/SKILL.md",
-        "kaiscore/skills/network-policy-blackhole/SKILL.md"
+        "kaiscore/skills/network-policy-blackhole/SKILL.md",
+        "kaiscore/skills/gpu-xid-nccl-triage/SKILL.md",
+        "kaiscore/skills/gke-tpu-slice-triage/SKILL.md",
+        "kaiscore/skills/llm-inference-latency-triage/SKILL.md"
       ],
       "must_contain": ["name:", "description:"]
     },

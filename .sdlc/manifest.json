@@ -113,7 +113,7 @@
       "ownership": "managed"
     },
     ".sdlc/scripts/check_docs_chain.py": {
-      "sha256": "617f4d14b2ad8866ce735239700758deeb1317be5f45b9e8f350e50f78db77f0",
+      "sha256": "f25ccd7e00c50fcb50304bd96aad97f6598d5b2707771c0ff84491e3acf65d18",
       "ownership": "managed"
     },
     ".sdlc/scripts/mypy_ratchet.py": {

@@ -30,6 +30,26 @@ func renderViewSpec(w io.Writer, view *engine.ViewSpec, format string) error {
 	}
 }
 
+func renderLogStreamChunk(w io.Writer, chunk engine.LogStreamChunk, format string) error {
+	if w == nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "json":
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(chunk)
+	case "", "table", "md", "markdown":
+		if chunk.Line == "" {
+			return nil
+		}
+		_, err := fmt.Fprintln(w, chunk.Line)
+		return err
+	default:
+		return fmt.Errorf("unsupported output format %q (expected table, json, or md)", format)
+	}
+}
+
 // routingMeta renders "[tier | routerMode]" (deduplicated) for human-readable formats only.
 func routingMeta(view *engine.ViewSpec) string {
 	tier, mode := string(view.Tier), strings.TrimSpace(view.RouterMode)
@@ -109,8 +129,8 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		p := view.Performance
 		tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
 		ew.printlnTo(tw, "SIGNAL\tVALUE")
-		ew.printfTo(tw, "CFS Throttle\t%.1f%%\n", p.CFSThrottlePct)
-		ew.printfTo(tw, "Memory Headroom\t%.1f%%\n", p.MemoryHeadroomPct)
+		ew.printfTo(tw, "CFS Throttle\t%s\n", formatPerfPct(p.CFSThrottlePct, p.CFSDataUnavailable))
+		ew.printfTo(tw, "Memory Headroom\t%s\n", formatPerfPct(p.MemoryHeadroomPct, p.MemoryHeadroomUnavailable))
 		ew.printfTo(tw, "OOMKills (24h)\t%d\n", p.OOMCount24h)
 		ew.printfTo(tw, "HPA Saturation\t%d/%d (%.1f%%)\n", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
 		if p.HasPDB {
@@ -120,6 +140,9 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		ew.printfTo(tw, "Ready Endpoints\t%d/%d\n", p.ReadyEndpoints, p.TotalEndpoints)
 		ew.printfTo(tw, "Log Error Rate\t%.2f/min (p50=%.1fms p95=%.1fms p99=%.1fms)\n", p.LogErrorRatePerMin, p.LatencyP50Ms, p.LatencyP95Ms, p.LatencyP99Ms)
 		for _, row := range networkSignalRows(p) {
+			ew.printfTo(tw, "%s\t%s\n", row[0], row[1])
+		}
+		for _, row := range acceleratorSignalRows(p) {
 			ew.printfTo(tw, "%s\t%s\n", row[0], row[1])
 		}
 		ew.flush(tw)
@@ -159,6 +182,30 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 		renderAlignedCLITable(ew, view.Columns, view.Rows, activeSortSpec(view))
 	}
 
+	if pc := view.PendingConfirmation; pc != nil {
+		switch engine.NormalizeConfirmationKind(pc.Kind) {
+		case engine.ConfirmKindLocalCommand:
+			if pc.CommandPreview != "" {
+				ew.printf("Command: %s\n", pc.CommandPreview)
+			}
+			if pc.TimeoutSeconds > 0 {
+				ew.printf("Timeout: %ds\n", pc.TimeoutSeconds)
+			}
+		case engine.ConfirmKindMCPCall:
+			if pc.MCPServer != "" || pc.MCPTool != "" {
+				ew.printf("MCP Tool: %s/%s\n", pc.MCPServer, pc.MCPTool)
+			}
+			if pc.MCPEndpoint != "" {
+				ew.printf("Endpoint: %s\n", pc.MCPEndpoint)
+			}
+			if pc.GCPProject != "" {
+				ew.printf("Project: %s\n", pc.GCPProject)
+			}
+			if pc.ArgsSummary != "" {
+				ew.printf("Arguments:\n%s\n", pc.ArgsSummary)
+			}
+		}
+	}
 	if view.ConfirmOutcome != "" {
 		ew.printf("Outcome: %s\n", view.ConfirmOutcome)
 	}
@@ -212,6 +259,13 @@ func renderViewTable(w io.Writer, view *engine.ViewSpec) error {
 	return ew.err
 }
 
+func formatPerfPct(val float64, unavailable bool) string {
+	if unavailable {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.1f%%", val)
+}
+
 func refList(refs []engine.ResourceRef) string {
 	if len(refs) == 0 {
 		return "-"
@@ -263,6 +317,59 @@ func networkSignalRows(p *engine.AppPerformanceReport) [][2]string {
 	return rows
 }
 
+func acceleratorSignalRows(p *engine.AppPerformanceReport) [][2]string {
+	if p == nil {
+		return nil
+	}
+	var rows [][2]string
+	if sig := p.AcceleratorSignals; sig != nil && sig.Detected {
+		s := sig.Summary
+		fleetVal := fmt.Sprintf("%d/%d requested (cap=%d)", s.TotalRequested, s.TotalAllocatable, s.TotalCapacity)
+		if totalSlices := s.HealthySlices + s.DegradedSlices + s.IncompleteSlices; totalSlices > 0 {
+			fleetVal += fmt.Sprintf(", %d TPU slice(s)", totalSlices)
+			if s.DegradedSlices+s.IncompleteSlices > 0 {
+				fleetVal += fmt.Sprintf(" (%d degraded/inc)", s.DegradedSlices+s.IncompleteSlices)
+			}
+		}
+		rows = append(rows, [2]string{"AI Accelerators", fleetVal})
+
+		utilVal := "n/a"
+		if s.UtilizationAvailable {
+			utilVal = fmt.Sprintf("%.1f%% / %.1f%%", s.AvgComputeUtilPct, s.AvgMemoryUtilPct)
+		}
+		rows = append(rows, [2]string{"Accel Compute / HBM", utilVal})
+
+		if s.ActiveXIDErrors > 0 || s.ECCDoubleBitErrors > 0 || s.ThermalThrottleCount > 0 || s.IncompleteSlices > 0 || s.GangLockWastedDevices > 0 {
+			rows = append(rows, [2]string{"Accel Faults / Waste", fmt.Sprintf("XID=%d ECC=%d Throttle=%d IncSlices=%d GangLock=%d",
+				s.ActiveXIDErrors, s.ECCDoubleBitErrors, s.ThermalThrottleCount, s.IncompleteSlices, s.GangLockWastedDevices)})
+		}
+		var infParts []string
+		for _, inf := range sig.Inference {
+			if !inf.Available {
+				continue
+			}
+			infParts = append(infParts, fmt.Sprintf("%s kv=%.1f%% wait=%d ttft=%.0fms", inf.Runtime, inf.KVCacheUsagePct, inf.RequestsWaiting, inf.TTFTP95Ms))
+			if len(infParts) >= 3 {
+				break
+			}
+		}
+		if len(infParts) > 0 {
+			rows = append(rows, [2]string{"LLM Inference", strings.Join(infParts, "; ")})
+		}
+		if len(sig.DegradedSources) > 0 {
+			rows = append(rows, [2]string{"Accel Degraded", strings.Join(sig.DegradedSources, "; ")})
+		}
+	}
+	if len(p.AILogSignals) > 0 {
+		parts := make([]string, 0, len(p.AILogSignals))
+		for _, ls := range p.AILogSignals {
+			parts = append(parts, fmt.Sprintf("%s(%d)", ls.Category, ls.Count))
+		}
+		rows = append(rows, [2]string{"AI Fault Signatures", strings.Join(parts, ", ")})
+	}
+	return rows
+}
+
 func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 	ew := &errWriter{w: w}
 	ew.printf("# %s\n\n", view.Title)
@@ -294,12 +401,16 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 		p := view.Performance
 		ew.println("| Signal | Value |")
 		ew.println("| :--- | :--- |")
-		ew.printf("| CFS Throttle | %.1f%% |\n", p.CFSThrottlePct)
+		ew.printf("| CFS Throttle | %s |\n", formatPerfPct(p.CFSThrottlePct, p.CFSDataUnavailable))
+		ew.printf("| Memory Headroom | %s |\n", formatPerfPct(p.MemoryHeadroomPct, p.MemoryHeadroomUnavailable))
 		ew.printf("| OOMKills (24h) | %d |\n", p.OOMCount24h)
 		ew.printf("| HPA Saturation | %d/%d (%.1f%%) |\n", p.HPACurrentReplicas, p.HPAMaxReplicas, p.HPASaturationPct)
 		ew.printf("| Probe Failures | readiness=%d, liveness=%d |\n", p.ReadinessFailures, p.LivenessFailures)
 		ew.printf("| Log Error Rate / p95 | %.2f/min / %.1fms |\n", p.LogErrorRatePerMin, p.LatencyP95Ms)
 		for _, row := range networkSignalRows(p) {
+			ew.printf("| %s | %s |\n", row[0], row[1])
+		}
+		for _, row := range acceleratorSignalRows(p) {
 			ew.printf("| %s | %s |\n", row[0], row[1])
 		}
 		ew.println()
@@ -345,6 +456,30 @@ func renderViewMarkdown(w io.Writer, view *engine.ViewSpec) error {
 			ew.printf("| %s |\n", strings.Join(r.Cells, " | "))
 		}
 		ew.println()
+	}
+	if pc := view.PendingConfirmation; pc != nil {
+		switch engine.NormalizeConfirmationKind(pc.Kind) {
+		case engine.ConfirmKindLocalCommand:
+			if pc.CommandPreview != "" {
+				ew.printf("**Command**: `%s`\n\n", pc.CommandPreview)
+			}
+			if pc.TimeoutSeconds > 0 {
+				ew.printf("**Timeout**: `%ds`\n\n", pc.TimeoutSeconds)
+			}
+		case engine.ConfirmKindMCPCall:
+			if pc.MCPServer != "" || pc.MCPTool != "" {
+				ew.printf("**MCP Tool**: `%s/%s`\n\n", pc.MCPServer, pc.MCPTool)
+			}
+			if pc.MCPEndpoint != "" {
+				ew.printf("**Endpoint**: `%s`\n\n", pc.MCPEndpoint)
+			}
+			if pc.GCPProject != "" {
+				ew.printf("**Project**: `%s`\n\n", pc.GCPProject)
+			}
+			if pc.ArgsSummary != "" {
+				ew.printf("**Arguments**:\n```json\n%s\n```\n\n", pc.ArgsSummary)
+			}
+		}
 	}
 	if view.ConfirmOutcome != "" {
 		ew.printf("**Outcome**: `%s`\n\n", view.ConfirmOutcome)
@@ -449,6 +584,12 @@ func viewPDBWarnings(view *engine.ViewSpec) []string {
 
 func viewUndoCommand(view *engine.ViewSpec) string {
 	if view == nil {
+		return ""
+	}
+	if engine.NormalizeConfirmationKind(view.ConfirmKind) != engine.ConfirmKindPatch {
+		return ""
+	}
+	if view.PendingConfirmation != nil && engine.NormalizeConfirmationKind(view.PendingConfirmation.Kind) != engine.ConfirmKindPatch {
 		return ""
 	}
 	for _, ch := range view.Chips {

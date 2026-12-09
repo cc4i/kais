@@ -793,3 +793,182 @@ func TestFormatSkillsViewAndFormatSessionsView(t *testing.T) {
 		t.Errorf("inactive row ACTIVE cell = %q, want empty", sessView.Rows[1].Cells[0])
 	}
 }
+
+func TestS1AdditiveContractsFindingCategoryObservedAtNodeStatsAndDoctor(t *testing.T) {
+	t.Parallel()
+
+	obs := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	if got := engine.EffectiveFindingCategory(engine.Finding{}); got != engine.FindingCategoryRuntime {
+		t.Errorf("EffectiveFindingCategory(empty) = %q, want %q", got, engine.FindingCategoryRuntime)
+	}
+	if got := engine.EffectiveFindingCategory(engine.Finding{Category: engine.FindingCategoryPosture}); got != engine.FindingCategoryPosture {
+		t.Errorf("EffectiveFindingCategory(posture) = %q, want %q", got, engine.FindingCategoryPosture)
+	}
+	if got := engine.EffectiveFindingCategory(engine.Finding{Category: engine.FindingCategoryUpgrade}); got != engine.FindingCategoryUpgrade {
+		t.Errorf("EffectiveFindingCategory(upgrade) = %q, want %q", got, engine.FindingCategoryUpgrade)
+	}
+
+	f := engine.Finding{
+		ID:         "f1",
+		Category:   engine.FindingCategoryRuntime,
+		ObservedAt: &obs,
+	}
+	if f.ObservedAt == nil || !f.ObservedAt.Equal(obs) {
+		t.Fatalf("Finding.ObservedAt = %v, want %v", f.ObservedAt, obs)
+	}
+
+	snap := engine.NodeStatsSnapshot{
+		Timestamp: obs,
+		Available: true,
+		Containers: []engine.ContainerStatsSample{
+			{Namespace: "prod", Pod: "api-1", Container: "app", CFSPeriods: 100, CFSThrottled: 25, CFSThrottlePct: 25.0, WorkingSetBytes: 512 << 20, MemoryLimitBytes: 1 << 30},
+		},
+	}
+	if !snap.Available || len(snap.Containers) != 1 || snap.Containers[0].CFSThrottlePct != 25.0 {
+		t.Fatalf("unexpected NodeStatsSnapshot: %+v", snap)
+	}
+
+	perf := engine.AppPerformanceReport{CFSDataUnavailable: true, MemoryHeadroomUnavailable: true}
+	if !perf.CFSDataUnavailable || !perf.MemoryHeadroomUnavailable {
+		t.Fatalf("unexpected AppPerformanceReport unavailable flags: %+v", perf)
+	}
+
+	dr := engine.DoctorReport{
+		GeneratedAt: obs,
+		Checks: []engine.DoctorCheck{
+			{Name: "config", Status: engine.DoctorStatusPass, Summary: "ok"},
+			{Name: "ai-profiles", Status: engine.DoctorStatusFail, Summary: "401", Hint: "set key"},
+		},
+	}
+	if !dr.HasFailures() {
+		t.Errorf("DoctorReport.HasFailures() = false, want true")
+	}
+	drPass := engine.DoctorReport{
+		Checks: []engine.DoctorCheck{
+			{Name: "config", Status: engine.DoctorStatusPass},
+			{Name: "skills", Status: engine.DoctorStatusWarn},
+			{Name: "dk", Status: engine.DoctorStatusSkip},
+		},
+	}
+	if drPass.HasFailures() {
+		t.Errorf("DoctorReport.HasFailures() on pass/warn/skip = true, want false")
+	}
+}
+
+func TestS2ViewSubModeValidationAndDiscoveredPaletteContracts(t *testing.T) {
+	t.Parallel()
+
+	allValid := []engine.ViewSubMode{
+		engine.ViewSubModeUnspecified,
+		engine.ViewSubModeResourceList,
+		engine.ViewSubModeContextList,
+		engine.ViewSubModeModelList,
+		engine.ViewSubModePolicyList,
+		engine.ViewSubModeSkillList,
+		engine.ViewSubModeSessionList,
+		engine.ViewSubModeDetailYAML,
+		engine.ViewSubModeDescribe,
+		engine.ViewSubModeHealth,
+		engine.ViewSubModeUpgradeCheck,
+		engine.ViewSubModeAudit,
+		engine.ViewSubModeFlows,
+		engine.ViewSubModeDashSRE,
+		engine.ViewSubModeDashCompute,
+		engine.ViewSubModeDashTopo,
+		engine.ViewSubModeDashNet,
+		engine.ViewSubModeBlastRadius,
+		engine.ViewSubModePerf,
+		engine.ViewSubModeLogAnomaly,
+		engine.ViewSubModeDiffConfirm,
+		engine.ViewSubModeDiagnose,
+		engine.ViewSubModeAIResponse,
+	}
+	for _, sm := range allValid {
+		if !sm.Valid() {
+			t.Errorf("ViewSubMode(%q).Valid() = false, want true", sm)
+		}
+		v := engine.ViewSpec{Kind: engine.ViewDynamicTable, SubMode: sm, Title: "Test", Tier: engine.TierLocalFast}
+		if err := v.Validate(); err != nil {
+			t.Errorf("ViewSpec.Validate() failed for valid SubMode %q: %v", sm, err)
+		}
+	}
+
+	if engine.ViewSubMode("unknown-injected-mode").Valid() {
+		t.Errorf("unknown ViewSubMode should be invalid")
+	}
+	badSpec := engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		SubMode: engine.ViewSubMode("unknown-injected-mode"),
+		Title:   "Bad",
+		Tier:    engine.TierLocalFast,
+	}
+	if err := badSpec.Validate(); err == nil || !strings.Contains(err.Error(), "sub-mode") {
+		t.Errorf("ViewSpec.Validate() for unknown SubMode = %v, want error mentioning sub-mode", err)
+	}
+
+	liveDashModes := map[engine.ViewSubMode]bool{
+		engine.ViewSubModeDashSRE:     true,
+		engine.ViewSubModeDashCompute: true,
+		engine.ViewSubModeDashTopo:    true,
+		engine.ViewSubModeDashNet:     true,
+	}
+	for _, sm := range allValid {
+		if got := sm.IsLiveDash(); got != liveDashModes[sm] {
+			t.Errorf("ViewSubMode(%q).IsLiveDash() = %v, want %v", sm, got, liveDashModes[sm])
+		}
+	}
+
+	if engine.MaxDiscoveredPaletteResources != 512 {
+		t.Errorf("MaxDiscoveredPaletteResources = %d, want 512", engine.MaxDiscoveredPaletteResources)
+	}
+
+	target := engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "api"}
+	v := engine.ViewSpec{
+		Kind:    engine.ViewPerformanceCanvas,
+		SubMode: engine.ViewSubModePerf,
+		Target:  &target,
+		Scope:   "prod",
+		Title:   "Performance: prod/api",
+		Tier:    engine.TierLocalFast,
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal ViewSpec: %v", err)
+	}
+	for _, want := range []string{`"subMode":"perf"`, `"scope":"prod"`, `"target":{`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("ViewSpec JSON missing %s: %s", want, string(raw))
+		}
+	}
+
+	pc := engine.PaletteCache{
+		Contexts: []string{"prod-gke"},
+		Resources: []engine.DiscoveredResource{
+			{
+				GVR:        engine.GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"},
+				Kind:       "Certificate",
+				Singular:   "certificate",
+				ShortNames: []string{"cert", "certs"},
+				Namespaced: true,
+			},
+		},
+	}
+	pcRaw, err := json.Marshal(pc)
+	if err != nil {
+		t.Fatalf("marshal PaletteCache: %v", err)
+	}
+	var decoded engine.PaletteCache
+	if err := json.Unmarshal(pcRaw, &decoded); err != nil {
+		t.Fatalf("unmarshal PaletteCache: %v", err)
+	}
+	if len(decoded.Resources) != 1 || decoded.Resources[0].Kind != "Certificate" || !decoded.Resources[0].Namespaced {
+		t.Fatalf("PaletteCache.Resources round-trip mismatch: %+v", decoded.Resources)
+	}
+
+	// Verify DiscoveredResourceProvider interface shape at compile time.
+	var _ engine.DiscoveredResourceProvider = stubDiscoveredProvider{}
+}
+
+type stubDiscoveredProvider struct{}
+
+func (stubDiscoveredProvider) DiscoveredResources() []engine.DiscoveredResource { return nil }

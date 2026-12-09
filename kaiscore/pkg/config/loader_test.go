@@ -1,7 +1,11 @@
 package config_test
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1371,5 +1375,303 @@ mcp:
 	var verr *config.ValidationError
 	if !errors.As(err, &verr) {
 		t.Fatalf("forbidden envFrom err = %T (%v), want *config.ValidationError", err, err)
+	}
+}
+
+func TestAutoBootstrapRespectsAirgapAndExternalEgressIsolation(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	emptyDir := t.TempDir()
+	k9sDir := t.TempDir()
+
+	// 1. Default AutoBootstrap=false remains pure even when GEMINI_API_KEY is exported.
+	t.Setenv("GEMINI_API_KEY", "test-gem-key")
+	cfgPure, err := config.Load(config.LoadOptions{ConfigDir: emptyDir, K9sConfigDir: k9sDir})
+	if err != nil {
+		t.Fatalf("pure Load: %v", err)
+	}
+	if len(cfgPure.AI.Profiles) != 0 || cfgPure.AI.AutoBootstrapped {
+		t.Fatalf("default Load should not auto-bootstrap: profiles=%v auto=%v", cfgPure.AI.Profiles, cfgPure.AI.AutoBootstrapped)
+	}
+
+	// 2. AutoBootstrap=true synthesizes auto-gemini (gemini-3.8-flash) without writing files.
+	cfgGem, err := config.Load(config.LoadOptions{ConfigDir: emptyDir, K9sConfigDir: k9sDir, AutoBootstrap: true})
+	if err != nil {
+		t.Fatalf("auto-gemini Load: %v", err)
+	}
+	if !cfgGem.AI.AutoBootstrapped || cfgGem.AI.System2Profile != "auto-gemini" {
+		t.Fatalf("auto-gemini = %+v", cfgGem.AI)
+	}
+	if p := cfgGem.AI.Profiles["auto-gemini"]; p.Provider != engine.ProviderGemini || p.Model != config.DefaultAutoGeminiModel || p.APIKeyEnv != "GEMINI_API_KEY" {
+		t.Fatalf("unexpected auto-gemini profile: %+v", p)
+	}
+	if _, statErr := os.Stat(filepath.Join(emptyDir, "kais.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("auto-bootstrap must not write kais.yaml on disk, stat err=%v", statErr)
+	}
+
+	// 3. GOOGLE_API_KEY fallback sets APIKeyEnv="GOOGLE_API_KEY".
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "test-google-key")
+	cfgGoog, err := config.Load(config.LoadOptions{ConfigDir: emptyDir, K9sConfigDir: k9sDir, AutoBootstrap: true})
+	if err != nil {
+		t.Fatalf("auto-google Load: %v", err)
+	}
+	if p := cfgGoog.AI.Profiles["auto-gemini"]; p.APIKeyEnv != "GOOGLE_API_KEY" {
+		t.Fatalf("GOOGLE_API_KEY fallback APIKeyEnv = %q, want GOOGLE_API_KEY", p.APIKeyEnv)
+	}
+
+	// 4. ANTHROPIC_API_KEY synthesizes auto-anthropic (claude-sonnet-5).
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "test-anth-key")
+	cfgAnth, err := config.Load(config.LoadOptions{ConfigDir: emptyDir, K9sConfigDir: k9sDir, AutoBootstrap: true})
+	if err != nil {
+		t.Fatalf("auto-anthropic Load: %v", err)
+	}
+	if !cfgAnth.AI.AutoBootstrapped || cfgAnth.AI.System2Profile != "auto-anthropic" {
+		t.Fatalf("auto-anthropic = %+v", cfgAnth.AI)
+	}
+	if p := cfgAnth.AI.Profiles["auto-anthropic"]; p.Provider != engine.ProviderAnthropic || p.Model != config.DefaultAutoAnthropicModel || p.APIKeyEnv != "ANTHROPIC_API_KEY" {
+		t.Fatalf("unexpected auto-anthropic profile: %+v", p)
+	}
+
+	// 5. Effective airgapped (YAML airgapped: true OR CLI --airgapped) blocks cloud synthesis and falls back to OllamaProbe.
+	airDir := t.TempDir()
+	writeKaisYAML(t, airDir, "apiVersion: kais.io/v1alpha1\nairgapped: true\n")
+	t.Setenv("GEMINI_API_KEY", "test-gem-key")
+	cfgAirNoOllama, err := config.Load(config.LoadOptions{
+		ConfigDir:     airDir,
+		K9sConfigDir:  k9sDir,
+		AutoBootstrap: true,
+		OllamaProbe:   func(context.Context) (string, bool) { return "", false },
+	})
+	if err != nil {
+		t.Fatalf("airgap Load: %v", err)
+	}
+	if len(cfgAirNoOllama.AI.Profiles) != 0 || cfgAirNoOllama.AI.AutoBootstrapped {
+		t.Fatalf("airgapped YAML must block cloud env auto-bootstrap: %+v", cfgAirNoOllama.AI)
+	}
+
+	cfgAirOllama, err := config.Load(config.LoadOptions{
+		ConfigDir:     airDir,
+		K9sConfigDir:  k9sDir,
+		AutoBootstrap: true,
+		OllamaProbe:   func(context.Context) (string, bool) { return "gemma-4-26b-a4b-it", true },
+	})
+	if err != nil {
+		t.Fatalf("airgap ollama Load: %v", err)
+	}
+	if !cfgAirOllama.AI.AutoBootstrapped || cfgAirOllama.AI.System2Profile != "auto-ollama" {
+		t.Fatalf("auto-ollama = %+v", cfgAirOllama.AI)
+	}
+	if p := cfgAirOllama.AI.Profiles["auto-ollama"]; p.Provider != engine.ProviderOpenAICompat || p.Model != "gemma-4-26b-a4b-it" || p.BaseURL != "http://127.0.0.1:11434/v1" {
+		t.Fatalf("unexpected auto-ollama profile: %+v", p)
+	}
+}
+
+func TestProbeOllamaTagsEndpointSelectsSortedModelAndRejectsRedirects(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tags" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"models":[{"name":"z-model:latest"},{"name":"alpha-model:7b"}]}`))
+	}))
+	defer srv.Close()
+
+	model, ok := config.ProbeOllamaTagsURL(context.Background(), srv.URL+"/api/tags")
+	if !ok || model != "alpha-model:7b" {
+		t.Fatalf("ProbeOllamaTagsURL = (%q, %v), want (alpha-model:7b, true)", model, ok)
+	}
+
+	// Probe via localhost (which may resolve to both ::1 and 127.0.0.1 while httptest listens on IPv4)
+	// must iterate verified loopback IPs until one connects.
+	parsedSrv, parseErr := url.Parse(srv.URL)
+	if parseErr != nil {
+		t.Fatalf("parse srv.URL: %v", parseErr)
+	}
+	localhostURL := "http://localhost:" + parsedSrv.Port() + "/api/tags"
+	if model, ok := config.ProbeOllamaTagsURL(context.Background(), localhostURL); !ok || model != "alpha-model:7b" {
+		t.Fatalf("ProbeOllamaTagsURL(localhost) = (%q, %v), want (alpha-model:7b, true)", model, ok)
+	}
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/api/tags", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	if model, ok := config.ProbeOllamaTagsURL(context.Background(), redirSrv.URL+"/api/tags"); ok || model != "" {
+		t.Fatalf("ProbeOllamaTagsURL should reject redirects, got (%q, %v)", model, ok)
+	}
+}
+
+func TestWriteStarterConfigRejectsSymlinkTargetAndSymlinkConfigDir(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	written, err := config.WriteStarterConfig(dir, false)
+	if err != nil {
+		t.Fatalf("WriteStarterConfig create: %v", err)
+	}
+	info, err := os.Lstat(written)
+	if err != nil {
+		t.Fatalf("Lstat written: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("written perm = %o, want 0600", info.Mode().Perm())
+	}
+	// Starter config must validate cleanly against embedded v1alpha1 schema.
+	cfg, err := config.Load(config.LoadOptions{ConfigDir: dir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("starter config failed schema validation: %v", err)
+	}
+	if cfg.Policy.DefaultMode != engine.PolicyObserve || len(cfg.AI.Profiles) == 0 {
+		t.Fatalf("unexpected starter config: %+v", cfg)
+	}
+	// Without --force, existing file must fail non-destructively.
+	if _, err := config.WriteStarterConfig(dir, false); err == nil {
+		t.Fatalf("WriteStarterConfig without force should fail when kais.yaml exists")
+	}
+	// With --force, regular file overwrite succeeds atomically.
+	if _, err := config.WriteStarterConfig(dir, true); err != nil {
+		t.Fatalf("WriteStarterConfig with force on regular file: %v", err)
+	}
+
+	// Dangling or live symlink at kais.yaml MUST be rejected both with and without --force.
+	symDir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "victim.yaml")
+	if err := os.Symlink(outside, filepath.Join(symDir, "kais.yaml")); err != nil {
+		t.Fatalf("symlink target: %v", err)
+	}
+	if _, err := config.WriteStarterConfig(symDir, false); err == nil {
+		t.Fatalf("WriteStarterConfig(!force) must reject dangling symlink target")
+	}
+	if _, err := config.WriteStarterConfig(symDir, true); err == nil {
+		t.Fatalf("WriteStarterConfig(force) must reject symlink target")
+	}
+	if _, statErr := os.Stat(outside); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("symlink target leaked file creation to %s", outside)
+	}
+
+	// Leaf config directory that is itself a symlink MUST be rejected.
+	realTargetDir := t.TempDir()
+	linkConfigDir := filepath.Join(t.TempDir(), "linked-config")
+	if err := os.Symlink(realTargetDir, linkConfigDir); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+	if _, err := config.WriteStarterConfig(linkConfigDir, false); err == nil {
+		t.Fatalf("WriteStarterConfig must reject symlink leaf config directory")
+	}
+	if _, err := config.WriteStarterConfig(linkConfigDir, true); err == nil {
+		t.Fatalf("WriteStarterConfig(force) must reject symlink leaf config directory")
+	}
+}
+
+func TestLoadGCPMCPAndLocalExecDefaultsValidationAndReservedNames(t *testing.T) {
+	t.Parallel()
+
+	// Defaults on empty config dir.
+	cfg, err := config.Load(config.LoadOptions{ConfigDir: t.TempDir(), K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if cfg.MCP.GCP.Mode != config.GCPMCPModeAuto {
+		t.Errorf("MCP.GCP.Mode = %q, want %q", cfg.MCP.GCP.Mode, config.GCPMCPModeAuto)
+	}
+	if len(cfg.MCP.GCP.Services) != 4 || cfg.MCP.GCP.TimeoutSeconds != config.DefaultMCPTimeoutSeconds {
+		t.Errorf("unexpected MCP.GCP defaults: %+v", cfg.MCP.GCP)
+	}
+	if !cfg.LocalExec.Enabled || len(cfg.LocalExec.AllowedBinaries) != 6 || cfg.LocalExec.TimeoutSeconds != config.DefaultLocalExecTimeoutSeconds {
+		t.Errorf("unexpected LocalExec defaults: %+v", cfg.LocalExec)
+	}
+
+	// Explicit valid mcp.gcp + localExec + non-reserved user gcp-billing server.
+	dir := t.TempDir()
+	validYAML := `apiVersion: kais.io/v1alpha1
+mcp:
+  gcp:
+    mode: enabled
+    project: my-prod-project-1
+    services:
+      - gke
+      - monitoring
+    timeoutSeconds: 25
+  servers:
+    - name: gcp-billing
+      url: https://cloudbilling.googleapis.com/mcp
+      readOnly: true
+localExec:
+  enabled: false
+  allowedBinaries:
+    - kubectl
+    - helm
+  timeoutSeconds: 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "kais.yaml"), []byte(validYAML), 0o600); err != nil {
+		t.Fatalf("write valid kais.yaml: %v", err)
+	}
+	cfg, err = config.Load(config.LoadOptions{ConfigDir: dir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load valid mcp.gcp/localExec: %v", err)
+	}
+	if cfg.MCP.GCP.Mode != config.GCPMCPModeEnabled || cfg.MCP.GCP.Project != "my-prod-project-1" || cfg.MCP.GCP.TimeoutSeconds != 25 || len(cfg.MCP.GCP.Services) != 2 {
+		t.Errorf("unexpected parsed MCP.GCP: %+v", cfg.MCP.GCP)
+	}
+	if cfg.LocalExec.Enabled || cfg.LocalExec.TimeoutSeconds != 30 || len(cfg.LocalExec.AllowedBinaries) != 2 {
+		t.Errorf("unexpected parsed LocalExec: %+v", cfg.LocalExec)
+	}
+	if len(cfg.MCP.Servers) != 1 || cfg.MCP.Servers[0].Name != "gcp-billing" {
+		t.Errorf("expected non-reserved user server gcp-billing to be allowed, got %+v", cfg.MCP.Servers)
+	}
+
+	// Reserved exact 8 GCP managed connector names must be rejected in mcp.servers.
+	for _, reserved := range []string{
+		"gcp_gke", "gcp-gke", "gcp_monitoring", "gcp-monitoring",
+		"gcp_logging", "gcp-logging", "gcp_compute", "gcp-compute",
+	} {
+		rDir := t.TempDir()
+		raw := "apiVersion: kais.io/v1alpha1\nmcp:\n  servers:\n    - name: " + reserved + "\n      url: https://example.com/mcp\n"
+		if err := os.WriteFile(filepath.Join(rDir, "kais.yaml"), []byte(raw), 0o600); err != nil {
+			t.Fatalf("write %s: %v", reserved, err)
+		}
+		if _, err := config.Load(config.LoadOptions{ConfigDir: rDir, K9sConfigDir: t.TempDir()}); err == nil {
+			t.Errorf("reserved server name %q should fail validation", reserved)
+		}
+	}
+
+	// Invalid enum / project / binary / readOnly=false cases must fail schema validation.
+	invalids := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "invalid mcp.gcp.mode",
+			yaml: "apiVersion: kais.io/v1alpha1\nmcp:\n  gcp:\n    mode: always\n",
+		},
+		{
+			name: "invalid mcp.gcp.project uppercase",
+			yaml: "apiVersion: kais.io/v1alpha1\nmcp:\n  gcp:\n    project: Bad_Project\n",
+		},
+		{
+			name: "invalid localExec binary sh",
+			yaml: "apiVersion: kais.io/v1alpha1\nlocalExec:\n  allowedBinaries: [sh]\n",
+		},
+		{
+			name: "mcp.servers readOnly=false still rejected",
+			yaml: "apiVersion: kais.io/v1alpha1\nmcp:\n  servers:\n    - name: custom-rw\n      url: https://example.com/mcp\n      readOnly: false\n",
+		},
+	}
+	for _, tc := range invalids {
+		t.Run(tc.name, func(t *testing.T) {
+			iDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(iDir, "kais.yaml"), []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("write invalid yaml: %v", err)
+			}
+			if _, err := config.Load(config.LoadOptions{ConfigDir: iDir, K9sConfigDir: t.TempDir()}); err == nil {
+				t.Errorf("%s: expected validation error, got nil", tc.name)
+			}
+		})
 	}
 }

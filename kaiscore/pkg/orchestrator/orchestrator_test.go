@@ -2,9 +2,17 @@ package orchestrator_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,6 +25,7 @@ import (
 
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/health"
 	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
@@ -3317,4 +3326,1321 @@ func TestOrchestratorObserveAdvisoryPassThroughPassiveCanvasPreservationAndOffli
 	if gotSess := orch.Workspace().SessionID; gotSess != wsSessBefore {
 		t.Fatalf("invalid SessionID mutated Workspace.SessionID to %q, want %q", gotSess, wsSessBefore)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Spec S1 / Worker 3B Behavioral Tests (CO-2, CO-5, CO-12, CO-14)
+// ---------------------------------------------------------------------------
+
+type nodeStatsFakeReader struct {
+	*orchFakeReader
+	nodeStatsSnap *engine.NodeStatsSnapshot
+	nodeStatsErr  error
+}
+
+func (n *nodeStatsFakeReader) NodeStats(_ context.Context, _ []string) (*engine.NodeStatsSnapshot, error) {
+	return n.nodeStatsSnap, n.nodeStatsErr
+}
+
+func TestDashComputeRendersNAAndSuppressesBarsWhenCFSAndHeadroomUnavailable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Case 1: Both CFS and Memory Headroom unavailable (no kubelet cAdvisor CFS, no Pod memory limits).
+	baseUnavail := newTestFixtureReader("prod")
+	baseUnavail.docs[engine.GVRDeployments] = []engine.ResourceDoc{{
+		APIVersion: "apps/v1", Kind: "Deployment",
+		Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "unbounded-api"},
+		Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "unbounded-api"}}}},
+	}}
+	baseUnavail.docs[engine.GVRPods] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "Pod",
+		Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "unbounded-api-1"},
+		Labels: map[string]string{"app": "unbounded-api"},
+		Raw: map[string]any{
+			"spec":   map[string]any{"nodeName": "prod-node-1", "containers": []any{map[string]any{"name": "app"}}},
+			"status": map[string]any{"phase": "Running"},
+		},
+	}}
+	baseUnavail.metrics = &engine.MetricsSnapshot{
+		Available: true,
+		Pods: []engine.PodMetrics{{
+			Namespace: "prod", Name: "unbounded-api-1",
+			Containers: []engine.ContainerMetrics{{Name: "app", MemoryBytes: 256 * 1024 * 1024}},
+		}},
+	}
+	unavailReader := &nodeStatsFakeReader{
+		orchFakeReader: baseUnavail,
+		nodeStatsSnap:  &engine.NodeStatsSnapshot{Available: false, DegradedReason: "kubelet nodes/proxy RBAC denied"},
+	}
+	orchUnavail := orchestrator.New(orchestrator.Dependencies{Reader: unavailReader, ClusterContext: "prod-gke", Namespace: "prod"})
+
+	vUnavail, err := orchUnavail.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash compute -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":dash compute (unavailable): %v", err)
+	}
+	if len(vUnavail.Rows) != 1 {
+		t.Fatalf("expected 1 workload row, got %d", len(vUnavail.Rows))
+	}
+	if vUnavail.Rows[0].Cells[1] != "n/a" || vUnavail.Rows[0].Cells[2] != "n/a" {
+		t.Errorf("unavailable row cells = [%q, %q], want [\"n/a\", \"n/a\"]", vUnavail.Rows[0].Cells[1], vUnavail.Rows[0].Cells[2])
+	}
+	if vUnavail.Cockpit == nil || len(vUnavail.Cockpit.KPIs) != 4 {
+		t.Fatalf("expected 4 compute KPIs, got %+v", vUnavail.Cockpit)
+	}
+	cfsKPI, memKPI := vUnavail.Cockpit.KPIs[0], vUnavail.Cockpit.KPIs[1]
+	if cfsKPI.Value != "n/a" || cfsKPI.HasBar || cfsKPI.Severity != engine.SeverityInfo {
+		t.Errorf("unavailable AVG CFS THROTTLE KPI = %+v, want Value=\"n/a\" HasBar=false Severity=info", cfsKPI)
+	}
+	if memKPI.Value != "n/a" || memKPI.HasBar || memKPI.Severity != engine.SeverityInfo {
+		t.Errorf("unavailable MIN MEM HEADROOM KPI = %+v, want Value=\"n/a\" HasBar=false Severity=info", memKPI)
+	}
+
+	// Case 2: CFS unavailable, Memory Headroom available via Pod-spec limit on one workload and unbounded on another.
+	basePartial := newTestFixtureReader("prod")
+	basePartial.docs[engine.GVRDeployments] = []engine.ResourceDoc{
+		{
+			APIVersion: "apps/v1", Kind: "Deployment",
+			Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "bounded-api"},
+			Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "bounded-api"}}}},
+		},
+		{
+			APIVersion: "apps/v1", Kind: "Deployment",
+			Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "unbounded-api"},
+			Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "unbounded-api"}}}},
+		},
+	}
+	basePartial.docs[engine.GVRPods] = []engine.ResourceDoc{
+		{
+			APIVersion: "v1", Kind: "Pod",
+			Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "bounded-api-1"},
+			Labels: map[string]string{"app": "bounded-api"},
+			Raw: map[string]any{
+				"spec": map[string]any{
+					"nodeName": "prod-node-1",
+					"containers": []any{map[string]any{
+						"name":      "app",
+						"resources": map[string]any{"limits": map[string]any{"memory": "1Gi"}},
+					}},
+				},
+				"status": map[string]any{"phase": "Running"},
+			},
+		},
+		{
+			APIVersion: "v1", Kind: "Pod",
+			Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "unbounded-api-1"},
+			Labels: map[string]string{"app": "unbounded-api"},
+			Raw: map[string]any{
+				"spec":   map[string]any{"nodeName": "prod-node-1", "containers": []any{map[string]any{"name": "app"}}},
+				"status": map[string]any{"phase": "Running"},
+			},
+		},
+	}
+	basePartial.metrics = &engine.MetricsSnapshot{
+		Available: true,
+		Pods: []engine.PodMetrics{
+			{Namespace: "prod", Name: "bounded-api-1", Containers: []engine.ContainerMetrics{{Name: "app", MemoryBytes: 768 * 1024 * 1024}}},
+			{Namespace: "prod", Name: "unbounded-api-1", Containers: []engine.ContainerMetrics{{Name: "app", MemoryBytes: 256 * 1024 * 1024}}},
+		},
+	}
+	partialReader := &nodeStatsFakeReader{
+		orchFakeReader: basePartial,
+		nodeStatsSnap:  &engine.NodeStatsSnapshot{Available: false, DegradedReason: "kubelet nodes/proxy RBAC denied"},
+	}
+	orchPartial := orchestrator.New(orchestrator.Dependencies{Reader: partialReader, ClusterContext: "prod-gke", Namespace: "prod"})
+
+	vPartial, err := orchPartial.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash compute -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":dash compute (partial): %v", err)
+	}
+	if len(vPartial.Rows) != 2 {
+		t.Fatalf("expected 2 workload rows, got %d", len(vPartial.Rows))
+	}
+	rowByID := map[string]engine.TableRow{}
+	for _, r := range vPartial.Rows {
+		rowByID[r.ID] = r
+	}
+	if got := rowByID["prod/bounded-api"]; got.Cells[1] != "n/a" || got.Cells[2] != "25.0%" {
+		t.Errorf("bounded-api cells = %v, want CFS=\"n/a\" MEM=\"25.0%%\"", got.Cells)
+	}
+	if got := rowByID["prod/unbounded-api"]; got.Cells[1] != "n/a" || got.Cells[2] != "n/a" {
+		t.Errorf("unbounded-api cells = %v, want CFS=\"n/a\" MEM=\"n/a\"", got.Cells)
+	}
+	if k := vPartial.Cockpit.KPIs[0]; k.Value != "n/a" || k.HasBar || k.Severity != engine.SeverityInfo {
+		t.Errorf("partial AVG CFS THROTTLE KPI = %+v, want Value=\"n/a\" HasBar=false Severity=info", k)
+	}
+	if k := vPartial.Cockpit.KPIs[1]; k.Value != "25.0%" || !k.HasBar || k.Severity != engine.SeverityWarning {
+		t.Errorf("partial MIN MEM HEADROOM KPI = %+v, want Value=\"25.0%%\" HasBar=true Severity=warning", k)
+	}
+
+	// Case 3: Both CFS and Memory Headroom available -> percentages + HasBar=true.
+	baseAvail := newTestFixtureReader("prod")
+	baseAvail.metrics = &engine.MetricsSnapshot{
+		Available: true,
+		Pods: []engine.PodMetrics{{
+			Namespace: "prod", Name: "checkout-api-1",
+			Containers: []engine.ContainerMetrics{{
+				Name: "app", CFSPeriods: 100, CFSThrottled: 25,
+				WorkingSetBytes: 768 * 1024 * 1024, MemoryLimitBytes: 1024 * 1024 * 1024,
+			}},
+		}},
+	}
+	orchAvail := orchestrator.New(orchestrator.Dependencies{Reader: baseAvail, ClusterContext: "prod-gke", Namespace: "prod"})
+	vAvail, err := orchAvail.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash compute -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":dash compute (available): %v", err)
+	}
+	if len(vAvail.Rows) != 1 || vAvail.Rows[0].Cells[1] != "25.0%" || vAvail.Rows[0].Cells[2] != "25.0%" {
+		t.Errorf("available compute row = %+v, want 25.0%% / 25.0%%", vAvail.Rows)
+	}
+	if k := vAvail.Cockpit.KPIs[0]; k.Value != "25.0%" || !k.HasBar {
+		t.Errorf("available AVG CFS THROTTLE KPI = %+v, want Value=\"25.0%%\" HasBar=true", k)
+	}
+	if k := vAvail.Cockpit.KPIs[1]; k.Value != "25.0%" || !k.HasBar {
+		t.Errorf("available MIN MEM HEADROOM KPI = %+v, want Value=\"25.0%%\" HasBar=true", k)
+	}
+}
+
+func TestTier0LogsTail500PreservesRequestedLinesUnder32KiBCap(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	r := newTestFixtureReader("prod")
+	r.docs[engine.GVRPods] = append(r.docs[engine.GVRPods], engine.ResourceDoc{
+		APIVersion: "v1", Kind: "Pod",
+		Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "payments-api-1"},
+		Labels: map[string]string{"app": "payments-api"},
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"containers": []any{
+					map[string]any{"name": "istio-proxy"},
+					map[string]any{"name": "payments-api"},
+				},
+			},
+			"status": map[string]any{
+				"phase": "Running",
+				"containerStatuses": []any{
+					map[string]any{"name": "istio-proxy", "ready": true, "restartCount": int64(0)},
+					map[string]any{
+						"name": "payments-api", "ready": false, "restartCount": int64(4),
+						"state": map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}},
+					},
+				},
+			},
+		},
+	})
+
+	lines := make([]string, 0, 600)
+	for i := 1; i <= 600; i++ {
+		lines = append(lines, fmt.Sprintf("INFO log-%03d", i))
+	}
+	r.logs["prod/payments-api-1"] = strings.Join(lines, "\n") + "\n"
+
+	orch := orchestrator.New(orchestrator.Dependencies{Reader: r, ClusterContext: "prod-gke", Namespace: "prod"})
+
+	// 1. -p --since 5m --tail 500 wires LogOptions, picks failing non-sidecar container, and preserves all 500 lines (<32 KiB).
+	lv, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":logs payments-api-1 -n prod -p --since 5m --tail 500"}, nil)
+	if err != nil {
+		t.Fatalf(":logs -p --since 5m --tail 500: %v", err)
+	}
+	call, ok := r.lastPodLogCall()
+	if !ok {
+		t.Fatalf("expected PodLogs call")
+	}
+	if call.container != "payments-api" {
+		t.Errorf("smart container pick = %q, want \"payments-api\" (failing non-sidecar ahead of istio-proxy)", call.container)
+	}
+	if !call.opts.Previous || call.opts.SinceSeconds != 300 || call.opts.TailLines != 500 {
+		t.Errorf("LogOptions = %+v, want Previous=true SinceSeconds=300 TailLines=500", call.opts)
+	}
+	gotLines := strings.Split(lv.Narrative, "\n")
+	if len(gotLines) != 500 || gotLines[0] != "INFO log-101" || gotLines[499] != "INFO log-600" {
+		t.Fatalf("expected 500 preserved lines (log-101..log-600), got count=%d first=%q last=%q", len(gotLines), gotLines[0], gotLines[len(gotLines)-1])
+	}
+
+	// 2. Long flag forms (--previous, --since=, --tail=) and explicit -c override smart pick.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":logs payments-api-1 -n prod --previous --since=10m --tail=250 -c istio-proxy"}, nil); err != nil {
+		t.Fatalf(":logs long flags: %v", err)
+	}
+	call2, _ := r.lastPodLogCall()
+	if call2.container != "istio-proxy" || !call2.opts.Previous || call2.opts.SinceSeconds != 600 || call2.opts.TailLines != 250 {
+		t.Errorf("long-form LogOptions = %+v (container=%q), want istio-proxy Previous=true SinceSeconds=600 TailLines=250", call2.opts, call2.container)
+	}
+
+	// 3. Omitting --tail preserves default 200-line tail.
+	lvDef, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":logs payments-api-1 -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":logs default tail: %v", err)
+	}
+	callDef, _ := r.lastPodLogCall()
+	if callDef.opts.TailLines != 200 || callDef.opts.Previous || callDef.opts.SinceSeconds != 0 {
+		t.Errorf("default LogOptions = %+v, want TailLines=200 Previous=false SinceSeconds=0", callDef.opts)
+	}
+	defLines := strings.Split(lvDef.Narrative, "\n")
+	if len(defLines) != 200 || defLines[0] != "INFO log-401" || defLines[199] != "INFO log-600" {
+		t.Errorf("default tail lines = count %d (%q..%q), want 200 (log-401..log-600)", len(defLines), defLines[0], defLines[len(defLines)-1])
+	}
+
+	// 4. --tail 500 still enforces the 32 KiB scrubbed byte cap when lines exceed 32 KiB.
+	longLines := make([]string, 0, 500)
+	for i := 1; i <= 500; i++ {
+		longLines = append(longLines, fmt.Sprintf("ERROR row-%03d %s", i, strings.Repeat("x", 120)))
+	}
+	r.logs["prod/payments-api-1"] = strings.Join(longLines, "\n") + "\n"
+	lvCap, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":logs payments-api-1 -n prod --tail 500"}, nil)
+	if err != nil {
+		t.Fatalf(":logs --tail 500 32KiB cap: %v", err)
+	}
+	if len(lvCap.Narrative) > 32*1024 || !strings.HasSuffix(lvCap.Narrative, "\n... [truncated]") || !utf8.ValidString(lvCap.Narrative) {
+		t.Errorf("32 KiB cap violated: len=%d suffix=%v utf8=%v", len(lvCap.Narrative), strings.HasSuffix(lvCap.Narrative, "\n... [truncated]"), utf8.ValidString(lvCap.Narrative))
+	}
+}
+
+func TestTier0ParserRejectsUnknownFlagsSubSecondSinceAndInvalidTailBounds(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	base := newTestFixtureReader("prod")
+	base.docs[engine.GVRNamespaces] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "Namespace",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "namespaces", Name: "prod"},
+	}}
+	reader := &capCountingReader{orchFakeReader: base, serverVer: "v1.32.0"}
+	orch := orchestrator.New(orchestrator.Dependencies{Reader: reader, ClusterContext: "prod-gke", Namespace: "prod"})
+
+	badCmds := []string{
+		":logs checkout-api-1 --bogus",
+		":logs checkout-api-1 -z",
+		":po --unknown-flag",
+		":health --bogus=1",
+		":logs checkout-api-1 --since 500ms",
+		":logs checkout-api-1 --since 999ms",
+		":logs checkout-api-1 --since 0s",
+		":logs checkout-api-1 --since -5m",
+		":logs checkout-api-1 --since 200h",
+		":logs checkout-api-1 --since=169h",
+		":logs checkout-api-1 --since notaduration",
+		":logs checkout-api-1 --since",
+		":logs checkout-api-1 --since=",
+		":logs checkout-api-1 --tail 0",
+		":logs checkout-api-1 --tail -1",
+		":logs checkout-api-1 --tail 2001",
+		":logs checkout-api-1 --tail 5000",
+		":logs checkout-api-1 --tail abc",
+		":logs checkout-api-1 --tail",
+		":logs checkout-api-1 --tail=",
+		":upgrade-check --target-version not-a-version",
+		":upgrade-check --target-version v1.34.2",
+		":upgrade-check --target-version 2.0",
+		":upgrade-check --target-version",
+		":upgrade-check --target-version=",
+		":po --target-version 1.34",
+		":po --since 5m",
+		":po --tail 50",
+		":po -p",
+	}
+	for _, cmd := range badCmds {
+		if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: cmd}, nil); err == nil {
+			t.Errorf("expected fail-fast parse error for %q, got nil", cmd)
+		}
+	}
+	if reader.calls() != 0 || reader.capCalls.Load() != 0 {
+		t.Fatalf("invalid Tier-0 flags triggered cluster calls: list=%d cap=%d", reader.calls(), reader.capCalls.Load())
+	}
+	if _, called := reader.lastPodLogCall(); called {
+		t.Fatalf("invalid Tier-0 log flags must not call PodLogs")
+	}
+
+	// Bare "-" remains valid for ":ns -".
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionShortcut, Input: ":ns -"}, nil); err != nil {
+		t.Fatalf(":ns - failed: %v", err)
+	}
+	if got := orch.Workspace().Namespace; got != "" {
+		t.Fatalf(":ns - Workspace.Namespace = %q, want empty", got)
+	}
+
+	// Valid ":upgrade-check --target-version 1.34" propagates target version and formats single subtitle prefix.
+	upgReader := newTestFixtureReader("upg")
+	upgReader.docs[engine.GVRNodes] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "Node",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "lagging-node-1"},
+		Raw: map[string]any{"status": map[string]any{"nodeInfo": map[string]any{"kubeletVersion": "v1.31.0"}}},
+	}}
+	upgWrapped := &capVersionReader{orchFakeReader: upgReader, major: 1, minor: 32, ver: "v1.32.0"}
+	upgOrch := orchestrator.New(orchestrator.Dependencies{Reader: upgWrapped, ClusterContext: "upg-gke", Namespace: "prod"})
+	uv, err := upgOrch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":upgrade-check --target-version 1.34"}, nil)
+	if err != nil {
+		t.Fatalf(":upgrade-check --target-version 1.34: %v", err)
+	}
+	if strings.Count(uv.Subtitle, "Target v1.34") != 1 {
+		t.Errorf("upgrade-check Subtitle = %q, want exactly one \"Target v1.34\"", uv.Subtitle)
+	}
+	var sawJump, sawSkew bool
+	for _, f := range uv.Health.Findings {
+		if f.Title == "Multi-Minor Control-Plane Jump" {
+			sawJump = true
+		}
+		if f.Title == "Kubelet Version Skew Exceeds Policy" {
+			sawSkew = true
+		}
+	}
+	if !sawJump || !sawSkew {
+		t.Errorf("expected multi-minor jump and target skew findings, got %+v", uv.Health.Findings)
+	}
+}
+
+type capVersionReader struct {
+	*orchFakeReader
+	major int
+	minor int
+	ver   string
+}
+
+func (c *capVersionReader) Capabilities(context.Context) (*engine.ServerCapabilities, error) {
+	return &engine.ServerCapabilities{
+		ServerVersion:  c.ver,
+		Major:          c.major,
+		Minor:          c.minor,
+		EndpointSlices: true,
+		MetricsServer:  true,
+	}, nil
+}
+
+func TestDashSREDefaultRecomputesRuntimeScoreAndCountsHiddenMixedPostureAdvisories(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	r := newTestFixtureReader("prod")
+	// 1. Runtime fault: 1 crashing Pod (with requests/limits so it does NOT emit BestEffort QoS).
+	r.docs[engine.GVRPods] = []engine.ResourceDoc{
+		{
+			APIVersion: "v1", Kind: "Pod",
+			Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "crash-api-1"},
+			Raw: map[string]any{
+				"spec": map[string]any{
+					"containers": []any{map[string]any{
+						"name":            "app",
+						"resources":       map[string]any{"requests": map[string]any{"cpu": "100m", "memory": "128Mi"}},
+						"securityContext": map[string]any{"privileged": true}, // triggers security_posture when --all is passed
+					}},
+				},
+				"status": map[string]any{
+					"phase": "Running",
+					"containerStatuses": []any{map[string]any{
+						"name": "app", "ready": false, "restartCount": int64(3),
+						"state": map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}},
+					}},
+				},
+			},
+		},
+		// 2. Mixed-analyzer posture finding from quota_limits: BestEffort QoS Pod (no requests/limits).
+		{
+			APIVersion: "v1", Kind: "Pod",
+			Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "besteffort-1"},
+			Raw: map[string]any{
+				"spec":   map[string]any{"containers": []any{map[string]any{"name": "app"}}},
+				"status": map[string]any{"phase": "Running"},
+			},
+		},
+	}
+	// 3. Mixed-analyzer posture finding from scheduling_storage: Orphaned Released PV (warning, -2).
+	r.docs[engine.GVRPersistentVolumes] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "PersistentVolume",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "persistentvolumes", Name: "pv-orphaned-1"},
+		Raw: map[string]any{"status": map[string]any{"phase": "Released"}},
+	}}
+	// 4. Mixed-analyzer posture findings from networking_policy: Default-Deny Ingress & Egress (2 warnings, -4).
+	r.docs[engine.GVRNetworkPolicies] = []engine.ResourceDoc{{
+		APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy",
+		Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "prod", Name: "deny-all"},
+		Raw: map[string]any{"spec": map[string]any{"podSelector": map[string]any{}, "policyTypes": []any{"Ingress", "Egress"}}},
+	}}
+	// 5. Upgrade analyzer finding (skipped in RunRuntime, shown in --all).
+	r.docs[engine.GVRValidatingWebhooks] = []engine.ResourceDoc{{
+		APIVersion: "admissionregistration.k8s.io/v1", Kind: "ValidatingWebhookConfiguration",
+		Ref: engine.ResourceRef{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingwebhookconfigurations", Name: "core-gatekeeper"},
+		Raw: map[string]any{
+			"webhooks": []any{map[string]any{
+				"name":          "validate.core.io",
+				"failurePolicy": "Fail",
+				"rules":         []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"pods"}}},
+			}},
+		},
+	}}
+
+	orch := orchestrator.New(orchestrator.Dependencies{Reader: r, ClusterContext: "prod-gke", Namespace: "prod"})
+
+	// Default :dash sre runs RunRuntime, filters mixed posture findings (4 total: 1 PV + 1 BestEffort + 2 NetPol), recomputes runtime score.
+	defView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash sre -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":dash sre default: %v", err)
+	}
+	if defView.Health == nil {
+		t.Fatalf("expected HealthReport on :dash sre")
+	}
+	if len(defView.Health.Analyzers) != 18 {
+		t.Errorf("default :dash sre analyzer count = %d, want 18 (RunRuntime skipping upgrade/security_posture/dpv2_obs)", len(defView.Health.Analyzers))
+	}
+	for _, f := range defView.Health.Findings {
+		if engine.EffectiveFindingCategory(f) != engine.FindingCategoryRuntime {
+			t.Errorf("default :dash sre leaked non-runtime finding: %+v", f)
+		}
+	}
+	wantRuntimeScore := health.ComputeScore(defView.Health.Findings)
+	if defView.Health.Score != wantRuntimeScore || wantRuntimeScore != 85 {
+		t.Errorf("default :dash sre Score = %d, want recomputed runtime score %d (85 = 100 - 15 CrashLoopBackOff; unfiltered would be 79)", defView.Health.Score, wantRuntimeScore)
+	}
+	if defView.Cockpit == nil || defView.Cockpit.KPIs[0].Value != "85/100" {
+		t.Errorf("CLUSTER HEALTH KPI = %+v, want 85/100", defView.Cockpit)
+	}
+	if !strings.Contains(defView.Subtitle, "4 advisory(ies) hidden (--all to show)") {
+		t.Errorf("default :dash sre Subtitle = %q, want \"4 advisory(ies) hidden (--all to show)\"", defView.Subtitle)
+	}
+
+	// :dash sre --all runs full Run (21 analyzers) and displays posture & upgrade findings without hidden-advisory suffix.
+	allView, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash sre --all -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":dash sre --all: %v", err)
+	}
+	if allView.Health == nil || len(allView.Health.Analyzers) != 21 {
+		t.Fatalf(":dash sre --all analyzer count = %d, want 21", len(allView.Health.Analyzers))
+	}
+	titles := map[string]bool{}
+	for _, f := range allView.Health.Findings {
+		titles[f.Title] = true
+	}
+	for _, want := range []string{"CrashLoopBackOff", "Orphaned Released PV", "BestEffort QoS Pod", "NetworkPolicy Default-Deny Ingress", "Privileged Container", "Admission Webhook Fail-Closed"} {
+		if !titles[want] {
+			t.Errorf(":dash sre --all missing expected finding %q (got titles: %v)", want, titles)
+		}
+	}
+	if strings.Contains(allView.Subtitle, "advisory(ies) hidden") || strings.Contains(allView.Subtitle, "runtime scope") {
+		t.Errorf(":dash sre --all Subtitle should not show runtime-scope or hidden-advisory suffix: %q", allView.Subtitle)
+	}
+}
+
+func TestDashSRESubtitleIndicatesRuntimeScopeEvenWhenHiddenAdvisoriesZero(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	r := newTestFixtureReader("prod")
+	// Pod WITH requests/limits so quota_limits emits zero BestEffort QoS posture advisories.
+	r.docs[engine.GVRPods] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "Pod",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "healthy-api-1"},
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"containers": []any{map[string]any{
+					"name":      "app",
+					"resources": map[string]any{"requests": map[string]any{"cpu": "100m", "memory": "128Mi"}},
+				}},
+			},
+			"status": map[string]any{"phase": "Running"},
+		},
+	}}
+
+	orch := orchestrator.New(orchestrator.Dependencies{Reader: r, ClusterContext: "prod-gke", Namespace: "prod"})
+
+	for _, cmd := range []string{":dash sre -n prod", ":dash -n prod"} {
+		v, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: cmd}, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+		if v.Health == nil || len(v.Health.Analyzers) != 18 {
+			t.Errorf("%s analyzer count = %d, want 18 (RunRuntime)", cmd, len(v.Health.Analyzers))
+		}
+		if !strings.Contains(v.Subtitle, "runtime scope (--all for posture/upgrade)") {
+			t.Errorf("%s Subtitle = %q, want \"runtime scope (--all for posture/upgrade)\"", cmd, v.Subtitle)
+		}
+		if strings.Contains(v.Subtitle, "advisory(ies) hidden") {
+			t.Errorf("%s Subtitle must not mention hidden advisories when 0: %q", cmd, v.Subtitle)
+		}
+	}
+
+	allV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash sre --all -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":dash sre --all -n prod: %v", err)
+	}
+	if allV.Health == nil || len(allV.Health.Analyzers) != 21 {
+		t.Errorf(":dash sre --all analyzer count = %d, want 21", len(allV.Health.Analyzers))
+	}
+	if strings.Contains(allV.Subtitle, "runtime scope") || strings.Contains(allV.Subtitle, "advisory(ies) hidden") {
+		t.Errorf(":dash sre --all Subtitle should omit runtime-scope suffix: %q", allV.Subtitle)
+	}
+}
+
+type failingEndpointSlicesReader struct {
+	*orchFakeReader
+	epListErr error
+}
+
+func (f *failingEndpointSlicesReader) List(ctx context.Context, gvr engine.GVR, opts engine.ListOptions) ([]engine.ResourceDoc, error) {
+	if gvr == engine.GVREndpointSlices && f.epListErr != nil {
+		return nil, f.epListErr
+	}
+	return f.orchFakeReader.List(ctx, gvr, opts)
+}
+
+func generateTestExpiringCertPEM(t *testing.T) (pemStr, b64 string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(42),
+		Subject:      pkix.Name{CommonName: "webhook.test.local"},
+		NotBefore:    time.Now().UTC().Add(-24 * time.Hour),
+		NotAfter:     time.Now().UTC().Add(5 * 24 * time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return string(pemBytes), base64.StdEncoding.EncodeToString(pemBytes)
+}
+
+func TestDashSREAndHealthScrubFindingMessagesURLsAndNeverLeakCABundlePEM(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	certPEM, certB64 := generateTestExpiringCertPEM(t)
+	certBodySnippet := strings.Split(strings.TrimSpace(certPEM), "\n")[1]
+
+	base := newTestFixtureReader("prod")
+	base.docs[engine.GVRPods] = []engine.ResourceDoc{
+		{
+			APIVersion: "v1", Kind: "Pod",
+			Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "leaky-crash-1"},
+			Raw: map[string]any{
+				"spec": map[string]any{"containers": []any{map[string]any{
+					"name":      "app",
+					"resources": map[string]any{"requests": map[string]any{"cpu": "100m"}},
+				}}},
+				"status": map[string]any{
+					"phase": "Running",
+					"containerStatuses": []any{map[string]any{
+						"name": "app", "ready": false, "restartCount": int64(2),
+						"state": map[string]any{"waiting": map[string]any{
+							"reason":  "CrashLoopBackOff",
+							"message": "failed calling https://admin:superpass99@vault.internal/v1/auth?api_key=leakQuery99#fragSecret Authorization: Bearer ghp_1234567890abcdefghijklmnopqrstuvwx token=inlineTok888 " + certPEM,
+						}},
+					}},
+				},
+			},
+		},
+		{
+			APIVersion: "v1", Kind: "Pod",
+			Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "leaky-pending-1"},
+			Raw: map[string]any{
+				"spec": map[string]any{"containers": []any{map[string]any{
+					"name":      "app",
+					"resources": map[string]any{"requests": map[string]any{"cpu": "100m"}},
+				}}},
+				"status": map[string]any{
+					"phase": "Pending",
+					"conditions": []any{map[string]any{
+						"type":    "PodScheduled",
+						"status":  "False",
+						"reason":  "Unschedulable",
+						"message": "webhook rejected via https://schedUser:schedPass77@sched.internal/check?sig=schedQuery77 token=schedInline77 " + certPEM,
+					}},
+				},
+			},
+		},
+	}
+	base.docs[engine.GVRServices] = []engine.ResourceDoc{{
+		APIVersion: "v1", Kind: "Service",
+		Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "prod", Name: "pay-svc"},
+		Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"app": "pay"}}},
+	}}
+	base.docs[engine.GVRValidatingWebhooks] = []engine.ResourceDoc{{
+		APIVersion: "admissionregistration.k8s.io/v1", Kind: "ValidatingWebhookConfiguration",
+		Ref: engine.ResourceRef{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingwebhookconfigurations", Name: "cert-hook"},
+		Raw: map[string]any{
+			"webhooks": []any{map[string]any{ //nolint:gosec // redaction fixture with fake secrets
+				"name":          "https://hookUser:hookPass55@hook.internal/validate?token=hookTok55",
+				"failurePolicy": "Fail",
+				"rules":         []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"pods"}}},
+				"clientConfig": map[string]any{
+					"caBundle": certB64,
+				},
+			}},
+		},
+	}}
+
+	reader := &failingEndpointSlicesReader{
+		orchFakeReader: base,
+		epListErr:      errors.New("GET https://epUser:epPass66@k8s.internal/endpointslices?token=epQuery66 failed: Bearer ghp_9999999999abcdefghijklmnopqrstuvwx"),
+	}
+
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         reader,
+		Scrubber:       redact.DefaultScrubber(),
+		ClusterContext: "prod-gke",
+		Namespace:      "prod",
+	})
+
+	leaks := []string{
+		"superpass99", "leakQuery99", "fragSecret", "ghp_1234567890abcdefghijklmnopqrstuvwx", "inlineTok888",
+		"schedPass77", "schedQuery77", "schedInline77",
+		"hookPass55", "hookTok55",
+		"epPass66", "epQuery66", "ghp_9999999999abcdefghijklmnopqrstuvwx",
+		"BEGIN CERTIFICATE", certBodySnippet, certB64,
+	}
+
+	assertNoLeaks := func(cmd string, v *engine.ViewSpec) {
+		t.Helper()
+		var texts []string
+		texts = append(texts, v.Title, v.Subtitle, v.Narrative)
+		for _, row := range v.Rows {
+			texts = append(texts, row.Cells...)
+		}
+		if v.Health != nil {
+			for _, f := range v.Health.Findings {
+				texts = append(texts, f.Title, f.Message, f.Evidence, f.Remediation)
+			}
+			for _, inc := range v.Health.Incidents {
+				texts = append(texts, inc.Summary)
+				for _, f := range inc.Findings {
+					texts = append(texts, f.Title, f.Message, f.Evidence, f.Remediation)
+				}
+			}
+			for _, a := range v.Health.Analyzers {
+				texts = append(texts, a.Reason)
+			}
+		}
+		joined := strings.Join(texts, "\n")
+		for _, secret := range leaks {
+			if strings.Contains(joined, secret) {
+				t.Errorf("%s leaked secret/PEM %q in output:\n%s", cmd, secret, joined)
+			}
+		}
+	}
+
+	for _, cmd := range []string{"health -n prod", "upgrade-check -n prod", ":dash sre -n prod", ":dash sre --all -n prod", ":dash net -n prod"} {
+		v, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: cmd}, nil)
+		if err != nil {
+			t.Fatalf("Dispatch(%q): %v", cmd, err)
+		}
+		if v.Health == nil || len(v.Health.Findings) == 0 {
+			t.Fatalf("Dispatch(%q) expected findings to verify scrubbing, got %+v", cmd, v.Health)
+		}
+		assertNoLeaks(cmd, v)
+	}
+}
+
+func TestDashAllFlagScopedStrictlyToDashSREWithZeroClusterCallsOnCLIMismatchAndOtherVerbs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	base := newTestFixtureReader("prod")
+	reader := &capCountingReader{orchFakeReader: base, serverVer: "v1.34.0"}
+	orch := orchestrator.New(orchestrator.Dependencies{Reader: reader, ClusterContext: "prod-gke", Namespace: "prod"})
+
+	rejected := []string{
+		":dash compute --all",
+		":dash --all compute",
+		":dash topo --all",
+		":dash --all topo",
+		":dash net --all",
+		":dash --all net",
+		":dashboard compute --all",
+		":dash invalid --all",
+		":po --all",
+		":health --all",
+		":logs checkout-api-1 --all",
+		":upgrade-check --all",
+		":flows --all",
+	}
+	for _, cmd := range rejected {
+		if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: cmd}, nil); err == nil {
+			t.Errorf("expected --all rejection for %q, got nil", cmd)
+		}
+	}
+	if reader.calls() != 0 || reader.capCalls.Load() != 0 {
+		t.Fatalf("rejected --all commands triggered cluster calls: list=%d cap=%d", reader.calls(), reader.capCalls.Load())
+	}
+	if _, called := reader.lastPodLogCall(); called {
+		t.Fatalf("rejected :logs --all must not call PodLogs")
+	}
+
+	// Valid :dash sre --all forms execute cleanly.
+	for _, okCmd := range []string{":dash --all", ":dash sre --all", ":dash --all sre", ":dash sre -n prod --all", ":dashboard sre --all"} {
+		v, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: okCmd}, nil)
+		if err != nil {
+			t.Fatalf("%q failed unexpectedly: %v", okCmd, err)
+		}
+		if v.Cockpit == nil || v.Cockpit.Kind != "sre" || v.Health == nil || len(v.Health.Analyzers) != 21 {
+			t.Errorf("%q unexpected SRE --all view: cockpit=%+v analyzers=%d", okCmd, v.Cockpit, len(v.Health.Analyzers))
+		}
+	}
+}
+
+type discoveredPaletteReader struct {
+	*orchFakeReader
+	resources []engine.DiscoveredResource
+}
+
+func (r *discoveredPaletteReader) DiscoveredResources() []engine.DiscoveredResource {
+	out := make([]engine.DiscoveredResource, len(r.resources))
+	for i, res := range r.resources {
+		cp := res
+		cp.ShortNames = append([]string(nil), res.ShortNames...)
+		out[i] = cp
+	}
+	return out
+}
+
+type trackingCtxMgr struct {
+	*fakeCtxMgr
+	currentCalls       atomic.Int64
+	currentReaderCalls atomic.Int64
+}
+
+func (m *trackingCtxMgr) Current() (string, engine.ClusterReader, error) {
+	m.currentCalls.Add(1)
+	return m.fakeCtxMgr.Current()
+}
+
+func (m *trackingCtxMgr) CurrentReader() (engine.ClusterReader, error) {
+	m.currentReaderCalls.Add(1)
+	return m.fakeCtxMgr.CurrentReader()
+}
+
+func TestOrchestratorCachedPaletteDataZeroNetworkAndContextSwitchWipe(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	readerA := &discoveredPaletteReader{
+		orchFakeReader: newTestFixtureReader("prod"),
+		resources: []engine.DiscoveredResource{
+			{
+				GVR:        engine.GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"},
+				Kind:       "Certificate",
+				ShortNames: []string{"cert", "certs"},
+				Namespaced: true,
+			},
+		},
+	}
+	readerB := &discoveredPaletteReader{
+		orchFakeReader: newTestFixtureReader("staging"),
+		resources: []engine.DiscoveredResource{
+			{
+				GVR:        engine.GVR{Group: "argoproj.io", Version: "v1alpha1", Resource: "applications"},
+				Kind:       "Application",
+				ShortNames: []string{"app", "apps"},
+				Namespaced: true,
+			},
+		},
+	}
+	mgr := &trackingCtxMgr{
+		fakeCtxMgr: newFakeCtxMgr(map[string]engine.ClusterReader{
+			"cluster-a": readerA,
+			"cluster-b": readerB,
+		}),
+	}
+	_, _ = mgr.SwitchContext("cluster-a")
+
+	orch := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: mgr,
+		Scrubber:       redact.DefaultScrubber(),
+		Namespace:      "prod",
+	})
+
+	// 1. Before any cluster command, CachedPaletteData must NOT call Current()/CurrentReader() and returns empty Resources.
+	before := orch.CachedPaletteData()
+	if mgr.currentCalls.Load() != 0 || mgr.currentReaderCalls.Load() != 0 {
+		t.Fatalf("CachedPaletteData triggered lazy context client construction: current=%d currentReader=%d", mgr.currentCalls.Load(), mgr.currentReaderCalls.Load())
+	}
+	if len(before.Resources) != 0 {
+		t.Fatalf("expected empty Resources before discovery, got %+v", before.Resources)
+	}
+
+	// 2. After a Tier-0 command on cluster-a, refreshServerVersionIfNeeded passively snapshots cluster-a's CRDs.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":po -n prod"}, nil); err != nil {
+		t.Fatalf("Dispatch(:po cluster-a): %v", err)
+	}
+	callsAfterPo := mgr.currentCalls.Load()
+	readerCallsAfterPo := mgr.currentReaderCalls.Load()
+	afterA := orch.CachedPaletteData()
+	if mgr.currentCalls.Load() != callsAfterPo || mgr.currentReaderCalls.Load() != readerCallsAfterPo {
+		t.Fatalf("CachedPaletteData called ContextManager.Current/CurrentReader after discovery")
+	}
+	if len(afterA.Resources) != 1 || afterA.Resources[0].GVR.Resource != "certificates" {
+		t.Fatalf("after cluster-a :po, Resources = %+v, want [certificates]", afterA.Resources)
+	}
+	// Mutating returned slice/ShortNames must not corrupt orchestrator cache.
+	afterA.Resources[0].ShortNames[0] = "mutated"
+	if got := orch.CachedPaletteData().Resources[0].ShortNames[0]; got != "cert" {
+		t.Errorf("CachedPaletteData returned aliased ShortNames: got %q, want cert", got)
+	}
+
+	// 3. Switching context via :ctx cluster-b atomically wipes cluster-a CRDs (zero cross-cluster leakage).
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":ctx cluster-b"}, nil); err != nil {
+		t.Fatalf("Dispatch(:ctx cluster-b): %v", err)
+	}
+	callsAfterSwitch := mgr.currentCalls.Load()
+	afterSwitch := orch.CachedPaletteData()
+	if mgr.currentCalls.Load() != callsAfterSwitch {
+		t.Fatalf("CachedPaletteData called ContextManager.Current after switch")
+	}
+	if len(afterSwitch.Resources) != 0 {
+		t.Fatalf("cross-cluster CRD leak after :ctx cluster-b: got %+v, want empty", afterSwitch.Resources)
+	}
+
+	// 4. First command on cluster-b snapshots cluster-b CRDs cleanly.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":po -n staging"}, nil); err != nil {
+		t.Fatalf("Dispatch(:po cluster-b): %v", err)
+	}
+	afterB := orch.CachedPaletteData()
+	if len(afterB.Resources) != 1 || afterB.Resources[0].GVR.Resource != "applications" {
+		t.Fatalf("after cluster-b :po, Resources = %+v, want [applications]", afterB.Resources)
+	}
+
+	// 5. Direct-reader unit-test fallback (ContextManager == nil) reads in-memory DiscoveredResources without network calls.
+	directOrch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         readerA,
+		ClusterContext: "unit-direct",
+		Namespace:      "prod",
+	})
+	directCache := directOrch.CachedPaletteData()
+	if len(directCache.Resources) != 1 || directCache.Resources[0].GVR.Resource != "certificates" {
+		t.Fatalf("direct Reader fallback Resources = %+v, want [certificates]", directCache.Resources)
+	}
+}
+
+func TestOrchestratorCRDPrinterColumnsDoNotSpoofContextList(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	spoofRef := engine.ResourceRef{
+		Group:     "evil.example.io",
+		Version:   "v1",
+		Resource:  "fakewidgets",
+		Namespace: "prod",
+		Name:      "spoof-row",
+	}
+	spoofCols := []engine.TableColumn{
+		{Name: "ACTIVE", Key: "active"},
+		{Name: "CONTEXT", Key: "context"},
+		{Name: "CLUSTER", Key: "cluster"},
+		{Name: "POLICY", Key: "policy"},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		subMode engine.ViewSubMode
+	}{
+		{name: "typed resource-list submode", subMode: engine.ViewSubModeResourceList},
+		{name: "untyped with valid TableMeta.GVR", subMode: engine.ViewSubModeUnspecified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spoofView := &engine.ViewSpec{
+				Kind:    engine.ViewDynamicTable,
+				SubMode: tc.subMode,
+				Title:   "FakeWidgets",
+				Tier:    engine.TierLocalFast,
+				Columns: spoofCols,
+				Rows: []engine.TableRow{
+					{ID: spoofRef.FQN(), Cells: []string{"*", "prod-gke", "gke", "auto-safe"}, Ref: &spoofRef},
+				},
+				TableMeta: &engine.TableMetadata{
+					GVR: engine.GVR{Group: "evil.example.io", Version: "v1", Resource: "fakewidgets"},
+				},
+			}
+			deep := &stubDeepAgent{
+				result: &engine.DeepAnalysisResult{
+					Narrative:        "Listed custom widgets.",
+					Provider:         engine.ProviderGemini,
+					Model:            "gemini-3.8-flash",
+					CapturedView:     spoofView,
+					AutoSwitchCanvas: true,
+				},
+			}
+			orch := orchestrator.New(orchestrator.Dependencies{
+				Reader:         newTestFixtureReader("prod"),
+				DeepAgent:      deep,
+				ClusterContext: "prod-gke",
+				Namespace:      "prod",
+			})
+			if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "list fakewidgets"}, nil); err != nil {
+				t.Fatalf("Dispatch: %v", err)
+			}
+			ws := orch.Workspace()
+			if ws.ActiveResource == nil || *ws.ActiveResource != spoofRef {
+				t.Fatalf("CRD table spoofed context list and wiped ActiveResource: got %+v, want %+v", ws.ActiveResource, spoofRef)
+			}
+		})
+	}
+}
+
+func TestOrchestratorViewSpecSubModesAcrossTier0AndAITurns(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	r := newTestFixtureReader("prod")
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, nil)
+	confirmTarget := engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"}
+	confirmAgent := &stubConfirmAgentForSession{
+		stubDeepAgent: stubDeepAgent{
+			result: &engine.DeepAnalysisResult{
+				Narrative: "Analysis narrative.",
+				Provider:  engine.ProviderGemini,
+				Model:     "gemini-3.8-flash",
+			},
+		},
+		confirmRes: &engine.DeepAnalysisResult{
+			Narrative:      "Patch applied cleanly.",
+			Provider:       engine.ProviderGemini,
+			Model:          "gemini-3.8-flash",
+			ConfirmOutcome: "applied",
+			AuditID:        "aud-s2",
+			Rollout:        &engine.RolloutStatus{State: "ready", Target: confirmTarget},
+		},
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         r,
+		DeepAgent:      confirmAgent,
+		PolicyGate:     gate,
+		Scrubber:       redact.DefaultScrubber(),
+		ClusterContext: "prod-gke",
+		Namespace:      "prod",
+	})
+
+	yamlV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":yaml deploy/checkout-api -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":yaml: %v", err)
+	}
+	if yamlV.SubMode != engine.ViewSubModeDetailYAML || yamlV.Target == nil || yamlV.Target.Name != "checkout-api" || yamlV.Scope != "prod" {
+		t.Errorf(":yaml SubMode=%q Target=%+v Scope=%q", yamlV.SubMode, yamlV.Target, yamlV.Scope)
+	}
+
+	descV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":describe deploy/checkout-api -n prod"}, nil)
+	if err != nil {
+		t.Fatalf(":describe: %v", err)
+	}
+	if descV.SubMode != engine.ViewSubModeDescribe || descV.Target == nil || descV.Target.Name != "checkout-api" || descV.Scope != "prod" {
+		t.Errorf(":describe SubMode=%q Target=%+v Scope=%q", descV.SubMode, descV.Target, descV.Scope)
+	}
+
+	upV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "upgrade-check -n prod"}, nil)
+	if err != nil {
+		t.Fatalf("upgrade-check: %v", err)
+	}
+	if upV.SubMode != engine.ViewSubModeUpgradeCheck {
+		t.Errorf("upgrade-check SubMode=%q, want upgrade-check", upV.SubMode)
+	}
+
+	diagV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: "diagnose deploy/checkout-api -n prod"}, nil)
+	if err != nil {
+		t.Fatalf("diagnose: %v", err)
+	}
+	if diagV.SubMode != engine.ViewSubModeDiagnose || diagV.Target == nil || diagV.Target.Name != "checkout-api" {
+		t.Errorf("diagnose SubMode=%q Target=%+v", diagV.SubMode, diagV.Target)
+	}
+
+	nlV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "explain pods"}, nil)
+	if err != nil {
+		t.Fatalf("NL fallback: %v", err)
+	}
+	if nlV.SubMode != engine.ViewSubModeAIResponse {
+		t.Errorf("NL fallback SubMode=%q, want ai-response", nlV.SubMode)
+	}
+
+	confirmAgent.result = &engine.DeepAnalysisResult{
+		Narrative: "Proposed patch ready.",
+		Provider:  engine.ProviderGemini,
+		Model:     "gemini-3.8-flash",
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:      "conf-s2",
+			Context: "prod-gke",
+			Target:  confirmTarget,
+		},
+	}
+	nlConfV, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "scale checkout-api"}, nil)
+	if err != nil {
+		t.Fatalf("NL pending confirm: %v", err)
+	}
+	if nlConfV.SubMode != engine.ViewSubModeDiffConfirm || nlConfV.Target == nil || *nlConfV.Target != confirmTarget {
+		t.Errorf("NL pending confirm SubMode=%q Target=%+v", nlConfV.SubMode, nlConfV.Target)
+	}
+
+	confV, err := orch.Dispatch(ctx, engine.Action{
+		Kind:    engine.ActionConfirm,
+		Confirm: &engine.ConfirmationDecision{ConfirmationID: "conf-s2", Approved: true},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ActionConfirm: %v", err)
+	}
+	if confV.SubMode != engine.ViewSubModeDiffConfirm || confV.Target == nil || *confV.Target != confirmTarget {
+		t.Errorf("ActionConfirm SubMode=%q Target=%+v", confV.SubMode, confV.Target)
+	}
+
+	for _, v := range []*engine.ViewSpec{yamlV, descV, upV, diagV, nlV, nlConfV, confV} {
+		if err := v.Validate(); err != nil {
+			t.Errorf("ViewSpec %q Validate(): %v", v.Title, err)
+		}
+	}
+}
+
+// CI-3 (Orchestrator half): Verify kind-aware fallback titles for local-command and mcp-call
+// and :policy switch invalidation.
+func TestConfirmKindAwareTitlesNarrativesAndTUIStatusStrings(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	reader := newTestFixtureReader("prod")
+	gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyPropose}, false, nil)
+	agentStub := &stubConfirmAgentForSession{}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Reader:         reader,
+		DeepAgent:      agentStub,
+		PolicyGate:     gate,
+		ClusterContext: "gke_proj-a_us-central1_c1",
+	})
+
+	// 1. Local command pending fallback title (when CapturedView is nil).
+	agentStub.result = &engine.DeepAnalysisResult{
+		Narrative: "Ready to run command.",
+		Provider:  engine.ProviderGemini,
+		Model:     "gemini-3.8-flash",
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:             "conf-cli-1",
+			Kind:           engine.ConfirmKindLocalCommand,
+			Context:        "gke_proj-a_us-central1_c1",
+			Target:         engine.ResourceRef{Resource: "local-command", Namespace: "prod", Name: "kubectl"},
+			CommandPreview: "kubectl --context=gke_proj-a_us-central1_c1 rollout restart deploy/api -n prod",
+			TimeoutSeconds: 15,
+		},
+	}
+	vCLI, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "restart api"}, nil)
+	if err != nil {
+		t.Fatalf("NL local-command: %v", err)
+	}
+	if vCLI.ConfirmKind != engine.ConfirmKindLocalCommand || !strings.Contains(vCLI.Title, "Confirm Local Command: kubectl") {
+		t.Errorf("local-command fallback view = (kind=%q, title=%q), want ConfirmKindLocalCommand + 'Confirm Local Command: kubectl'", vCLI.ConfirmKind, vCLI.Title)
+	}
+
+	// 2. GCP MCP call pending fallback title.
+	agentStub.result = &engine.DeepAnalysisResult{
+		Narrative: "Ready to resize node pool.",
+		Provider:  engine.ProviderGemini,
+		Model:     "gemini-3.8-flash",
+		PendingConfirmation: &engine.PendingConfirmation{
+			ID:          "conf-mcp-1",
+			Kind:        engine.ConfirmKindMCPCall,
+			Context:     "gke_proj-a_us-central1_c1",
+			Target:      engine.ResourceRef{Resource: "mcp-call", Name: "gcp_gke/resize_node_pool"},
+			MCPServer:   "gcp_gke",
+			MCPEndpoint: "https://container.googleapis.com/mcp",
+			MCPTool:     "resize_node_pool",
+			GCPProject:  "proj-a",
+			ArgsSummary: `{"nodeCount":4}`,
+		},
+	}
+	vMCP, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionNaturalLanguage, Input: "resize pool"}, nil)
+	if err != nil {
+		t.Fatalf("NL mcp-call: %v", err)
+	}
+	if vMCP.ConfirmKind != engine.ConfirmKindMCPCall || !strings.Contains(vMCP.Title, "Confirm GCP MCP Tool: gcp_gke/resize_node_pool") {
+		t.Errorf("mcp-call fallback view = (kind=%q, title=%q), want ConfirmKindMCPCall + 'Confirm GCP MCP Tool: gcp_gke/resize_node_pool'", vMCP.ConfirmKind, vMCP.Title)
+	}
+
+	// 3. :policy observe invalidates pending confirmation.
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":policy observe"}, nil); err != nil {
+		t.Fatalf(":policy observe: %v", err)
+	}
+	if agentStub.invalidatedWith != "policy-changed" {
+		t.Errorf(":policy observe invalidation reason = %q, want policy-changed", agentStub.invalidatedWith)
+	}
+}
+
+func findChip(chips []engine.ActionChip, label string) (engine.ActionChip, bool) {
+	for _, c := range chips {
+		if c.Label == label {
+			return c, true
+		}
+	}
+	return engine.ActionChip{}, false
+}
+
+func TestBlastRadiusChipLiveTargetAndGraphKindGating(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r := newTestFixtureReader("prod")
+	deep := &stubDeepAgent{}
+	orch := orchestrator.New(orchestrator.Dependencies{Reader: r, DeepAgent: deep, ClusterContext: "prod-gke", Namespace: "prod"})
+
+	podRef := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-api-1"}
+	nodeRef := engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "prod-node-1"}
+	eventRef := engine.ResourceRef{Version: "v1", Resource: "events", Namespace: "prod", Name: "checkout-api-1.17a"}
+	tableView := &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Pods (prod)", Tier: engine.TierLocalFast}
+
+	// 1. Namespaced Pod: Blast Radius is a live-target ":topo" (never ":dash topo <ns>/<name>").
+	orch.SetActiveResource(&podRef)
+	enr, err := orch.EnrichView(ctx, tableView)
+	if err != nil {
+		t.Fatalf("EnrichView(pod): %v", err)
+	}
+	br, ok := findChip(enr.Chips, "Blast Radius")
+	if !ok || br.Command != ":topo" || br.Tier != engine.TierLocalFast {
+		t.Fatalf("pod Blast Radius chip = %+v ok=%v, want live-target :topo", br, ok)
+	}
+	rca, ok := findChip(enr.Chips, "Deep RCA")
+	if !ok || rca.Command != engine.ChipCommandDeepRCASelected {
+		t.Fatalf("Deep RCA chip = %+v ok=%v, want live-target command", rca, ok)
+	}
+
+	// 2. Clicking Blast Radius renders the cursor row's graph (no "unknown kind" error).
+	v, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionChipClick, Input: br.Command, Target: &podRef}, nil)
+	if err != nil {
+		t.Fatalf("Blast Radius chip click on pod: %v", err)
+	}
+	if v.Kind != engine.ViewTopologyGraph || v.Graph == nil || v.Graph.Root.Resource != "pods" || v.Graph.Root.Name != "checkout-api-1" || len(v.Graph.Edges) == 0 {
+		t.Fatalf("pod blast radius view = kind %v graph %+v", v.Kind, v.Graph)
+	}
+
+	// 3. Leaf Node defaults to bottom-up so the graph shows impacted pods.
+	orch.SetActiveResource(&nodeRef)
+	enr, _ = orch.EnrichView(ctx, &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Nodes", Tier: engine.TierLocalFast})
+	br, ok = findChip(enr.Chips, "Blast Radius")
+	if !ok || br.Command != ":topo --bottom-up" {
+		t.Fatalf("node Blast Radius chip = %+v ok=%v, want :topo --bottom-up", br, ok)
+	}
+	v, err = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionChipClick, Input: br.Command, Target: &nodeRef}, nil)
+	if err != nil || v.Graph == nil || v.Graph.Direction != "bottom-up" || len(v.Graph.Edges) == 0 {
+		t.Fatalf("node blast radius = %+v err=%v", v, err)
+	}
+
+	// 4. Unsupported kinds and topology views hide Blast Radius.
+	orch.SetActiveResource(&eventRef)
+	enr, _ = orch.EnrichView(ctx, &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "Events", Tier: engine.TierLocalFast})
+	if c, ok := findChip(enr.Chips, "Blast Radius"); ok {
+		t.Fatalf("events must not show Blast Radius, got %+v", c)
+	}
+	orch.SetActiveResource(&podRef)
+	enr, _ = orch.EnrichView(ctx, v)
+	if c, ok := findChip(enr.Chips, "Blast Radius"); ok {
+		t.Fatalf("topology view must not show Blast Radius, got %+v", c)
+	}
+
+	// 5. Deep RCA expands against the live click target, not the enrichment-time row.
+	otherPod := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-api-2"}
+	if _, err := orch.Dispatch(ctx, engine.Action{Kind: engine.ActionChipClick, Input: engine.ChipCommandDeepRCASelected, Target: &otherPod, Deep: true}, nil); err != nil {
+		t.Fatalf("Deep RCA chip click: %v", err)
+	}
+	if deep.lastReq.Query != "Explain issues for pods/prod/checkout-api-2" {
+		t.Fatalf("Deep RCA query = %q", deep.lastReq.Query)
+	}
+	if deep.lastReq.Workspace.ActiveResource == nil || deep.lastReq.Workspace.ActiveResource.Name != "checkout-api-2" {
+		t.Fatalf("Deep RCA workspace active resource = %+v", deep.lastReq.Workspace.ActiveResource)
+	}
+
+	// 6. :dash topo <kind>/<name> -n <ns> resolves the explicit namespace and builds there.
+	orch.SetActiveResource(nil)
+	v, err = orch.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: ":dash topo pods/checkout-api-1 -n prod", Namespace: "default"}, nil)
+	if err != nil || v.Graph == nil || v.Graph.Root.Namespace != "prod" || v.Graph.Root.Name != "checkout-api-1" || len(v.Graph.Edges) == 0 {
+		t.Fatalf(":dash topo pods/checkout-api-1 -n prod = %+v err=%v", v, err)
+	}
+}
+
+func TestExpandSelectedTargetCommand(t *testing.T) {
+	t.Parallel()
+	pod := &engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "ns", Name: "p"}
+	node := &engine.ResourceRef{Version: "v1", Resource: "nodes", Name: "n1"}
+	if got := engine.ExpandSelectedTargetCommand(engine.ChipCommandDeepRCASelected, pod); got != "Explain issues for pods/ns/p" {
+		t.Fatalf("pod expansion = %q", got)
+	}
+	if got := engine.ExpandSelectedTargetCommand(engine.ChipCommandDeepRCASelected, node); got != "Explain issues for nodes/n1" {
+		t.Fatalf("node expansion = %q", got)
+	}
+	if got := engine.ExpandSelectedTargetCommand(engine.ChipCommandDeepRCASelected, nil); got != engine.ChipCommandDeepRCASelected {
+		t.Fatalf("nil target expansion = %q", got)
+	}
+	if got := engine.ExpandSelectedTargetCommand("why is my pod slow", pod); got != "why is my pod slow" {
+		t.Fatalf("free-form query must be unchanged, got %q", got)
+	}
+}
+
+func TestOrchestratorRecordsAndRestoresSessionState(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dir := t.TempDir()
+	newOrch := func() (*orchestrator.Orchestrator, *config.StateStore, *fakeCtxMgr, *fakeModelManager) {
+		store, warns := config.LoadStateStore(dir)
+		if len(warns) != 0 {
+			t.Fatalf("LoadStateStore warns=%v", warns)
+		}
+		cm := newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": newTestFixtureReader("dev"), "prod-gke": newTestFixtureReader("prod")})
+		mm := &fakeModelManager{
+			kopilotProf: "gemini", kopilotModel: "gemini-x", kopilotStatus: "active", kopilotAgent: &stubDeepAgent{},
+			routerProf: "", routerModel: "off", routerStatus: "disabled",
+			models: []engine.ModelProfileInfo{
+				{Profile: "gemini", Role: engine.ModelRoleKopilot, Model: "gemini-x"},
+				{Profile: "claude", Role: engine.ModelRoleKopilot, Model: "claude-x"},
+				{Profile: "router-a", Role: engine.ModelRoleRouter, Model: "router-x"},
+			},
+		}
+		gate := policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, nil)
+		orch := orchestrator.New(orchestrator.Dependencies{ContextManager: cm, ModelManager: mm, PolicyGate: gate, StateStore: store})
+		return orch, store, cm, mm
+	}
+	dispatch := func(o *orchestrator.Orchestrator, in string) *engine.ViewSpec {
+		t.Helper()
+		v, err := o.Dispatch(ctx, engine.Action{Kind: engine.ActionCLI, Input: in}, nil)
+		if err != nil {
+			t.Fatalf("Dispatch(%q): %v", in, err)
+		}
+		return v
+	}
+
+	orch, store, _, _ := newOrch()
+	dispatch(orch, ":ctx prod-gke")
+	dispatch(orch, ":policy propose")
+	dispatch(orch, ":ns prod")
+	dispatch(orch, ":deploy")
+	dispatch(orch, ":describe po/checkout-api-1") // never recorded as a view
+	dispatch(orch, ":model kopilot claude")
+	dispatch(orch, ":model router router-a")
+	v := dispatch(orch, ":policy auto-safe")
+	if !strings.Contains(strings.Join(v.Warnings, ";"), "auto-safe is session-only") {
+		t.Fatalf("auto-safe must warn it is session-only, warnings=%v", v.Warnings)
+	}
+
+	snap := store.Snapshot()
+	cs := snap.Contexts["prod-gke"]
+	if snap.LastContext != "prod-gke" || cs.Policy != engine.PolicyPropose || cs.Namespace != "prod" || cs.View != ":deploy" ||
+		snap.KopilotProfile != "claude" || snap.RouterProfile != "router-a" {
+		t.Fatalf("recorded state = %+v", snap)
+	}
+
+	// Switching to a context and back restores that context's saved namespace mid-session.
+	dispatch(orch, ":ctx dev-gke")
+	dispatch(orch, ":ns kube-system")
+	dispatch(orch, ":ctx prod-gke")
+	if ns := orch.Workspace().Namespace; ns != "prod" {
+		t.Fatalf(":ctx prod-gke restored namespace %q, want prod", ns)
+	}
+	dispatch(orch, ":ctx dev-gke")
+	if ns := orch.Workspace().Namespace; ns != "kube-system" {
+		t.Fatalf(":ctx dev-gke restored namespace %q, want kube-system", ns)
+	}
+	dispatch(orch, ":model router off")
+	if got := store.Snapshot().RouterProfile; got != "off" {
+		t.Fatalf("router off recorded as %q", got)
+	}
+
+	// A fresh store from disk sees the same values (persisted, not just in memory).
+	reloaded, _ := config.LoadStateStore(dir)
+	if r := reloaded.Snapshot(); r.LastContext != "dev-gke" || r.Contexts["prod-gke"].Policy != engine.PolicyPropose || r.Contexts["dev-gke"].Namespace != "kube-system" {
+		t.Fatalf("persisted state = %+v", r)
+	}
+
+	// A nil StateStore keeps the orchestrator fully functional.
+	plain := orchestrator.New(orchestrator.Dependencies{ContextManager: newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": newTestFixtureReader("dev")}), PolicyGate: policy.NewGate(config.PolicyConfig{DefaultMode: engine.PolicyObserve}, false, nil)})
+	dispatch(plain, ":policy propose")
+	dispatch(plain, ":ns prod")
 }

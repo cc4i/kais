@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -120,8 +121,9 @@ func TestAnalyzeWorkloadExtractsDeepSignalsAndScrubsLogs(t *testing.T) {
 									"restartCount": int64(3),
 									"lastState": map[string]any{
 										"terminated": map[string]any{
-											"exitCode": int64(137),
-											"reason":   "OOMKilled",
+											"exitCode":   int64(137),
+											"reason":     "OOMKilled",
+											"finishedAt": time.Now().UTC().Add(-15 * time.Minute).Format(time.RFC3339),
 										},
 									},
 								},
@@ -240,8 +242,11 @@ func TestAnalyzeWorkloadExtractsDeepSignalsAndScrubsLogs(t *testing.T) {
 	if math.Abs(rep.CFSThrottlePct-42.0) > 0.01 {
 		t.Errorf("CFSThrottlePct = %.2f, want 42.0", rep.CFSThrottlePct)
 	}
-	if rep.OOMCount24h != 3 {
-		t.Errorf("OOMCount24h = %d, want 3", rep.OOMCount24h)
+	if rep.OOMCount24h != 1 {
+		t.Errorf("OOMCount24h = %d, want 1", rep.OOMCount24h)
+	}
+	if rep.CFSDataUnavailable || rep.MemoryHeadroomUnavailable {
+		t.Errorf("expected Metrics()-supplied CFS and memory headroom available, got cfsUnavail=%v memUnavail=%v", rep.CFSDataUnavailable, rep.MemoryHeadroomUnavailable)
 	}
 	if math.Abs(rep.HPASaturationPct-100.0) > 0.01 {
 		t.Errorf("HPASaturationPct = %.2f, want 100.0", rep.HPASaturationPct)
@@ -410,7 +415,13 @@ func TestAnalyzeNamespaceComputeWorstFirstAndDegraded(t *testing.T) {
 								map[string]any{
 									"name":         "app",
 									"restartCount": 6,
-									"lastState":    map[string]any{"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled"}},
+									"lastState": map[string]any{
+										"terminated": map[string]any{
+											"exitCode":   137,
+											"reason":     "OOMKilled",
+											"finishedAt": time.Now().UTC().Add(-15 * time.Minute).Format(time.RFC3339),
+										},
+									},
 								},
 							},
 						},
@@ -467,10 +478,10 @@ func TestAnalyzeNamespaceComputeWorstFirstAndDegraded(t *testing.T) {
 	if rep.Rows[0].Target.Name != "api-hot" {
 		t.Fatalf("expected worst-first ordering with api-hot first, got %s", rep.Rows[0].Target.Name)
 	}
-	if rep.Rows[0].CFSThrottlePct != 60 || rep.Rows[0].MemoryHeadroomPct != 10 || rep.Rows[0].OOMCount24h != 6 || rep.Rows[0].HPASaturationPct != 100 || !rep.Rows[0].HasPDB || rep.Rows[0].PDBDisruptionsAllowed != 0 {
+	if rep.Rows[0].CFSThrottlePct != 60 || rep.Rows[0].MemoryHeadroomPct != 10 || rep.Rows[0].OOMCount24h != 1 || rep.Rows[0].HPASaturationPct != 100 || !rep.Rows[0].HasPDB || rep.Rows[0].PDBDisruptionsAllowed != 0 {
 		t.Fatalf("unexpected api-hot compute row: %+v", rep.Rows[0])
 	}
-	if rep.TotalOOM24h != 6 || rep.MinMemoryHeadroomPct != 10 {
+	if rep.TotalOOM24h != 1 || rep.MinMemoryHeadroomPct != 10 {
 		t.Fatalf("unexpected compute rollups: %+v", rep)
 	}
 
@@ -479,7 +490,7 @@ func TestAnalyzeNamespaceComputeWorstFirstAndDegraded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AnalyzeNamespaceCompute degraded: %v", err)
 	}
-	if len(degRep.DegradedSources) == 0 || degRep.TotalOOM24h != 6 {
+	if len(degRep.DegradedSources) == 0 || degRep.TotalOOM24h != 1 {
 		t.Fatalf("expected degraded metrics notice and preserved lifecycle OOMs, got %+v", degRep)
 	}
 }
@@ -860,5 +871,877 @@ func TestExtractLogMetricsRecentLinesScrubsInlineKVAndBounds(t *testing.T) {
 	if len(utf8Rep.RecentLines) != 1 || len(utf8Rep.RecentLines[0]) > 8*1024 || !utf8.ValidString(utf8Rep.RecentLines[0]) {
 		t.Fatalf("single >8 KiB UTF-8 line cut invalidly: len=%d bytes=%d valid=%v",
 			len(utf8Rep.RecentLines), len(utf8Rep.RecentLines[0]), utf8.ValidString(utf8Rep.RecentLines[0]))
+	}
+}
+
+type nodeStatsFakeReader struct {
+	*fakeClusterReader
+	mu        sync.Mutex
+	nodeCalls [][]string
+	snap      *engine.NodeStatsSnapshot
+	err       error
+}
+
+func (n *nodeStatsFakeReader) NodeStats(_ context.Context, nodeNames []string) (*engine.NodeStatsSnapshot, error) {
+	n.mu.Lock()
+	cp := append([]string(nil), nodeNames...)
+	n.nodeCalls = append(n.nodeCalls, cp)
+	snap, err := n.snap, n.err
+	n.mu.Unlock()
+	return snap, err
+}
+
+func (n *nodeStatsFakeReader) recordedNodeCalls() [][]string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([][]string, len(n.nodeCalls))
+	copy(out, n.nodeCalls)
+	return out
+}
+
+func TestExtractPodLifecycleStatsAtWindowingAndNoDoubleCount(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+
+	// 1. 24h finishedAt windowing, OOMKilled-only filtering, and SIGSEGV(139)/SIGKILL(137) exit code extraction.
+	pods := []engine.ResourceDoc{
+		{
+			Ref:       engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "pod-recent-oom"},
+			CreatedAt: now.Add(-2 * time.Hour),
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "app",
+							"restartCount": 4,
+							"lastState": map[string]any{
+								"terminated": map[string]any{
+									"exitCode":   137,
+									"reason":     "OOMKilled",
+									"finishedAt": now.Add(-10 * time.Minute).Format(time.RFC3339),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			Ref:       engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "pod-exact-24h"},
+			CreatedAt: now.Add(-48 * time.Hour),
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "app",
+							"restartCount": 1,
+							"state": map[string]any{
+								"terminated": map[string]any{
+									"exitCode":   137,
+									"reason":     "OOMKilled",
+									"finishedAt": now.Add(-24 * time.Hour).Format(time.RFC3339),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			Ref:       engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "pod-stale-oom"},
+			CreatedAt: now.Add(-30 * 24 * time.Hour),
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "app",
+							"restartCount": 10,
+							"lastState": map[string]any{
+								"terminated": map[string]any{
+									"exitCode":   137,
+									"reason":     "OOMKilled",
+									"finishedAt": now.Add(-10 * 24 * time.Hour).Format(time.RFC3339),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "pod-future-oom"},
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "app",
+							"restartCount": 1,
+							"state": map[string]any{
+								"terminated": map[string]any{
+									"exitCode":   137,
+									"reason":     "OOMKilled",
+									"finishedAt": now.Add(15 * time.Minute).Format(time.RFC3339),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "pod-non-oom-sigkill"},
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "app",
+							"restartCount": 2,
+							"state": map[string]any{
+								"terminated": map[string]any{
+									"exitCode":   137,
+									"reason":     "Error",
+									"finishedAt": now.Add(-5 * time.Minute).Format(time.RFC3339),
+								},
+							},
+						},
+						map[string]any{
+							"name":         "helper",
+							"restartCount": 1,
+							"lastState": map[string]any{
+								"terminated": map[string]any{
+									"exitCode":   137,
+									"reason":     "SIGKILL",
+									"finishedAt": now.Add(-5 * time.Minute).Format(time.RFC3339),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			Ref: engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "pod-sigsegv-and-oom"},
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "worker",
+							"restartCount": 2,
+							"lastState": map[string]any{
+								"terminated": map[string]any{
+									"exitCode":   139,
+									"reason":     "Error",
+									"finishedAt": now.Add(-30 * time.Minute).Format(time.RFC3339),
+								},
+							},
+							"state": map[string]any{
+								"terminated": map[string]any{
+									"exitCode":   137,
+									"reason":     "OOMKilled",
+									"finishedAt": now.Add(-5 * time.Minute).Format(time.RFC3339),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	ooms, restarts, exitCodes := signals.ExtractPodLifecycleStatsAt(pods, now)
+	if ooms != 3 {
+		t.Fatalf("ExtractPodLifecycleStatsAt ooms = %d, want 3 (recent + exact-24h + sigsegv-pod state OOM)", ooms)
+	}
+	if restarts != 21 {
+		t.Fatalf("ExtractPodLifecycleStatsAt restarts = %d, want 21", restarts)
+	}
+	if exitCodes[139] != 1 {
+		t.Errorf("exitCodes[139] (SIGSEGV) = %d, want 1", exitCodes[139])
+	}
+	if exitCodes[137] != 7 {
+		t.Errorf("exitCodes[137] = %d, want 7", exitCodes[137])
+	}
+
+	// 2. No double-count when both state.terminated and lastState.terminated report OOMKilled for the same container.
+	sameTS := now.Add(-10 * time.Minute).Format(time.RFC3339)
+	dedupPods := []engine.ResourceDoc{
+		{
+			Ref: engine.ResourceRef{Name: "same-ts"},
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "app",
+							"restartCount": 2,
+							"lastState": map[string]any{
+								"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled", "finishedAt": sameTS},
+							},
+							"state": map[string]any{
+								"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled", "finishedAt": sameTS},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			Ref: engine.ResourceRef{Name: "no-ts-both"},
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "app",
+							"restartCount": 3,
+							"lastState": map[string]any{
+								"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled"},
+							},
+							"state": map[string]any{
+								"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled"},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			Ref: engine.ResourceRef{Name: "distinct-containers-and-distinct-timestamps"},
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "c1",
+							"restartCount": 2,
+							"lastState": map[string]any{
+								"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled", "finishedAt": now.Add(-2 * time.Hour).Format(time.RFC3339)},
+							},
+							"state": map[string]any{
+								"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled", "finishedAt": sameTS},
+							},
+						},
+						map[string]any{
+							"name":         "c2",
+							"restartCount": 1,
+							"lastState": map[string]any{
+								"terminated": map[string]any{"exitCode": 137, "reason": "OOMKilled", "finishedAt": sameTS},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	dedupOOMs, _, dedupCodes := signals.ExtractPodLifecycleStatsAt(dedupPods, now)
+	if dedupOOMs != 5 {
+		t.Fatalf("dedup OOMs = %d, want 5 (1 same-ts + 1 no-ts-both + 2 distinct-ts on c1 + 1 distinct container c2)", dedupOOMs)
+	}
+	if dedupCodes[137] != 5 {
+		t.Errorf("dedup exitCodes[137] = %d, want 5", dedupCodes[137])
+	}
+
+	// 3. ExtractPodLifecycleStats preserves signature and delegates to ExtractPodLifecycleStatsAt(pods, time.Now().UTC()).
+	liveNow := time.Now().UTC()
+	livePods := []engine.ResourceDoc{
+		{
+			Ref: engine.ResourceRef{Name: "live-recent"},
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "app",
+							"restartCount": 5,
+							"lastState": map[string]any{
+								"terminated": map[string]any{
+									"exitCode":   137,
+									"reason":     "OOMKilled",
+									"finishedAt": liveNow.Add(-5 * time.Minute).Format(time.RFC3339),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			Ref: engine.ResourceRef{Name: "live-old"},
+			Raw: map[string]any{
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{
+							"name":         "app",
+							"restartCount": 5,
+							"lastState": map[string]any{
+								"terminated": map[string]any{
+									"exitCode":   137,
+									"reason":     "OOMKilled",
+									"finishedAt": liveNow.Add(-48 * time.Hour).Format(time.RFC3339),
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	liveOOMs, liveRestarts, _ := signals.ExtractPodLifecycleStats(livePods)
+	if liveOOMs != 1 || liveRestarts != 10 {
+		t.Fatalf("ExtractPodLifecycleStats delegation = (ooms=%d, restarts=%d), want (1, 10)", liveOOMs, liveRestarts)
+	}
+
+	// 4. ComputeRestartVelocityPerHr uses restarts / max(podAgeHours, 1.0) and /24.0 fallback when createdAt is zero.
+	if got := signals.ComputeRestartVelocityPerHr(4, now.Add(-2*time.Hour), now); got != 2.0 {
+		t.Errorf("ComputeRestartVelocityPerHr(4, 2h) = %.2f, want 2.00", got)
+	}
+	if got := signals.ComputeRestartVelocityPerHr(4, now.Add(-10*time.Minute), now); got != 4.0 {
+		t.Errorf("ComputeRestartVelocityPerHr(4, 10m floor 1h) = %.2f, want 4.00", got)
+	}
+	if got := signals.ComputeRestartVelocityPerHr(10, now.Add(-30*24*time.Hour), now); got != 0.01 {
+		t.Errorf("ComputeRestartVelocityPerHr(10, 30d) = %.2f, want 0.01", got)
+	}
+	if got := signals.ComputeRestartVelocityPerHr(6, time.Time{}, now); got != 0.25 {
+		t.Errorf("ComputeRestartVelocityPerHr(6, zero fallback /24h) = %.2f, want 0.25", got)
+	}
+	if got := signals.ComputeRestartVelocityPerHr(0, now.Add(-2*time.Hour), now); got != 0 {
+		t.Errorf("ComputeRestartVelocityPerHr(0, 2h) = %.2f, want 0", got)
+	}
+
+	// 5. Collector.AnalyzeWorkload wires pod-age RestartVelocityPerHr.
+	velReader := &fakeClusterReader{
+		docs: map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRPods: {
+				{
+					APIVersion: "v1",
+					Kind:       "Pod",
+					Ref:        engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "vel-api-1"},
+					Labels:     map[string]string{"app": "vel-api"},
+					CreatedAt:  time.Now().UTC().Add(-2 * time.Hour),
+					Raw: map[string]any{
+						"status": map[string]any{
+							"containerStatuses": []any{
+								map[string]any{
+									"name":         "app",
+									"restartCount": 4,
+									"lastState": map[string]any{
+										"terminated": map[string]any{
+											"exitCode":   137,
+											"reason":     "OOMKilled",
+											"finishedAt": time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339),
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		metrics: &engine.MetricsSnapshot{Available: true},
+	}
+	velRep, err := signals.NewCollector(velReader, nil).AnalyzeWorkload(context.Background(), "prod", "vel-api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload velocity: %v", err)
+	}
+	if velRep.OOMCount24h != 1 || math.Abs(velRep.RestartVelocityPerHr-2.0) > 0.05 {
+		t.Fatalf("AnalyzeWorkload lifecycle = (ooms=%d, vel=%.2f), want (1, ~2.0)", velRep.OOMCount24h, velRep.RestartVelocityPerHr)
+	}
+}
+
+func TestAnalyzeWorkloadAndComputeNodeStatsProviderAndPodLimitFallback(t *testing.T) {
+	t.Parallel()
+
+	// 1. Reader implementing NodeStatsProvider: happy path (cAdvisor CFS + working set/limit) & repeat windowed delta.
+	makePods := func() map[engine.GVR][]engine.ResourceDoc {
+		return map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRDeployments: {
+				{
+					APIVersion: "apps/v1", Kind: "Deployment",
+					Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "bounded-api"},
+					Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "bounded-api"}}}},
+				},
+				{
+					APIVersion: "apps/v1", Kind: "Deployment",
+					Ref: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "unbounded-worker"},
+					Raw: map[string]any{"spec": map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"app": "unbounded-worker"}}}},
+				},
+			},
+			engine.GVRPods: {
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "bounded-api-1"},
+					Labels: map[string]string{"app": "bounded-api"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"nodeName": "gke-node-1",
+							"containers": []any{
+								map[string]any{
+									"name": "app",
+									"resources": map[string]any{
+										"limits": map[string]any{"memory": "1Gi"},
+									},
+								},
+							},
+						},
+					},
+				},
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "unbounded-worker-1"},
+					Labels: map[string]string{"app": "unbounded-worker"},
+					Raw: map[string]any{
+						"spec": map[string]any{
+							"nodeName": "gke-node-2",
+							"containers": []any{
+								map[string]any{"name": "worker"},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	metricsServerOnly := &engine.MetricsSnapshot{
+		Available: true,
+		Pods: []engine.PodMetrics{
+			{
+				Namespace: "prod", Name: "bounded-api-1",
+				Containers: []engine.ContainerMetrics{
+					{Name: "app", CPUMilli: 150, MemoryBytes: 768 << 20},
+				},
+			},
+			{
+				Namespace: "prod", Name: "unbounded-worker-1",
+				Containers: []engine.ContainerMetrics{
+					{Name: "worker", CPUMilli: 50, MemoryBytes: 256 << 20},
+				},
+			},
+		},
+	}
+
+	nsReader := &nodeStatsFakeReader{
+		fakeClusterReader: &fakeClusterReader{
+			docs:    makePods(),
+			metrics: metricsServerOnly,
+		},
+		snap: &engine.NodeStatsSnapshot{
+			Available:    true,
+			ScrapedNodes: 2,
+			Containers: []engine.ContainerStatsSample{
+				{
+					Namespace:        "prod",
+					Pod:              "bounded-api-1",
+					Container:        "app",
+					Node:             "gke-node-1",
+					CFSPeriods:       100,
+					CFSThrottled:     25,
+					CFSThrottlePct:   25.0,
+					WorkingSetBytes:  768 << 20,
+					MemoryLimitBytes: 1 << 30,
+				},
+				{
+					Namespace:       "prod",
+					Pod:             "unbounded-worker-1",
+					Container:       "worker",
+					Node:            "gke-node-2",
+					CFSPeriods:      100,
+					CFSThrottled:    10,
+					CFSThrottlePct:  10.0,
+					WorkingSetBytes: 256 << 20,
+				},
+			},
+		},
+	}
+
+	perfRep, err := signals.NewCollector(nsReader, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "bounded-api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload cAdvisor happy path: %v", err)
+	}
+	if perfRep.CFSDataUnavailable || math.Abs(perfRep.CFSThrottlePct-25.0) > 0.01 {
+		t.Errorf("CFS = (unavail=%v, pct=%.2f), want (false, 25.00)", perfRep.CFSDataUnavailable, perfRep.CFSThrottlePct)
+	}
+	if perfRep.MemoryHeadroomUnavailable || math.Abs(perfRep.MemoryHeadroomPct-25.0) > 0.01 {
+		t.Errorf("MemoryHeadroom = (unavail=%v, pct=%.2f), want (false, 25.00)", perfRep.MemoryHeadroomUnavailable, perfRep.MemoryHeadroomPct)
+	}
+	if len(perfRep.DegradedSources) != 0 {
+		t.Errorf("expected empty DegradedSources on healthy cAdvisor scrape, got %v", perfRep.DegradedSources)
+	}
+	if calls := nsReader.recordedNodeCalls(); len(calls) != 1 || !reflect.DeepEqual(calls[0], []string{"gke-node-1"}) {
+		t.Errorf("expected NodeStats called once with [gke-node-1], got %v", calls)
+	}
+
+	// Repeat scrape windowed delta (50/100 = 50.0% while cumulative 75/200 = 37.5%) and limitBytes<=0 Pod-spec fallback.
+	nsReader.snap = &engine.NodeStatsSnapshot{
+		Available:    true,
+		ScrapedNodes: 2,
+		Containers: []engine.ContainerStatsSample{
+			{
+				Namespace:        "prod",
+				Pod:              "bounded-api-1",
+				Container:        "app",
+				Node:             "gke-node-1",
+				CFSPeriods:       200,
+				CFSThrottled:     75,
+				CFSThrottlePct:   50.0,
+				WorkingSetBytes:  768 << 20,
+				MemoryLimitBytes: 0, // fallback to Pod spec 1Gi
+			},
+			{
+				Namespace:       "prod",
+				Pod:             "unbounded-worker-1",
+				Container:       "worker",
+				Node:            "gke-node-2",
+				CFSPeriods:      200,
+				CFSThrottled:    20,
+				CFSThrottlePct:  10.0,
+				WorkingSetBytes: 256 << 20,
+			},
+		},
+	}
+	deltaPerf, err := signals.NewCollector(nsReader, nil).AnalyzeWorkload(context.Background(), "prod", "bounded-api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload delta: %v", err)
+	}
+	if deltaPerf.CFSDataUnavailable || math.Abs(deltaPerf.CFSThrottlePct-50.0) > 0.01 {
+		t.Errorf("delta CFS = (unavail=%v, pct=%.2f), want (false, 50.00)", deltaPerf.CFSDataUnavailable, deltaPerf.CFSThrottlePct)
+	}
+	if deltaPerf.MemoryHeadroomUnavailable || math.Abs(deltaPerf.MemoryHeadroomPct-25.0) > 0.01 {
+		t.Errorf("limit<=0 fallback MemoryHeadroom = (unavail=%v, pct=%.2f), want (false, 25.00)", deltaPerf.MemoryHeadroomUnavailable, deltaPerf.MemoryHeadroomPct)
+	}
+
+	compRep, err := signals.NewCollector(nsReader, nil).AnalyzeNamespaceCompute(context.Background(), "prod")
+	if err != nil {
+		t.Fatalf("AnalyzeNamespaceCompute cAdvisor: %v", err)
+	}
+	if compRep.CFSDataUnavailable || math.Abs(compRep.AvgCFSThrottlePct-30.0) > 0.01 {
+		t.Errorf("ComputeCockpitReport CFS = (unavail=%v, avg=%.2f), want (false, 30.00)", compRep.CFSDataUnavailable, compRep.AvgCFSThrottlePct)
+	}
+	if compRep.MemoryHeadroomUnavailable || math.Abs(compRep.MinMemoryHeadroomPct-25.0) > 0.01 {
+		t.Errorf("ComputeCockpitReport MemoryHeadroom = (unavail=%v, min=%.2f), want (false, 25.00)", compRep.MemoryHeadroomUnavailable, compRep.MinMemoryHeadroomPct)
+	}
+	var boundedRow, unboundedRow *signals.WorkloadComputeRow
+	for i := range compRep.Rows {
+		switch compRep.Rows[i].Target.Name {
+		case "bounded-api":
+			boundedRow = &compRep.Rows[i]
+		case "unbounded-worker":
+			unboundedRow = &compRep.Rows[i]
+		}
+	}
+	if boundedRow == nil || unboundedRow == nil {
+		t.Fatalf("missing expected compute rows: %+v", compRep.Rows)
+	}
+	if boundedRow.CFSDataUnavailable || math.Abs(boundedRow.CFSThrottlePct-50.0) > 0.01 || boundedRow.MemoryHeadroomUnavailable || math.Abs(boundedRow.MemoryHeadroomPct-25.0) > 0.01 {
+		t.Errorf("unexpected boundedRow: %+v", *boundedRow)
+	}
+	if unboundedRow.CFSDataUnavailable || math.Abs(unboundedRow.CFSThrottlePct-10.0) > 0.01 || !unboundedRow.MemoryHeadroomUnavailable || unboundedRow.Severity != engine.SeverityInfo {
+		t.Errorf("unexpected unboundedRow (must be MemoryHeadroomUnavailable=true and SeverityInfo): %+v", *unboundedRow)
+	}
+
+	// 2. Non-NodeStatsProvider reader: zero kubelet DegradedSources warning, Pod-spec memory limit fallback works,
+	//    and unbounded pods set MemoryHeadroomUnavailable=true even with empty DegradedSources.
+	noNSPReader := &fakeClusterReader{
+		docs:    makePods(),
+		metrics: metricsServerOnly,
+	}
+	boundedNoNSP, err := signals.NewCollector(noNSPReader, nil).AnalyzeWorkload(context.Background(), "prod", "bounded-api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload no-NSP bounded: %v", err)
+	}
+	if !boundedNoNSP.CFSDataUnavailable {
+		t.Errorf("expected CFSDataUnavailable=true when neither NodeStatsProvider nor Metrics() supplies CFS")
+	}
+	if boundedNoNSP.MemoryHeadroomUnavailable || math.Abs(boundedNoNSP.MemoryHeadroomPct-25.0) > 0.01 {
+		t.Errorf("Pod-spec memory limit fallback = (unavail=%v, pct=%.2f), want (false, 25.00)", boundedNoNSP.MemoryHeadroomUnavailable, boundedNoNSP.MemoryHeadroomPct)
+	}
+	if len(boundedNoNSP.DegradedSources) != 0 {
+		t.Errorf("non-NodeStatsProvider must add zero kubelet DegradedSources warnings, got %v", boundedNoNSP.DegradedSources)
+	}
+
+	unboundedNoNSP, err := signals.NewCollector(noNSPReader, nil).AnalyzeWorkload(context.Background(), "prod", "unbounded-worker")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload no-NSP unbounded: %v", err)
+	}
+	if !unboundedNoNSP.CFSDataUnavailable || !unboundedNoNSP.MemoryHeadroomUnavailable {
+		t.Errorf("unbounded pod without limits must set CFSDataUnavailable=true and MemoryHeadroomUnavailable=true, got cfs=%v mem=%v",
+			unboundedNoNSP.CFSDataUnavailable, unboundedNoNSP.MemoryHeadroomUnavailable)
+	}
+	if len(unboundedNoNSP.DegradedSources) != 0 {
+		t.Errorf("unbounded pod with healthy Metrics() and non-NodeStatsProvider must keep DegradedSources empty, got %v", unboundedNoNSP.DegradedSources)
+	}
+
+	// Compute report over ONLY unbounded workload sets both report-level *Unavailable flags true.
+	unboundedOnlyReader := &fakeClusterReader{
+		docs: map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRDeployments: {makePods()[engine.GVRDeployments][1]},
+			engine.GVRPods:        {makePods()[engine.GVRPods][1]},
+		},
+		metrics: metricsServerOnly,
+	}
+	unboundedComp, err := signals.NewCollector(unboundedOnlyReader, nil).AnalyzeNamespaceCompute(context.Background(), "prod")
+	if err != nil {
+		t.Fatalf("AnalyzeNamespaceCompute unbounded-only: %v", err)
+	}
+	if !unboundedComp.CFSDataUnavailable || !unboundedComp.MemoryHeadroomUnavailable || len(unboundedComp.DegradedSources) != 0 {
+		t.Fatalf("expected report CFSDataUnavailable=true, MemoryHeadroomUnavailable=true, empty DegradedSources; got %+v", unboundedComp)
+	}
+
+	// 3. NodeStatsProvider RBAC denied / error: surfaces scrubbed DegradedSources, keeps Pod-spec memory fallback, sets CFSDataUnavailable=true.
+	deniedReader := &nodeStatsFakeReader{
+		fakeClusterReader: &fakeClusterReader{
+			docs:    makePods(),
+			metrics: metricsServerOnly,
+		},
+		snap: &engine.NodeStatsSnapshot{
+			Available:      false,
+			DegradedReason: "kubelet nodes/proxy RBAC denied (https://10.0.0.1:6443/api?token=secret_tok_999); configure MCPPresetPrometheus",
+		},
+	}
+	deniedPerf, err := signals.NewCollector(deniedReader, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "bounded-api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload RBAC denied: %v", err)
+	}
+	if !deniedPerf.CFSDataUnavailable {
+		t.Errorf("expected CFSDataUnavailable=true when NodeStats denied and Metrics() lacks CFS")
+	}
+	if deniedPerf.MemoryHeadroomUnavailable || math.Abs(deniedPerf.MemoryHeadroomPct-25.0) > 0.01 {
+		t.Errorf("expected Pod-spec memory fallback (25.00%%) when NodeStats denied, got unavail=%v pct=%.2f", deniedPerf.MemoryHeadroomUnavailable, deniedPerf.MemoryHeadroomPct)
+	}
+	if len(deniedPerf.DegradedSources) != 1 || !strings.Contains(deniedPerf.DegradedSources[0], "MCPPresetPrometheus") {
+		t.Fatalf("expected scrubbed kubelet RBAC notice in DegradedSources, got %v", deniedPerf.DegradedSources)
+	}
+	if strings.Contains(deniedPerf.DegradedSources[0], "secret_tok_999") {
+		t.Fatalf("DegradedSources leaked URL query token: %v", deniedPerf.DegradedSources)
+	}
+
+	// NodeStatsProvider error degrades cleanly and preserves Metrics()-supplied CFS counters when present.
+	hybridReader := &nodeStatsFakeReader{
+		fakeClusterReader: &fakeClusterReader{
+			docs: makePods(),
+			metrics: &engine.MetricsSnapshot{
+				Available: true,
+				Pods: []engine.PodMetrics{
+					{
+						Namespace: "prod", Name: "bounded-api-1",
+						Containers: []engine.ContainerMetrics{
+							{Name: "app", CFSPeriods: 100, CFSThrottled: 30, MemoryBytes: 768 << 20},
+						},
+					},
+				},
+			},
+		},
+		snap: nil,
+		err:  errors.New("dial https://user:pass@10.0.0.2:10250/metrics?key=secret_key_123: timeout"),
+	}
+	hybridPerf, err := signals.NewCollector(hybridReader, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "bounded-api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload hybrid fallback: %v", err)
+	}
+	if hybridPerf.CFSDataUnavailable || math.Abs(hybridPerf.CFSThrottlePct-30.0) > 0.01 {
+		t.Errorf("expected preserved Metrics() CFS=30.0%% on NodeStats error, got unavail=%v pct=%.2f", hybridPerf.CFSDataUnavailable, hybridPerf.CFSThrottlePct)
+	}
+	if len(hybridPerf.DegradedSources) != 1 || strings.Contains(hybridPerf.DegradedSources[0], "secret_key_123") || strings.Contains(hybridPerf.DegradedSources[0], "user:pass") {
+		t.Fatalf("expected scrubbed NodeStats error in DegradedSources, got %v", hybridPerf.DegradedSources)
+	}
+}
+
+func TestPickTargetContainerPriorityAndCollectorLogSelection(t *testing.T) {
+	t.Parallel()
+
+	// Priority 1: unhealthy/restarting non-sidecar ahead of healthy sidecar.
+	p1 := engine.ResourceDoc{
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"containers": []any{
+					map[string]any{"name": "istio-proxy"},
+					map[string]any{"name": "payments-api"},
+				},
+			},
+			"status": map[string]any{
+				"containerStatuses": []any{
+					map[string]any{"name": "istio-proxy", "ready": true, "restartCount": 0},
+					map[string]any{
+						"name": "payments-api", "ready": false, "restartCount": 3,
+						"state": map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}},
+					},
+				},
+			},
+		},
+	}
+	if got := signals.PickTargetContainer(p1); got != "payments-api" {
+		t.Errorf("Priority 1 (crashing non-sidecar) = %q, want %q", got, "payments-api")
+	}
+
+	// Priority 1b: unhealthy non-sidecar ahead of healthy non-sidecar.
+	p1b := engine.ResourceDoc{
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"containers": []any{
+					map[string]any{"name": "frontend"},
+					map[string]any{"name": "worker"},
+				},
+			},
+			"status": map[string]any{
+				"containerStatuses": []any{
+					map[string]any{"name": "frontend", "ready": true, "restartCount": 0},
+					map[string]any{"name": "worker", "ready": true, "restartCount": 2},
+				},
+			},
+		},
+	}
+	if got := signals.PickTargetContainer(p1b); got != "worker" {
+		t.Errorf("Priority 1b (restarting non-sidecar) = %q, want %q", got, "worker")
+	}
+
+	// Priority 2: any unhealthy/restarting container (sidecar failing while app healthy).
+	p2 := engine.ResourceDoc{
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"containers": []any{
+					map[string]any{"name": "istio-proxy"},
+					map[string]any{"name": "payments-api"},
+				},
+			},
+			"status": map[string]any{
+				"containerStatuses": []any{
+					map[string]any{
+						"name": "istio-proxy", "ready": false, "restartCount": 4,
+						"state": map[string]any{"waiting": map[string]any{"reason": "CrashLoopBackOff"}},
+					},
+					map[string]any{"name": "payments-api", "ready": true, "restartCount": 0},
+				},
+			},
+		},
+	}
+	if got := signals.PickTargetContainer(p2); got != "istio-proxy" {
+		t.Errorf("Priority 2 (failing sidecar) = %q, want %q", got, "istio-proxy")
+	}
+
+	// Priority 3: first non-sidecar across all 7 known sidecars when all containers are healthy.
+	for _, sidecar := range []string{
+		"istio-proxy", "linkerd-proxy", "envoy", "cloud-sql-proxy", "datadog-agent", "fluent-bit", "otel-collector",
+	} {
+		pod := engine.ResourceDoc{
+			Raw: map[string]any{
+				"spec": map[string]any{
+					"containers": []any{
+						map[string]any{"name": sidecar},
+						map[string]any{"name": "app"},
+					},
+				},
+				"status": map[string]any{
+					"containerStatuses": []any{
+						map[string]any{"name": sidecar, "ready": true},
+						map[string]any{"name": "app", "ready": true},
+					},
+				},
+			},
+		}
+		if got := signals.PickTargetContainer(pod); got != "app" {
+			t.Errorf("Priority 3 (healthy sidecar %q) = %q, want %q", sidecar, got, "app")
+		}
+	}
+
+	// Priority 4: spec.containers[0] fallback when only sidecars exist or all non-sidecars healthy.
+	p4SidecarsOnly := engine.ResourceDoc{
+		Raw: map[string]any{
+			"spec": map[string]any{
+				"containers": []any{
+					map[string]any{"name": "envoy"},
+					map[string]any{"name": "fluent-bit"},
+				},
+			},
+			"status": map[string]any{
+				"containerStatuses": []any{
+					map[string]any{"name": "envoy", "ready": true},
+					map[string]any{"name": "fluent-bit", "ready": true},
+				},
+			},
+		},
+	}
+	if got := signals.PickTargetContainer(p4SidecarsOnly); got != "envoy" {
+		t.Errorf("Priority 4 (sidecars only) = %q, want %q", got, "envoy")
+	}
+	if got := signals.PickTargetContainer(engine.ResourceDoc{}); got != "" {
+		t.Errorf("empty pod PickTargetContainer = %q, want empty", got)
+	}
+
+	// Collector.AnalyzeWorkload uses PickTargetContainer when sampling Pod logs.
+	reader := &fakeClusterReader{
+		docs: map[engine.GVR][]engine.ResourceDoc{
+			engine.GVRPods: {
+				{
+					APIVersion: "v1", Kind: "Pod",
+					Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "payments-api-0"},
+					Labels: map[string]string{"app": "payments-api"},
+					Raw:    p1.Raw,
+				},
+			},
+		},
+		metrics: &engine.MetricsSnapshot{Available: true},
+		logs:    map[string]string{"prod/payments-api-0": "ERROR crash latency_ms=200\n"},
+	}
+	if _, err := signals.NewCollector(reader, nil).AnalyzeWorkload(context.Background(), "prod", "payments-api"); err != nil {
+		t.Fatalf("AnalyzeWorkload smart container pick: %v", err)
+	}
+	if len(reader.logCalls) != 1 || reader.logCalls[0].container != "payments-api" {
+		t.Fatalf("expected Collector to fetch logs for failing non-sidecar container 'payments-api', got %+v", reader.logCalls)
+	}
+}
+
+func TestCollectorUnwrapsOptionalProvidersThroughSnapshotCacheReader(t *testing.T) {
+	t.Parallel()
+
+	pods := map[engine.GVR][]engine.ResourceDoc{
+		engine.GVRPods: {
+			{
+				APIVersion: "v1", Kind: "Pod",
+				Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "api-0"},
+				Labels: map[string]string{"app": "api"},
+				Raw: map[string]any{
+					"spec": map[string]any{
+						"nodeName": "node-a",
+						"containers": []any{
+							map[string]any{"name": "app"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// 1. Reader supporting NodeStatsProvider wrapped in SnapshotCacheReader MUST still populate CFS via AsNodeStatsProvider.
+	withStats := &nodeStatsFakeReader{
+		fakeClusterReader: &fakeClusterReader{
+			docs:    pods,
+			metrics: &engine.MetricsSnapshot{Available: true},
+		},
+		snap: &engine.NodeStatsSnapshot{
+			Available:    true,
+			ScrapedNodes: 1,
+			Containers: []engine.ContainerStatsSample{
+				{Namespace: "prod", Pod: "api-0", Container: "app", Node: "node-a", CFSPeriods: 100, CFSThrottled: 25, CFSThrottlePct: 25.0, WorkingSetBytes: 128 << 20, MemoryLimitBytes: 512 << 20},
+			},
+		},
+	}
+	wrapped := engine.NewSnapshotCacheReader(withStats)
+	rep, err := signals.NewCollector(wrapped, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload wrapped NodeStatsProvider failed: %v", err)
+	}
+	if rep.CFSDataUnavailable || math.Abs(rep.CFSThrottlePct-25.0) > 0.01 {
+		t.Fatalf("expected unwrapped CFSThrottlePct=25.0%% through SnapshotCacheReader, got unavail=%v pct=%.2f", rep.CFSDataUnavailable, rep.CFSThrottlePct)
+	}
+
+	// 2. Plain stub wrapped in SnapshotCacheReader must preserve zero spurious kubelet DegradedSources.
+	plainWrapped := engine.NewSnapshotCacheReader(&fakeClusterReader{
+		docs:    pods,
+		metrics: &engine.MetricsSnapshot{Available: true},
+	})
+	plainRep, err := signals.NewCollector(plainWrapped, redact.DefaultScrubber()).AnalyzeWorkload(context.Background(), "prod", "api")
+	if err != nil {
+		t.Fatalf("AnalyzeWorkload plain wrapped failed: %v", err)
+	}
+	if len(plainRep.DegradedSources) != 0 {
+		t.Fatalf("expected zero DegradedSources for plain stub wrapped in SnapshotCacheReader, got %v", plainRep.DegradedSources)
 	}
 }

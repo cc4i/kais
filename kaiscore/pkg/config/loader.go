@@ -2,22 +2,30 @@ package config
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"gopkg.in/yaml.v3"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
 //go:embed schema/kais.v1alpha1.json
@@ -54,17 +62,60 @@ type rawConfig struct {
 	Redaction   rawRedactionConfig   `yaml:"redaction"`
 	AI          rawAIConfig          `yaml:"ai"`
 	MCP         rawMCPConfig         `yaml:"mcp"`
+	LocalExec   rawLocalExecConfig   `yaml:"localExec"`
 	K9sFallback rawK9sFallbackConfig `yaml:"k9sFallback"`
 	UI          rawUIConfig          `yaml:"ui"`
+	Remote      rawRemoteConfig      `yaml:"remote"`
+}
+
+type rawLocalExecConfig struct {
+	Enabled         *bool    `yaml:"enabled"`
+	AllowedBinaries []string `yaml:"allowedBinaries"`
+	TimeoutSeconds  *int     `yaml:"timeoutSeconds"`
 }
 
 type rawUIConfig struct {
 	Mouse *bool `yaml:"mouse"`
 }
 
+type rawRemoteConfig struct {
+	DefaultDebugImage string                            `yaml:"defaultDebugImage"`
+	Hubble            rawHubbleRemoteConfig             `yaml:"hubble"`
+	Contexts          map[string]rawRemoteContextConfig `yaml:"contexts"`
+}
+
+type rawHubbleRemoteConfig struct {
+	AutoPortForward    *bool  `yaml:"autoPortForward"`
+	TLS                bool   `yaml:"tls"`
+	AutoCerts          bool   `yaml:"autoCerts"`
+	CAFile             string `yaml:"caFile"`
+	CertFile           string `yaml:"certFile"`
+	KeyFile            string `yaml:"keyFile"`
+	ServerName         string `yaml:"serverName"`
+	InsecureSkipVerify bool   `yaml:"insecureSkipVerify"`
+}
+
+type rawRemoteContextConfig struct {
+	Transport      string                 `yaml:"transport"`
+	TimeoutSeconds *int                   `yaml:"timeoutSeconds"`
+	SSH            *SSHTransportConfig    `yaml:"ssh"`
+	SOCKS5         *SOCKS5TransportConfig `yaml:"socks5"`
+	GCPIAP         *GCPIAPConfig          `yaml:"gcpIAP"`
+	AWSSSM         *AWSSSMConfig          `yaml:"awsSSM"`
+	Tailscale      *TailscaleConfig       `yaml:"tailscale"`
+}
+
 type rawMCPConfig struct {
 	DeveloperKnowledge rawDevKnowledgeConfig `yaml:"developerKnowledge"`
+	GCP                rawGCPMCPConfig       `yaml:"gcp"`
 	Servers            []rawMCPServerConfig  `yaml:"servers"`
+}
+
+type rawGCPMCPConfig struct {
+	Mode           string   `yaml:"mode"`
+	Project        string   `yaml:"project"`
+	Services       []string `yaml:"services"`
+	TimeoutSeconds *int     `yaml:"timeoutSeconds"`
 }
 
 type rawDevKnowledgeConfig struct {
@@ -152,6 +203,13 @@ func Load(opts LoadOptions) (*Config, error) {
 		if err := validateAirgappedMCPServers(cfg.MCP.Servers); err != nil {
 			return nil, err
 		}
+		if err := validateAirgappedRemote(cfg.Remote); err != nil {
+			return nil, err
+		}
+	}
+
+	if opts.AutoBootstrap && len(cfg.AI.Profiles) == 0 {
+		applyAutoBootstrap(cfg, opts.OllamaProbe)
 	}
 
 	if cfg.K9sFallback.Enabled {
@@ -183,12 +241,28 @@ func defaultConfig() *Config {
 				Endpoint:  DefaultDeveloperKnowledgeMCPEndpoint,
 				APIKeyEnv: DefaultDeveloperKnowledgeAPIKeyEnv,
 			},
+			GCP: GCPMCPConfig{
+				Mode:           GCPMCPModeAuto,
+				Services:       DefaultGCPMCPServices(),
+				TimeoutSeconds: DefaultMCPTimeoutSeconds,
+			},
+		},
+		LocalExec: LocalExecConfig{
+			Enabled:         true,
+			AllowedBinaries: DefaultLocalExecAllowedBinaries(),
+			TimeoutSeconds:  DefaultLocalExecTimeoutSeconds,
 		},
 		K9sFallback: K9sFallbackConfig{
 			Enabled: true,
 		},
 		UI: UIConfig{
 			Mouse: true,
+		},
+		Remote: RemoteConfig{
+			Hubble: HubbleRemoteConfig{
+				AutoPortForward: true,
+			},
+			Contexts: map[string]RemoteContextConfig{},
 		},
 	}
 }
@@ -276,6 +350,64 @@ func parseAndValidateYAML(data []byte, cfg *Config) error {
 	if strings.TrimSpace(raw.MCP.DeveloperKnowledge.APIKeyEnv) != "" {
 		cfg.MCP.DeveloperKnowledge.APIKeyEnv = strings.TrimSpace(raw.MCP.DeveloperKnowledge.APIKeyEnv)
 	}
+	if mode := strings.ToLower(strings.TrimSpace(raw.MCP.GCP.Mode)); mode != "" {
+		switch mode {
+		case GCPMCPModeAuto, GCPMCPModeEnabled, GCPMCPModeDisabled:
+			cfg.MCP.GCP.Mode = mode
+		default:
+			return &ValidationError{Field: "mcp.gcp.mode", Message: fmt.Sprintf("unsupported mode %q", raw.MCP.GCP.Mode)}
+		}
+	}
+	if proj := strings.TrimSpace(raw.MCP.GCP.Project); proj != "" {
+		cfg.MCP.GCP.Project = proj
+	}
+	if raw.MCP.GCP.Services != nil {
+		svcs := make([]string, 0, len(raw.MCP.GCP.Services))
+		seen := make(map[string]struct{}, len(raw.MCP.GCP.Services))
+		for _, s := range raw.MCP.GCP.Services {
+			clean := strings.ToLower(strings.TrimSpace(s))
+			if clean == "" {
+				continue
+			}
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			seen[clean] = struct{}{}
+			svcs = append(svcs, clean)
+		}
+		cfg.MCP.GCP.Services = svcs
+	}
+	if raw.MCP.GCP.TimeoutSeconds != nil {
+		if *raw.MCP.GCP.TimeoutSeconds < 1 || *raw.MCP.GCP.TimeoutSeconds > 60 {
+			return &ValidationError{Field: "mcp.gcp.timeoutSeconds", Message: "must be between 1 and 60"}
+		}
+		cfg.MCP.GCP.TimeoutSeconds = *raw.MCP.GCP.TimeoutSeconds
+	}
+	if raw.LocalExec.Enabled != nil {
+		cfg.LocalExec.Enabled = *raw.LocalExec.Enabled
+	}
+	if raw.LocalExec.AllowedBinaries != nil {
+		bins := make([]string, 0, len(raw.LocalExec.AllowedBinaries))
+		seen := make(map[string]struct{}, len(raw.LocalExec.AllowedBinaries))
+		for _, b := range raw.LocalExec.AllowedBinaries {
+			clean := strings.ToLower(strings.TrimSpace(b))
+			if clean == "" {
+				continue
+			}
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			seen[clean] = struct{}{}
+			bins = append(bins, clean)
+		}
+		cfg.LocalExec.AllowedBinaries = bins
+	}
+	if raw.LocalExec.TimeoutSeconds != nil {
+		if *raw.LocalExec.TimeoutSeconds < 1 || *raw.LocalExec.TimeoutSeconds > 60 {
+			return &ValidationError{Field: "localExec.timeoutSeconds", Message: "must be between 1 and 60"}
+		}
+		cfg.LocalExec.TimeoutSeconds = *raw.LocalExec.TimeoutSeconds
+	}
 	if len(raw.MCP.Servers) > 0 {
 		servers, err := parseAndValidateMCPServers(raw.MCP.Servers, cfg.AI.Profiles, cfg.MCP.DeveloperKnowledge.APIKeyEnv)
 		if err != nil {
@@ -291,6 +423,12 @@ func parseAndValidateYAML(data []byte, cfg *Config) error {
 	if raw.UI.Mouse != nil {
 		cfg.UI.Mouse = *raw.UI.Mouse
 	}
+
+	remoteCfg, err := parseAndValidateRemote(raw.Remote, cfg.AI.Profiles, cfg.MCP.DeveloperKnowledge.APIKeyEnv)
+	if err != nil {
+		return err
+	}
+	cfg.Remote = remoteCfg
 
 	return nil
 }
@@ -315,8 +453,8 @@ func parseAndValidateMCPServers(rawServers []rawMCPServerConfig, profiles map[st
 		if sanitized == "" {
 			return nil, &ValidationError{Field: prefix + ".name", Message: "server name sanitizes to empty identifier"}
 		}
-		if sanitized == "devknowledge" {
-			return nil, &ValidationError{Field: prefix + ".name", Message: `server name "devknowledge" is reserved`}
+		if IsReservedMCPServerName(sanitized) {
+			return nil, &ValidationError{Field: prefix + ".name", Message: fmt.Sprintf("server name %q is reserved", sanitized)}
 		}
 		if _, dup := seenNames[sanitized]; dup {
 			return nil, &ValidationError{Field: prefix + ".name", Message: fmt.Sprintf("duplicate sanitized server name %q", sanitized)}
@@ -580,12 +718,6 @@ func isValidHTTPHeaderName(name string) bool {
 	return true
 }
 
-var (
-	reURLUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s'"]+@`)
-	reURLQuery    = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]+?)\?[^\s'"]*`)
-	reURLFragment = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]*?)#[^\s'"]*`)
-)
-
 func sanitizeURLForError(raw string) string {
 	if u, err := url.Parse(raw); err == nil && u.Scheme != "" {
 		clone := *u
@@ -599,14 +731,759 @@ func sanitizeURLForError(raw string) string {
 		clone.RawFragment = ""
 		return clone.String()
 	}
-	return sanitizeURLsInText(raw)
+	return redact.SanitizeURLsInText(raw)
 }
 
 func sanitizeURLsInText(s string) string {
-	s = reURLUserinfo.ReplaceAllString(s, "${1}<redacted>@")
-	s = reURLQuery.ReplaceAllString(s, "${1}?<redacted>")
-	s = reURLFragment.ReplaceAllString(s, "${1}")
-	return s
+	return redact.SanitizeURLsInText(s)
+}
+
+const (
+	ollamaProbeTimeout      = 300 * time.Millisecond
+	ollamaProbeMaxBodyBytes = 64 * 1024
+)
+
+func applyAutoBootstrap(cfg *Config, probe func(context.Context) (string, bool)) {
+	if cfg == nil || len(cfg.AI.Profiles) > 0 {
+		return
+	}
+	if !cfg.Airgapped {
+		if strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" {
+			setAutoProfile(cfg, engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
+				Name:      "auto-gemini",
+				Provider:  engine.ProviderGemini,
+				Model:     DefaultAutoGeminiModel,
+				APIKeyEnv: "GEMINI_API_KEY",
+			})
+			return
+		}
+		if strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != "" {
+			setAutoProfile(cfg, engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
+				Name:      "auto-gemini",
+				Provider:  engine.ProviderGemini,
+				Model:     DefaultAutoGeminiModel,
+				APIKeyEnv: "GOOGLE_API_KEY",
+			})
+			return
+		}
+		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
+			setAutoProfile(cfg, engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
+				Name:      "auto-anthropic",
+				Provider:  engine.ProviderAnthropic,
+				Model:     DefaultAutoAnthropicModel,
+				APIKeyEnv: "ANTHROPIC_API_KEY",
+			})
+			return
+		}
+	}
+	if probe != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), ollamaProbeTimeout)
+		defer cancel()
+		if model, ok := probe(ctx); ok && strings.TrimSpace(model) != "" {
+			setAutoProfile(cfg, engine.ModelProfile{
+				Name:     "auto-ollama",
+				Provider: engine.ProviderOpenAICompat,
+				Model:    strings.TrimSpace(model),
+				BaseURL:  DefaultOllamaBaseURL,
+			})
+		}
+	}
+}
+
+func setAutoProfile(cfg *Config, prof engine.ModelProfile) {
+	if cfg.AI.Profiles == nil {
+		cfg.AI.Profiles = make(map[string]engine.ModelProfile, 1)
+	}
+	cfg.AI.Profiles[prof.Name] = prof
+	cfg.AI.DefaultProfile = prof.Name
+	cfg.AI.System2Profile = prof.Name
+	cfg.AI.AutoBootstrapped = true
+}
+
+// DefaultOllamaProbe probes the loopback Ollama /api/tags endpoint with strict bounds.
+func DefaultOllamaProbe(ctx context.Context) (string, bool) {
+	return ProbeOllamaTagsURL(ctx, DefaultOllamaTagsURL)
+}
+
+// ProbeOllamaTagsURL probes an Ollama /api/tags endpoint strictly on loopback with zero redirects,
+// a 300ms bound, and a 64 KiB body cap, returning the lexicographically first model name.
+func ProbeOllamaTagsURL(ctx context.Context, tagsURL string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(tagsURL))
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	host := normalizeHost(u.Hostname())
+	if host == "" {
+		return "", false
+	}
+	if host != "localhost" {
+		addr, parseErr := netip.ParseAddr(host)
+		if parseErr != nil || !addr.WithZone("").Unmap().IsLoopback() {
+			return "", false
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, ollamaProbeTimeout)
+	defer cancel()
+
+	dialer := &net.Dialer{Timeout: ollamaProbeTimeout}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			h, port, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				return nil, splitErr
+			}
+			ips, lookupErr := net.DefaultResolver.LookupNetIP(dctx, "ip", h)
+			if lookupErr != nil || len(ips) == 0 {
+				return nil, errors.New("loopback lookup failed")
+			}
+			for _, ip := range ips {
+				unmapped := ip.WithZone("").Unmap()
+				if !unmapped.IsLoopback() {
+					return nil, errors.New("non-loopback ollama target blocked")
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, dialErr := dialer.DialContext(dctx, network, net.JoinHostPort(ip.WithZone("").Unmap().String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+				if dctx.Err() != nil {
+					return nil, dctx.Err()
+				}
+			}
+			return nil, lastErr
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Timeout:   ollamaProbeTimeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return "", false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, ollamaProbeMaxBodyBytes+1))
+	if err != nil || len(body) > ollamaProbeMaxBodyBytes {
+		return "", false
+	}
+
+	var parsed struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", false
+	}
+	names := make([]string, 0, len(parsed.Models))
+	for _, m := range parsed.Models {
+		if n := strings.TrimSpace(m.Name); n != "" {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		return "", false
+	}
+	sort.Strings(names)
+	return names[0], true
+}
+
+const starterKaisYAML = `apiVersion: kais.io/v1alpha1
+airgapped: false
+policy:
+  defaultMode: observe
+redaction:
+  mode: safe-projection
+ai:
+  defaultProfile: gemini
+  system2Profile: gemini
+  asyncEnrichment: true
+  googleSearch: true
+  profiles:
+    gemini:
+      provider: gemini
+      model: ` + DefaultAutoGeminiModel + `
+      apiKeyEnv: GEMINI_API_KEY
+    anthropic:
+      provider: anthropic
+      model: ` + DefaultAutoAnthropicModel + `
+      apiKeyEnv: ANTHROPIC_API_KEY
+    # Uncomment for local Ollama (works in --airgapped mode):
+    # local-ollama:
+    #   provider: openai-compat
+    #   model: gemma-4-26b-a4b-it
+    #   baseURL: ` + DefaultOllamaBaseURL + `
+mcp:
+  developerKnowledge:
+    enabled: true
+`
+
+// WriteStarterConfig writes a schema-valid starter kais.yaml (mode 0600, apiKeyEnv names only)
+// into dir, rejecting symlinked leaf config directories and symlink/non-regular target paths.
+func WriteStarterConfig(dir string, force bool) (string, error) {
+	resolved := strings.TrimSpace(dir)
+	if resolved == "" {
+		resolved = DefaultConfigDir()
+	}
+	if resolved == "" {
+		return "", errors.New("cannot resolve kais config directory")
+	}
+	resolved = filepath.Clean(resolved)
+
+	if info, err := os.Lstat(resolved); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to write starter config into symlinked config directory %s", resolved)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("config path %s is not a directory", resolved)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect config directory %s: %w", resolved, err)
+	}
+
+	if err := os.MkdirAll(resolved, 0o700); err != nil {
+		return "", fmt.Errorf("create config directory %s: %w", resolved, err)
+	}
+	if info, err := os.Lstat(resolved); err != nil {
+		return "", fmt.Errorf("verify config directory %s: %w", resolved, err)
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("refusing to write starter config into symlinked or non-directory path %s", resolved)
+	}
+
+	target := filepath.Join(resolved, "kais.yaml")
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", fmt.Errorf("refusing to overwrite symlink or non-regular file %s", target)
+		}
+		if !force {
+			return "", fmt.Errorf("starter config already exists at %s (re-run with --force to overwrite)", target)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect %s: %w", target, err)
+	}
+
+	if !force {
+		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // target validated locally against symlinks
+		if err != nil {
+			return "", fmt.Errorf("create %s: %w", target, err)
+		}
+		if _, err := f.WriteString(starterKaisYAML); err != nil {
+			_ = f.Close()
+			_ = os.Remove(target)
+			return "", fmt.Errorf("write %s: %w", target, err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			_ = os.Remove(target)
+			return "", fmt.Errorf("sync %s: %w", target, err)
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(target)
+			return "", fmt.Errorf("close %s: %w", target, err)
+		}
+		return target, nil
+	}
+
+	tmp, err := os.CreateTemp(resolved, ".kais.yaml.tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp starter config in %s: %w", resolved, err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("chmod temp starter config: %w", err)
+	}
+	if _, err := tmp.WriteString(starterKaisYAML); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("write temp starter config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanupTmp()
+		return "", fmt.Errorf("sync temp starter config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("close temp starter config: %w", err)
+	}
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			_ = os.Remove(tmpPath)
+			return "", fmt.Errorf("refusing to overwrite symlink or non-regular file %s", target)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("re-verify %s: %w", target, err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("replace %s: %w", target, err)
+	}
+	return target, nil
+}
+
+var (
+	reSSHUser       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	reHostnameLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+	reDebugImageRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$`)
+)
+
+// ParseSSHEndpoint parses and validates an SSH [user@]host[:port] endpoint,
+// rejecting cloud metadata/unspecified hosts, control characters, and out-of-range ports.
+func ParseSSHEndpoint(raw string) (user, host, port string, err error) {
+	if containsCRLFNUL(raw) {
+		return "", "", "", errors.New("SSH endpoint must not contain CR, LF, or NUL characters")
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", "", errors.New("SSH endpoint must not be empty")
+	}
+	if strings.ContainsAny(s, " \t") {
+		return "", "", "", errors.New("SSH endpoint must not contain whitespace")
+	}
+	hostPort := s
+	if u, rest, hasUser := strings.Cut(s, "@"); hasUser {
+		if !reSSHUser.MatchString(u) {
+			return "", "", "", fmt.Errorf("invalid SSH username %q", u)
+		}
+		if strings.Contains(rest, "@") {
+			return "", "", "", errors.New("SSH endpoint must contain at most one '@'")
+		}
+		user = u
+		hostPort = rest
+	}
+	if hostPort == "" {
+		return "", "", "", errors.New("SSH endpoint missing host")
+	}
+
+	switch {
+	case strings.HasPrefix(hostPort, "["):
+		if strings.Contains(hostPort, "]:") {
+			h, p, splitErr := net.SplitHostPort(hostPort)
+			if splitErr != nil {
+				return "", "", "", fmt.Errorf("invalid SSH host:port: %w", splitErr)
+			}
+			host, port = h, p
+		} else if strings.HasSuffix(hostPort, "]") {
+			host = hostPort[1 : len(hostPort)-1]
+			port = "22"
+		} else {
+			return "", "", "", errors.New("invalid bracketed IPv6 SSH endpoint")
+		}
+	case strings.Count(hostPort, ":") == 1:
+		h, p, splitErr := net.SplitHostPort(hostPort)
+		if splitErr != nil {
+			return "", "", "", fmt.Errorf("invalid SSH host:port: %w", splitErr)
+		}
+		host, port = h, p
+	case strings.Count(hostPort, ":") == 0:
+		host = hostPort
+		port = "22"
+	default:
+		if _, parseErr := netip.ParseAddr(hostPort); parseErr != nil {
+			return "", "", "", errors.New("invalid IPv6 SSH endpoint (wrap host:port in brackets)")
+		}
+		host = hostPort
+		port = "22"
+	}
+
+	if err := validateRemoteHost("SSH host", host); err != nil {
+		return "", "", "", err
+	}
+	if err := validatePortString(port); err != nil {
+		return "", "", "", err
+	}
+	return user, host, port, nil
+}
+
+func validatePortString(port string) error {
+	p, err := strconv.Atoi(strings.TrimSpace(port))
+	if err != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("port %q must be between 1 and 65535", port)
+	}
+	return nil
+}
+
+func validateRemoteHost(label, host string) error {
+	if containsCRLFNUL(host) {
+		return fmt.Errorf("%s must not contain CR, LF, or NUL characters", label)
+	}
+	h := normalizeHost(host)
+	if h == "" {
+		return fmt.Errorf("%s must not be empty", label)
+	}
+	if strings.HasPrefix(h, "-") {
+		return fmt.Errorf("%s %q must not start with '-'", label, host)
+	}
+	if IsCloudMetadataHost(h) {
+		return fmt.Errorf("%s %q targets a blocked cloud metadata or unspecified address", label, host)
+	}
+	if _, err := netip.ParseAddr(h); err == nil {
+		return nil
+	}
+	labels := strings.Split(h, ".")
+	for _, lbl := range labels {
+		if !reHostnameLabel.MatchString(lbl) {
+			return fmt.Errorf("%s %q is not a valid IP or hostname", label, host)
+		}
+	}
+	return nil
+}
+
+func expandHomePath(p string) (string, error) {
+	cleaned := strings.TrimSpace(p)
+	if strings.HasPrefix(cleaned, "~/") || cleaned == "~" {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", errors.New("cannot resolve user home directory for '~' path")
+		}
+		if cleaned == "~" {
+			return home, nil
+		}
+		return filepath.Join(home, cleaned[2:]), nil
+	}
+	return cleaned, nil
+}
+
+func validateRemoteFilePath(field, rawPath string, requirePrivateMode0600 bool) (string, error) {
+	if containsCRLFNUL(rawPath) {
+		return "", &ValidationError{Field: field, Message: "path must not contain CR, LF, or NUL characters"}
+	}
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", nil
+	}
+	expanded, err := expandHomePath(trimmed)
+	if err != nil {
+		return "", &ValidationError{Field: field, Message: err.Error()}
+	}
+	info, err := os.Lstat(expanded)
+	if err != nil {
+		return "", &ValidationError{Field: field, Message: fmt.Sprintf("cannot inspect file %q: %v", trimmed, err)}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", &ValidationError{Field: field, Message: fmt.Sprintf("symlink %q is not permitted", trimmed)}
+	}
+	if !info.Mode().IsRegular() {
+		return "", &ValidationError{Field: field, Message: fmt.Sprintf("path %q must be a regular file", trimmed)}
+	}
+	if requirePrivateMode0600 && info.Mode().Perm()&0o077 != 0 {
+		return "", &ValidationError{Field: field, Message: fmt.Sprintf("private key %q has permissive mode %#o (require 0600 or stricter)", trimmed, info.Mode().Perm())}
+	}
+	return expanded, nil
+}
+
+func parseAndValidateRemote(raw rawRemoteConfig, profiles map[string]engine.ModelProfile, devKnowledgeAPIKeyEnv string) (RemoteConfig, error) {
+	out := RemoteConfig{
+		Hubble: HubbleRemoteConfig{
+			AutoPortForward:    true,
+			TLS:                raw.Hubble.TLS,
+			AutoCerts:          raw.Hubble.AutoCerts,
+			ServerName:         strings.TrimSpace(raw.Hubble.ServerName),
+			InsecureSkipVerify: raw.Hubble.InsecureSkipVerify,
+		},
+		Contexts: map[string]RemoteContextConfig{},
+	}
+
+	if img := strings.TrimSpace(raw.DefaultDebugImage); img != "" {
+		if containsCRLFNUL(raw.DefaultDebugImage) || !reDebugImageRef.MatchString(img) {
+			return RemoteConfig{}, &ValidationError{Field: "remote.defaultDebugImage", Message: fmt.Sprintf("invalid debug container image reference %q", img)}
+		}
+		out.DefaultDebugImage = img
+	}
+
+	if raw.Hubble.AutoPortForward != nil {
+		out.Hubble.AutoPortForward = *raw.Hubble.AutoPortForward
+	}
+	if containsCRLFNUL(raw.Hubble.ServerName) || strings.ContainsAny(out.Hubble.ServerName, " \t") {
+		return RemoteConfig{}, &ValidationError{Field: "remote.hubble.serverName", Message: "invalid TLS serverName"}
+	}
+	var err error
+	if out.Hubble.CAFile, err = validateRemoteFilePath("remote.hubble.caFile", raw.Hubble.CAFile, false); err != nil {
+		return RemoteConfig{}, err
+	}
+	if out.Hubble.CertFile, err = validateRemoteFilePath("remote.hubble.certFile", raw.Hubble.CertFile, false); err != nil {
+		return RemoteConfig{}, err
+	}
+	if out.Hubble.KeyFile, err = validateRemoteFilePath("remote.hubble.keyFile", raw.Hubble.KeyFile, true); err != nil {
+		return RemoteConfig{}, err
+	}
+	if (out.Hubble.CertFile == "") != (out.Hubble.KeyFile == "") {
+		return RemoteConfig{}, &ValidationError{Field: "remote.hubble", Message: "certFile and keyFile must both be configured together for mTLS"}
+	}
+
+	if len(raw.Contexts) == 0 {
+		return out, nil
+	}
+
+	configuredSecretEnvs := make(map[string]struct{}, len(profiles)+1)
+	for _, prof := range profiles {
+		if k := strings.ToUpper(strings.TrimSpace(prof.APIKeyEnv)); k != "" {
+			configuredSecretEnvs[k] = struct{}{}
+		}
+	}
+	if k := strings.ToUpper(strings.TrimSpace(devKnowledgeAPIKeyEnv)); k != "" {
+		configuredSecretEnvs[k] = struct{}{}
+	}
+
+	ctxNames := make([]string, 0, len(raw.Contexts))
+	for name := range raw.Contexts {
+		ctxNames = append(ctxNames, name)
+	}
+	sort.Strings(ctxNames)
+
+	for _, name := range ctxNames {
+		rc := raw.Contexts[name]
+		prefix := fmt.Sprintf("remote.contexts.%s", name)
+		timeout := DefaultRemoteTimeoutSeconds
+		if rc.TimeoutSeconds != nil {
+			if *rc.TimeoutSeconds < 1 || *rc.TimeoutSeconds > 60 {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".timeoutSeconds", Message: "must be between 1 and 60"}
+			}
+			timeout = *rc.TimeoutSeconds
+		}
+
+		if err := validateTransportBlockExclusivity(prefix, rc); err != nil {
+			return RemoteConfig{}, err
+		}
+
+		parsed := RemoteContextConfig{
+			Transport:      rc.Transport,
+			TimeoutSeconds: timeout,
+		}
+		switch rc.Transport {
+		case RemoteTransportDirect:
+		case RemoteTransportSSH:
+			sshCfg := *rc.SSH
+			if _, _, _, pErr := ParseSSHEndpoint(sshCfg.Bastion); pErr != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".ssh.bastion", Message: pErr.Error()}
+			}
+			sshCfg.Bastion = strings.TrimSpace(sshCfg.Bastion)
+			if len(sshCfg.JumpHosts) > 0 {
+				jumps := make([]string, len(sshCfg.JumpHosts))
+				for i, jh := range sshCfg.JumpHosts {
+					if _, _, _, pErr := ParseSSHEndpoint(jh); pErr != nil {
+						return RemoteConfig{}, &ValidationError{Field: fmt.Sprintf("%s.ssh.jumpHosts[%d]", prefix, i), Message: pErr.Error()}
+					}
+					jumps[i] = strings.TrimSpace(jh)
+				}
+				sshCfg.JumpHosts = jumps
+			}
+			if sshCfg.IdentityFile, err = validateRemoteFilePath(prefix+".ssh.identityFile", sshCfg.IdentityFile, true); err != nil {
+				return RemoteConfig{}, err
+			}
+			if sshCfg.KnownHostsFile, err = validateRemoteFilePath(prefix+".ssh.knownHostsFile", sshCfg.KnownHostsFile, false); err != nil {
+				return RemoteConfig{}, err
+			}
+			parsed.SSH = &sshCfg
+		case RemoteTransportSOCKS5:
+			s5 := *rc.SOCKS5
+			s5.Address = strings.TrimSpace(s5.Address)
+			h, p, splitErr := net.SplitHostPort(s5.Address)
+			if splitErr != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".socks5.address", Message: fmt.Sprintf("invalid host:port %q", s5.Address)}
+			}
+			if err := validateRemoteHost("SOCKS5 host", h); err != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".socks5.address", Message: err.Error()}
+			}
+			if err := validatePortString(p); err != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".socks5.address", Message: err.Error()}
+			}
+			if uEnv := strings.TrimSpace(s5.UsernameEnv); uEnv != "" {
+				if err := validateMCPEnvRef(prefix+".socks5.usernameEnv", uEnv, configuredSecretEnvs); err != nil {
+					return RemoteConfig{}, err
+				}
+				s5.UsernameEnv = uEnv
+			}
+			if pEnv := strings.TrimSpace(s5.PasswordEnv); pEnv != "" {
+				if err := validateMCPEnvRef(prefix+".socks5.passwordEnv", pEnv, configuredSecretEnvs); err != nil {
+					return RemoteConfig{}, err
+				}
+				s5.PasswordEnv = pEnv
+			}
+			parsed.SOCKS5 = &s5
+		case RemoteTransportGCPIAP:
+			iap := *rc.GCPIAP
+			if containsCRLFNUL(iap.Project) || containsCRLFNUL(iap.Zone) || containsCRLFNUL(iap.Instance) {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".gcpIAP", Message: "fields must not contain CR, LF, or NUL"}
+			}
+			if iap.RemotePort < 1 || iap.RemotePort > 65535 {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".gcpIAP.remotePort", Message: "must be between 1 and 65535"}
+			}
+			parsed.GCPIAP = &iap
+		case RemoteTransportAWSSSM:
+			ssm := *rc.AWSSSM
+			if containsCRLFNUL(ssm.Target) || containsCRLFNUL(ssm.RemoteHost) || containsCRLFNUL(ssm.Region) || containsCRLFNUL(ssm.Profile) {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".awsSSM", Message: "fields must not contain CR, LF, or NUL"}
+			}
+			if err := validateRemoteHost("awsSSM.remoteHost", ssm.RemoteHost); err != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".awsSSM.remoteHost", Message: err.Error()}
+			}
+			if ssm.RemotePort < 1 || ssm.RemotePort > 65535 {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".awsSSM.remotePort", Message: "must be between 1 and 65535"}
+			}
+			if strings.HasPrefix(ssm.Profile, "-") {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".awsSSM.profile", Message: "profile must not start with '-'"}
+			}
+			parsed.AWSSSM = &ssm
+		case RemoteTransportTailscale:
+			ts := TailscaleConfig{SOCKS5Addr: DefaultTailscaleSOCKS5Addr}
+			if rc.Tailscale != nil && strings.TrimSpace(rc.Tailscale.SOCKS5Addr) != "" {
+				ts.SOCKS5Addr = strings.TrimSpace(rc.Tailscale.SOCKS5Addr)
+			}
+			h, p, splitErr := net.SplitHostPort(ts.SOCKS5Addr)
+			if splitErr != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".tailscale.socks5Addr", Message: fmt.Sprintf("invalid host:port %q", ts.SOCKS5Addr)}
+			}
+			if !isStrictLoopbackHost(h) {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".tailscale.socks5Addr", Message: fmt.Sprintf("host %q must be loopback (127.0.0.1, ::1, or localhost)", h)}
+			}
+			if err := validatePortString(p); err != nil {
+				return RemoteConfig{}, &ValidationError{Field: prefix + ".tailscale.socks5Addr", Message: err.Error()}
+			}
+			parsed.Tailscale = &ts
+		default:
+			return RemoteConfig{}, &ValidationError{Field: prefix + ".transport", Message: fmt.Sprintf("unsupported remote transport %q", rc.Transport)}
+		}
+		out.Contexts[name] = parsed
+	}
+	return out, nil
+}
+
+func validateTransportBlockExclusivity(prefix string, rc rawRemoteContextConfig) error {
+	hasSSH := rc.SSH != nil
+	hasS5 := rc.SOCKS5 != nil
+	hasIAP := rc.GCPIAP != nil
+	hasSSM := rc.AWSSSM != nil
+	hasTS := rc.Tailscale != nil
+
+	switch rc.Transport {
+	case RemoteTransportDirect:
+		if hasSSH || hasS5 || hasIAP || hasSSM || hasTS {
+			return &ValidationError{Field: prefix, Message: "direct transport must not configure transport-specific sub-blocks"}
+		}
+	case RemoteTransportSSH:
+		if !hasSSH {
+			return &ValidationError{Field: prefix + ".ssh", Message: "ssh transport requires ssh configuration"}
+		}
+		if hasS5 || hasIAP || hasSSM || hasTS {
+			return &ValidationError{Field: prefix, Message: "ssh transport must not configure non-ssh sub-blocks"}
+		}
+	case RemoteTransportSOCKS5:
+		if !hasS5 {
+			return &ValidationError{Field: prefix + ".socks5", Message: "socks5 transport requires socks5 configuration"}
+		}
+		if hasSSH || hasIAP || hasSSM || hasTS {
+			return &ValidationError{Field: prefix, Message: "socks5 transport must not configure non-socks5 sub-blocks"}
+		}
+	case RemoteTransportGCPIAP:
+		if !hasIAP {
+			return &ValidationError{Field: prefix + ".gcpIAP", Message: "gcp-iap transport requires gcpIAP configuration"}
+		}
+		if hasSSH || hasS5 || hasSSM || hasTS {
+			return &ValidationError{Field: prefix, Message: "gcp-iap transport must not configure non-gcpIAP sub-blocks"}
+		}
+	case RemoteTransportAWSSSM:
+		if !hasSSM {
+			return &ValidationError{Field: prefix + ".awsSSM", Message: "aws-ssm transport requires awsSSM configuration"}
+		}
+		if hasSSH || hasS5 || hasIAP || hasTS {
+			return &ValidationError{Field: prefix, Message: "aws-ssm transport must not configure non-awsSSM sub-blocks"}
+		}
+	case RemoteTransportTailscale:
+		if hasSSH || hasS5 || hasIAP || hasSSM {
+			return &ValidationError{Field: prefix, Message: "tailscale transport must not configure non-tailscale sub-blocks"}
+		}
+	}
+	return nil
+}
+
+func isStrictLoopbackHost(host string) bool {
+	h := normalizeHost(host)
+	if h == "" || IsCloudMetadataHost(h) {
+		return false
+	}
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.WithZone("").Unmap().IsLoopback()
+}
+
+func validateAirgappedRemote(remote RemoteConfig) error {
+	if len(remote.Contexts) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(remote.Contexts))
+	for name := range remote.Contexts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		rc := remote.Contexts[name]
+		switch rc.Transport {
+		case RemoteTransportGCPIAP, RemoteTransportAWSSSM:
+			return &AirgappedViolationError{
+				Profile:  "remote:" + name,
+				Endpoint: rc.Transport,
+				Reason:   fmt.Sprintf("cloud tunnel transport %q is blocked in --airgapped mode", rc.Transport),
+			}
+		case RemoteTransportSSH:
+			if rc.SSH == nil {
+				continue
+			}
+			endpoints := append([]string{rc.SSH.Bastion}, rc.SSH.JumpHosts...)
+			for _, ep := range endpoints {
+				_, host, _, err := ParseSSHEndpoint(ep)
+				if err != nil || !IsAllowedAirgappedHost(host) {
+					return &AirgappedViolationError{
+						Profile:  "remote:" + name,
+						Endpoint: host,
+						Reason:   fmt.Sprintf("SSH host %q is not localhost, loopback, RFC1918/ULA private IP, or .local/.internal", host),
+					}
+				}
+			}
+		case RemoteTransportSOCKS5:
+			if rc.SOCKS5 == nil {
+				continue
+			}
+			host, _, err := net.SplitHostPort(rc.SOCKS5.Address)
+			if err != nil || !IsAllowedAirgappedHost(host) {
+				return &AirgappedViolationError{
+					Profile:  "remote:" + name,
+					Endpoint: host,
+					Reason:   fmt.Sprintf("SOCKS5 host %q is not localhost, loopback, RFC1918/ULA private IP, or .local/.internal", host),
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func validateAirgappedMCPServers(servers []MCPServerConfig) error {

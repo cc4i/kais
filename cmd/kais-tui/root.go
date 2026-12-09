@@ -1,11 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
+	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/spf13/cobra"
@@ -14,11 +19,13 @@ import (
 	"github.com/cc4i/kais/internal/tui"
 	"github.com/cc4i/kais/kaiscore/pkg/agent"
 	"github.com/cc4i/kais/kaiscore/pkg/config"
+	"github.com/cc4i/kais/kaiscore/pkg/doctor"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
 	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 	"github.com/cc4i/kais/kaiscore/pkg/policy"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
+	"github.com/cc4i/kais/kaiscore/pkg/remote"
 )
 
 var version = tui.DefaultVersion
@@ -27,14 +34,29 @@ type readerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.Clus
 
 type contextManagerFactoryFunc func(kubeconfigPath, contextOverride string) (engine.ContextManager, error)
 
+type contextManagerWithOptionsFactoryFunc func(kubeconfigPath, contextOverride string, opts k8s.KubeContextOptions) (engine.ContextManager, error)
+
+type remoteLifecycle interface {
+	DialHook() func(ctxName string) (func(context.Context, string, string) (net.Conn, error), io.Closer, error)
+	RemoteExecutor() engine.RemoteExecutor
+	PortForwardManager() engine.PortForwardManager
+	CloseAll()
+}
+
+type remoteManagerFactoryFunc func(kubeconfigPath string, cfg config.RemoteConfig, airgapped bool, gate *policy.Gate, scrubber *redact.Scrubber) remoteLifecycle
+
 type tuiDeps struct {
-	stdout                io.Writer
-	stderr                io.Writer
-	auditPath             string
-	sessionDir            string
-	readerFactory         readerFactoryFunc
-	contextManagerFactory contextManagerFactoryFunc
-	runProgram            func(model tea.Model) error
+	stdout                           io.Writer
+	stderr                           io.Writer
+	auditPath                        string
+	sessionDir                       string
+	readerFactory                    readerFactoryFunc
+	contextManagerFactory            contextManagerFactoryFunc
+	contextManagerWithOptionsFactory contextManagerWithOptionsFactoryFunc
+	remoteManagerFactory             remoteManagerFactoryFunc
+	ollamaProbe                      func(context.Context) (string, bool)
+	httpClient                       *http.Client
+	runProgram                       func(model tea.Model) error
 }
 
 type tuiFlags struct {
@@ -47,6 +69,7 @@ type tuiFlags struct {
 	mouse      bool
 	view       string
 	session    string
+	noRestore  bool
 }
 
 func newRootCmd(deps tuiDeps) *cobra.Command {
@@ -69,15 +92,17 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 		root.SetErr(deps.stderr)
 	}
 
-	root.Flags().StringVarP(&flags.namespace, "namespace", "n", "", "Kubernetes namespace scope (empty, \"all\", or \"-\" for all namespaces)")
-	root.Flags().StringVar(&flags.context, "context", "", "kubeconfig context to start in (must exist in local kubeconfig)")
-	root.Flags().StringVar(&flags.kubeconfig, "kubeconfig", "", "explicit kubeconfig file path")
-	root.Flags().StringVar(&flags.configDir, "config", "", "kais config directory containing kais.yaml")
-	root.Flags().BoolVar(&flags.readOnly, "readonly", false, "enforce read-only observe policy mode")
-	root.Flags().BoolVar(&flags.airgapped, "airgapped", false, "block non-local AI endpoints (local Ollama remains allowed)")
+	root.PersistentFlags().StringVarP(&flags.namespace, "namespace", "n", "", "Kubernetes namespace scope (empty, \"all\", or \"-\" for all namespaces)")
+	root.PersistentFlags().StringVar(&flags.context, "context", "", "kubeconfig context to start in (must exist in local kubeconfig)")
+	root.PersistentFlags().StringVar(&flags.kubeconfig, "kubeconfig", "", "explicit kubeconfig file path")
+	root.PersistentFlags().StringVar(&flags.configDir, "config", "", "kais config directory containing kais.yaml")
+	root.PersistentFlags().BoolVar(&flags.readOnly, "readonly", false, "enforce read-only observe policy mode")
+	root.PersistentFlags().BoolVar(&flags.airgapped, "airgapped", false, "block non-local AI endpoints (local Ollama remains allowed)")
+
 	root.Flags().BoolVar(&flags.mouse, "mouse", true, "enable terminal mouse mode (overrides ui.mouse)")
 	root.Flags().StringVar(&flags.view, "view", ":po", "initial Tier-0 view command (overridden to :ctx if current-context is unset)")
 	root.Flags().StringVarP(&flags.session, "session", "s", "", "Kopilot JSONL session ID to resume (or \"last\" for most recent)")
+	root.Flags().BoolVar(&flags.noRestore, "no-restore", false, "ignore saved session state (context, namespace, view, policy, models) for this run")
 	root.Flags().SetNormalizeFunc(func(_ *pflag.FlagSet, name string) pflag.NormalizedName {
 		switch name {
 		case "session-id", "session_id":
@@ -87,10 +112,98 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 		}
 	})
 
+	var initForce bool
+	initCmd := &cobra.Command{
+		Use:   "init",
+		Short: "Write a schema-valid starter kais.yaml (0600, env-var references only)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			path, err := config.WriteStarterConfig(flags.configDir, initForce)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Wrote %s (0600). Export GEMINI_API_KEY or ANTHROPIC_API_KEY and run 'kais doctor'.\n", path)
+			return err
+		},
+	}
+	initCmd.Flags().BoolVar(&initForce, "force", false, "atomically overwrite an existing regular kais.yaml")
+
+	var doctorFormat string
+	doctorCmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "Run bounded, read-only pre-flight diagnostics for cluster access, RBAC, AI profiles, MCP, and skills",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := validateDoctorFormat(doctorFormat); err != nil {
+				return err
+			}
+			var readerFn func(kubeconfig, kubeContext string) (engine.ClusterReader, error)
+			if deps.readerFactory != nil {
+				readerFn = func(kubeconfig, kubeContext string) (engine.ClusterReader, error) {
+					r, _, err := deps.readerFactory(kubeconfig, kubeContext)
+					return r, err
+				}
+			}
+			rep := doctor.Run(cmd.Context(), doctor.Options{
+				ConfigDir:             flags.configDir,
+				Kubeconfig:            flags.kubeconfig,
+				Context:               flags.context,
+				Airgapped:             flags.airgapped,
+				ReadOnly:              flags.readOnly,
+				ContextManagerFactory: deps.contextManagerFactory,
+				ReaderFactory:         readerFn,
+				OllamaProbe:           deps.ollamaProbe,
+				HTTPClient:            deps.httpClient,
+			})
+			if err := doctor.FormatReport(cmd.OutOrStdout(), rep, doctorFormat); err != nil {
+				return err
+			}
+			if rep.HasFailures() {
+				return errors.New("doctor found one or more failing checks")
+			}
+			return nil
+		},
+	}
+	doctorCmd.Flags().StringVar(&doctorFormat, "format", "table", "output format: table | json | md")
+
+	root.AddCommand(initCmd, doctorCmd)
+
 	return root
 }
 
+func validateDoctorFormat(format string) error {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "table", "json", "md", "markdown":
+		return nil
+	default:
+		return fmt.Errorf("unsupported output format %q (expected table, json, or md)", format)
+	}
+}
+
+var stdLogSilenceMu sync.Mutex
+
+func silenceStdLog() func() {
+	stdLogSilenceMu.Lock()
+	prev := log.Writer()
+	log.SetOutput(io.Discard)
+	stdLogSilenceMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			stdLogSilenceMu.Lock()
+			log.SetOutput(prev)
+			stdLogSilenceMu.Unlock()
+		})
+	}
+}
+
 func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
+	restoreK8sLogs := k8s.SilenceClientGoLogs()
+	defer restoreK8sLogs()
+	restoreStdLog := silenceStdLog()
+	defer restoreStdLog()
+
 	reqSession := strings.TrimSpace(flags.session)
 	wantLast := strings.EqualFold(reqSession, "last") || strings.EqualFold(reqSession, "latest")
 	if reqSession != "" && !wantLast {
@@ -100,13 +213,23 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	}
 
 	cfg, err := config.Load(config.LoadOptions{
-		ConfigDir: flags.configDir,
-		Airgapped: flags.airgapped,
-		ReadOnly:  flags.readOnly,
+		ConfigDir:     flags.configDir,
+		Airgapped:     flags.airgapped,
+		ReadOnly:      flags.readOnly,
+		AutoBootstrap: true,
+		OllamaProbe:   deps.ollamaProbe,
 	})
 	if err != nil {
 		return err
 	}
+
+	// Session state (state.yaml) is always recorded; --no-restore only skips applying it.
+	stateStore, stateWarns := config.LoadStateStore(cfg.ConfigDir)
+	var savedState config.SessionState
+	if !flags.noRestore {
+		savedState = stateStore.Snapshot()
+	}
+	restoredNotices := config.ApplyPersistedConfig(cfg, savedState, flags.readOnly)
 
 	scrubber, err := redact.NewScrubber(redact.Options{
 		Mode:             cfg.Redaction.Mode,
@@ -117,7 +240,40 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		return err
 	}
 
-	mgr, reader, ctxName, cleanup, err := resolveTUICluster(deps, flags)
+	auditPath := deps.auditPath
+	if auditPath == "" {
+		auditPath = policy.DefaultAuditPath()
+	}
+	gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath)).WithScrubber(scrubber)
+
+	var remoteMgr remoteLifecycle
+	if deps.remoteManagerFactory != nil {
+		remoteMgr = deps.remoteManagerFactory(flags.kubeconfig, cfg.Remote, cfg.Airgapped, gate, scrubber)
+	} else {
+		remoteMgr = remote.NewManager(flags.kubeconfig, cfg.Remote, cfg.Airgapped, gate, scrubber)
+	}
+	if remoteMgr != nil {
+		defer remoteMgr.CloseAll()
+	}
+
+	var (
+		remoteExec engine.RemoteExecutor
+		pfMgr      engine.PortForwardManager
+	)
+	ctxOpts := k8s.KubeContextOptions{
+		UseInformers: true,
+		HubbleConfig: &cfg.Remote.Hubble,
+	}
+	if remoteMgr != nil {
+		remoteExec = remoteMgr.RemoteExecutor()
+		pfMgr = remoteMgr.PortForwardManager()
+		ctxOpts.DialHook = remoteMgr.DialHook()
+		ctxOpts.PortForwardManager = pfMgr
+	}
+
+	explicitContext := cmd.Flags().Changed("context")
+	var savedCtxNotice string
+	mgr, reader, ctxName, cleanup, err := resolveRestoredTUICluster(deps, flags, ctxOpts, savedState.LastContext, explicitContext, &savedCtxNotice)
 	if err != nil {
 		return err
 	}
@@ -128,12 +284,6 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	if ac, ok := reader.(engine.AirgapConfigurable); ok {
 		ac.SetAirgapped(cfg.Airgapped)
 	}
-
-	auditPath := deps.auditPath
-	if auditPath == "" {
-		auditPath = policy.DefaultAuditPath()
-	}
-	gate := policy.NewGate(cfg.Policy, flags.readOnly, policy.NewAuditStore(auditPath)).WithScrubber(scrubber)
 
 	sessDir := deps.sessionDir
 	if sessDir == "" {
@@ -150,16 +300,18 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	}
 
 	modelMgr, mgrErr := agent.NewModelManager(cmd.Context(), agent.ModelManagerConfig{
-		AIConfig:       cfg.AI,
-		MCPConfig:      cfg.MCP,
-		Airgapped:      cfg.Airgapped,
-		ContextManager: mgr,
-		Reader:         reader,
-		PolicyGate:     gate,
-		Scrubber:       scrubber,
-		ClusterContext: ctxName,
-		SessionDir:     sessDir,
-		UserSkillsDir:  userSkills,
+		AIConfig:        cfg.AI,
+		MCPConfig:       cfg.MCP,
+		LocalExecConfig: cfg.LocalExec,
+		Airgapped:       cfg.Airgapped,
+		ContextManager:  mgr,
+		Reader:          reader,
+		PolicyGate:      gate,
+		Scrubber:        scrubber,
+		ClusterContext:  ctxName,
+		KubeconfigPath:  flags.kubeconfig,
+		SessionDir:      sessDir,
+		UserSkillsDir:   userSkills,
 	})
 	if modelMgr != nil {
 		prevCleanup := cleanup
@@ -186,6 +338,27 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 
 	kaisViews, k9sViews, viewWarns := config.LoadEffectiveViews(cfg)
 	appendNotice(viewWarns...)
+	appendNotice(stateWarns...)
+	appendNotice(savedCtxNotice)
+
+	restoredWS := config.RestoreWorkspace(savedState, ctxName, config.RestoreOptions{
+		ReadOnly:     flags.readOnly,
+		ExplicitNS:   cmd.Flags().Changed("namespace"),
+		ExplicitView: cmd.Flags().Changed("view"),
+	})
+	startNS := flags.namespace
+	if restoredWS.HasNS {
+		startNS = restoredWS.Namespace
+	}
+	var restoredParts []string
+	if !explicitContext && savedState.LastContext != "" && savedState.LastContext == ctxName {
+		restoredParts = append(restoredParts, "ctx "+ctxName)
+	}
+	restoredParts = append(restoredParts, restoredWS.Notices...)
+	restoredParts = append(restoredParts, restoredNotices...)
+	if len(restoredParts) > 0 {
+		appendNotice("Restored: " + strings.Join(restoredParts, ", ") + " (state.yaml; --no-restore to skip)")
+	}
 
 	switch {
 	case mgrErr == nil:
@@ -210,19 +383,26 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	}
 
 	orch := orchestrator.New(orchestrator.Dependencies{
-		ContextManager: mgr,
-		Reader:         reader,
-		ModelManager:   modelMgr,
-		PolicyGate:     gate,
-		Scrubber:       scrubber,
-		ClusterContext: ctxName,
-		Namespace:      flags.namespace,
-		ViewsConfig:    kaisViews,
-		K9sViews:       k9sViews,
-		ViewsDir:       cfg.ConfigDir,
+		ContextManager:     mgr,
+		Reader:             reader,
+		ModelManager:       modelMgr,
+		PolicyGate:         gate,
+		Scrubber:           scrubber,
+		ClusterContext:     ctxName,
+		Namespace:          startNS,
+		ViewsConfig:        kaisViews,
+		K9sViews:           k9sViews,
+		ViewsDir:           cfg.ConfigDir,
+		RemoteExecutor:     remoteExec,
+		PortForwardManager: pfMgr,
+		DefaultDebugImage:  cfg.Remote.DefaultDebugImage,
+		StateStore:         stateStore,
 	})
 
 	initialView := strings.TrimSpace(flags.view)
+	if restoredWS.View != "" {
+		initialView = restoredWS.View
+	}
 	if initialView == "" {
 		initialView = ":po"
 	}
@@ -288,11 +468,16 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		StartupNotice:         startupNotice,
 		AsyncEnrichment:       cfg.AI.AsyncEnrichment,
 		AutoRefreshInterval:   tui.DefaultLiveRefreshInterval,
+		ConfirmReturnDelay:    tui.DefaultConfirmReturnDelay,
 		BaseCtx:               cmd.Context(),
 		MouseEnabled:          mouseEnabled,
 		InitialSessionID:      initSessionID,
 		InitialSessionHistory: initSessionHistory,
 		InitialSessionResumed: initSessionResumed,
+		RemoteExecutor:        remoteExec,
+		PortForwardManager:    pfMgr,
+		ContextManager:        mgr,
+		DefaultDebugImage:     cfg.Remote.DefaultDebugImage,
 	})
 
 	runFn := deps.runProgram
@@ -331,8 +516,36 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	return nil
 }
 
-func resolveTUICluster(deps tuiDeps, flags tuiFlags) (engine.ContextManager, engine.ClusterReader, string, func(), error) {
-	if deps.contextManagerFactory != nil {
+// resolveRestoredTUICluster starts in the saved lastContext when --context was not given, falling
+// back to kubeconfig current-context (with a notice) when the saved context no longer loads.
+func resolveRestoredTUICluster(deps tuiDeps, flags tuiFlags, ctxOpts k8s.KubeContextOptions, savedCtx string, explicit bool, notice *string) (engine.ContextManager, engine.ClusterReader, string, func(), error) {
+	savedCtx = strings.TrimSpace(savedCtx)
+	if explicit || savedCtx == "" {
+		return resolveTUICluster(deps, flags, ctxOpts)
+	}
+	restored := flags
+	restored.context = savedCtx
+	if mgr, reader, name, cleanup, err := resolveTUICluster(deps, restored, ctxOpts); err == nil {
+		return mgr, reader, name, cleanup, nil
+	}
+	*notice = fmt.Sprintf("Saved context %q unavailable; using kubeconfig current-context", savedCtx)
+	return resolveTUICluster(deps, flags, ctxOpts)
+}
+
+func resolveTUICluster(deps tuiDeps, flags tuiFlags, ctxOpts k8s.KubeContextOptions) (engine.ContextManager, engine.ClusterReader, string, func(), error) {
+	if deps.contextManagerWithOptionsFactory != nil {
+		mgr, err := deps.contextManagerWithOptionsFactory(flags.kubeconfig, flags.context, ctxOpts)
+		if err == nil {
+			return mgr, nil, mgr.CurrentContext(), mgr.Close, nil
+		}
+		fallback := deps.readerFactory != nil &&
+			errors.Is(err, k8s.ErrNoLocalContexts) &&
+			flags.kubeconfig == "" &&
+			flags.context == ""
+		if !fallback {
+			return nil, nil, "", nil, err
+		}
+	} else if deps.contextManagerFactory != nil {
 		mgr, err := deps.contextManagerFactory(flags.kubeconfig, flags.context)
 		if err == nil {
 			return mgr, nil, mgr.CurrentContext(), mgr.Close, nil

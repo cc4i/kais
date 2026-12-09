@@ -6,12 +6,18 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 )
 
-const redactedToken = "<REDACTED>"
+const (
+	redactedToken            = "<REDACTED>"
+	maxExactSecretRingSize   = 16
+	minExactSecretRingLength = 8
+)
 
 // Options configures SafeProjection and deep scrubbing rules.
 type Options struct {
@@ -43,7 +49,94 @@ var (
 
 	reSensitiveKeyName   = regexp.MustCompile(`(?i)(?:secret|token|pass|pwd|key|auth|cred|dsn|conn|private|cookie|bearer|api[_-]?key|session[_-]?id)`)
 	reExactRedactedToken = regexp.MustCompile(`^<REDACTED(?::[A-Za-z0-9_ .-]+)?>$`)
+	reURLUserinfo        = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s'"]+@`)
+	reURLQuery           = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]+?)\?[^\s'"]*`)
+	reURLFragment        = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s'"]*?)#[^\s'"]*`)
+	reANSICSI            = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	reANSIOSC            = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	reANSISingle         = regexp.MustCompile(`\x1b[@-Z\\-_]`)
 )
+
+// ExactSecretRing is a concurrency-safe, bounded ring of dynamically acquired exact secrets
+// (such as rotated OAuth2 Bearer tokens) scrubbed across all egress, audit, and diagnostic paths.
+type ExactSecretRing struct {
+	mu      sync.RWMutex
+	secrets []string
+}
+
+// NewExactSecretRing returns an empty concurrency-safe exact-secret ring.
+func NewExactSecretRing() *ExactSecretRing {
+	return &ExactSecretRing{}
+}
+
+// Add registers secret (if len >= 8) in the bounded ring, keeping the most recent distinct tokens.
+func (r *ExactSecretRing) Add(secret string) {
+	if r == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(secret)
+	if len(trimmed) < minExactSecretRingLength {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, existing := range r.secrets {
+		if existing == trimmed {
+			// Move to end as most recent.
+			r.secrets = append(append(r.secrets[:i], r.secrets[i+1:]...), trimmed)
+			return
+		}
+	}
+	if len(r.secrets) >= maxExactSecretRingSize {
+		r.secrets = append(r.secrets[1:], trimmed)
+		return
+	}
+	r.secrets = append(r.secrets, trimmed)
+}
+
+// Scrub replaces every registered exact secret in text (longest first) with <REDACTED>.
+func (r *ExactSecretRing) Scrub(in string) string {
+	if r == nil || in == "" {
+		return in
+	}
+	r.mu.RLock()
+	if len(r.secrets) == 0 {
+		r.mu.RUnlock()
+		return in
+	}
+	snap := make([]string, len(r.secrets))
+	copy(snap, r.secrets)
+	r.mu.RUnlock()
+
+	sort.Slice(snap, func(i, j int) bool { return len(snap[i]) > len(snap[j]) })
+	out := in
+	for _, sec := range snap {
+		if strings.Contains(out, sec) {
+			out = strings.ReplaceAll(out, sec, redactedToken)
+		}
+	}
+	return out
+}
+
+// StripANSI removes ANSI CSI/OSC escape sequences and unsafe C0/DEL control bytes while
+// normalizing CRLF to LF and stripping bare carriage returns to prevent terminal line-overwrite spoofing.
+func StripANSI(in string) string {
+	if in == "" {
+		return ""
+	}
+	out := strings.ReplaceAll(in, "\r\n", "\n")
+	out = reANSIOSC.ReplaceAllString(out, "")
+	out = reANSICSI.ReplaceAllString(out, "")
+	out = reANSISingle.ReplaceAllString(out, "")
+	var b strings.Builder
+	b.Grow(len(out))
+	for _, r := range out {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 func isExactRedactedToken(val string) bool {
 	return reExactRedactedToken.MatchString(strings.TrimSpace(val))
@@ -52,7 +145,8 @@ func isExactRedactedToken(val string) bool {
 func isNonSecretSchemaKey(key string) bool {
 	k := strings.Trim(strings.TrimLeft(strings.TrimSpace(key), "-"), `"`)
 	switch strings.ToLower(k) {
-	case "automountserviceaccounttoken", "secretname", "secretkeyref", "configmapkeyref", "topologykey":
+	case "automountserviceaccounttoken", "secretname", "secretkeyref", "configmapkeyref", "topologykey",
+		"pagetoken", "page_token", "nextpagetoken", "next_page_token", "continuationtoken", "continuation_token":
 		return true
 	default:
 		return false
@@ -71,6 +165,7 @@ func extractKVKey(prefix string) string {
 type Scrubber struct {
 	opts   Options
 	custom []*regexp.Regexp
+	ring   *ExactSecretRing
 }
 
 // NewScrubber compiles optional custom regexes and returns a concurrency-safe Scrubber.
@@ -92,12 +187,48 @@ func NewScrubber(opts Options) (*Scrubber, error) {
 		}
 		compiled = append(compiled, re)
 	}
-	return &Scrubber{opts: opts, custom: compiled}, nil
+	return &Scrubber{opts: opts, custom: compiled, ring: NewExactSecretRing()}, nil
 }
 
 // DefaultScrubber returns a SafeProjection scrubber with default baseline rules.
 func DefaultScrubber() *Scrubber {
-	return &Scrubber{opts: Options{Mode: engine.RedactionSafeProjection}}
+	return &Scrubber{opts: Options{Mode: engine.RedactionSafeProjection}, ring: NewExactSecretRing()}
+}
+
+// RegisterExactSecret records a dynamically obtained secret (e.g. rotated OAuth2 Bearer token)
+// in the Scrubber's concurrency-safe exact-secret ring.
+func (s *Scrubber) RegisterExactSecret(secret string) {
+	if s == nil || s.ring == nil {
+		return
+	}
+	s.ring.Add(secret)
+}
+
+// ExactSecretRing returns the underlying concurrency-safe exact-secret ring.
+func (s *Scrubber) ExactSecretRing() *ExactSecretRing {
+	if s == nil {
+		return nil
+	}
+	return s.ring
+}
+
+// WithExactSecretRing returns a shallow copy of s sharing ring for cross-component token scrubbing.
+func (s *Scrubber) WithExactSecretRing(ring *ExactSecretRing) *Scrubber {
+	if s == nil {
+		s = DefaultScrubber()
+	}
+	cp := *s
+	if ring != nil {
+		cp.ring = ring
+	}
+	return &cp
+}
+
+func (s *Scrubber) scrubExactSecrets(in string) string {
+	if s == nil || s.ring == nil || in == "" {
+		return in
+	}
+	return s.ring.Scrub(in)
 }
 
 // ScrubExplicitPatterns scrubs explicit credential signatures (PEM, JWT, cloud/API keys,
@@ -122,6 +253,7 @@ func (s *Scrubber) ScrubExplicitPatterns(in string) string {
 	out = reHelmBlob.ReplaceAllString(out, "${1}<REDACTED:HELM_RELEASE>")
 
 	if s != nil {
+		out = s.scrubExactSecrets(out)
 		for _, re := range s.custom {
 			out = re.ReplaceAllString(out, "<REDACTED:CUSTOM>")
 		}
@@ -145,6 +277,7 @@ func (s *Scrubber) ScrubInlineKV(in string) string {
 	}
 	out := scrubKVMatches(in, reInlineKVQuoted, reInlineKVPlain)
 	if s != nil {
+		out = s.scrubExactSecrets(out)
 		for _, re := range s.custom {
 			out = re.ReplaceAllString(out, "<REDACTED:CUSTOM>")
 		}
@@ -208,9 +341,25 @@ func (s *Scrubber) HasUnredactedSecret(in string) bool {
 	return s.ScrubText(in) != in
 }
 
-// IsSensitiveKey reports whether a map or env key name matches credential patterns.
+// IsSensitiveKey reports whether a map or env key name matches credential patterns,
+// excluding non-secret K8s/API schema and pagination cursor keys.
 func IsSensitiveKey(key string) bool {
+	if isNonSecretSchemaKey(key) {
+		return false
+	}
 	return reSensitiveKeyName.MatchString(key)
+}
+
+// SanitizeURLsInText strips embedded URL userinfo credentials, query parameters,
+// and fragments from any http/https/scheme URLs embedded inside arbitrary text or errors.
+func SanitizeURLsInText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = reURLUserinfo.ReplaceAllString(s, "${1}<redacted>@")
+	s = reURLQuery.ReplaceAllString(s, "${1}?<redacted>")
+	s = reURLFragment.ReplaceAllString(s, "${1}")
+	return s
 }
 
 func scrubHighEntropyTokens(in string) string {

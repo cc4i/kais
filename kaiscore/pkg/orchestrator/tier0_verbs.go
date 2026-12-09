@@ -246,9 +246,13 @@ func (o *Orchestrator) handleDescribeOrYAML(ctx context.Context, act engine.Acti
 	}
 	cappedYAML := truncateUTF8Inclusive(strings.TrimSpace(string(yamlBytes)), maxDescribeBytes)
 
+	targetCopy := ref
 	if cmd.verb == "yaml" {
 		view := &engine.ViewSpec{
 			Kind:       engine.ViewDynamicTable,
+			SubMode:    engine.ViewSubModeDetailYAML,
+			Target:     &targetCopy,
+			Scope:      strings.TrimSpace(ref.Namespace),
 			Title:      fmt.Sprintf("YAML: %s/%s", ref.Resource, ref.FQN()),
 			Subtitle:   "Projected via SafeProjection",
 			Tier:       engine.TierLocalFast,
@@ -262,6 +266,9 @@ func (o *Orchestrator) handleDescribeOrYAML(ctx context.Context, act engine.Acti
 	rows := buildDescribeRows(projected)
 	view := &engine.ViewSpec{
 		Kind:       engine.ViewDynamicTable,
+		SubMode:    engine.ViewSubModeDescribe,
+		Target:     &targetCopy,
+		Scope:      strings.TrimSpace(ref.Namespace),
 		Title:      fmt.Sprintf("Describe: %s/%s", ref.Resource, ref.FQN()),
 		Subtitle:   "Projected via SafeProjection",
 		Tier:       engine.TierLocalFast,
@@ -399,14 +406,68 @@ func (o *Orchestrator) handleLogs(ctx context.Context, act engine.Action, cmd pa
 		return nil, err
 	}
 
+	tailLines := cmd.tailLines
+	if tailLines <= 0 {
+		tailLines = maxLogTailLines
+	}
+
+	if cmd.allContainers && strings.TrimSpace(cmd.container) == "" {
+		podDoc := engine.ResourceDoc{Ref: podRef}
+		if got, gErr := reader.Get(ctx, engine.GVRPods, podRef.Namespace, podRef.Name); gErr == nil && got != nil {
+			podDoc = *got
+		}
+		containers := resolveLogContainersForPod(podDoc, "", true)
+		var combined bytes.Buffer
+		for _, cName := range containers {
+			opts := engine.LogOptions{
+				Container:     cName,
+				TailLines:     tailLines,
+				SinceSeconds:  cmd.sinceSeconds,
+				Previous:      cmd.previous,
+				Timestamps:    cmd.timestamps,
+				AllContainers: true,
+			}
+			rc, pErr := reader.PodLogs(ctx, podRef.Namespace, podRef.Name, cName, opts)
+			if pErr != nil || rc == nil {
+				continue
+			}
+			chunk, rErr := readLimitedAndClose(rc)
+			if rErr != nil {
+				continue
+			}
+			cLabel := nonEmptyContainerLabel(cName)
+			for _, line := range strings.Split(strings.ReplaceAll(string(chunk), "\r\n", "\n"), "\n") {
+				if strings.TrimSpace(line) == "" {
+					continue
+				}
+				fmt.Fprintf(&combined, "[%s/%s] %s\n", podRef.Name, cLabel, line)
+			}
+		}
+		rawBytes := combined.Bytes()
+		rep, _, parseErr := signals.ExtractLogMetrics(bytes.NewReader(rawBytes), o.deps.Scrubber, podRef, 5.0)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		view := engine.FormatLogAnomalyView(rep, engine.TierLocalFast, tier0Mode, nil)
+		view.Narrative = buildScrubbedLogTail(rawBytes, o.deps.Scrubber, int(tailLines))
+		o.updateWorkspace(view, &podRef)
+		return view, nil
+	}
+
 	container := strings.TrimSpace(cmd.container)
 	if container == "" {
 		if podDoc, gErr := reader.Get(ctx, engine.GVRPods, podRef.Namespace, podRef.Name); gErr == nil && podDoc != nil {
-			container = firstPodContainer(*podDoc)
+			container = signals.PickTargetContainer(*podDoc)
 		}
 	}
 
-	opts := engine.LogOptions{Container: container, TailLines: maxLogTailLines}
+	opts := engine.LogOptions{
+		Container:    container,
+		TailLines:    tailLines,
+		SinceSeconds: cmd.sinceSeconds,
+		Previous:     cmd.previous,
+		Timestamps:   cmd.timestamps,
+	}
 	rc, err := reader.PodLogs(ctx, podRef.Namespace, podRef.Name, container, opts)
 	if err != nil {
 		return nil, err
@@ -425,7 +486,10 @@ func (o *Orchestrator) handleLogs(ctx context.Context, act engine.Action, cmd pa
 	}
 
 	view := engine.FormatLogAnomalyView(rep, engine.TierLocalFast, tier0Mode, nil)
-	view.Narrative = buildScrubbedLogTail(rawBytes, o.deps.Scrubber)
+	view.Narrative = buildScrubbedLogTail(rawBytes, o.deps.Scrubber, int(tailLines))
+	if cmd.follow {
+		view.Subtitle = strings.TrimSpace(view.Subtitle + " | live follow (-f)")
+	}
 	o.updateWorkspace(view, &podRef)
 	return view, nil
 }
@@ -507,22 +571,10 @@ func docLabelsMatch(labels, selector map[string]string) bool {
 	return true
 }
 
-func firstPodContainer(doc engine.ResourceDoc) string {
-	spec, _ := doc.Raw["spec"].(map[string]any)
-	containers, _ := spec["containers"].([]any)
-	for _, item := range containers {
-		cm, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if name, ok := cm["name"].(string); ok && strings.TrimSpace(name) != "" {
-			return name
-		}
+func buildScrubbedLogTail(raw []byte, scrubber *redact.Scrubber, tailLines int) string {
+	if tailLines <= 0 {
+		tailLines = maxLogTailLines
 	}
-	return ""
-}
-
-func buildScrubbedLogTail(raw []byte, scrubber *redact.Scrubber) string {
 	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	rawLines := strings.Split(text, "\n")
@@ -533,8 +585,8 @@ func buildScrubbedLogTail(raw []byte, scrubber *redact.Scrubber) string {
 		}
 		lines = append(lines, scrubber.ScrubText(line))
 	}
-	if len(lines) > maxLogTailLines {
-		lines = lines[len(lines)-maxLogTailLines:]
+	if len(lines) > tailLines {
+		lines = lines[len(lines)-tailLines:]
 	}
 	return truncateUTF8Inclusive(strings.Join(lines, "\n"), maxLogTailBytes)
 }
@@ -552,4 +604,29 @@ func truncateUTF8Inclusive(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut] + truncationSuffix
+}
+
+// recordStartupView persists the bare verb of a successful resource-list or :dash cockpit command
+// as the context's restore view. Arguments, filters, and non-list verbs are never recorded.
+func (o *Orchestrator) recordStartupView(ctxName string, cmd parsedCommand, view *engine.ViewSpec) {
+	if o.deps.StateStore == nil || view == nil {
+		return
+	}
+	verb := strings.ToLower(strings.TrimSpace(cmd.verb))
+	candidate := ":" + verb
+	switch {
+	case verb == "dash" || verb == "dashboard":
+		if view.Cockpit == nil {
+			return
+		}
+		sub := strings.ToLower(strings.TrimSpace(cmd.target))
+		if sub == "" {
+			sub = "sre"
+		}
+		candidate = ":dash " + sub
+	case view.Kind == engine.ViewDynamicTable && view.SubMode == engine.ViewSubModeResourceList && view.TableMeta != nil && view.TableMeta.GVR.Valid():
+	default:
+		return
+	}
+	_ = o.deps.StateStore.SetContextView(ctxName, candidate)
 }

@@ -3,6 +3,7 @@ package tui_test
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -632,10 +633,13 @@ func TestRenderHelpOverlay(t *testing.T) {
 
 	res := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
 	plain := tui.SanitizeMultiline(res.Content)
-	for _, want := range []string{"Navigation", "Inspection", "Kopilot", "Overlays", "ctrl+v", "shift+enter", "Esc", "▄▀", "v0.2.0-dev", "by CC"} {
+	for _, want := range []string{"Navigation", "Inspection & Topology", "Kopilot", "shift+enter", "Esc", "v0.2.0-dev", "by CC"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("HelpOverlay missing %q in:\n%s", want, plain)
 		}
+	}
+	if strings.Contains(plain, "▄▀") {
+		t.Errorf("HelpOverlay must not render the KAIS logo card:\n%s", plain)
 	}
 	if strings.Contains(plain, "⎈ KAIS") {
 		t.Errorf("HelpOverlay must not display ⎈ KAIS label:\n%s", plain)
@@ -647,8 +651,9 @@ func TestRenderHelpOverlay(t *testing.T) {
 
 	scrolled := tui.RenderHelpOverlay(km, 99, theme, 96, 12)
 	assertRenderBoundsAndClean(t, "help-scrolled", scrolled.Content, 96, 12)
-	if !strings.Contains(tui.SanitizeMultiline(scrolled.Content), "Overlays") {
-		t.Errorf("expected scrolled HelpOverlay to reveal Overlays section:\n%s", tui.SanitizeMultiline(scrolled.Content))
+	scrolledPlain := tui.SanitizeMultiline(scrolled.Content)
+	if !strings.Contains(scrolledPlain, "Overlays") || !strings.Contains(scrolledPlain, "ctrl+v") {
+		t.Errorf("expected scrolled HelpOverlay to reveal Overlays section:\n%s", scrolledPlain)
 	}
 }
 
@@ -1139,59 +1144,71 @@ func TestRenderHelpOverlayTwoColumnNoClipAnd96x12ScrollOverlays(t *testing.T) {
 	theme := tui.DefaultTheme()
 	km := tui.DefaultKeyMap()
 
-	if sections := tui.HelpSections(km); len(sections) != 4 {
-		t.Fatalf("HelpSections count = %d, want 4", len(sections))
+	if sections := tui.HelpSections(km); len(sections) != 5 {
+		t.Fatalf("HelpSections count = %d, want 5", len(sections))
 	}
 
-	// >= 94 width (innerW >= 92): two-column layout preserving >= 52 cols for left bindings and <= 40 right lines.
-	wide := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
-	assertRenderBoundsAndClean(t, "help-two-col-96x44", wide.Content, 96, 44)
+	// >= 94 width (innerW >= 92): uncapped scrollable two-column layout preserving >= 52 cols for left bindings and full right commands.
+	wide := tui.RenderHelpOverlay(km, 0, theme, 96, 54)
+	assertRenderBoundsAndClean(t, "help-two-col-96x54", wide.Content, 96, 54)
 	plainWide := tui.SanitizeMultiline(wide.Content)
 	for _, want := range []string{
 		"diff: approve / force / reject",
 		"resize / reset split",
+		"expand/collapse topology",
+		"all/selected wire edges",
 		"Commands (:)",
 		"models",
 		"policy / mode",
 		"dash",
 		"split",
 		"mouse",
-		"▄▀",
 		"by CC",
 	} {
 		if !strings.Contains(plainWide, want) {
-			t.Errorf("96x44 HelpOverlay missing %q in:\n%s", want, plainWide)
+			t.Errorf("96x54 HelpOverlay missing %q in:\n%s", want, plainWide)
 		}
 	}
+	if strings.Contains(plainWide, "▄▀") {
+		t.Errorf("96x54 HelpOverlay must not render the KAIS logo card:\n%s", plainWide)
+	}
 
-	// 96x12 scrolled must still end on Overlays/ctrl+v (right col must not extend left col past 40 lines).
+	// 96x12 scrolled reveals Overlays/ctrl+v/q and reports scroll progress.
 	scrolled := tui.RenderHelpOverlay(km, 99, theme, 96, 12)
 	assertRenderBoundsAndClean(t, "help-two-col-scrolled-96x12", scrolled.Content, 96, 12)
 	plainScrolled := tui.SanitizeMultiline(scrolled.Content)
-	for _, want := range []string{"Overlays", "ctrl+v", "q"} {
+	for _, want := range []string{"Overlays", "ctrl+v", "q", "Lines "} {
 		if !strings.Contains(plainScrolled, want) {
 			t.Errorf("96x12 scrolled HelpOverlay missing %q in:\n%s", want, plainScrolled)
 		}
 	}
 
-	// 80x24 (< 94 width): stacked fallback keeps full bindings unclipped and places Commands (:) below Overlays.
+	// 80x24 (< 94 width): stacked fallback keeps full bindings unclipped and places uncapped Commands (:) below Overlays.
 	stackedTop := tui.RenderHelpOverlay(km, 0, theme, 80, 24)
 	assertRenderBoundsAndClean(t, "help-stacked-top-80x24", stackedTop.Content, 80, 24)
 	if !strings.Contains(tui.SanitizeMultiline(stackedTop.Content), "Navigation") {
 		t.Errorf("80x24 top missing Navigation")
 	}
-	stackedMid := tui.RenderHelpOverlay(km, 26, theme, 80, 24)
+	stackedMid := tui.RenderHelpOverlay(km, 36, theme, 80, 24)
 	assertRenderBoundsAndClean(t, "help-stacked-mid-80x24", stackedMid.Content, 80, 24)
 	plainMid := tui.SanitizeMultiline(stackedMid.Content)
-	for _, want := range []string{"diff: approve / force / reject", "resize / reset split", "Overlays", "Commands (:)", "models"} {
+	for _, want := range []string{"diff: approve / force / reject", "resize / reset split", "Operations & Remote", "Overlays"} {
 		if !strings.Contains(plainMid, want) {
 			t.Errorf("80x24 mid HelpOverlay missing %q in:\n%s", want, plainMid)
 		}
 	}
-	stackedBot := tui.RenderHelpOverlay(km, 99, theme, 80, 24)
+	stackedCmds := tui.RenderHelpOverlay(km, 48, theme, 80, 24)
+	assertRenderBoundsAndClean(t, "help-stacked-cmds-80x24", stackedCmds.Content, 80, 24)
+	plainCmds := tui.SanitizeMultiline(stackedCmds.Content)
+	for _, want := range []string{"Overlays", "Commands (:)", "models"} {
+		if !strings.Contains(plainCmds, want) {
+			t.Errorf("80x24 commands HelpOverlay missing %q in:\n%s", want, plainCmds)
+		}
+	}
+	stackedBot := tui.RenderHelpOverlay(km, 999, theme, 80, 24)
 	assertRenderBoundsAndClean(t, "help-stacked-bot-80x24", stackedBot.Content, 80, 24)
 	plainBot := tui.SanitizeMultiline(stackedBot.Content)
-	for _, want := range []string{"dash", "split", "mouse", "Resources"} {
+	for _, want := range []string{"Inspection", "Resources"} {
 		if !strings.Contains(plainBot, want) {
 			t.Errorf("80x24 scrolled HelpOverlay missing %q in:\n%s", want, plainBot)
 		}
@@ -1409,6 +1426,11 @@ func TestRenderHelpOverlayWithVersionAndSanitization(t *testing.T) {
 			if strings.Contains(plain, "v0.2.0-dev") {
 				t.Errorf("%s leaked hardcoded v0.2.0-dev:\n%s", vp.name, plain)
 			}
+			for _, glyph := range []string{"█ ▄▀  ▄▀▄", "██▄   █▀█", "█  █  █ █"} {
+				if strings.Contains(plain, glyph) {
+					t.Errorf("%s must not render the KAIS logo card (%q):\n%s", vp.name, glyph, plain)
+				}
+			}
 		})
 	}
 
@@ -1574,7 +1596,7 @@ func TestRenderLineWrappingAndHelpBudget(t *testing.T) {
 		}
 	})
 
-	t.Run("HelpOverlay documents w and Kopilot scroll within 40 body lines", func(t *testing.T) {
+	t.Run("HelpOverlay documents w, topology keys, and Kopilot scroll with uncapped scrollable layout", func(t *testing.T) {
 		t.Parallel()
 		res96 := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
 		assertRenderBoundsAndClean(t, "help-96x44", res96.Content, 96, 44)
@@ -1582,13 +1604,16 @@ func TestRenderLineWrappingAndHelpBudget(t *testing.T) {
 		if !strings.Contains(plain, "toggle line wrap") || !strings.Contains(plain, "scroll transcript") {
 			t.Errorf("Help overlay missing wrap or Kopilot scroll help:\n%s", plain)
 		}
-		if res96.TotalLines > 40 {
-			t.Errorf("Help overlay at 96x44 expected TotalLines <= 40, got %d", res96.TotalLines)
+		if res96.TotalLines <= 40 {
+			t.Errorf("Uncapped Help overlay at 96x44 expected TotalLines > 40, got %d", res96.TotalLines)
 		}
-		res46 := tui.RenderHelpOverlay(km, 0, theme, 96, 46)
-		assertRenderBoundsAndClean(t, "help-96x46", res46.Content, 96, 46)
-		if res46.MaxScroll != 0 {
-			t.Errorf("Help overlay at 96x46 expected MaxScroll=0, got %d (TotalLines=%d)", res46.MaxScroll, res46.TotalLines)
+		if res96.MaxScroll <= 0 {
+			t.Errorf("Help overlay at 96x44 expected MaxScroll > 0 for uncapped scrollable Help, got %d", res96.MaxScroll)
+		}
+		tall := tui.RenderHelpOverlay(km, 0, theme, 96, res96.TotalLines+10)
+		assertRenderBoundsAndClean(t, "help-96-tall", tall.Content, 96, res96.TotalLines+10)
+		if tall.MaxScroll != 0 {
+			t.Errorf("Help overlay with full height expected MaxScroll=0, got %d (TotalLines=%d)", tall.MaxScroll, tall.TotalLines)
 		}
 		res12 := tui.RenderHelpOverlay(km, 0, theme, 96, 12)
 		assertRenderBoundsAndClean(t, "help-96x12", res12.Content, 96, 12)
@@ -1688,29 +1713,44 @@ func TestRenderDynamicTableSortIndicatorWidthRightAlignAndMutedDash(t *testing.T
 	}
 }
 
-func TestRenderHelpOverlayExact40LineCeiling(t *testing.T) {
+func TestRenderHelpOverlayUncappedScrollableWideAndNarrow(t *testing.T) {
 	t.Parallel()
 
 	km := tui.DefaultKeyMap()
 	theme := tui.DefaultTheme()
-	sections := tui.HelpSections(km)
-	_ = sections
 
-	res96 := tui.RenderHelpOverlay(km, 0, theme, 96, 44)
-	assertRenderBoundsAndClean(t, "help-exact-40-96x44", res96.Content, 96, 44)
-	if res96.TotalLines != 40 {
-		t.Fatalf("HelpOverlay TotalLines = %d, want exact 40/40", res96.TotalLines)
+	res132 := tui.RenderHelpOverlay(km, 0, theme, 132, 34)
+	assertRenderBoundsAndClean(t, "help-uncapped-132x34", res132.Content, 132, 34)
+	if res132.TotalLines <= 40 {
+		t.Fatalf("HelpOverlay TotalLines = %d, want > 40 (uncapped scrollable)", res132.TotalLines)
 	}
-	plain := tui.SanitizeMultiline(res96.Content)
-	for _, want := range []string{"c/W/s", "ctrl+y", "shift+enter"} {
-		if !strings.Contains(plain, want) {
-			t.Errorf("HelpOverlay missing %q binding:\n%s", want, plain)
+	if res132.MaxScroll <= 0 {
+		t.Fatalf("HelpOverlay 132x34 MaxScroll = %d, want > 0", res132.MaxScroll)
+	}
+	plainTop := tui.SanitizeMultiline(res132.Content)
+	for _, want := range []string{"expand/collapse topology", "all/selected wire edges", "Lines "} {
+		if !strings.Contains(plainTop, want) {
+			t.Errorf("HelpOverlay 132x34 top missing %q:\n%s", want, plainTop)
 		}
 	}
 
-	res46 := tui.RenderHelpOverlay(km, 0, theme, 96, 46)
-	if res46.MaxScroll != 0 {
-		t.Errorf("HelpOverlay 96x46 MaxScroll = %d, want 0", res46.MaxScroll)
+	resBot := tui.RenderHelpOverlay(km, res132.MaxScroll, theme, 132, 34)
+	assertRenderBoundsAndClean(t, "help-uncapped-bot-132x34", resBot.Content, 132, 34)
+	plainBot := tui.SanitizeMultiline(resBot.Content)
+	for _, want := range []string{"ctrl+y", "shift+enter", "Overlays", "ctrl+v"} {
+		if !strings.Contains(plainBot, want) {
+			t.Errorf("HelpOverlay 132x34 bottom missing %q:\n%s", want, plainBot)
+		}
+	}
+	// The right-hand command column is shorter than the keybinding column (no logo card), so
+	// its tail ("Resources") is reachable somewhere across the scroll range, not pinned to the bottom.
+	if !strings.Contains(plainTop+plainBot, "Resources") {
+		t.Errorf("HelpOverlay 132x34 missing \"Resources\" across scroll range")
+	}
+
+	fullTall := tui.RenderHelpOverlay(km, 0, theme, 132, res132.TotalLines+10)
+	if fullTall.MaxScroll != 0 {
+		t.Errorf("HelpOverlay full-height MaxScroll = %d, want 0", fullTall.MaxScroll)
 	}
 }
 
@@ -2258,7 +2298,14 @@ func TestRenderCanvasSelectableLinesParityAndBoxedBoundaries(t *testing.T) {
 		t.Helper()
 		sel, res := tui.RenderCanvasSelectableLinesForTest(view, state, theme, w, h)
 		wantRes := tui.RenderCanvas(view, state, theme, w, h)
-		if res != wantRes {
+		if res.Content != wantRes.Content ||
+			res.TotalLines != wantRes.TotalLines ||
+			res.MaxScroll != wantRes.MaxScroll ||
+			res.HasSelectedRow != wantRes.HasSelectedRow ||
+			res.SelectedRowTop != wantRes.SelectedRowTop ||
+			res.SelectedRowBot != wantRes.SelectedRowBot ||
+			res.SearchError != wantRes.SearchError ||
+			!slices.Equal(res.SearchMatches, wantRes.SearchMatches) {
 			t.Errorf("%s: RenderResult mismatch: got %+v, want %+v", name, res, wantRes)
 		}
 		joined := make([]string, len(sel))
@@ -2789,5 +2836,814 @@ func TestExtractCanvasDefaultAndViewCopyAllKindsAndSubModes(t *testing.T) {
 	}
 	if got, msg := tui.ExtractCanvasDefaultCopyForTest(&engine.ViewSpec{Kind: engine.ViewDiffConfirmation}, 0, ""); got != "" || msg != "Nothing to copy" {
 		t.Errorf("empty diff copy = (%q,%q), want Nothing to copy", got, msg)
+	}
+}
+
+// TestRenderHealthAndDashSRESixColumnWeightsAndNarrowWidthBounds verifies CO-14:
+// 6-column health and :dash sre tables (SEVERITY, AGE, ANALYZER, RESOURCE, TITLE, MESSAGE)
+// keep SEVERITY/AGE/ANALYZER compact (weight 1), prioritize MESSAGE expansion (weight 4),
+// and remain strictly bounded across narrow and wide widths.
+func TestRenderHealthAndDashSRESixColumnWeightsAndNarrowWidthBounds(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	obs5m := now.Add(-5 * time.Minute)
+
+	healthRep := &engine.HealthReport{
+		ClusterContext: "prod-gke",
+		Namespace:      "chaos-boss",
+		GeneratedAt:    now,
+		Score:          65,
+		Analyzers: []engine.AnalyzerSummary{
+			{Name: "pod_crash_oom", Status: engine.AnalyzerFindings, FindingCount: 1},
+			{Name: "k8s_upgrade_readiness", Status: engine.AnalyzerFindings, FindingCount: 1},
+			{Name: "deployment_rollout", Status: engine.AnalyzerFindings, FindingCount: 1},
+		},
+		Findings: []engine.Finding{
+			{
+				ID:         "f-runtime",
+				Analyzer:   "pod_crash_oom",
+				Category:   engine.FindingCategoryRuntime,
+				Severity:   engine.SeverityCritical,
+				Resource:   *samplePodRef("chaos-boss", "payments-api-7f8b9c-x4k2p"),
+				Title:      "CrashLoopBackOff",
+				Message:    "Container payments-api exited with OOMKilled (exit 137) after 5 restarts in the last 10m window",
+				ObservedAt: &obs5m,
+			},
+			{
+				ID:       "f-upgrade",
+				Analyzer: "k8s_upgrade_readiness",
+				Category: engine.FindingCategoryUpgrade,
+				Severity: engine.SeverityWarning,
+				Resource: engine.ResourceRef{Version: "v1", Resource: "validatingwebhookconfigurations", Name: "gatekeeper-validating-webhook"},
+				Title:    "Admission Webhook Fail-Closed",
+				Message:  "Webhook intercepts core control-plane pods without kube-system namespaceSelector exclusion",
+			},
+			{
+				ID:       "f-legacy",
+				Analyzer: "deployment_rollout",
+				Category: engine.FindingCategoryRuntime,
+				Severity: engine.SeverityWarning,
+				Resource: engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "chaos-boss", Name: "checkout-worker"},
+				Title:    "ProgressDeadlineExceeded",
+				Message:  "ReplicaSet checkout-worker-6d94f timed out waiting for ready pods across all availability zones",
+			},
+		},
+	}
+
+	sreRep := &engine.HealthReport{
+		ClusterContext: "prod-gke",
+		Namespace:      "chaos-boss",
+		GeneratedAt:    now,
+		Score:          70,
+		Analyzers: []engine.AnalyzerSummary{
+			{Name: "pod_crash_oom", Status: engine.AnalyzerFindings, FindingCount: 1},
+			{Name: "deployment_rollout", Status: engine.AnalyzerFindings, FindingCount: 1},
+		},
+		Findings: []engine.Finding{healthRep.Findings[0], healthRep.Findings[2]},
+	}
+
+	healthView := engine.FormatHealthView(healthRep, "Cluster Health Report", engine.TierLocalFast, "tier0-local", nil)
+	sreView := engine.FormatDashSREViewWithOptions(sreRep, 12, engine.DashSREOptions{IncludeAll: false, HiddenAdvisories: 3}, "tier0-local")
+
+	measureSixColSpans := func(t *testing.T, label, plain string) map[string]int {
+		t.Helper()
+		headers := []string{"SEVERITY", "AGE", "ANALYZER", "RESOURCE", "TITLE", "MESSAGE"}
+		for _, line := range strings.Split(plain, "\n") {
+			allFound := true
+			cols := make([]int, len(headers))
+			for i, h := range headers {
+				idx := strings.Index(line, h)
+				if idx < 0 {
+					allFound = false
+					break
+				}
+				cols[i] = lipgloss.Width(line[:idx])
+			}
+			if !allFound {
+				continue
+			}
+			for i := 1; i < len(cols); i++ {
+				if cols[i] <= cols[i-1] {
+					t.Fatalf("%s: header columns out of order %v in %q", label, cols, line)
+				}
+			}
+			lineW := lipgloss.Width(line)
+			spans := make(map[string]int, len(headers))
+			for i, h := range headers {
+				if i+1 < len(headers) {
+					spans[h] = cols[i+1] - cols[i] - 1
+				} else {
+					spans[h] = lineW - cols[i]
+				}
+			}
+			return spans
+		}
+		t.Fatalf("%s: missing full 6-column header row in:\n%s", label, plain)
+		return nil
+	}
+
+	views := []struct {
+		name           string
+		view           *engine.ViewSpec
+		wantTexts      []string
+		wantWideSubStr string
+	}{
+		{name: "health", view: healthView, wantTexts: []string{"5m", "static", "-"}},
+		{name: "dash-sre", view: sreView, wantTexts: []string{"5m"}, wantWideSubStr: "3 advisory(ies) hidden"},
+	}
+
+	for _, vc := range views {
+		for _, w := range []int{40, 72, 80, 110, 140} {
+			res := tui.RenderCanvas(vc.view, tui.CanvasState{Cursor: 0}, theme, w, 26)
+			assertRenderBoundsAndClean(t, fmt.Sprintf("%s-w%d", vc.name, w), res.Content, w, 26)
+			if w < 72 {
+				continue
+			}
+			plain := tui.SanitizeMultiline(res.Content)
+			for _, want := range vc.wantTexts {
+				if !strings.Contains(plain, want) {
+					t.Errorf("%s width=%d missing %q in:\n%s", vc.name, w, want, plain)
+				}
+			}
+			if vc.wantWideSubStr != "" && w >= 110 && !strings.Contains(plain, vc.wantWideSubStr) {
+				t.Errorf("%s width=%d missing %q in:\n%s", vc.name, w, vc.wantWideSubStr, plain)
+			}
+			spans := measureSixColSpans(t, fmt.Sprintf("%s-w%d", vc.name, w), plain)
+			if spans["MESSAGE"] <= spans["ANALYZER"] {
+				t.Errorf("%s width=%d expected MESSAGE span (%d) > ANALYZER span (%d); spans=%v", vc.name, w, spans["MESSAGE"], spans["ANALYZER"], spans)
+			}
+			if spans["MESSAGE"] <= spans["RESOURCE"] {
+				t.Errorf("%s width=%d expected MESSAGE span (%d) > RESOURCE span (%d); spans=%v", vc.name, w, spans["MESSAGE"], spans["RESOURCE"], spans)
+			}
+			if spans["MESSAGE"] <= spans["TITLE"] {
+				t.Errorf("%s width=%d expected MESSAGE span (%d) > TITLE span (%d); spans=%v", vc.name, w, spans["MESSAGE"], spans["TITLE"], spans)
+			}
+			if spans["AGE"] > 8 {
+				t.Errorf("%s width=%d expected compact AGE span <= 8, got %d; spans=%v", vc.name, w, spans["AGE"], spans)
+			}
+			if spans["SEVERITY"] > 12 {
+				t.Errorf("%s width=%d expected compact SEVERITY span <= 12, got %d; spans=%v", vc.name, w, spans["SEVERITY"], spans)
+			}
+		}
+	}
+}
+
+// TestRenderPerformanceCanvasAndCopyUnavailableMetrics verifies Story 1 Scenario 1.2:
+// opt-in CFSDataUnavailable and MemoryHeadroomUnavailable render honest "n/a" (suppressing
+// fake 0.0%/100.0% bars) in both RenderCanvas and extractPerformanceCopy without breaking
+// legacy zero-valued AppPerformanceReport fixtures.
+func TestRenderPerformanceCanvasAndCopyUnavailableMetrics(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	t.Run("both CFS and memory headroom unavailable", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:  engine.ViewPerformanceCanvas,
+			Title: "Performance: prod/unbounded-worker",
+			Tier:  engine.TierLocalFast,
+			Performance: &engine.AppPerformanceReport{
+				Target:                    engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "unbounded-worker"},
+				CFSThrottlePct:            0,
+				CFSDataUnavailable:        true,
+				MemoryHeadroomPct:         100,
+				MemoryHeadroomUnavailable: true,
+				OOMCount24h:               0,
+				RestartVelocityPerHr:      0.5,
+				HPAMaxReplicas:            0,
+				HasPDB:                    false,
+			},
+		}
+
+		for _, dims := range [][2]int{{100, 22}, {56, 28}} {
+			res := tui.RenderCanvas(view, tui.CanvasState{}, theme, dims[0], dims[1])
+			assertRenderBoundsAndClean(t, fmt.Sprintf("perf-both-unavail-%dx%d", dims[0], dims[1]), res.Content, dims[0], dims[1])
+			plain := tui.SanitizeMultiline(res.Content)
+			if strings.Count(plain, "n/a") < 2 {
+				t.Errorf("width=%d expected 'n/a' in both CFS and Memory cards:\n%s", dims[0], plain)
+			}
+			if strings.Contains(plain, "0.0%") || strings.Contains(plain, "100.0%") {
+				t.Errorf("width=%d must not render placeholder 0.0%%/100.0%% when unavailable:\n%s", dims[0], plain)
+			}
+			if strings.ContainsAny(plain, "█░") {
+				t.Errorf("width=%d must suppress bar glyphs when CFS, Memory, and HPA have no bars:\n%s", dims[0], plain)
+			}
+		}
+
+		copyText, msg := tui.ExtractCanvasDefaultCopyForTest(view, 0, "")
+		if msg != "" {
+			t.Fatalf("ExtractCanvasDefaultCopyForTest msg = %q, want empty", msg)
+		}
+		if !strings.Contains(copyText, "CFS Throttling: n/a") {
+			t.Errorf("copy missing 'CFS Throttling: n/a':\n%s", copyText)
+		}
+		if !strings.Contains(copyText, "Memory Headroom: n/a") {
+			t.Errorf("copy missing 'Memory Headroom: n/a':\n%s", copyText)
+		}
+		if strings.Contains(copyText, "0.0%") || strings.Contains(copyText, "100.0%") {
+			t.Errorf("copy must not include placeholder 0.0%%/100.0%%:\n%s", copyText)
+		}
+		if viewCopy, _ := tui.ExtractCanvasViewCopyForTest(view, ""); viewCopy != copyText {
+			t.Errorf("ExtractCanvasViewCopyForTest diverged from default copy")
+		}
+	})
+
+	t.Run("CFS unavailable with pod-spec memory headroom available", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:  engine.ViewPerformanceCanvas,
+			Title: "Performance: prod/autopilot-api",
+			Tier:  engine.TierLocalFast,
+			Performance: &engine.AppPerformanceReport{
+				Target:                    engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "autopilot-api"},
+				CFSThrottlePct:            0,
+				CFSDataUnavailable:        true,
+				MemoryHeadroomPct:         25.0,
+				MemoryHeadroomUnavailable: false,
+				DegradedSources:           []string{"kubelet nodes/proxy RBAC denied"},
+			},
+		}
+
+		res := tui.RenderCanvas(view, tui.CanvasState{}, theme, 100, 22)
+		assertRenderBoundsAndClean(t, "perf-cfs-unavail", res.Content, 100, 22)
+		plain := tui.SanitizeMultiline(res.Content)
+		if !strings.Contains(plain, "n/a") || !strings.Contains(plain, "25.0%") {
+			t.Errorf("expected 'n/a' for CFS and '25.0%%' for memory headroom:\n%s", plain)
+		}
+		if strings.Contains(plain, "0.0%") {
+			t.Errorf("must not render placeholder 0.0%% for unavailable CFS:\n%s", plain)
+		}
+
+		copyText, msg := tui.ExtractCanvasDefaultCopyForTest(view, 0, "")
+		if msg != "" {
+			t.Fatalf("copy msg = %q", msg)
+		}
+		if !strings.Contains(copyText, "CFS Throttling: n/a") || !strings.Contains(copyText, "Memory Headroom: 25.0%") {
+			t.Errorf("unexpected copy output:\n%s", copyText)
+		}
+	})
+
+	t.Run("CFS available with unbounded memory headroom unavailable", func(t *testing.T) {
+		t.Parallel()
+		view := &engine.ViewSpec{
+			Kind:  engine.ViewPerformanceCanvas,
+			Title: "Performance: prod/cpu-bound",
+			Tier:  engine.TierLocalFast,
+			Performance: &engine.AppPerformanceReport{
+				Target:                    engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "cpu-bound"},
+				CFSThrottlePct:            33.5,
+				CFSDataUnavailable:        false,
+				MemoryHeadroomPct:         100,
+				MemoryHeadroomUnavailable: true,
+			},
+		}
+
+		res := tui.RenderCanvas(view, tui.CanvasState{}, theme, 100, 22)
+		assertRenderBoundsAndClean(t, "perf-mem-unavail", res.Content, 100, 22)
+		plain := tui.SanitizeMultiline(res.Content)
+		if !strings.Contains(plain, "33.5%") || !strings.Contains(plain, "n/a") {
+			t.Errorf("expected '33.5%%' for CFS and 'n/a' for memory headroom:\n%s", plain)
+		}
+		if strings.Contains(plain, "100.0%") {
+			t.Errorf("must not render placeholder 100.0%% for unavailable memory headroom:\n%s", plain)
+		}
+
+		copyText, msg := tui.ExtractCanvasDefaultCopyForTest(view, 0, "")
+		if msg != "" {
+			t.Fatalf("copy msg = %q", msg)
+		}
+		if !strings.Contains(copyText, "CFS Throttling: 33.5%") || !strings.Contains(copyText, "Memory Headroom: n/a") {
+			t.Errorf("unexpected copy output:\n%s", copyText)
+		}
+	})
+}
+
+func TestClassifyDynamicTableTrustsSubModeAndBlocksCRDPrinterColumnSpoofing(t *testing.T) {
+	t.Parallel()
+
+	// 1. Typed ViewSpec.SubMode takes unconditional precedence regardless of column names.
+	typedCases := []struct {
+		subMode engine.ViewSubMode
+		want    tui.TableSubMode
+	}{
+		{engine.ViewSubModeContextList, tui.TableSubModeContextList},
+		{engine.ViewSubModeModelList, tui.TableSubModeModelList},
+		{engine.ViewSubModePolicyList, tui.TableSubModePolicyList},
+		{engine.ViewSubModeSkillList, tui.TableSubModeSkillList},
+		{engine.ViewSubModeSessionList, tui.TableSubModeSessionList},
+		{engine.ViewSubModeDetailYAML, tui.TableSubModeDetailYAML},
+		{engine.ViewSubModeDescribe, tui.TableSubModeDetailYAML},
+		{engine.ViewSubModeResourceList, tui.TableSubModeResourceList},
+		{engine.ViewSubModeHealth, tui.TableSubModeResourceList},
+		{engine.ViewSubModeUpgradeCheck, tui.TableSubModeResourceList},
+		{engine.ViewSubModeAudit, tui.TableSubModeResourceList},
+		{engine.ViewSubModeFlows, tui.TableSubModeResourceList},
+		{engine.ViewSubModeDashSRE, tui.TableSubModeResourceList},
+		{engine.ViewSubModeDashCompute, tui.TableSubModeResourceList},
+		{engine.ViewSubModeAIResponse, tui.TableSubModeResourceList},
+		{engine.ViewSubMode("unknown-injected-mode"), tui.TableSubModeResourceList},
+	}
+	for _, tc := range typedCases {
+		v := &engine.ViewSpec{
+			Kind:    engine.ViewDynamicTable,
+			SubMode: tc.subMode,
+			Title:   "Arbitrary",
+			Tier:    engine.TierLocalFast,
+			Columns: []engine.TableColumn{{Name: "COL1", Key: "col1"}},
+		}
+		if got := tui.ClassifyDynamicTable(v); got != tc.want {
+			t.Errorf("ClassifyDynamicTable(SubMode=%q) = %v, want %v", tc.subMode, got, tc.want)
+		}
+	}
+
+	// 2. CRD printer-column spoofing MUST fail closed to TableSubModeResourceList
+	// both when SubMode=resource-list AND when SubMode="" with a valid TableMeta.GVR.
+	spoofColumnSets := [][]engine.TableColumn{
+		{{Name: "ACTIVE"}, {Name: "CONTEXT"}, {Name: "CLUSTER"}, {Name: "POLICY"}},
+		{{Name: "ACTIVE"}, {Name: "MODE"}, {Name: "ACCESS"}, {Name: "DESCRIPTION"}},
+		{{Name: "ACTIVE"}, {Name: "PROFILE"}, {Name: "ROLE"}, {Name: "PROVIDER"}, {Name: "MODEL"}, {Name: "STATUS"}},
+		{{Name: "SKILL"}, {Name: "SOURCE"}, {Name: "DESCRIPTION"}},
+		{{Name: "ACTIVE"}, {Name: "SESSION"}, {Name: "EVENTS"}, {Name: "UPDATED"}, {Name: "PREVIEW"}},
+	}
+	crdGVR := engine.GVR{Group: "evil.example.io", Version: "v1", Resource: "spoofcrds"}
+	for _, cols := range spoofColumnSets {
+		for _, sm := range []engine.ViewSubMode{engine.ViewSubModeResourceList, engine.ViewSubModeUnspecified} {
+			v := &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				SubMode:   sm,
+				Title:     "SpoofCRDs",
+				Tier:      engine.TierLocalFast,
+				Columns:   cols,
+				Narrative: "spoof narrative",
+				TableMeta: &engine.TableMetadata{GVR: crdGVR},
+			}
+			if got := tui.ClassifyDynamicTable(v); got != tui.TableSubModeResourceList {
+				t.Errorf("CRD spoof (SubMode=%q cols=%v) classified as %v, want TableSubModeResourceList", sm, cols, got)
+			}
+		}
+	}
+
+	// 3. Legacy untyped ViewSpec (SubMode=="" && no valid TableMeta.GVR) still preserves backward-compat fallback.
+	legacyCtx := &engine.ViewSpec{
+		Kind:    engine.ViewDynamicTable,
+		Title:   "Kube Contexts",
+		Tier:    engine.TierLocalFast,
+		Columns: spoofColumnSets[0],
+	}
+	if got := tui.ClassifyDynamicTable(legacyCtx); got != tui.TableSubModeContextList {
+		t.Errorf("legacy untyped context table = %v, want TableSubModeContextList", got)
+	}
+}
+
+func TestFormatPaneTitleUsesSubModeAndResourceDisplayName(t *testing.T) {
+	t.Parallel()
+
+	ws := engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "coda-omni"}
+	targetRef := engine.ResourceRef{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "payments", Name: "checkout"}
+	podRef := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: "checkout-0"}
+
+	cases := []struct {
+		name string
+		view *engine.ViewSpec
+		want string
+	}{
+		{
+			name: "SubModeContextList ignores non-English title",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, SubMode: engine.ViewSubModeContextList, Title: "コンテキスト一覧"},
+			want: "Contexts",
+		},
+		{
+			name: "SubModeUpgradeCheck ignores arbitrary title",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, SubMode: engine.ViewSubModeUpgradeCheck, Title: "Upgrade Report v1.35"},
+			want: "Upgrade Check",
+		},
+		{
+			name: "SubModeDashSRE uses typed Scope",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, SubMode: engine.ViewSubModeDashSRE, Scope: "payments", Title: "Arbitrary Title"},
+			want: "Dash SRE (payments)",
+		},
+		{
+			name: "SubModeDashNet empty Scope falls back to all",
+			view: &engine.ViewSpec{Kind: engine.ViewTopologyGraph, SubMode: engine.ViewSubModeDashNet, Scope: "", Title: "Arbitrary"},
+			want: "Dash Net (coda-omni)",
+		},
+		{
+			name: "SubModeDashTopo uses Target ref",
+			view: &engine.ViewSpec{Kind: engine.ViewTopologyGraph, SubMode: engine.ViewSubModeDashTopo, Target: &targetRef, Title: "Arbitrary"},
+			want: "Topology · deploy/checkout (payments)",
+		},
+		{
+			name: "SubModePerf uses Target ref",
+			view: &engine.ViewSpec{Kind: engine.ViewPerformanceCanvas, SubMode: engine.ViewSubModePerf, Target: &targetRef, Title: "Arbitrary"},
+			want: "Performance · deploy/checkout (payments)",
+		},
+		{
+			name: "SubModeDiagnose uses Target ref",
+			view: &engine.ViewSpec{Kind: engine.ViewPerformanceCanvas, SubMode: engine.ViewSubModeDiagnose, Target: &targetRef, Title: "Arbitrary"},
+			want: "Diagnosis · deploy/checkout (payments)",
+		},
+		{
+			name: "SubModeDescribe uses Target ref",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, SubMode: engine.ViewSubModeDescribe, Target: &podRef, Title: "Arbitrary"},
+			want: "Describe · pod/checkout-0 (payments)",
+		},
+		{
+			name: "SubModeDetailYAML uses Target ref",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, SubMode: engine.ViewSubModeDetailYAML, Target: &podRef, Title: "Arbitrary"},
+			want: "YAML · pod/checkout-0 (payments)",
+		},
+		{
+			name: "SubModeResourceList custom CRD uses ResourceDisplayName and Scope",
+			view: &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				SubMode:   engine.ViewSubModeResourceList,
+				Scope:     "payments",
+				Title:     "CERT (payments)",
+				TableMeta: &engine.TableMetadata{GVR: engine.GVR{Group: "cert-manager.io", Version: "v1", Resource: "certificates"}, Namespace: "payments"},
+			},
+			want: "Certificates (payments)",
+		},
+		{
+			name: "SubModeResourceList cluster-scoped CRD omits namespace",
+			view: &engine.ViewSpec{
+				Kind:      engine.ViewDynamicTable,
+				SubMode:   engine.ViewSubModeResourceList,
+				Title:     "CRD (prod-gke)",
+				TableMeta: &engine.TableMetadata{GVR: engine.GVRCustomResourceDefs},
+			},
+			want: "CRDs",
+		},
+		{
+			name: "SubModeFlows uses typed Scope",
+			view: &engine.ViewSpec{Kind: engine.ViewDynamicTable, SubMode: engine.ViewSubModeFlows, Scope: "payments", Title: "Arbitrary"},
+			want: "Hubble Network Flows (payments)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tui.FormatPaneTitle(tc.view, ws); got != tc.want {
+				t.Errorf("FormatPaneTitle() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderLayeredGraphDiagramHeightAwareWindowingExpandAndSelectedEdges(t *testing.T) {
+	t.Parallel()
+	theme := tui.DefaultTheme()
+
+	// Build an 18-node, 14-edge topology across 4 tiers with 10 Workload/Pod nodes
+	// where node #8 (index 14 overall, pod-6) is unhealthy [0-EP], cursor sits on node #7 (index 13, pod-5),
+	// and node #17 (pod-9) has zero incident edges.
+	nodes := []engine.GraphNode{
+		{ID: "ing/payments/web", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses", Namespace: "payments", Name: "web"}},
+		{ID: "ing/payments/api", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses", Namespace: "payments", Name: "api"}},
+		{ID: "svc/payments/web-svc", Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "web-svc"}},
+		{ID: "svc/payments/api-svc", Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "api-svc"}},
+		{ID: "svc/payments/worker-svc", Ref: engine.ResourceRef{Version: "v1", Resource: "services", Namespace: "payments", Name: "worker-svc"}},
+		{ID: "netpol/payments/deny-all", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "payments", Name: "deny-all"}},
+		{ID: "netpol/payments/allow-web", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "payments", Name: "allow-web"}},
+		{ID: "netpol/payments/allow-api", Ref: engine.ResourceRef{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies", Namespace: "payments", Name: "allow-api"}},
+	}
+	for i := range 10 {
+		name := fmt.Sprintf("pod-%02d", i)
+		if i == 0 {
+			name = "pod-00\x1b]52;c;ZXZpbA==\x07"
+		}
+		n := engine.GraphNode{
+			ID:     "pods/payments/" + name,
+			Ref:    engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "payments", Name: name},
+			Status: "Running",
+		}
+		if i == 8 {
+			n.ZeroEndpoints = true
+			n.Status = "CrashLoop"
+		}
+		nodes = append(nodes, n)
+	}
+	// Indices: 0..1 ing, 2..4 svc, 5..7 netpol, 8..17 pods (pod-00..pod-09).
+	// pod-07 is index 15; pod-08 (unhealthy [0-EP]) is index 16; pod-09 (isolated, 0 edges) is index 17.
+	edges := []engine.GraphEdge{
+		{From: "ing/payments/web", To: "svc/payments/web-svc", Relation: "routes-to"},
+		{From: "ing/payments/api", To: "svc/payments/api-svc", Relation: "routes-to"},
+		{From: "svc/payments/web-svc", To: "pods/payments/pod-00", Relation: "selects"},
+		{From: "svc/payments/web-svc", To: "pods/payments/pod-01", Relation: "selects"},
+		{From: "svc/payments/web-svc", To: "pods/payments/pod-02", Relation: "selects"},
+		{From: "svc/payments/api-svc", To: "pods/payments/pod-03", Relation: "selects"},
+		{From: "svc/payments/api-svc", To: "pods/payments/pod-04", Relation: "selects"},
+		{From: "svc/payments/api-svc", To: "pods/payments/pod-05", Relation: "selects"},
+		{From: "svc/payments/api-svc", To: "pods/payments/pod-06", Relation: "selects"},
+		{From: "svc/payments/api-svc", To: "pods/payments/pod-07", Relation: "selects", Broken: false},
+		{From: "netpol/payments/deny-all", To: "pods/payments/pod-07", Relation: "default-deny-ingress", Broken: true},
+		{From: "svc/payments/worker-svc", To: "pods/payments/pod-07", Relation: "routes-to", Broken: true},
+		{From: "svc/payments/worker-svc", To: "pods/payments/pod-08", Relation: "selects", Broken: true},
+		{From: "netpol/payments/allow-api", To: "pods/payments/pod-08", Relation: "allows-traffic"},
+	}
+
+	g := &engine.BlastRadiusView{
+		Root:      nodes[0].Ref,
+		Direction: "top-down",
+		Nodes:     nodes,
+		Edges:     edges,
+	}
+	rep := &engine.HealthReport{
+		Namespace: "payments",
+		Score:     70,
+		Findings: []engine.Finding{
+			{ID: "f1", Severity: engine.SeverityCritical, Analyzer: "net", Resource: nodes[16].Ref, Title: "Finding Alpha", Message: "m1"},
+			{ID: "f2", Severity: engine.SeverityWarning, Analyzer: "net", Resource: nodes[15].Ref, Title: "Finding Beta", Message: "m2"},
+			{ID: "f3", Severity: engine.SeverityWarning, Analyzer: "net", Resource: nodes[3].Ref, Title: "Finding Gamma", Message: "m3"},
+			{ID: "f4", Severity: engine.SeverityWarning, Analyzer: "net", Resource: nodes[2].Ref, Title: "Finding Delta", Message: "m4"},
+			{ID: "f5", Severity: engine.SeverityInfo, Analyzer: "net", Resource: nodes[1].Ref, Title: "Finding Epsilon", Message: "m5"},
+			{ID: "f6", Severity: engine.SeverityInfo, Analyzer: "net", Resource: nodes[0].Ref, Title: "Finding Zeta", Message: "m6"},
+		},
+	}
+	view := engine.FormatDashNetView(rep, g, "tier0-local")
+
+	// 1. Compact mode on 132x28 with cursor on pod-07 (index 15):
+	//    selectTierWindow MUST render selected pod-07 AND unhealthy pod-08 [0-EP], plus overflow + e:expand hint,
+	//    and Wire Flow MUST filter to pod-07's 3 incident edges (broken-first) with E:all 14 hint.
+	compact := tui.RenderCanvas(view, tui.CanvasState{Cursor: 15, GraphExpanded: false, GraphShowAllEdges: false}, theme, 132, 28)
+	assertRenderBoundsAndClean(t, "topo-compact-132x28", compact.Content, 132, 28)
+	plainCompact := tui.SanitizeMultiline(compact.Content)
+	for _, want := range []string{"pod-07", "pod-08", "[0-EP]", "e:expand", "Wire Flow:", "E:all 14", "default-deny-ingress"} {
+		if !strings.Contains(plainCompact, want) {
+			t.Errorf("compact topo missing %q:\n%s", want, plainCompact)
+		}
+	}
+	// Non-incident edge (pod-02) must NOT clutter selected-node Wire Flow when ShowAllEdges=false.
+	if strings.Contains(plainCompact, "pods/payments/pod-02") {
+		t.Errorf("compact selected-node Wire Flow leaked non-incident edge pod-02:\n%s", plainCompact)
+	}
+	if !compact.HasSelectedRow || compact.SelectedRowBot < compact.SelectedRowTop {
+		t.Errorf("compact topo expected HasSelectedRow=true with valid row span, got %+v", compact)
+	}
+	// Broken incident edges must appear before non-broken incident edge for pod-07.
+	idxBroken := strings.Index(plainCompact, "default-deny-ingress")
+	idxHealthy := strings.Index(plainCompact, "svc/payments/api-svc")
+	if idxBroken < 0 || idxHealthy < 0 || idxBroken > idxHealthy {
+		t.Errorf("expected broken incident edge before healthy incident edge (broken=%d healthy=%d):\n%s", idxBroken, idxHealthy, plainCompact)
+	}
+
+	// 2. Expanded mode (GraphExpanded=true): ALL 10 pods (pod-00..pod-09) render with zero "+N more" truncation
+	//    and MaxScroll > 0 reaches Prioritized Findings when scrolled down.
+	expandedTop := tui.RenderCanvas(view, tui.CanvasState{Cursor: 15, GraphExpanded: true, GraphShowAllEdges: false}, theme, 132, 28)
+	assertRenderBoundsAndClean(t, "topo-expanded-top-132x28", expandedTop.Content, 132, 28)
+	if expandedTop.MaxScroll <= 0 {
+		t.Fatalf("expanded 18-node topo at 132x28 expected MaxScroll > 0, got %d", expandedTop.MaxScroll)
+	}
+	expandedAll := tui.RenderCanvas(view, tui.CanvasState{Cursor: 15, GraphExpanded: true, GraphShowAllEdges: false}, theme, 132, expandedTop.TotalLines+10)
+	plainExp := tui.SanitizeMultiline(expandedAll.Content)
+	for i := range 10 {
+		wantPod := fmt.Sprintf("pod-%02d", i)
+		if !strings.Contains(plainExp, wantPod) {
+			t.Errorf("expanded topo missing %q:\n%s", wantPod, plainExp)
+		}
+	}
+	if strings.Contains(plainExp, "more (e:expand)") {
+		t.Errorf("expanded topo must not truncate nodes:\n%s", plainExp)
+	}
+	if !strings.Contains(plainExp, "e:collapse") {
+		t.Errorf("expanded topo Selected bar should show e:collapse:\n%s", plainExp)
+	}
+	expandedBot := tui.RenderCanvas(view, tui.CanvasState{Cursor: 15, ScrollOffset: expandedTop.MaxScroll, GraphExpanded: true}, theme, 132, 28)
+	assertRenderBoundsAndClean(t, "topo-expanded-bot-132x28", expandedBot.Content, 132, 28)
+	if !strings.Contains(tui.SanitizeMultiline(expandedBot.Content), "Finding Zeta") {
+		t.Errorf("scrolling expanded topo to MaxScroll did not reach Prioritized Findings (Finding Zeta):\n%s", tui.SanitizeMultiline(expandedBot.Content))
+	}
+
+	// 3. GraphShowAllEdges=true (E toggle): displays ALL 14 edges without a 6-edge cap.
+	allEdges := tui.RenderCanvas(view, tui.CanvasState{Cursor: 15, GraphExpanded: false, GraphShowAllEdges: true}, theme, 132, 80)
+	assertRenderBoundsAndClean(t, "topo-all-edges-132x80", allEdges.Content, 132, 80)
+	plainAllEdges := tui.SanitizeMultiline(allEdges.Content)
+	for _, want := range []string{"all 14 edges", "E:selected", "pods/payments/pod-00", "pods/payments/pod-06", "pods/payments/pod-08"} {
+		if !strings.Contains(plainAllEdges, want) {
+			t.Errorf("ShowAllEdges=true missing %q:\n%s", want, plainAllEdges)
+		}
+	}
+	if strings.Contains(plainAllEdges, "additional edges") {
+		t.Errorf("ShowAllEdges=true must not truncate edges:\n%s", plainAllEdges)
+	}
+
+	// 4. Isolated node (pod-09, index 17, 0 incident edges) renders clear notice when ShowAllEdges=false.
+	isoRes := tui.RenderCanvas(view, tui.CanvasState{Cursor: 17, GraphExpanded: false, GraphShowAllEdges: false}, theme, 132, 40)
+	assertRenderBoundsAndClean(t, "topo-isolated-node", isoRes.Content, 132, 40)
+	if !strings.Contains(tui.SanitizeMultiline(isoRes.Content), "No direct edges") {
+		t.Errorf("0-incident selected node should render clear notice:\n%s", tui.SanitizeMultiline(isoRes.Content))
+	}
+
+	// 5. Narrow stacked (72x28) and tree fallback (44x24) stay strictly bounded and escape-free.
+	for _, tc := range []struct {
+		name string
+		w, h int
+	}{
+		{"stacked-72x28", 72, 28},
+		{"tree-44x24", 44, 24},
+	} {
+		nr := tui.RenderCanvas(view, tui.CanvasState{Cursor: 15, GraphExpanded: true, GraphShowAllEdges: true}, theme, tc.w, tc.h)
+		assertRenderBoundsAndClean(t, tc.name, nr.Content, tc.w, tc.h)
+	}
+}
+
+func TestViewsS3SubModesFormattingTruncationAndSearchHighlights(t *testing.T) {
+	t.Parallel()
+
+	theme := tui.DefaultTheme()
+	ws := engine.WorkspaceState{ClusterContext: "prod-gke", Namespace: "prod"}
+
+	// 1. ClassifyDynamicTable & FormatPaneTitle for all 4 S3 SubModes.
+	podRef := engine.ResourceRef{Version: "v1", Resource: "pods", Namespace: "prod", Name: "checkout-0"}
+	containersView := engine.FormatContainersView(podRef, []engine.ContainerRowInfo{
+		{Name: "init-db", Type: "init", Image: "busybox:1.36", State: "Completed", Ready: true, Restarts: 0},
+		{Name: "app", Type: "container", Image: "gcr.io/demo/app:v2", State: "CrashLoopBackOff", Ready: false, Restarts: 7},
+		{Name: "kais-debug-1", Type: "ephemeral", Image: "busybox:1.36", State: "Running", Ready: true, Restarts: 0},
+	}, engine.TierLocalFast, "off")
+
+	helmListView := engine.FormatHelmView([]*engine.HelmReleaseMeta{
+		{
+			Name:      "checkout",
+			Version:   3,
+			Namespace: "prod",
+			Info:      engine.HelmReleaseInfo{Status: "deployed"},
+			Chart:     engine.HelmChartMeta{Metadata: engine.HelmChartMetadata{Name: "checkout", Version: "1.4.0", AppVersion: "2.1.0"}},
+		},
+	}, "prod", 0, engine.TierLocalFast, "off")
+
+	helmHistView := engine.FormatHelmHistoryView("checkout", "prod", []*engine.HelmReleaseMeta{
+		{
+			Name:      "checkout",
+			Version:   3,
+			Namespace: "prod",
+			Info:      engine.HelmReleaseInfo{Status: "deployed", Description: "Upgrade complete"},
+			Chart:     engine.HelmChartMeta{Metadata: engine.HelmChartMetadata{Name: "checkout", Version: "1.4.0", AppVersion: "2.1.0"}},
+			ManifestResources: []engine.ResourceRef{
+				{Group: "apps", Version: "v1", Resource: "deployments", Namespace: "prod", Name: "checkout-api"},
+				{Version: "v1", Resource: "services", Namespace: "prod", Name: "checkout-svc"},
+			},
+		},
+		{
+			Name:      "checkout",
+			Version:   2,
+			Namespace: "prod",
+			Info:      engine.HelmReleaseInfo{Status: "superseded", Description: "Prior release"},
+			Chart:     engine.HelmChartMeta{Metadata: engine.HelmChartMetadata{Name: "checkout", Version: "1.3.0", AppVersion: "2.0.0"}},
+		},
+	}, engine.TierLocalFast, "off")
+
+	pfView := engine.FormatPortForwardsView([]engine.PortForwardInfo{
+		{
+			ID:          "pf-1",
+			Context:     "prod-gke",
+			Namespace:   "prod",
+			Target:      "svc/metrics-svc",
+			ResolvedPod: "metrics-0",
+			LocalAddr:   "127.0.0.1:18080",
+			RemotePort:  8080,
+			Status:      "Active",
+			Reconnects:  1,
+		},
+	}, "prod-gke", engine.TierLocalFast, "off")
+
+	subModeCases := []struct {
+		name      string
+		view      *engine.ViewSpec
+		wantSub   tui.TableSubMode
+		wantTitle string
+		wantBody  []string
+	}{
+		{
+			name:      "ContainerList",
+			view:      containersView,
+			wantSub:   tui.TableSubModeContainerList,
+			wantTitle: "Containers · pod/checkout-0 (prod)",
+			wantBody:  []string{"init-db", "app", "kais-debug-1", "CrashLoopBackOff"},
+		},
+		{
+			name:      "HelmList",
+			view:      helmListView,
+			wantSub:   tui.TableSubModeHelmList,
+			wantTitle: "Helm Releases (prod)",
+			wantBody:  []string{"checkout", "deployed", "checkout-1.4.0"},
+		},
+		{
+			name:      "HelmHistory with manifest resource inventory",
+			view:      helmHistView,
+			wantSub:   tui.TableSubModeHelmHistory,
+			wantTitle: "Helm History · checkout (prod)",
+			wantBody:  []string{"Upgrade complete", "superseded", "Latest revision 3 manifest resources", "deployments prod/checkout-api", "services prod/checkout-svc"},
+		},
+		{
+			name:      "PortForwardList",
+			view:      pfView,
+			wantSub:   tui.TableSubModePortForwardList,
+			wantTitle: "Port Forwards",
+			wantBody:  []string{"pf-1", "127.0.0.1:18080", "8080", "Active"},
+		},
+	}
+
+	for _, tc := range subModeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tui.ClassifyDynamicTable(tc.view); got != tc.wantSub {
+				t.Errorf("ClassifyDynamicTable() = %v, want %v", got, tc.wantSub)
+			}
+			if got := tui.FormatPaneTitle(tc.view, ws); got != tc.wantTitle {
+				t.Errorf("FormatPaneTitle() = %q, want %q", got, tc.wantTitle)
+			}
+			res := tui.RenderCanvas(tc.view, tui.CanvasState{}, theme, 110, 22)
+			assertRenderBoundsAndClean(t, tc.name, res.Content, 110, 22)
+			plain := tui.SanitizeMultiline(res.Content)
+			for _, want := range tc.wantBody {
+				if !strings.Contains(plain, want) {
+					t.Errorf("%s render missing %q in:\n%s", tc.name, want, plain)
+				}
+			}
+		})
+	}
+
+	// 2. Truncation subtitle disclosure via CanvasState.Truncated and ViewSpec.Warnings.
+	podsView := &engine.ViewSpec{
+		Kind:     engine.ViewDynamicTable,
+		SubMode:  engine.ViewSubModeResourceList,
+		Title:    "Pods (all)",
+		Subtitle: "5000 pod(s)",
+		Tier:     engine.TierLocalFast,
+		Columns: []engine.TableColumn{
+			{Name: "NAMESPACE", Key: "namespace"},
+			{Name: "NAME", Key: "name"},
+			{Name: "STATUS", Key: "status"},
+		},
+		Rows: []engine.TableRow{
+			{ID: "prod/checkout-0", Cells: []string{"prod", "checkout-0", "CrashLoopBackOff"}},
+			{ID: "prod/checkout-1", Cells: []string{"prod", "checkout-1", "Running"}},
+			{ID: "staging/api-2", Cells: []string{"staging", "api-2", "Pending"}},
+		},
+	}
+	truncRes := tui.RenderCanvas(podsView, tui.CanvasState{Truncated: true, TruncatedCount: 5000}, theme, 110, 16)
+	assertRenderBoundsAndClean(t, "truncated-table", truncRes.Content, 110, 16)
+	wantTrunc := "showing 5000+ items — narrow namespace or filter"
+	if !strings.Contains(tui.SanitizeMultiline(truncRes.Content), wantTrunc) {
+		t.Errorf("truncated table missing %q in:\n%s", wantTrunc, tui.SanitizeMultiline(truncRes.Content))
+	}
+
+	warnTruncView := *podsView
+	warnTruncView.Warnings = []string{tui.FormatTruncationSubtitle(5000)}
+	warnTruncRes := tui.RenderCanvas(&warnTruncView, tui.CanvasState{}, theme, 110, 16)
+	if !strings.Contains(tui.SanitizeMultiline(warnTruncRes.Content), wantTrunc) {
+		t.Errorf("warning-based truncated table missing %q in:\n%s", wantTrunc, tui.SanitizeMultiline(warnTruncRes.Content))
+	}
+
+	// 3. Column-predicate table filtering + cell highlight + fail-safe invalid regex banner.
+	predRes := tui.RenderCanvas(podsView, tui.CanvasState{Filter: "status=CrashLoopBackOff"}, theme, 100, 16)
+	assertRenderBoundsAndClean(t, "pred-filter", predRes.Content, 100, 16)
+	predPlain := tui.SanitizeMultiline(predRes.Content)
+	if !strings.Contains(predPlain, "checkout-0") || strings.Contains(predPlain, "checkout-1") || strings.Contains(predPlain, "api-2") {
+		t.Errorf("column predicate status=CrashLoopBackOff misfiltered:\n%s", predPlain)
+	}
+	if predRes.TotalLines != 1 {
+		t.Errorf("column predicate TotalLines = %d, want 1", predRes.TotalLines)
+	}
+
+	badRegexRes := tui.RenderCanvas(podsView, tui.CanvasState{Filter: "/[unclosed/"}, theme, 100, 16)
+	assertRenderBoundsAndClean(t, "bad-regex-table", badRegexRes.Content, 100, 16)
+	if badRegexRes.SearchError == "" {
+		t.Errorf("expected non-empty SearchError for invalid regex")
+	}
+	badPlain := tui.SanitizeMultiline(badRegexRes.Content)
+	if !strings.Contains(badPlain, "invalid:") || !strings.Contains(badPlain, "checkout-0") || !strings.Contains(badPlain, "api-2") {
+		t.Errorf("invalid regex should show inline error and keep all rows visible:\n%s", badPlain)
+	}
+
+	// 4. Non-table scrollable canvas "/" search (YAML & Logs) returns SearchMatches + "[1/N]" + SGR highlight.
+	logView := &engine.ViewSpec{
+		Kind:     engine.ViewLogAnomaly,
+		SubMode:  engine.ViewSubModeLogAnomaly,
+		Title:    "Logs: prod/checkout-0",
+		Subtitle: "tail 100",
+		Tier:     engine.TierLocalFast,
+		LogAnomalies: &engine.LogAnomalyReport{
+			Target:     podRef,
+			TotalLines: 4,
+			ErrorLines: 2,
+		},
+		Narrative: "INFO booting server\nERROR OOMKilled container app\nINFO retrying\nERROR OOMKilled exit 137",
+	}
+	searchLogRes := tui.RenderCanvas(logView, tui.CanvasState{SearchQuery: "OOMKilled", ActiveMatchIndex: 0}, theme, 100, 20)
+	assertRenderBoundsAndClean(t, "search-log", searchLogRes.Content, 100, 20)
+	if len(searchLogRes.SearchMatches) != 2 {
+		t.Errorf("log view SearchMatches = %v, want 2 matches", searchLogRes.SearchMatches)
+	}
+	searchLogPlain := tui.SanitizeMultiline(searchLogRes.Content)
+	if !strings.Contains(searchLogPlain, "[1/2]") {
+		t.Errorf("log view search header missing [1/2] indicator in:\n%s", searchLogPlain)
+	}
+
+	badLogSearch := tui.RenderCanvas(logView, tui.CanvasState{SearchQuery: "~[bad"}, theme, 100, 20)
+	assertRenderBoundsAndClean(t, "bad-search-log", badLogSearch.Content, 100, 20)
+	if badLogSearch.SearchError == "" || !strings.Contains(tui.SanitizeMultiline(badLogSearch.Content), "INFO booting server") {
+		t.Errorf("invalid log search failed to stay fail-safe: err=%q content=\n%s", badLogSearch.SearchError, tui.SanitizeMultiline(badLogSearch.Content))
 	}
 }

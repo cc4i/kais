@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -471,5 +472,112 @@ func TestScrubExplicitPatternsInlineKVAndDigestPreservation(t *testing.T) {
 		"img@sha512:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	if got := s.ScrubText(digests); got != digests {
 		t.Errorf("ScrubText altered OCI digests:\ngot:  %s\nwant: %s", got, digests)
+	}
+}
+
+func TestSanitizeURLsInTextStripsCredentialsQueryAndFragments(t *testing.T) {
+	t.Parallel()
+
+	in := "failed calling https://admin:s3cr3t@api.example.com/v1/models?key=AIzaFakeKey123#frag and http://user@127.0.0.1:8080/path?token=xyz"
+	got := redact.SanitizeURLsInText(in)
+	for _, leaked := range []string{"admin", "s3cr3t", "AIzaFakeKey123", "token=xyz", "#frag"} {
+		if strings.Contains(got, leaked) {
+			t.Errorf("SanitizeURLsInText leaked %q in %q", leaked, got)
+		}
+	}
+	if !strings.Contains(got, "https://<redacted>@api.example.com/v1/models?<redacted>") {
+		t.Errorf("SanitizeURLsInText unexpected https output: %q", got)
+	}
+	if !strings.Contains(got, "http://<redacted>@127.0.0.1:8080/path?<redacted>") {
+		t.Errorf("SanitizeURLsInText unexpected http output: %q", got)
+	}
+}
+
+func TestExactSecretRingConcurrencyEvictionAndScrubberIntegration(t *testing.T) {
+	t.Parallel()
+
+	ring := redact.NewExactSecretRing()
+	s, err := redact.NewScrubber(redact.Options{Mode: engine.RedactionSafeProjection})
+	if err != nil {
+		t.Fatalf("NewScrubber: %v", err)
+	}
+	s = s.WithExactSecretRing(ring)
+
+	// Short strings (< 8 bytes) are ignored to avoid false positives.
+	s.RegisterExactSecret("short")
+	if got := s.ScrubText("value short stays intact"); got != "value short stays intact" {
+		t.Fatalf("short secret altered output: %q", got)
+	}
+
+	// Register active + rotated opaque tokens (non-ya29 format to prove exact-ring coverage).
+	tok1 := "opaque-gcp-tok-alpha-111111"
+	tok2 := "opaque-gcp-tok-alpha-111111-extended"
+	s.RegisterExactSecret(tok1)
+	s.RegisterExactSecret(tok2)
+
+	// Longest-first replacement ensures extended token does not leave trailing suffix.
+	got := s.ScrubText("header=" + tok2 + " prev=" + tok1)
+	if strings.Contains(got, tok1) || strings.Contains(got, "extended") {
+		t.Fatalf("exact secret ring leaked token or suffix: %q", got)
+	}
+	if !s.HasExplicitSecret("prefix " + tok1) {
+		t.Errorf("HasExplicitSecret should report true for registered exact secret")
+	}
+
+	// Bounded FIFO eviction keeps the newest 16 entries.
+	for i := 3; i <= 18; i++ {
+		s.RegisterExactSecret(fmt.Sprintf("opaque-tok-ring-%04d", i))
+	}
+	if gotEvicted := ring.Scrub("still " + tok1); gotEvicted != "still "+tok1 {
+		t.Errorf("oldest token should have been evicted from bounded ring, got %q", gotEvicted)
+	}
+	if gotRecent := ring.Scrub("active opaque-tok-ring-0018"); strings.Contains(gotRecent, "opaque-tok-ring-0018") {
+		t.Errorf("newest token was not scrubbed: %q", gotRecent)
+	}
+
+	// Concurrent Register + Scrub must pass under -race.
+	var wg sync.WaitGroup
+	for i := range 12 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 40 {
+				tok := fmt.Sprintf("concurrent-tok-%02d-%03d", id, j)
+				s.RegisterExactSecret(tok)
+				_ = s.ScrubText("msg " + tok)
+				_ = s.ScrubInlineKV("token=" + tok)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestStripANSIRemovesEscapeSequencesAndControls(t *testing.T) {
+	t.Parallel()
+
+	in := "\x1b[31mERROR\x1b[0m \x1b]8;;https://evil.example\x07click\x1b]8;;\x07\r\nline2\t\x00\x07ok\x1bM!"
+	got := redact.StripANSI(in)
+	want := "ERROR click\nline2\tok!"
+	if got != want {
+		t.Fatalf("StripANSI = %q, want %q", got, want)
+	}
+}
+
+func TestIsSensitiveKeyExemptsPaginationAndSchemaKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, safeKey := range []string{
+		"pageToken", "page_token", "nextPageToken", "next_page_token",
+		"continuationToken", "continuation_token", "secretName", "secretKeyRef",
+		"automountServiceAccountToken",
+	} {
+		if redact.IsSensitiveKey(safeKey) {
+			t.Errorf("IsSensitiveKey(%q) = true, want false", safeKey)
+		}
+	}
+	for _, secretKey := range []string{"token", "accessToken", "refresh_token", "apiKey", "password", "client_secret", "authorization"} {
+		if !redact.IsSensitiveKey(secretKey) {
+			t.Errorf("IsSensitiveKey(%q) = false, want true", secretKey)
+		}
 	}
 }

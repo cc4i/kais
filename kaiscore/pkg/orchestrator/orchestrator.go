@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ import (
 
 const tier0Mode = "tier0-local"
 
+var rePEMCertBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*CERTIFICATE-----(?:.*?-----END [A-Z0-9 ]*CERTIFICATE-----|[\sA-Za-z0-9+/=]*)`)
+
 type payloadResetter interface {
 	ResetOutboundPayload()
 }
@@ -30,8 +33,8 @@ type payloadResetter interface {
 var system2ToolNames = []string{
 	"list_kube_contexts", "switch_kube_context", "list_resources", "get_resource", "get_pod_logs",
 	"get_workload_perf", "get_cluster_health", "get_blast_radius", "run_upgrade_check",
-	"get_dataplane_signals", "get_network_flows",
-	"propose_resource_patch", "apply_resource_patch",
+	"get_dataplane_signals", "get_network_flows", "get_accelerator_signals",
+	"propose_resource_patch", "apply_resource_patch", "run_local_command",
 }
 
 // AINotConfiguredError is returned for natural-language requests (and diagnose --deep) when no
@@ -50,21 +53,27 @@ func (e *AINotConfiguredError) Error() string {
 type Dependencies struct {
 	// ContextManager, when set, is the single owner of the active context and reader; Reader and
 	// ClusterContext are then ignored.
-	ContextManager    engine.ContextManager
-	Reader            engine.ClusterReader
-	ModelManager      engine.ModelManager
-	DecisionRouter    engine.DecisionRouter
-	DeepAgent         engine.DeepAgent
-	SkillCatalog      engine.SkillCatalogProvider
-	SessionCatalog    engine.SessionCatalogProvider
-	PolicyGate        *policy.Gate
-	Scrubber          *redact.Scrubber
-	ClusterContext    string
-	Namespace         string
-	EscalateThreshold float64
-	ViewsConfig       *config.ViewsConfig
-	K9sViews          *config.ViewsConfig
-	ViewsDir          string
+	ContextManager     engine.ContextManager
+	Reader             engine.ClusterReader
+	ModelManager       engine.ModelManager
+	DecisionRouter     engine.DecisionRouter
+	DeepAgent          engine.DeepAgent
+	SkillCatalog       engine.SkillCatalogProvider
+	SessionCatalog     engine.SessionCatalogProvider
+	PolicyGate         *policy.Gate
+	Scrubber           *redact.Scrubber
+	ClusterContext     string
+	Namespace          string
+	EscalateThreshold  float64
+	ViewsConfig        *config.ViewsConfig
+	K9sViews           *config.ViewsConfig
+	ViewsDir           string
+	RemoteExecutor     engine.RemoteExecutor
+	PortForwardManager engine.PortForwardManager
+	DefaultDebugImage  string
+	// StateStore, when non-nil, persists session choices (context, namespace, view, policy,
+	// Kopilot/router profiles) for restore on the next TUI launch.
+	StateStore *config.StateStore
 }
 
 // Orchestrator owns the single shared WorkspaceState and unified Action dispatch bus.
@@ -81,10 +90,12 @@ type Orchestrator struct {
 	capsEpoch              uint64
 	metricsServerKnown     bool
 	metricsServerAvailable bool
+	cachedResources        []engine.DiscoveredResource
 	nextTurnID             uint64
 	inFlightTurnID         uint64
 	inFlightCtx            string
 	confirmInFlight        int64
+	pendingTier0           *tier0PendingOp
 
 	viewsCfg       *config.ViewsConfig
 	k9sViews       *config.ViewsConfig
@@ -99,6 +110,8 @@ type Orchestrator struct {
 var (
 	_ engine.PaletteCacheProvider   = (*Orchestrator)(nil)
 	_ engine.SessionCatalogProvider = (*Orchestrator)(nil)
+	_ engine.LogStreamReader        = (*Orchestrator)(nil)
+	_ engine.LocalSecretDecoder     = (*Orchestrator)(nil)
 )
 
 // New constructs a centralized Orchestrator; the workspace policy mode follows PolicyGate.
@@ -239,6 +252,31 @@ func (o *Orchestrator) CachedPaletteData() engine.PaletteCache {
 		sort.Strings(out.KopilotProfiles)
 		sort.Strings(out.RouterProfiles)
 	}
+	o.mu.RLock()
+	cachedRes := cloneDiscoveredResources(o.cachedResources)
+	o.mu.RUnlock()
+	if len(cachedRes) == 0 && o.deps.ContextManager == nil {
+		if drp, ok := engine.AsDiscoveredResourceProvider(o.deps.Reader); ok {
+			cachedRes = cloneDiscoveredResources(drp.DiscoveredResources())
+		}
+	}
+	out.Resources = cachedRes
+	return out
+}
+
+func cloneDiscoveredResources(in []engine.DiscoveredResource) []engine.DiscoveredResource {
+	if len(in) == 0 {
+		return nil
+	}
+	limit := min(len(in), engine.MaxDiscoveredPaletteResources)
+	out := make([]engine.DiscoveredResource, limit)
+	for i := range limit {
+		cp := in[i]
+		if len(cp.ShortNames) > 0 {
+			cp.ShortNames = append([]string(nil), cp.ShortNames...)
+		}
+		out[i] = cp
+	}
 	return out
 }
 
@@ -257,6 +295,11 @@ func (o *Orchestrator) SetActiveResource(ref *engine.ResourceRef) {
 // SetNamespace normalizes ns ("all"/"-" -> "") and clears ActiveResource when it changes.
 func (o *Orchestrator) SetNamespace(ns string) {
 	norm := normalizeNamespace(ns)
+	o.applyNamespace(norm)
+	_ = o.deps.StateStore.SetContextNamespace(o.liveContext(), norm)
+}
+
+func (o *Orchestrator) applyNamespace(norm string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if norm != o.workspace.Namespace {
@@ -377,12 +420,14 @@ func (o *Orchestrator) invalidatePending(reason string) {
 	if strings.TrimSpace(reason) == "" {
 		reason = "superseded-by-new-prompt"
 	}
+	o.invalidateTier0Pending(reason)
 	if ca, ok := o.deepAgent().(engine.ConfirmationAgent); ok && ca != nil {
 		ca.InvalidatePending(reason)
 	}
 }
 
 func (o *Orchestrator) invalidatePendingIfStale(liveCtx string, liveEpoch uint64) {
+	o.invalidateTier0PendingIfStale(liveCtx, liveEpoch, "context-switched")
 	if ca, ok := o.deepAgent().(engine.ConfirmationAgent); ok && ca != nil {
 		ca.InvalidatePendingIfStale(liveCtx, liveEpoch, "context-switched")
 	}
@@ -450,12 +495,16 @@ func (o *Orchestrator) syncContext() bool {
 	name := o.deps.ContextManager.CurrentContext()
 	epoch := o.liveContextEpoch()
 	mode := o.policyFor(name)
+	savedNS := ""
+	if saved := o.deps.StateStore.Context(name).Namespace; saved != "" {
+		savedNS = normalizeNamespace(saved)
+	}
 	o.mu.Lock()
 	changed := name != o.workspace.ClusterContext || epoch != o.contextEpoch
 	if changed {
 		o.workspace.ClusterContext = name
 		o.contextEpoch = epoch
-		o.workspace.Namespace = ""
+		o.workspace.Namespace = savedNS
 		o.workspace.ActiveResource = nil
 		o.workspace.ViewStack = nil
 		o.workspace.ActiveView = ""
@@ -464,6 +513,7 @@ func (o *Orchestrator) syncContext() bool {
 		o.workspace.ServerVersion = ""
 		o.serverVerCtx = ""
 		o.serverVerEpoch = 0
+		o.cachedResources = nil
 		o.clearTableStateLocked()
 		o.inFlightTurnID = 0
 		o.inFlightCtx = ""
@@ -473,6 +523,7 @@ func (o *Orchestrator) syncContext() bool {
 	if changed {
 		o.resetAgentOutbound()
 		o.invalidatePendingIfStale(name, epoch)
+		_ = o.deps.StateStore.SetLastContext(name)
 	}
 	return changed
 }
@@ -512,6 +563,9 @@ func (o *Orchestrator) Dispatch(ctx context.Context, act engine.Action, onDelta 
 
 func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
 	o.syncContext()
+	if o.hasMatchingTier0Confirm(act.Confirm.ConfirmationID) {
+		return o.confirmTier0Pending(ctx, act)
+	}
 	da := o.deepAgent()
 	confAgent, ok := da.(engine.ConfirmationAgent)
 	if !ok || confAgent == nil {
@@ -523,11 +577,11 @@ func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onD
 			return nil, &policy.DeniedError{
 				Context: liveCtx,
 				Mode:    engine.PolicyObserve,
-				Action:  "confirm-patch",
+				Action:  "confirm-action",
 				Reason:  "no policy gate configured; mutations fail closed",
 			}
 		}
-		if err := o.deps.PolicyGate.CheckMutation(liveCtx, "confirm-patch"); err != nil {
+		if err := o.deps.PolicyGate.CheckMutation(liveCtx, "confirm-action"); err != nil {
 			return nil, err
 		}
 	}
@@ -562,13 +616,36 @@ func (o *Orchestrator) handleConfirm(ctx context.Context, act engine.Action, onD
 		cp := *res.CapturedView
 		view = &cp
 	} else {
-		title := "Patch Confirmation"
-		if res.ConfirmOutcome != "" {
-			title = fmt.Sprintf("Patch %s", strings.ToUpper(res.ConfirmOutcome))
+		confirmKind := engine.ConfirmKindPatch
+		if res.PendingConfirmation != nil {
+			confirmKind = engine.NormalizeConfirmationKind(res.PendingConfirmation.Kind)
 		}
-		view = &engine.ViewSpec{Kind: engine.ViewDiffConfirmation, Title: title}
+		title := confirmOutcomeFallbackTitle(confirmKind, res.ConfirmOutcome)
+		view = &engine.ViewSpec{
+			Kind:        engine.ViewDiffConfirmation,
+			SubMode:     engine.ViewSubModeDiffConfirm,
+			ConfirmKind: confirmKind,
+			Title:       title,
+		}
 	}
 	view.Kind = engine.ViewDiffConfirmation
+	view.SubMode = engine.ViewSubModeDiffConfirm
+	if view.Target == nil {
+		switch {
+		case res.PendingConfirmation != nil && res.PendingConfirmation.Target.Name != "":
+			cp := res.PendingConfirmation.Target
+			view.Target = &cp
+		case res.Rollout != nil && res.Rollout.Target.Name != "":
+			cp := res.Rollout.Target
+			view.Target = &cp
+		case view.DiffPreview != nil && view.DiffPreview.Target.Name != "":
+			cp := view.DiffPreview.Target
+			view.Target = &cp
+		}
+	}
+	if view.Scope == "" && view.Target != nil {
+		view.Scope = strings.TrimSpace(view.Target.Namespace)
+	}
 	view.Tier = engine.TierSystem2Deep
 	view.RouterMode = formatRouterMode(res.Provider, res.Model)
 	view.AutoSwitchCanvas = true
@@ -625,8 +702,12 @@ func (o *Orchestrator) executeUndo(ctx context.Context, auditID string, dryOnly 
 		title = fmt.Sprintf("Undo Rollback Applied: %s (audit=%s)", auditID, recID)
 		outcome = "rollback-applied"
 	}
+	undoTarget := preview.Target
 	view := &engine.ViewSpec{
 		Kind:           engine.ViewDiffConfirmation,
+		SubMode:        engine.ViewSubModeDiffConfirm,
+		Target:         &undoTarget,
+		Scope:          strings.TrimSpace(preview.Target.Namespace),
 		Title:          title,
 		Subtitle:       fmt.Sprintf("Context %s | Target %s | DryRunPassed=%v", ctxName, preview.Target.FQN(), preview.DryRunPassed),
 		Tier:           engine.TierLocalFast,
@@ -695,6 +776,7 @@ func (o *Orchestrator) handleLocalOrCLI(ctx context.Context, act engine.Action, 
 	if execErr != nil {
 		return nil, execErr
 	}
+	o.recordStartupView(ctxName, cmd, view)
 	o.refreshServerVersionIfNeeded(ctx, ctxName, reader)
 	return view, nil
 }
@@ -715,17 +797,23 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 		if err != nil {
 			return nil, err
 		}
+		o.scrubHealthReport(rep)
 		view := engine.FormatHealthView(rep, "Cluster Health Report", engine.TierLocalFast, tier0Mode, nil)
 		o.cacheFixedSortableView(ctxName, "health", view)
 		o.syncWorkspaceView(view)
 		return view, nil
 
 	case "upgrade-check":
-		rep, err := health.NewRunner(reader, ctxName).RunUpgradeReadiness(ctx, ns)
+		rep, err := health.NewRunner(reader, ctxName).RunUpgradeReadinessWithTarget(ctx, ns, cmd.targetVersion)
 		if err != nil {
 			return nil, err
 		}
+		o.scrubHealthReport(rep)
 		view := engine.FormatHealthView(rep, "Kubernetes Upgrade Readiness", engine.TierLocalFast, tier0Mode, nil)
+		view.SubMode = engine.ViewSubModeUpgradeCheck
+		if cmd.targetVersion != "" && !strings.HasPrefix(view.Subtitle, "Target ") {
+			view.Subtitle = fmt.Sprintf("Target %s | %s", cmd.targetVersion, view.Subtitle)
+		}
 		o.cacheFixedSortableView(ctxName, "upgrade-check", view)
 		o.syncWorkspaceView(view)
 		return view, nil
@@ -778,9 +866,65 @@ func (o *Orchestrator) dispatchActiveClusterCommand(ctx context.Context, act eng
 	case "flows", "hubble":
 		return o.handleFlows(ctx, cmd, ns, ctxName, reader)
 
+	case "accel", "accelerators":
+		return o.handleAccelList(ctx, cmd, ns, ctxName, reader, "")
+
+	case "gpu", "gpus":
+		return o.handleAccelList(ctx, cmd, ns, ctxName, reader, "gpu")
+
+	case "tpu", "tpus":
+		return o.handleAccelList(ctx, cmd, ns, ctxName, reader, "tpu")
+
+	case "helm":
+		return o.handleHelm(ctx, cmd, ns, ctxName, reader)
+
+	case "containers":
+		return o.handleContainers(ctx, act, cmd, ns, reader)
+
+	case "drill":
+		return o.handleDrillCommand(ctx, act, cmd, ns, ctxName, reader)
+
+	case "scale":
+		return o.handleScale(ctx, act, cmd, ns, ctxName, reader)
+
+	case "restart", "rollout":
+		return o.handleRestart(ctx, act, cmd, ns, ctxName, reader)
+
+	case "delete":
+		return o.handleDelete(ctx, act, cmd, ns, ctxName, reader)
+
+	case "cordon":
+		return o.handleCordonUncordon(ctx, act, cmd, ctxName, reader, true)
+
+	case "uncordon":
+		return o.handleCordonUncordon(ctx, act, cmd, ctxName, reader, false)
+
+	case "drain":
+		return o.handleDrain(ctx, act, cmd, ctxName, reader)
+
+	case "trigger":
+		return o.handleTrigger(ctx, act, cmd, ns, ctxName, reader)
+
+	case "pf", "port-forward", "portforward", "portforwards":
+		return o.handlePortForward(ctx, act, cmd, ns, ctxName, reader)
+
+	case "exec", "attach":
+		return o.handleRemoteExecCommand(ctx, act, cmd, ns, ctxName, reader)
+
+	case "debug":
+		return o.handleRemoteDebugCommand(ctx, act, cmd, ns, ctxName, reader)
+
 	default:
-		// Tier-0 k9s resource alias fast-path (":po -n prod", ":no", ":deploy", ":svc") with 0 AI calls.
+		// Tier-0 k9s resource alias fast-path (":po -n prod", ":no", ":deploy", ":svc", and AI CRD verbs) with 0 AI calls.
 		gvr, err := reader.ResolveGVR(ctx, cmd.verb)
+		if err != nil {
+			if candidates, isAI := aiCRDVerbCandidates(cmd.verb); isAI {
+				if pref, ok, pErr := reader.PreferredGVR(ctx, candidates...); pErr == nil && ok && pref.Valid() {
+					gvr = pref
+					err = nil
+				}
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -818,6 +962,10 @@ func (o *Orchestrator) refreshServerVersionIfNeeded(ctx context.Context, ctxName
 		return
 	}
 	ver := strings.TrimSpace(caps.ServerVersion)
+	var discovered []engine.DiscoveredResource
+	if drp, ok := engine.AsDiscoveredResourceProvider(reader); ok {
+		discovered = cloneDiscoveredResources(drp.DiscoveredResources())
+	}
 	o.mu.Lock()
 	if o.workspace.ClusterContext == ctxName && o.contextEpoch == epoch {
 		o.capsKnown = true
@@ -825,6 +973,7 @@ func (o *Orchestrator) refreshServerVersionIfNeeded(ctx context.Context, ctxName
 		o.capsEpoch = epoch
 		o.metricsServerKnown = true
 		o.metricsServerAvailable = caps.MetricsServer
+		o.cachedResources = discovered
 		if ver != "" {
 			o.workspace.ServerVersion = ver
 			o.serverVerCtx = ctxName
@@ -849,7 +998,7 @@ func (o *Orchestrator) handleModelsList(input string) (*engine.ViewSpec, error) 
 	models := o.deps.ModelManager.ListModels()
 	kp, km, _ := o.deps.ModelManager.ActiveKopilot()
 	_, rm, _ := o.deps.ModelManager.ActiveRouter()
-	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | Session-only", nonEmptyModelLabel(kp, km), km, rm)
+	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | %s", nonEmptyModelLabel(kp, km), km, rm, o.modelPersistenceLabel())
 	view := engine.FormatModelsView("AI Models", subtitle, models, engine.TierLocalFast, tier0Mode)
 	o.syncWorkspaceView(view)
 	return view, nil
@@ -925,6 +1074,7 @@ func (o *Orchestrator) switchKopilotAndView(ctx context.Context, profile string)
 		return nil, err
 	}
 	afterProf, afterModel, afterStatus := o.deps.ModelManager.ActiveKopilot()
+	_ = o.deps.StateStore.SetKopilotProfile(afterProf)
 	changed := prevProf != afterProf || prevModel != afterModel || prevStatus != afterStatus
 	o.mu.Lock()
 	o.workspace.ActiveKopilotProfile = afterProf
@@ -939,7 +1089,7 @@ func (o *Orchestrator) switchKopilotAndView(ctx context.Context, profile string)
 	}
 
 	_, rm, _ := o.deps.ModelManager.ActiveRouter()
-	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | Session-only", nonEmptyModelLabel(afterProf, afterModel), afterModel, rm)
+	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | %s", nonEmptyModelLabel(afterProf, afterModel), afterModel, rm, o.modelPersistenceLabel())
 	view := engine.FormatModelsView("AI Models", subtitle, o.deps.ModelManager.ListModels(), engine.TierLocalFast, tier0Mode)
 	o.syncWorkspaceView(view)
 	return view, nil
@@ -949,13 +1099,17 @@ func (o *Orchestrator) switchRouterAndView(target string) (*engine.ViewSpec, err
 	if err := o.deps.ModelManager.SwitchRouter(target); err != nil {
 		return nil, err
 	}
-	_, rm, _ := o.deps.ModelManager.ActiveRouter()
+	rp, rm, _ := o.deps.ModelManager.ActiveRouter()
+	if strings.TrimSpace(rp) == "" {
+		rp = "off"
+	}
+	_ = o.deps.StateStore.SetRouterProfile(rp)
 	kp, km, _ := o.deps.ModelManager.ActiveKopilot()
 	o.mu.Lock()
 	o.workspace.ActiveRouterModel = rm
 	o.mu.Unlock()
 
-	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | Session-only", nonEmptyModelLabel(kp, km), km, rm)
+	subtitle := fmt.Sprintf("Kopilot: %s (%s) | Router: %s | %s", nonEmptyModelLabel(kp, km), km, rm, o.modelPersistenceLabel())
 	view := engine.FormatModelsView("AI Models", subtitle, o.deps.ModelManager.ListModels(), engine.TierLocalFast, tier0Mode)
 	o.syncWorkspaceView(view)
 	return view, nil
@@ -998,6 +1152,17 @@ func (o *Orchestrator) handlePolicyCommand(input string) (*engine.ViewSpec, erro
 		o.invalidatePending("policy-changed")
 	}
 	view := engine.FormatPolicyView("Policy Modes", "", activeCtx, newEff, o.deps.PolicyGate.ReadOnly(), engine.TierLocalFast, tier0Mode)
+	if o.deps.StateStore != nil {
+		if targetMode == engine.PolicyAutoSafe {
+			restore := "the kais.yaml policy"
+			if saved := o.deps.StateStore.Context(activeCtx).Policy; saved != "" {
+				restore = string(saved)
+			}
+			view.Warnings = append(view.Warnings, fmt.Sprintf("auto-safe is session-only; restart restores %s", restore))
+		} else if err := o.deps.StateStore.SetContextPolicy(activeCtx, targetMode); err != nil {
+			view.Warnings = append(view.Warnings, o.deps.Scrubber.ScrubText(fmt.Sprintf("policy mode applied for this session but not saved: %v", err)))
+		}
+	}
 	o.syncWorkspaceView(view)
 	return view, nil
 }
@@ -1090,8 +1255,12 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 	bareDefault := rawTarget != "" && !strings.Contains(rawTarget, "/")
 	targetRef = resolveNamespacedRefIfEmpty(ctx, reader, targetRef, bareDefault)
 
-	healthRep, _ := health.NewRunner(reader, ctxName).Run(ctx, targetRef.Namespace)
-	perfRep, perfErr := signals.NewCollector(reader, o.deps.Scrubber).AnalyzeWorkload(ctx, targetRef.Namespace, targetRef.Name)
+	snap := engine.NewSnapshotCacheReader(reader)
+	defer snap.Clear()
+
+	healthRep, g, _ := health.NewRunner(snap, ctxName).RunWithGraph(ctx, targetRef.Namespace)
+	o.scrubHealthReport(healthRep)
+	perfRep, perfErr := signals.NewCollector(snap, o.deps.Scrubber).AnalyzeWorkload(ctx, targetRef.Namespace, targetRef.Name)
 	if perfErr != nil {
 		return nil, perfErr
 	}
@@ -1099,11 +1268,15 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 		perfRep.Target = targetRef
 	}
 	var bv *engine.BlastRadiusView
-	if g, gErr := graph.NewBuilder(reader).Build(ctx, targetRef.Namespace); gErr == nil {
+	if g == nil {
+		g, _ = graph.NewBuilder(snap).Build(ctx, targetRef.Namespace)
+	}
+	if g != nil {
 		bv = g.TopDown(targetRef)
 	}
 
 	view := engine.FormatPerfView(perfRep, engine.TierLocalFast, tier0Mode, nil)
+	view.SubMode = engine.ViewSubModeDiagnose
 	view.Title = fmt.Sprintf("Diagnosis: %s", targetRef.FQN())
 	view.Health = healthRep
 	view.Graph = bv
@@ -1152,6 +1325,16 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 				view.DiffPreview = deepRes.CapturedView.DiffPreview
 			}
 		}
+		view.SubMode = engine.ViewSubModeDiffConfirm
+		if view.Target == nil {
+			if deepRes.PendingConfirmation != nil && deepRes.PendingConfirmation.Target.Name != "" {
+				cp := deepRes.PendingConfirmation.Target
+				view.Target = &cp
+			} else if view.DiffPreview != nil && view.DiffPreview.Target.Name != "" {
+				cp := view.DiffPreview.Target
+				view.Target = &cp
+			}
+		}
 		view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, prevWarnings, view.Warnings, deepRes.Warnings)
 	} else {
 		view.Warnings = mergeScrubbedWarnings(o.deps.Scrubber, view.Warnings, deepRes.Warnings)
@@ -1180,7 +1363,11 @@ func (o *Orchestrator) handleDiagnose(ctx context.Context, act engine.Action, cm
 }
 
 func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Action, ns string, onDelta func(engine.StreamDelta)) (*engine.ViewSpec, error) {
-	query := o.deps.Scrubber.ScrubText(act.Input)
+	selected := act.Target
+	if selected == nil {
+		selected = o.Workspace().ActiveResource
+	}
+	query := o.deps.Scrubber.ScrubText(engine.ExpandSelectedTargetCommand(act.Input, selected))
 	da := o.deepAgent()
 	if da == nil {
 		return nil, &AINotConfiguredError{Query: query}
@@ -1192,6 +1379,10 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 	ws := o.Workspace()
 	if ns != "" {
 		ws.Namespace = ns
+	}
+	if act.Kind == engine.ActionChipClick && act.Target != nil && strings.TrimSpace(act.Target.Name) != "" {
+		cp := *act.Target
+		ws.ActiveResource = &cp
 	}
 	sessID := strings.TrimSpace(act.SessionID)
 	if sessID == "" {
@@ -1213,13 +1404,25 @@ func (o *Orchestrator) handleNaturalLanguage(ctx context.Context, act engine.Act
 		cp := *deepRes.CapturedView
 		view = &cp
 	} else {
-		view = &engine.ViewSpec{Kind: engine.ViewDynamicTable, Title: "kais AI Response"}
+		view = &engine.ViewSpec{
+			Kind:    engine.ViewDynamicTable,
+			SubMode: engine.ViewSubModeAIResponse,
+			Title:   "kais AI Response",
+		}
 	}
 	if deepRes.PendingConfirmation != nil {
 		view.Kind = engine.ViewDiffConfirmation
+		view.SubMode = engine.ViewSubModeDiffConfirm
+		confirmKind := engine.NormalizeConfirmationKind(deepRes.PendingConfirmation.Kind)
+		view.ConfirmKind = confirmKind
+		cp := deepRes.PendingConfirmation.Target
+		view.Target = &cp
+		view.Scope = strings.TrimSpace(cp.Namespace)
 		if view.Title == "kais AI Response" {
-			view.Title = fmt.Sprintf("Confirm Patch: %s", deepRes.PendingConfirmation.Target.FQN())
+			view.Title = confirmPendingFallbackTitle(deepRes.PendingConfirmation)
 		}
+	} else if view.Kind == engine.ViewDiffConfirmation && view.SubMode == engine.ViewSubModeUnspecified {
+		view.SubMode = engine.ViewSubModeDiffConfirm
 	}
 	autoSwitch := deepRes.AutoSwitchCanvas ||
 		deepRes.PendingConfirmation != nil ||
@@ -1265,6 +1468,50 @@ func (o *Orchestrator) outbound(res *engine.DeepAnalysisResult, da engine.DeepAg
 		return da.LastOutboundPayload()
 	}
 	return ""
+}
+
+func (o *Orchestrator) scrubHealthReport(rep *engine.HealthReport) {
+	scrubHealthReport(rep, o.deps.Scrubber)
+}
+
+func scrubFindingText(scrubber *redact.Scrubber, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
+	out := rePEMCertBlock.ReplaceAllString(raw, "<REDACTED:PEM_CERTIFICATE>")
+	out = redact.SanitizeURLsInText(out)
+	out = scrubber.ScrubInlineKV(scrubber.ScrubText(out))
+	return out
+}
+
+func scrubHealthReport(rep *engine.HealthReport, scrubber *redact.Scrubber) {
+	if rep == nil {
+		return
+	}
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
+	scrubFinding := func(f *engine.Finding) {
+		f.Title = scrubFindingText(scrubber, f.Title)
+		f.Message = scrubFindingText(scrubber, f.Message)
+		f.Evidence = scrubFindingText(scrubber, f.Evidence)
+		f.Remediation = scrubFindingText(scrubber, f.Remediation)
+	}
+	for i := range rep.Findings {
+		scrubFinding(&rep.Findings[i])
+	}
+	for i := range rep.Incidents {
+		rep.Incidents[i].Summary = scrubFindingText(scrubber, rep.Incidents[i].Summary)
+		for j := range rep.Incidents[i].Findings {
+			scrubFinding(&rep.Incidents[i].Findings[j])
+		}
+	}
+	for i := range rep.Analyzers {
+		rep.Analyzers[i].Reason = scrubFindingText(scrubber, rep.Analyzers[i].Reason)
+	}
 }
 
 func mergeScrubbedWarnings(scrubber *redact.Scrubber, groups ...[]string) []string {
@@ -1325,9 +1572,17 @@ func mergeChips(lists ...[]engine.ActionChip) []engine.ActionChip {
 	return out
 }
 
-func isContextListTable(v *engine.ViewSpec) bool {
-	return v != nil && v.Kind == engine.ViewDynamicTable &&
-		len(v.Columns) >= 4 &&
+func isContextListView(v *engine.ViewSpec) bool {
+	if v == nil || v.Kind != engine.ViewDynamicTable {
+		return false
+	}
+	if v.SubMode != engine.ViewSubModeUnspecified {
+		return v.SubMode == engine.ViewSubModeContextList
+	}
+	if v.TableMeta != nil && v.TableMeta.GVR.Valid() {
+		return false
+	}
+	return len(v.Columns) >= 4 &&
 		v.Columns[0].Name == "ACTIVE" &&
 		v.Columns[1].Name == "CONTEXT" &&
 		v.Columns[2].Name == "CLUSTER" &&
@@ -1368,7 +1623,7 @@ func activeRefForView(v *engine.ViewSpec) (*engine.ResourceRef, bool) {
 			return &cp, true
 		}
 	case engine.ViewDynamicTable:
-		if isContextListTable(v) || len(v.Rows) == 0 || v.Rows[0].Ref == nil {
+		if isContextListView(v) || len(v.Rows) == 0 || v.Rows[0].Ref == nil {
 			return nil, true
 		}
 		cp := *v.Rows[0].Ref
@@ -1399,4 +1654,50 @@ func (o *Orchestrator) updateWorkspace(view *engine.ViewSpec, active *engine.Res
 		cp := *active
 		o.workspace.ActiveResource = &cp
 	}
+}
+
+func confirmPendingFallbackTitle(pc *engine.PendingConfirmation) string {
+	if pc == nil {
+		return "Confirm Action"
+	}
+	switch engine.NormalizeConfirmationKind(pc.Kind) {
+	case engine.ConfirmKindLocalCommand:
+		name := strings.TrimSpace(pc.Target.Name)
+		if name == "" {
+			name = "command"
+		}
+		return fmt.Sprintf("Confirm Local Command: %s", name)
+	case engine.ConfirmKindMCPCall:
+		label := strings.TrimSpace(pc.MCPServer)
+		if t := strings.TrimSpace(pc.MCPTool); t != "" {
+			label = label + "/" + t
+		}
+		if label == "" {
+			label = pc.Target.FQN()
+		}
+		return fmt.Sprintf("Confirm GCP MCP Tool: %s", label)
+	default:
+		return fmt.Sprintf("Confirm Patch: %s", pc.Target.FQN())
+	}
+}
+
+func confirmOutcomeFallbackTitle(kind engine.ConfirmationKind, outcome string) string {
+	label := "Patch"
+	switch engine.NormalizeConfirmationKind(kind) {
+	case engine.ConfirmKindLocalCommand:
+		label = "Command"
+	case engine.ConfirmKindMCPCall:
+		label = "MCP Call"
+	}
+	if strings.TrimSpace(outcome) != "" {
+		return fmt.Sprintf("%s %s", label, strings.ToUpper(strings.TrimSpace(outcome)))
+	}
+	return label + " Confirmation"
+}
+
+func (o *Orchestrator) modelPersistenceLabel() string {
+	if o.deps.StateStore != nil {
+		return "Saved for next launch"
+	}
+	return "Session-only"
 }
