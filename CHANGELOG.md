@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0 (2026-12-10)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🚀 Features
+* feat(ci): Gemini-written adk-python-style release notes by @cc4i in https://github.com/cc4i/kais/pull/28
+### 🐛 Bug Fixes
+* fix(ci): run release-notes regeneration from the default branch by @cc4i in https://github.com/cc4i/kais/pull/30
+
+
+**Full Changelog**: https://github.com/cc4i/kais/compare/v0.7.0...v0.8.0
+
 ## 0.7.0 (2026-12-09)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
