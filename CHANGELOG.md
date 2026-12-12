@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.1 (2026-12-12)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🐛 Bug Fixes
+* fix(release): declare explicit Homebrew cask zap.trash paths by @cc4i in https://github.com/cc4i/kais/pull/31
+* fix(tui): enable live watch refresh for namespaces and resource tables by @cc4i in https://github.com/cc4i/kais/pull/33
+
+
+**Full Changelog**: https://github.com/cc4i/kais/compare/v0.8.0...v0.8.1
+
 ## 0.8.0 (2026-12-10)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
