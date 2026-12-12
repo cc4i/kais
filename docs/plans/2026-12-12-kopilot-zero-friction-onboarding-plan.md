@@ -1,7 +1,8 @@
 ---
 slug: kopilot-zero-friction-onboarding
 kind: plan
-status: in-progress
+status: shipped
+shipped: b0271b8
 parent: docs/specs/2026-12-12-kopilot-zero-friction-onboarding-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-12-kopilot-zero-friction-onboarding-design.md
 **Linked Spec**: [`docs/specs/2026-12-12-kopilot-zero-friction-onboarding-design.md`](../specs/2026-12-12-kopilot-zero-friction-onboarding-design.md)  
 **Author**: @cc4i / Antigravity (Stage 2b Plan)  
 **Date**: 2026-12-12  
-**Status**: In Progress  
+**Status**: Shipped (`b0271b8`)  
 
 ---
 
@@ -137,7 +138,7 @@ parent: docs/specs/2026-12-12-kopilot-zero-friction-onboarding-design.md
   - Update `README.md` Quickstart and Configure sections (zero-YAML auto-bootstrap, `:connect` / `i`, interactive `kais init`, `0600` `credentials.yaml`, Vertex AI ADC, `kais doctor`).
   - Update `docs/FEATURE-MAP.md` with Milestone `021` onboarding, `:connect`, `credentials.yaml`, and Vertex AI surfaces.
   - Update `docs/plans/00-ROADMAP.md` Milestone `021` row upon completion (`docs/INDEX.md` regenerated via `make docs-index`).
-- [ ] **Step 4.4 (Full Proof & Binary Budget Verification)**:
+- [x] **Step 4.4 (Full Proof & Binary Budget Verification)**:
   - Run `make format && make docs-index && make verify && make eval && make check-bands`.
   - Run `make build-cli` (`darwin/arm64`) and `GOOS=linux GOARCH=amd64 CGO_ENABLED=0` static `kais-cli` build, confirming both binaries are strictly `< 36,700,160` bytes (`35 MiB`), plus `make build`.
   - Run `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`.
@@ -162,11 +163,11 @@ parent: docs/specs/2026-12-12-kopilot-zero-friction-onboarding-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Docs & Chain**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits `0`.
-- [ ] **Full Verification**: `make verify` exits `0` (docs chain, `INDEX.md`, directives, feature map, syntax, `go vet`, `golangci-lint`, `go test -race`, zero `TODO:`/`FIXME:`).
-- [ ] **Race-Clean Tests**: `make test` exits `0` (`-race` across all root and `kaiscore` packages).
-- [ ] **AI Evals**: `make eval` exits `0` (`47+` evals passing, Tier 3 SHA-256 lock valid, zero deprecated model slugs or path leaks).
-- [ ] **Cross-Arch Static Build & Binary Budget**: `make build-cli` (`darwin/arm64`), `GOOS=linux GOARCH=amd64 CGO_ENABLED=0` `kais-cli` (both `< 36,700,160` bytes / `35 MiB`), and `make build` all exit `0`.
+- [x] **Docs & Chain**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits `0`.
+- [x] **Full Verification**: `make verify` exits `0` (docs chain, `INDEX.md`, directives, feature map, syntax, `go vet`, `golangci-lint`, `go test -race`, zero `TODO:`/`FIXME:`).
+- [x] **Race-Clean Tests**: `make test` exits `0` (`-race` across all root and `kaiscore` packages).
+- [x] **AI Evals**: `make eval` exits `0` (`47+` evals passing, Tier 3 SHA-256 lock valid, zero deprecated model slugs or path leaks).
+- [x] **Cross-Arch Static Build & Binary Budget**: `make build-cli` (`darwin/arm64`), `GOOS=linux GOARCH=amd64 CGO_ENABLED=0` `kais-cli` (both `< 36,700,160` bytes / `35 MiB`), and `make build` all exit `0`.
 
 ---
 
