@@ -1,7 +1,8 @@
 ---
 slug: release-pipeline-docs-audit-tidy
 kind: plan
-status: in-progress
+status: shipped
+shipped: c1d9468
 parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md
 **Linked Spec**: [`docs/specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md`](../specs/2026-12-04-release-pipeline-docs-audit-tidy-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-12  
-**Status**: In Progress
+**Status**: Shipped
 
 ---
 
@@ -37,7 +38,7 @@ Omitting `zap:` under `homebrew_casks` in `.goreleaser.yaml` causes GoReleaser `
 
 ## 3. Execution Tasks
 
-- [ ] Add `zap.trash` assertions to `cmd/kais-tui/release_pipeline_test.go` (Red)
-- [ ] Configure `zap.trash` (`~/.config/kais`, `~/.local/state/kais`) in `.goreleaser.yaml` (Green)
-- [ ] Update `docs/FEATURE-MAP.md` and regenerate `docs/INDEX.md`
-- [ ] Run `make verify && make eval && make check-bands`
+- [x] Add `zap.trash` assertions to `cmd/kais-tui/release_pipeline_test.go` (Red)
+- [x] Configure `zap.trash` (`~/.config/kais`, `~/.local/state/kais`) in `.goreleaser.yaml` (Green)
+- [x] Update `docs/FEATURE-MAP.md` and regenerate `docs/INDEX.md`
+- [x] Run `make verify && make eval && make check-bands`
