@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.2 (2026-12-12)
+
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+## What's Changed
+### 🚀 Features
+* feat(onboarding): zero-friction Kopilot onboarding, :connect, Vertex ADC, S1 router & 0600 credential store by @cc4i in https://github.com/cc4i/kais/pull/34
+
+
+**Full Changelog**: https://github.com/cc4i/kais/compare/v0.8.1...v0.8.2
+
 ## 0.8.1 (2026-12-12)
 
 <!-- Release notes generated using configuration in .github/release.yml at main -->
