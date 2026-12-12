@@ -31,6 +31,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 | [2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-plan.md) | plan | shipped | 4aae680 |
 | [2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-s4-accelerators-plan.md) | plan | shipped | f87638f |
 | [2026-12-09-daily-driver-scale-remote-accelerators-tui-stderr-isolation-plan.md](plans/2026-12-09-daily-driver-scale-remote-accelerators-tui-stderr-isolation-plan.md) | plan | shipped | 00d9cbf |
+| [2026-12-12-daily-driver-scale-remote-accelerators-live-namespace-refresh-plan.md](plans/2026-12-12-daily-driver-scale-remote-accelerators-live-namespace-refresh-plan.md) | plan | shipped | 2b5d9b8 |
 
 ## devknowledge-retrieval-skill
 
