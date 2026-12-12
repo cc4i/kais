@@ -40,6 +40,8 @@ type Options struct {
 	OllamaProbe           func(context.Context) (string, bool)
 	HTTPClient            *http.Client
 	APIKeys               map[string]string
+	FallbackSecrets       map[string]string
+	CredentialsErr        error
 	Timeout               time.Duration
 }
 
@@ -71,8 +73,8 @@ func Run(ctx context.Context, opts Options) *engine.DoctorReport {
 		effectiveAirgapped = true
 	}
 
-	scrubber := buildDoctorScrubber(cfg)
-	exactSecrets := collectDoctorSecrets(cfg, opts.APIKeys)
+	scrubber := buildDoctorScrubber(cfg, opts.FallbackSecrets)
+	exactSecrets := collectDoctorSecrets(cfg, opts.APIKeys, opts.FallbackSecrets)
 
 	// 2. kubeconfig
 	reader, activeCtx, cleanup, kubeCheck := checkKubeconfig(opts, effectiveAirgapped)
@@ -135,11 +137,12 @@ func checkConfig(opts Options) (*config.Config, engine.DoctorCheck) {
 	}
 
 	cfg, err := config.Load(config.LoadOptions{
-		ConfigDir:     opts.ConfigDir,
-		Airgapped:     opts.Airgapped,
-		ReadOnly:      opts.ReadOnly,
-		AutoBootstrap: true,
-		OllamaProbe:   opts.OllamaProbe,
+		ConfigDir:       opts.ConfigDir,
+		Airgapped:       opts.Airgapped,
+		ReadOnly:        opts.ReadOnly,
+		AutoBootstrap:   true,
+		FallbackSecrets: opts.FallbackSecrets,
+		OllamaProbe:     opts.OllamaProbe,
 	})
 	if err != nil {
 		return nil, engine.DoctorCheck{
@@ -385,8 +388,38 @@ func checkKubeletProxy(ctx context.Context, reader engine.ClusterReader, caps *e
 	}
 }
 
+func mergeDoctorFallbackSecrets(cfg *config.Config, opts Options) map[string]string {
+	var cfgMap map[string]string
+	if cfg != nil {
+		cfgMap = cfg.FallbackSecrets
+	}
+	if len(cfgMap) == 0 && len(opts.FallbackSecrets) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(cfgMap)+len(opts.FallbackSecrets))
+	for k, v := range cfgMap {
+		out[k] = v
+	}
+	for k, v := range opts.FallbackSecrets {
+		out[k] = v
+	}
+	return out
+}
+
 func checkAIProfiles(ctx context.Context, cfg *config.Config, airgapped bool, opts Options) engine.DoctorCheck {
+	credWarn := ""
+	if opts.CredentialsErr != nil {
+		credWarn = "credentials.yaml warning: " + opts.CredentialsErr.Error()
+	}
 	if cfg == nil {
+		if credWarn != "" {
+			return engine.DoctorCheck{
+				Name:    "ai-profiles",
+				Status:  engine.DoctorStatusWarn,
+				Summary: "skipped (config failed to load); " + credWarn,
+				Hint:    "fix kais.yaml and credentials.yaml permissions (0600)",
+			}
+		}
 		return engine.DoctorCheck{
 			Name:    "ai-profiles",
 			Status:  engine.DoctorStatusSkip,
@@ -394,26 +427,35 @@ func checkAIProfiles(ctx context.Context, cfg *config.Config, airgapped bool, op
 		}
 	}
 	if len(cfg.AI.Profiles) == 0 {
+		if credWarn != "" {
+			return engine.DoctorCheck{
+				Name:    "ai-profiles",
+				Status:  engine.DoctorStatusWarn,
+				Summary: "no AI profiles configured (Tier-0 deterministic mode only); " + credWarn,
+				Hint:    "fix credentials.yaml (0600 regular file), run 'kais init', or use ':connect' in the TUI",
+			}
+		}
 		return engine.DoctorCheck{
 			Name:    "ai-profiles",
 			Status:  engine.DoctorStatusWarn,
 			Summary: "no AI profiles configured (Tier-0 deterministic mode only)",
-			Hint:    "export GEMINI_API_KEY / ANTHROPIC_API_KEY or run 'kais init'",
+			Hint:    "export GEMINI_API_KEY / ANTHROPIC_API_KEY, run 'kais init', or use ':connect' in the TUI",
 		}
 	}
 
-	checked := agent.CheckConfiguredModelsWithKeys(ctx, cfg.AI, airgapped, opts.APIKeys, opts.HTTPClient)
+	checked := agent.CheckConfiguredModelsWithSecrets(ctx, cfg.AI, airgapped, opts.APIKeys, mergeDoctorFallbackSecrets(cfg, opts), opts.HTTPClient)
 	activeName := strings.TrimSpace(cfg.AI.System2Profile)
 	if activeName == "" {
 		activeName = strings.TrimSpace(cfg.AI.DefaultProfile)
 	}
 
 	var (
-		healthyCount int
-		skippedCount int
-		failedParts  []string
-		okParts      []string
-		activeFailed bool
+		healthyCount     int
+		skippedCount     int
+		failedParts      []string
+		okParts          []string
+		activeFailed     bool
+		hasVertexFailure bool
 	)
 	for _, mh := range checked {
 		if airgapped && !mh.AirgappedAllowed {
@@ -428,14 +470,23 @@ func checkAIProfiles(ctx context.Context, cfg *config.Config, airgapped bool, op
 		if mh.Profile == activeName {
 			activeFailed = true
 		}
+		if mh.Provider == engine.ProviderVertex {
+			hasVertexFailure = true
+		}
 		failedParts = append(failedParts, fmt.Sprintf("%s: %s", mh.Profile, mh.Message))
 	}
 
 	if airgapped && skippedCount == len(checked) {
+		summary := fmt.Sprintf("skipped %d cloud AI profile(s) under --airgapped policy", skippedCount)
+		status := engine.DoctorStatusSkip
+		if credWarn != "" {
+			summary += "; " + credWarn
+			status = engine.DoctorStatusWarn
+		}
 		return engine.DoctorCheck{
 			Name:    "ai-profiles",
-			Status:  engine.DoctorStatusSkip,
-			Summary: fmt.Sprintf("skipped %d cloud AI profile(s) under --airgapped policy", skippedCount),
+			Status:  status,
+			Summary: summary,
 			Hint:    "configure a local openai-compat profile (e.g. Ollama) for air-gapped Kopilot",
 		}
 	}
@@ -448,12 +499,27 @@ func checkAIProfiles(ctx context.Context, cfg *config.Config, airgapped bool, op
 	if cfg.AI.AutoBootstrapped {
 		suffix += " [auto-bootstrapped]"
 	}
+	if credWarn != "" {
+		suffix += "; " + credWarn
+	}
+
+	failHint := "export required API key env vars, run 'kais init', or check 'kais-cli models --check'"
+	if hasVertexFailure {
+		failHint = "run 'gcloud auth application-default login' (and check roles/aiplatform.user) or run 'kais-cli models --check'"
+	}
 
 	if healthyCount == probed && probed > 0 {
+		status := engine.DoctorStatusPass
+		hint := ""
+		if credWarn != "" {
+			status = engine.DoctorStatusWarn
+			hint = "fix credentials.yaml permissions (0600) or YAML syntax"
+		}
 		return engine.DoctorCheck{
 			Name:    "ai-profiles",
-			Status:  engine.DoctorStatusPass,
+			Status:  status,
 			Summary: fmt.Sprintf("%d/%d AI profile(s) healthy: %s%s", healthyCount, probed, strings.Join(okParts, ", "), suffix),
+			Hint:    hint,
 		}
 	}
 	if healthyCount > 0 && !activeFailed {
@@ -461,14 +527,14 @@ func checkAIProfiles(ctx context.Context, cfg *config.Config, airgapped bool, op
 			Name:    "ai-profiles",
 			Status:  engine.DoctorStatusWarn,
 			Summary: fmt.Sprintf("%d/%d AI profile(s) healthy; inactive issues: %s%s", healthyCount, probed, strings.Join(failedParts, "; "), suffix),
-			Hint:    "export missing API keys or run 'kais-cli models --check'",
+			Hint:    failHint,
 		}
 	}
 	return engine.DoctorCheck{
 		Name:    "ai-profiles",
 		Status:  engine.DoctorStatusFail,
 		Summary: fmt.Sprintf("%d/%d AI profile(s) healthy; failures: %s%s", healthyCount, probed, strings.Join(failedParts, "; "), suffix),
-		Hint:    "export required API key env vars or run 'kais-cli models --check'",
+		Hint:    failHint,
 	}
 }
 
@@ -873,20 +939,28 @@ func hasDetectedPrefix(items []string, prefix string) bool {
 	return false
 }
 
-func buildDoctorScrubber(cfg *config.Config) *redact.Scrubber {
+func buildDoctorScrubber(cfg *config.Config, fallbackSecrets map[string]string) *redact.Scrubber {
+	var sc *redact.Scrubber
 	if cfg != nil {
-		if sc, err := redact.NewScrubber(redact.Options{
+		if created, err := redact.NewScrubber(redact.Options{
 			Mode:             cfg.Redaction.Mode,
 			AllowDeepContext: cfg.Redaction.AllowDeepContext,
 			CustomPatterns:   cfg.Redaction.CustomPatterns,
 		}); err == nil {
-			return sc
+			sc = created
 		}
 	}
-	return redact.DefaultScrubber()
+	if sc == nil {
+		sc = redact.DefaultScrubber()
+	}
+	if cfg != nil {
+		sc.RegisterStaticSecrets(cfg.FallbackSecrets)
+	}
+	sc.RegisterStaticSecrets(fallbackSecrets)
+	return sc
 }
 
-func collectDoctorSecrets(cfg *config.Config, apiKeys map[string]string) []string {
+func collectDoctorSecrets(cfg *config.Config, apiKeys, fallbackSecrets map[string]string) []string {
 	seen := make(map[string]struct{})
 	add := func(raw string) {
 		trimmed := strings.TrimSpace(raw)
@@ -908,6 +982,9 @@ func collectDoctorSecrets(cfg *config.Config, apiKeys map[string]string) []strin
 	for _, v := range apiKeys {
 		add(v)
 	}
+	for _, v := range fallbackSecrets {
+		add(v)
+	}
 	for _, defaultEnv := range []string{
 		"GEMINI_API_KEY",
 		"GOOGLE_API_KEY",
@@ -919,6 +996,9 @@ func collectDoctorSecrets(cfg *config.Config, apiKeys map[string]string) []strin
 		addEnv(defaultEnv)
 	}
 	if cfg != nil {
+		for _, v := range cfg.FallbackSecrets {
+			add(v)
+		}
 		for _, prof := range cfg.AI.Profiles {
 			addEnv(prof.APIKeyEnv)
 		}

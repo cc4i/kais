@@ -53,7 +53,7 @@ var nonPersistableVerbs = map[string]bool{
 	"rollout": true, "drain": true, "cordon": true, "uncordon": true, "trigger": true, "undo": true,
 	"logs": true, "describe": true, "yaml": true, "diagnose": true, "perf": true, "topo": true, "graph": true,
 	"drill": true, "containers": true, "pf": true, "port-forward": true, "policy": true, "mode": true,
-	"model": true, "models": true, "router": true, "ctx": true, "context": true, "contexts": true,
+	"model": true, "models": true, "router": true, "connect": true, "setup": true, "ctx": true, "context": true, "contexts": true,
 	"ns": true, "namespace": true, "namespaces": true, "sessions": true, "session": true, "skills": true,
 	"new": true, "clear": true, "q": true, "quit": true, "help": true,
 }

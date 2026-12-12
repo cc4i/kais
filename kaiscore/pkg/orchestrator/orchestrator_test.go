@@ -4644,3 +4644,473 @@ func TestOrchestratorRecordsAndRestoresSessionState(t *testing.T) {
 	dispatch(plain, ":policy propose")
 	dispatch(plain, ":ns prod")
 }
+
+type fakeUpserterModelManager struct {
+	*fakeModelManager
+	probeErr        error
+	upsertErr       error
+	upsertRouterErr error
+	probeCalls      int
+	probedProfiles  []engine.ModelProfile
+	lastProbeSec    map[string]string
+	lastUpsert      engine.ModelProfile
+	lastUpsertRtr   engine.ModelProfile
+	lastUpSec       map[string]string
+}
+
+func (f *fakeUpserterModelManager) ProbeModelProfile(_ context.Context, prof engine.ModelProfile, fallbackSecrets map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probeCalls++
+	f.probedProfiles = append(f.probedProfiles, prof)
+	f.lastProbeSec = make(map[string]string, len(fallbackSecrets))
+	for k, v := range fallbackSecrets {
+		f.lastProbeSec[k] = v
+	}
+	return f.probeErr
+}
+
+func (f *fakeUpserterModelManager) UpsertAndActivateKopilot(_ context.Context, profile engine.ModelProfile, fallbackSecrets map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastUpsert = profile
+	f.lastUpSec = make(map[string]string, len(fallbackSecrets))
+	for k, v := range fallbackSecrets {
+		f.lastUpSec[k] = v
+	}
+	if f.upsertErr != nil {
+		return f.upsertErr
+	}
+	f.kopilotProf = profile.Name
+	f.kopilotModel = profile.Model
+	f.kopilotStatus = "active"
+	f.kopilotAgent = &stubDeepAgent{}
+	found := false
+	for i := range f.models {
+		if f.models[i].Role == engine.ModelRoleKopilot && f.models[i].Profile == profile.Name {
+			f.models[i].Model = profile.Model
+			f.models[i].Provider = profile.Provider
+			f.models[i].Ready = true
+			found = true
+			break
+		}
+	}
+	if !found {
+		f.models = append(f.models, engine.ModelProfileInfo{
+			Profile:  profile.Name,
+			Role:     engine.ModelRoleKopilot,
+			Provider: profile.Provider,
+			Model:    profile.Model,
+			Ready:    true,
+			Status:   "active",
+		})
+	}
+	return nil
+}
+
+func (f *fakeUpserterModelManager) UpsertAndActivateRouter(profile engine.ModelProfile, fallbackSecrets map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastUpsertRtr = profile
+	f.lastUpSec = make(map[string]string, len(fallbackSecrets))
+	for k, v := range fallbackSecrets {
+		f.lastUpSec[k] = v
+	}
+	if f.upsertRouterErr != nil {
+		return f.upsertRouterErr
+	}
+	f.routerProf = profile.Name
+	f.routerModel = profile.Model
+	f.routerStatus = "active"
+	found := false
+	for i := range f.models {
+		if f.models[i].Role == engine.ModelRoleRouter && f.models[i].Profile == profile.Name {
+			f.models[i].Model = profile.Model
+			f.models[i].Provider = profile.Provider
+			f.models[i].Ready = true
+			found = true
+			break
+		}
+	}
+	if !found {
+		f.models = append(f.models, engine.ModelProfileInfo{
+			Profile:  profile.Name,
+			Role:     engine.ModelRoleRouter,
+			Provider: profile.Provider,
+			Model:    profile.Model,
+			Ready:    true,
+			Status:   "active",
+		})
+	}
+	return nil
+}
+
+func TestConnectKopilotHappyPathAirgapAndProbeFailure(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Happy path: probe -> 0600 credentials.yaml & secret-free kais.yaml -> hot-swap -> StateStore & PaletteCache updated.
+	cfgDir := t.TempDir()
+	store, _ := config.LoadStateStore(cfgDir)
+	mm := &fakeUpserterModelManager{
+		fakeModelManager: &fakeModelManager{
+			kopilotProf: "", kopilotModel: "", kopilotStatus: "unconfigured",
+		},
+	}
+	scrubber := redact.DefaultScrubber()
+	orch := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": newTestFixtureReader("dev")}),
+		ModelManager:   mm,
+		StateStore:     store,
+		Scrubber:       scrubber,
+		ConfigDir:      cfgDir,
+		OllamaProbe: func(context.Context) ([]string, error) {
+			return []string{"nomic-embed-text:latest", "gemma-4-26b-a4b-it"}, nil
+		},
+	})
+
+	models, err := orch.ProbeOllamaModels(ctx)
+	if err != nil {
+		t.Fatalf("ProbeOllamaModels: %v", err)
+	}
+	if len(models) != 1 || models[0] != "gemma-4-26b-a4b-it" {
+		t.Fatalf("ProbeOllamaModels = %v, want [gemma-4-26b-a4b-it]", models)
+	}
+
+	res, err := orch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider: engine.ProviderOpenAICompat,
+		Model:    config.DefaultAutoOpenAIModel,
+		APIKey:   "sk-proj-connect-happy-999999",
+	})
+	if err != nil {
+		t.Fatalf("ConnectKopilot happy path: %v", err)
+	}
+	if !res.SavedCredentials || !res.SavedConfig || res.Profile.Name != "connect-openai" ||
+		res.Workspace.ActiveKopilotProfile != "connect-openai" || res.Workspace.ActiveKopilotModel != "gpt-5.4" {
+		t.Fatalf("unexpected ConnectResult: %+v", res)
+	}
+	creds, err := config.LoadCredentials(cfgDir)
+	if err != nil || creds["OPENAI_API_KEY"] != "sk-proj-connect-happy-999999" {
+		t.Fatalf("credentials.yaml mismatch: creds=%+v err=%v", creds, err)
+	}
+	rawKais, err := os.ReadFile(filepath.Join(cfgDir, "kais.yaml"))
+	if err != nil || strings.Contains(string(rawKais), "sk-proj-connect-happy-999999") {
+		t.Fatalf("kais.yaml invalid or leaked key: err=%v content=%s", err, rawKais)
+	}
+	if got := store.Snapshot().KopilotProfile; got != "connect-openai" {
+		t.Fatalf("StateStore KopilotProfile = %q, want connect-openai", got)
+	}
+	palette := orch.CachedPaletteData()
+	if len(palette.KopilotProfiles) != 1 || palette.KopilotProfiles[0] != "connect-openai" {
+		t.Fatalf("PaletteCache missing connect-openai: %+v", palette)
+	}
+	if scrubbed := scrubber.ScrubText("leak sk-proj-connect-happy-999999"); strings.Contains(scrubbed, "999999") {
+		t.Fatalf("scrubber did not register transient key: %q", scrubbed)
+	}
+
+	// 2. Airgapped rejects cloud & vertex & non-local openai-compat with 0 probe calls and 0 writes.
+	airDir := t.TempDir()
+	airMM := &fakeUpserterModelManager{fakeModelManager: &fakeModelManager{}}
+	airOrch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: airMM,
+		ConfigDir:    airDir,
+		Airgapped:    true,
+	})
+	for _, req := range []engine.ConnectRequest{
+		{Provider: engine.ProviderGemini, Model: "gemini-3.8-flash", APIKey: "AIzaFake1234567890"},
+		{Provider: engine.ProviderVertex, Model: "gemini-3.8-flash", Project: "my-gke-proj-1"},
+		{Provider: engine.ProviderOpenAICompat, Model: "gpt-5.4", BaseURL: "https://api.openai.com/v1", APIKey: "sk-proj-fake12345"},
+	} {
+		if _, err := airOrch.ConnectKopilot(ctx, req); err == nil {
+			t.Fatalf("expected airgap error for %+v", req)
+		}
+	}
+	if airMM.probeCalls != 0 {
+		t.Fatalf("airgap check must block before probe, got %d probe calls", airMM.probeCalls)
+	}
+
+	// 3. Probe failure scrubs error and writes 0 files.
+	failDir := t.TempDir()
+	failMM := &fakeUpserterModelManager{
+		fakeModelManager: &fakeModelManager{},
+		probeErr:         errors.New("401 unauthorized for sk-ant-secret-probe-fail-9999"),
+	}
+	failOrch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: failMM,
+		ConfigDir:    failDir,
+	})
+	_, err = failOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider: engine.ProviderAnthropic,
+		Model:    "claude-sonnet-5",
+		APIKey:   "sk-ant-secret-probe-fail-9999",
+	})
+	if err == nil {
+		t.Fatalf("expected probe failure error")
+	}
+	if strings.Contains(err.Error(), "sk-ant-secret-probe-fail-9999") {
+		t.Fatalf("probe error leaked API key: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(failDir, config.CredentialsFileName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("probe failure must not write credentials.yaml")
+	}
+	if _, statErr := os.Stat(filepath.Join(failDir, "kais.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("probe failure must not write kais.yaml")
+	}
+}
+
+func TestConnectKopilotSaveFailureReportsErrorWithoutCorruptingFiles(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Pre-existing valid credentials.yaml + symlinked kais.yaml (causing UpsertProfile failure after SaveCredentials).
+	cfgDir := t.TempDir()
+	priorCreds := "# keep me\nGEMINI_API_KEY: \"AIzaPriorExistingKey123456\"\n"
+	credPath := filepath.Join(cfgDir, config.CredentialsFileName)
+	if err := os.WriteFile(credPath, []byte(priorCreds), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.yaml")
+	if err := os.WriteFile(outside, []byte("untouched: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(cfgDir, "kais.yaml")); err != nil {
+		t.Fatal(err)
+	}
+
+	mm := &fakeUpserterModelManager{fakeModelManager: &fakeModelManager{}}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: mm,
+		ConfigDir:    cfgDir,
+	})
+	_, err := orch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider: engine.ProviderOpenAICompat,
+		Model:    "gpt-5.4",
+		APIKey:   "sk-proj-save-fail-12345678",
+	})
+	if err == nil {
+		t.Fatalf("expected error when kais.yaml is symlink")
+	}
+	gotCreds, readErr := os.ReadFile(credPath)
+	if readErr != nil || string(gotCreds) != priorCreds {
+		t.Fatalf("SaveCredentials rollback corrupted credentials.yaml: got=%q want=%q err=%v", gotCreds, priorCreds, readErr)
+	}
+	if gotOutside, _ := os.ReadFile(outside); string(gotOutside) != "untouched: true\n" {
+		t.Fatalf("symlink target modified: %q", gotOutside)
+	}
+}
+
+func TestConnectKopilotActivationFailureRemovesNewlyCreatedFiles(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Case 1 (I9): Fresh directory with neither credentials.yaml nor kais.yaml; activation fails -> both files removed.
+	freshDir := t.TempDir()
+	mm := &fakeUpserterModelManager{
+		fakeModelManager: &fakeModelManager{},
+		upsertErr:        errors.New("activation failed for sk-proj-activation-fail-8888"),
+	}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: mm,
+		ConfigDir:    freshDir,
+	})
+	_, err := orch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider: engine.ProviderOpenAICompat,
+		Model:    "gpt-5.4",
+		APIKey:   "sk-proj-activation-fail-8888",
+	})
+	if err == nil {
+		t.Fatalf("expected activation error")
+	}
+	if strings.Contains(err.Error(), "sk-proj-activation-fail-8888") {
+		t.Fatalf("activation error leaked API key: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(freshDir, config.CredentialsFileName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("I9: newly created credentials.yaml was not removed on activation failure")
+	}
+	if _, statErr := os.Stat(filepath.Join(freshDir, "kais.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("I9: newly created kais.yaml was not removed on activation failure")
+	}
+
+	// Case 2: Existing files are restored verbatim on activation failure.
+	existingDir := t.TempDir()
+	origCreds := "GEMINI_API_KEY: \"AIzaOriginalKey12345678\"\n"
+	origKais := "apiVersion: kais.io/v1alpha1\npolicy:\n  defaultMode: observe\n"
+	if err := os.WriteFile(filepath.Join(existingDir, config.CredentialsFileName), []byte(origCreds), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(existingDir, "kais.yaml"), []byte(origKais), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orchExisting := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: mm,
+		ConfigDir:    existingDir,
+	})
+	if _, err := orchExisting.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider: engine.ProviderAnthropic,
+		Model:    "claude-sonnet-5",
+		APIKey:   "sk-ant-activation-fail-9999",
+	}); err == nil {
+		t.Fatalf("expected activation error")
+	}
+	if gotCreds, _ := os.ReadFile(filepath.Join(existingDir, config.CredentialsFileName)); string(gotCreds) != origCreds {
+		t.Fatalf("credentials.yaml not restored: got=%q want=%q", gotCreds, origCreds)
+	}
+	if gotKais, _ := os.ReadFile(filepath.Join(existingDir, "kais.yaml")); string(gotKais) != origKais {
+		t.Fatalf("kais.yaml not restored: got=%q want=%q", gotKais, origKais)
+	}
+}
+
+func TestOrchestratorConnectKopilotPairedAndStandaloneDecisionRouter(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Paired Gemini Kopilot + S1 decision router reuses GEMINI_API_KEY, saves connect-gemini + connect-decision,
+	// activates both Kopilot and Router, and updates StateStore KopilotProfile & RouterProfile.
+	pairedDir := t.TempDir()
+	pairedStore, _ := config.LoadStateStore(pairedDir)
+	pairedMM := &fakeUpserterModelManager{
+		fakeModelManager: &fakeModelManager{
+			kopilotProf: "", kopilotModel: "", kopilotStatus: "unconfigured",
+			routerProf: "", routerModel: "off", routerStatus: "disabled",
+		},
+	}
+	pairedOrch := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": newTestFixtureReader("dev")}),
+		ModelManager:   pairedMM,
+		StateStore:     pairedStore,
+		Scrubber:       redact.DefaultScrubber(),
+		ConfigDir:      pairedDir,
+	})
+
+	pairedRes, err := pairedOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider:             engine.ProviderGemini,
+		Model:                config.DefaultAutoGeminiModel,
+		APIKey:               "AIzaPairedGeminiSecret123456",
+		EnableDecisionRouter: true,
+		DecisionModel:        config.DefaultAutoDecisionModel,
+	})
+	if err != nil {
+		t.Fatalf("paired ConnectKopilot: %v", err)
+	}
+	if pairedRes.RouterProfile == nil || pairedRes.RouterProfile.Name != "connect-decision" || pairedRes.RouterProfile.Provider != engine.ProviderGeminiDecision || pairedRes.RouterProfile.Model != "gemini-decision-1" {
+		t.Fatalf("unexpected paired RouterProfile: %+v", pairedRes.RouterProfile)
+	}
+	if pairedRes.Workspace.ActiveKopilotProfile != "connect-gemini" || pairedRes.Workspace.ActiveRouterModel != "gemini-decision-1" {
+		t.Fatalf("unexpected paired workspace: %+v", pairedRes.Workspace)
+	}
+	if snap := pairedStore.Snapshot(); snap.KopilotProfile != "connect-gemini" || snap.RouterProfile != "connect-decision" {
+		t.Fatalf("StateStore mismatch: %+v", snap)
+	}
+	cfgLoaded, err := config.Load(config.LoadOptions{ConfigDir: pairedDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load after paired connect: %v", err)
+	}
+	if cfgLoaded.AI.System2Profile != "connect-gemini" || cfgLoaded.AI.System1Profile != "connect-decision" {
+		t.Fatalf("kais.yaml profiles mismatch: %+v", cfgLoaded.AI)
+	}
+
+	// 2. Paired non-Gemini (OpenAI) + S1 with separate DecisionAPIKey stores both keys in 0600 credentials.yaml.
+	mixedDir := t.TempDir()
+	mixedStore, _ := config.LoadStateStore(mixedDir)
+	mixedMM := &fakeUpserterModelManager{fakeModelManager: &fakeModelManager{}}
+	mixedOrch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: mixedMM,
+		StateStore:   mixedStore,
+		Scrubber:     redact.DefaultScrubber(),
+		ConfigDir:    mixedDir,
+	})
+	mixedRes, err := mixedOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider:             engine.ProviderOpenAICompat,
+		Model:                "gpt-5.4",
+		APIKey:               "sk-proj-mixed-openai-123456",
+		EnableDecisionRouter: true,
+		DecisionModel:        "gemini-decision-1",
+		DecisionAPIKey:       "AIzaMixedDecisionKey123456",
+	})
+	if err != nil {
+		t.Fatalf("mixed ConnectKopilot: %v", err)
+	}
+	if mixedRes.RouterProfile == nil || mixedRes.RouterProfile.APIKeyEnv != "GEMINI_API_KEY" {
+		t.Fatalf("unexpected mixed RouterProfile: %+v", mixedRes.RouterProfile)
+	}
+	credsMixed, err := config.LoadCredentials(mixedDir)
+	if err != nil || credsMixed["OPENAI_API_KEY"] != "sk-proj-mixed-openai-123456" || credsMixed["GEMINI_API_KEY"] != "AIzaMixedDecisionKey123456" {
+		t.Fatalf("mixed credentials mismatch: creds=%+v err=%v", credsMixed, err)
+	}
+
+	// 3. Standalone System 1 connect leaves Kopilot unconfigured/untouched and updates only router + StateStore.RouterProfile.
+	soloDir := t.TempDir()
+	soloStore, _ := config.LoadStateStore(soloDir)
+	soloMM := &fakeUpserterModelManager{
+		fakeModelManager: &fakeModelManager{
+			kopilotProf: "", kopilotModel: "unconfigured", kopilotStatus: "unconfigured",
+			routerProf: "", routerModel: "off", routerStatus: "disabled",
+		},
+	}
+	soloOrch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: soloMM,
+		StateStore:   soloStore,
+		Scrubber:     redact.DefaultScrubber(),
+		ConfigDir:    soloDir,
+	})
+	soloRes, err := soloOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider: engine.ProviderGeminiDecision,
+		Model:    "gemini-decision-1",
+		APIKey:   "AIzaSoloRouterKey12345678",
+	})
+	if err != nil {
+		t.Fatalf("standalone S1 ConnectKopilot: %v", err)
+	}
+	if soloRes.RouterProfile == nil || soloRes.RouterProfile.Name != "connect-decision" || soloRes.Workspace.ActiveRouterModel != "gemini-decision-1" {
+		t.Fatalf("unexpected standalone S1 result: %+v", soloRes)
+	}
+	if soloRes.Workspace.ActiveKopilotProfile != "" {
+		t.Fatalf("standalone S1 must not activate Kopilot, got %q", soloRes.Workspace.ActiveKopilotProfile)
+	}
+	if snap := soloStore.Snapshot(); snap.RouterProfile != "connect-decision" || snap.KopilotProfile != "" {
+		t.Fatalf("standalone S1 StateStore mismatch: %+v", snap)
+	}
+
+	// 4. UpsertAndActivateRouter failure rolls back newly created files cleanly.
+	rbDir := t.TempDir()
+	rbMM := &fakeUpserterModelManager{
+		fakeModelManager: &fakeModelManager{},
+		upsertRouterErr:  errors.New("router swap failed for AIzaRollbackSecret999"),
+	}
+	rbOrch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: rbMM,
+		Scrubber:     redact.DefaultScrubber(),
+		ConfigDir:    rbDir,
+	})
+	_, rbErr := rbOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider:             engine.ProviderGemini,
+		Model:                "gemini-3.8-flash",
+		APIKey:               "AIzaRollbackSecret999",
+		EnableDecisionRouter: true,
+	})
+	if rbErr == nil || strings.Contains(rbErr.Error(), "AIzaRollbackSecret999") {
+		t.Fatalf("expected scrubbed router activation error, got %v", rbErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(rbDir, config.CredentialsFileName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rollback failed to remove newly created credentials.yaml")
+	}
+	if _, statErr := os.Stat(filepath.Join(rbDir, "kais.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rollback failed to remove newly created kais.yaml")
+	}
+
+	// 5. Airgap blocks EnableDecisionRouter on local Ollama connect.
+	airDir := t.TempDir()
+	airOrch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: &fakeUpserterModelManager{fakeModelManager: &fakeModelManager{}},
+		ConfigDir:    airDir,
+		Airgapped:    true,
+	})
+	if _, err := airOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider:             engine.ProviderOpenAICompat,
+		Model:                "gemma-4-26b-a4b-it",
+		BaseURL:              config.DefaultOllamaBaseURL,
+		EnableDecisionRouter: true,
+	}); err == nil {
+		t.Fatalf("expected airgap error when EnableDecisionRouter=true")
+	}
+}

@@ -1675,3 +1675,252 @@ localExec:
 		})
 	}
 }
+
+func TestAutoBootstrapMultiProviderPriorityOllamaFilterAndVertex(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "sk-env-openai-key")
+	t.Setenv("OLLAMA_HOST", "")
+
+	// 1. Registers ALL detected providers (process env + FallbackSecrets + Ollama + Vertex) with deterministic priority.
+	cfg, err := config.Load(config.LoadOptions{
+		ConfigDir:     t.TempDir(),
+		K9sConfigDir:  t.TempDir(),
+		AutoBootstrap: true,
+		FallbackSecrets: map[string]string{
+			"ANTHROPIC_API_KEY": "sk-ant-fallback",
+		},
+		OllamaProbe: func(context.Context) (string, bool) { return "gemma-4-26b-a4b-it", true },
+		VertexProbe: func() (string, bool) { return "my-gke-project-1", true },
+	})
+	if err != nil {
+		t.Fatalf("Load multi-provider auto-bootstrap: %v", err)
+	}
+	if !cfg.AI.AutoBootstrapped {
+		t.Fatalf("expected AutoBootstrapped=true")
+	}
+	if cfg.AI.DefaultProfile != "auto-anthropic" || cfg.AI.System2Profile != "auto-anthropic" {
+		t.Fatalf("priority mismatch: default=%q system2=%q, want auto-anthropic", cfg.AI.DefaultProfile, cfg.AI.System2Profile)
+	}
+	if len(cfg.AI.Profiles) != 4 {
+		t.Fatalf("expected all 4 detected profiles registered, got %d (%+v)", len(cfg.AI.Profiles), cfg.AI.Profiles)
+	}
+	if oa := cfg.AI.Profiles["auto-openai"]; oa.Provider != engine.ProviderOpenAICompat || oa.Model != config.DefaultAutoOpenAIModel || oa.BaseURL != config.DefaultOpenAIBaseURL || oa.APIKeyEnv != "OPENAI_API_KEY" {
+		t.Fatalf("unexpected auto-openai profile: %+v", oa)
+	}
+	if vx := cfg.AI.Profiles["auto-vertex"]; vx.Provider != engine.ProviderVertex || vx.Model != config.DefaultAutoVertexModel || vx.Project != "my-gke-project-1" || vx.Location != config.DefaultAutoVertexLocation {
+		t.Fatalf("unexpected auto-vertex profile: %+v", vx)
+	}
+	if cfg.FallbackSecrets["ANTHROPIC_API_KEY"] != "sk-ant-fallback" {
+		t.Fatalf("expected LoadOptions.FallbackSecrets copied to Config.FallbackSecrets")
+	}
+
+	// 2. Priority falls through cleanly to auto-openai -> auto-ollama -> auto-vertex when higher-priority keys absent.
+	t.Setenv("OPENAI_API_KEY", "")
+	cfgVertexOnly, err := config.Load(config.LoadOptions{
+		ConfigDir:     t.TempDir(),
+		K9sConfigDir:  t.TempDir(),
+		AutoBootstrap: true,
+		VertexProbe:   func() (string, bool) { return "my-gke-project-1", true },
+	})
+	if err != nil {
+		t.Fatalf("Load vertex-only bootstrap: %v", err)
+	}
+	if cfgVertexOnly.AI.DefaultProfile != "auto-vertex" || cfgVertexOnly.AI.System2Profile != "auto-vertex" {
+		t.Fatalf("expected auto-vertex default, got %+v", cfgVertexOnly.AI)
+	}
+
+	// 3. Airgapped blocks auto-vertex and explicit provider: vertex even with local BaseURL.
+	cfgAir, err := config.Load(config.LoadOptions{
+		ConfigDir:     t.TempDir(),
+		K9sConfigDir:  t.TempDir(),
+		Airgapped:     true,
+		AutoBootstrap: true,
+		FallbackSecrets: map[string]string{
+			"GEMINI_API_KEY": "AIzaFallback",
+		},
+		VertexProbe: func() (string, bool) { return "my-gke-project-1", true },
+	})
+	if err != nil {
+		t.Fatalf("Load airgapped bootstrap: %v", err)
+	}
+	if len(cfgAir.AI.Profiles) != 0 {
+		t.Fatalf("airgapped bootstrap must block cloud/vertex profiles, got %+v", cfgAir.AI.Profiles)
+	}
+
+	vDir := t.TempDir()
+	writeKaisYAML(t, vDir, `apiVersion: kais.io/v1alpha1
+airgapped: true
+ai:
+  profiles:
+    vx:
+      provider: vertex
+      model: gemini-3.8-flash
+      project: my-gke-project-1
+      baseURL: http://127.0.0.1:8080
+`)
+	_, vxErr := config.Load(config.LoadOptions{ConfigDir: vDir, K9sConfigDir: t.TempDir()})
+	var aerr *config.AirgappedViolationError
+	if !errors.As(vxErr, &aerr) {
+		t.Fatalf("expected AirgappedViolationError for vertex profile in airgap, got %T (%v)", vxErr, vxErr)
+	}
+
+	// 4. Vertex schema validation rejects bad project IDs and defaults omitted location to global.
+	badVxDir := t.TempDir()
+	writeKaisYAML(t, badVxDir, `apiVersion: kais.io/v1alpha1
+ai:
+  profiles:
+    vx:
+      provider: vertex
+      model: gemini-3.8-flash
+      project: Bad_Project
+`)
+	if _, err := config.Load(config.LoadOptions{ConfigDir: badVxDir, K9sConfigDir: t.TempDir()}); err == nil {
+		t.Fatalf("expected schema ValidationError for invalid vertex project")
+	}
+
+	okVxDir := t.TempDir()
+	writeKaisYAML(t, okVxDir, `apiVersion: kais.io/v1alpha1
+ai:
+  profiles:
+    vx:
+      provider: vertex
+      model: gemini-3.8-flash
+      project: my-gke-project-1
+`)
+	okVxCfg, err := config.Load(config.LoadOptions{ConfigDir: okVxDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load valid vertex profile: %v", err)
+	}
+	if okVxCfg.AI.Profiles["vx"].Location != config.DefaultAutoVertexLocation {
+		t.Fatalf("vertex location = %q, want %q", okVxCfg.AI.Profiles["vx"].Location, config.DefaultAutoVertexLocation)
+	}
+}
+
+func TestOllamaEmbeddingFilterAndOllamaHostValidation(t *testing.T) {
+	// 1. Embedding-family models are excluded and chat models sorted lexicographically.
+	filtered := config.FilterChatOllamaModels([]string{
+		"nomic-embed-text:latest",
+		"qwen3-embedding:8b",
+		"bge-large:latest",
+		"all-minilm:l6-v2",
+		"mxbai-embed-large:latest",
+		"snowflake-arctic-embed:latest",
+		"qwen3:8b",
+		"gemma-4-26b-a4b-it",
+	})
+	if len(filtered) != 2 || filtered[0] != "gemma-4-26b-a4b-it" || filtered[1] != "qwen3:8b" {
+		t.Fatalf("FilterChatOllamaModels = %v, want [gemma-4-26b-a4b-it qwen3:8b]", filtered)
+	}
+
+	// 2. ProbeOllamaTagsURL skips embedding-only responses.
+	embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[{"name":"all-minilm:l6-v2"},{"name":"bge-large:latest"},{"name":"mxbai-embed-large:latest"},{"name":"snowflake-arctic-embed:latest"}]}`))
+	}))
+	defer embedSrv.Close()
+	if model, ok := config.ProbeOllamaTagsURL(context.Background(), embedSrv.URL+"/api/tags"); ok || model != "" {
+		t.Fatalf("ProbeOllamaTagsURL selected embedding model (%q, %v)", model, ok)
+	}
+
+	// 3. OLLAMA_HOST normalization and SSRF rejection.
+	t.Setenv("OLLAMA_HOST", "localhost:11434")
+	tagsURL, baseURL, ok := config.ResolveOllamaTagsURL()
+	if !ok || tagsURL != "http://localhost:11434/api/tags" || baseURL != "http://localhost:11434/v1" {
+		t.Fatalf("ResolveOllamaTagsURL(localhost:11434) = (%q, %q, %v)", tagsURL, baseURL, ok)
+	}
+
+	t.Setenv("OLLAMA_HOST", "http://169.254.169.254:11434/")
+	if tagsURL, baseURL, ok := config.ResolveOllamaTagsURL(); ok || tagsURL != "" || baseURL != "" {
+		t.Fatalf("ResolveOllamaTagsURL must reject cloud metadata IP, got (%q, %q, %v)", tagsURL, baseURL, ok)
+	}
+	if model, ok := config.ProbeOllamaTagsURL(context.Background(), "http://169.254.169.254:11434/api/tags"); ok || model != "" {
+		t.Fatalf("ProbeOllamaTagsURL must reject metadata IP")
+	}
+}
+
+func TestAutoBootstrapDecisionRouterDefaultOnAndStateOffOverride(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "AIzaEnvGeminiKey1234567890")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	// 1. Default-ON auto-decision when GEMINI_API_KEY is present, without changing System2Profile priority.
+	cfg, err := config.Load(config.LoadOptions{
+		ConfigDir:     t.TempDir(),
+		K9sConfigDir:  t.TempDir(),
+		AutoBootstrap: true,
+	})
+	if err != nil {
+		t.Fatalf("Load(GEMINI_API_KEY): %v", err)
+	}
+	if cfg.AI.System2Profile != "auto-gemini" || cfg.AI.DefaultProfile != "auto-gemini" {
+		t.Fatalf("System2/DefaultProfile = (%q, %q), want auto-gemini", cfg.AI.System2Profile, cfg.AI.DefaultProfile)
+	}
+	if cfg.AI.System1Profile != "auto-decision" {
+		t.Fatalf("System1Profile = %q, want auto-decision", cfg.AI.System1Profile)
+	}
+	s1 := cfg.AI.Profiles["auto-decision"]
+	if s1.Provider != engine.ProviderGeminiDecision || s1.Model != config.DefaultAutoDecisionModel || s1.APIKeyEnv != "GEMINI_API_KEY" {
+		t.Fatalf("unexpected auto-decision profile: %+v", s1)
+	}
+
+	// 2. state.yaml routerProfile: "off" overrides default-ON auto-decision.
+	notices := config.ApplyPersistedConfig(cfg, config.SessionState{RouterProfile: "off"}, false)
+	if cfg.AI.System1Profile != "" || len(notices) == 0 {
+		t.Fatalf("ApplyPersistedConfig(routerProfile=off) failed: sys1=%q notices=%v", cfg.AI.System1Profile, notices)
+	}
+
+	// 3. GOOGLE_API_KEY in FallbackSecrets also triggers auto-decision with APIKeyEnv="GOOGLE_API_KEY".
+	t.Setenv("GEMINI_API_KEY", "")
+	cfgFB, err := config.Load(config.LoadOptions{
+		ConfigDir:       t.TempDir(),
+		K9sConfigDir:    t.TempDir(),
+		AutoBootstrap:   true,
+		FallbackSecrets: map[string]string{"GOOGLE_API_KEY": "AIzaFallbackGoogleKey123"},
+	})
+	if err != nil {
+		t.Fatalf("Load(FallbackSecrets GOOGLE_API_KEY): %v", err)
+	}
+	if cfgFB.AI.System1Profile != "auto-decision" {
+		t.Fatalf("System1Profile = %q, want auto-decision", cfgFB.AI.System1Profile)
+	}
+	if p := cfgFB.AI.Profiles["auto-decision"]; p.APIKeyEnv != "GOOGLE_API_KEY" || p.Model != "gemini-decision-1" {
+		t.Fatalf("unexpected FallbackSecrets auto-decision profile: %+v", p)
+	}
+
+	// 4. --airgapped blocks auto-decision even when GEMINI_API_KEY is present.
+	t.Setenv("GEMINI_API_KEY", "AIzaEnvGeminiKey1234567890")
+	cfgAir, err := config.Load(config.LoadOptions{
+		ConfigDir:     t.TempDir(),
+		K9sConfigDir:  t.TempDir(),
+		Airgapped:     true,
+		AutoBootstrap: true,
+	})
+	if err != nil {
+		t.Fatalf("Load(Airgapped): %v", err)
+	}
+	if cfgAir.AI.System1Profile != "" {
+		t.Fatalf("airgapped mode must leave System1Profile empty, got %q", cfgAir.AI.System1Profile)
+	}
+	if _, exists := cfgAir.AI.Profiles["auto-decision"]; exists {
+		t.Fatalf("airgapped mode must not register auto-decision")
+	}
+
+	// 5. WriteStarterConfig includes system1Profile: gemini-decision and gemini-decision profile.
+	starterDir := t.TempDir()
+	if _, err := config.WriteStarterConfig(starterDir, false); err != nil {
+		t.Fatalf("WriteStarterConfig: %v", err)
+	}
+	starterCfg, err := config.Load(config.LoadOptions{ConfigDir: starterDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load starter kais.yaml: %v", err)
+	}
+	if starterCfg.AI.System1Profile != "gemini-decision" {
+		t.Fatalf("starter System1Profile = %q, want gemini-decision", starterCfg.AI.System1Profile)
+	}
+	starterS1 := starterCfg.AI.Profiles["gemini-decision"]
+	if starterS1.Provider != engine.ProviderGeminiDecision || starterS1.Model != config.DefaultAutoDecisionModel || starterS1.APIKeyEnv != "GEMINI_API_KEY" {
+		t.Fatalf("unexpected starter gemini-decision profile: %+v", starterS1)
+	}
+}

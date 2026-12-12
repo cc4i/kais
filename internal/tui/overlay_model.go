@@ -35,6 +35,7 @@ type OverlayModel struct {
 	columnsDraft  []engine.ColumnOption
 	columnsCursor int
 	secret        SecretOverlayState
+	connect       ConnectOverlayState
 
 	// In-overlay "/" search state (OverlayHelp / OverlayPayload — Carry-Over CO-6).
 	searchInput       textinput.Model
@@ -83,6 +84,9 @@ func (o *OverlayModel) open(kind OverlayKind, currentFocus FocusMode) {
 	if o.kind == OverlaySecretDecode && kind != OverlaySecretDecode {
 		o.secret.Close()
 	}
+	if o.kind == OverlayConnect && kind != OverlayConnect {
+		o.connect.Close()
+	}
 	o.clearSearch()
 	o.kind = kind
 	o.scroll = 0
@@ -90,6 +94,7 @@ func (o *OverlayModel) open(kind OverlayKind, currentFocus FocusMode) {
 
 func (o *OverlayModel) close() FocusMode {
 	o.secret.Close()
+	o.connect.Close()
 	o.clearSearch()
 	o.kind = OverlayNone
 	o.scroll = 0
@@ -247,6 +252,8 @@ func (o *OverlayModel) maxScrollOffset(km KeyMap, ws engine.WorkspaceState, redM
 		return RenderColumnsOverlay(title, viewsDir, o.columnsDraft, o.columnsCursor, 0, theme, width, height).MaxScroll
 	case OverlaySecretDecode:
 		return RenderSecretDecodeOverlay(o.secret.decode, o.secret.revealed, 0, theme, width, height).MaxScroll
+	case OverlayConnect:
+		return o.connect.renderReadOnly(theme, width, height, 0).MaxScroll
 	default:
 		return 0
 	}
@@ -284,6 +291,8 @@ func (o *OverlayModel) renderReadOnly(km KeyMap, ws engine.WorkspaceState, redMo
 		return RenderColumnsOverlay(title, viewsDir, o.columnsDraft, o.columnsCursor, o.scroll, theme, width, height)
 	case OverlaySecretDecode:
 		return RenderSecretDecodeOverlay(o.secret.decode, o.secret.revealed, o.scroll, theme, width, height)
+	case OverlayConnect:
+		return o.connect.renderReadOnly(theme, width, height, o.scroll)
 	default:
 		return RenderResult{}
 	}
@@ -299,6 +308,9 @@ func (m *Model) openOverlay(kind OverlayKind) {
 func (m *Model) closeOverlay() {
 	if m.overlays.kind == OverlaySecretDecode {
 		m.secretIdleSeq++
+	}
+	if m.overlays.kind == OverlayConnect {
+		m.cancelConnect()
 	}
 	prior := m.overlays.close()
 	m.setFocus(prior)
@@ -328,6 +340,9 @@ func (m *Model) handleOverlayKey(action KeyAction, msg tea.KeyPressMsg) (tea.Mod
 	}
 	if m.overlays.kind == OverlaySecretDecode {
 		return m.handleSecretOverlayAction(action)
+	}
+	if m.overlays.kind == OverlayConnect {
+		return m.handleConnectOverlayAction(action, msg)
 	}
 	if m.overlays.searchInputActive {
 		switch action {

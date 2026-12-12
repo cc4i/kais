@@ -13,12 +13,16 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 
+	"cloud.google.com/go/auth/httptransport"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/genai"
 
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
+	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
 // ErrMissingAPIKey indicates a non-local System 2 model profile lacks a required API key.
@@ -37,10 +41,30 @@ func defaultAPIKeyEnv(provider string) string {
 	}
 }
 
+func openAICompatDefaultEndpoint(profile engine.ModelProfile) string {
+	if profile.Name == "auto-openai" || strings.EqualFold(strings.TrimSpace(profile.APIKeyEnv), "OPENAI_API_KEY") {
+		return config.DefaultOpenAIBaseURL
+	}
+	return config.DefaultOllamaBaseURL
+}
+
 // BuildModel constructs an ADK-Go v2 model.LLM adapter for Gemini (via ADK model/gemini),
-// Anthropic Messages API, or OpenAI-compatible Chat Completions (Ollama/vLLM/OpenAI).
-// Non-local endpoints require an API key; the "ollama" placeholder key is local-only.
+// Vertex AI Gemini (via genai.BackendVertexAI + ADC), Anthropic Messages API, or
+// OpenAI-compatible Chat Completions (Ollama/vLLM/OpenAI).
+// Non-local endpoints require an API key (or GCP ADC for Vertex); the "ollama" placeholder key is local-only.
 func BuildModel(ctx context.Context, profile engine.ModelProfile, apiKey string, httpClient *http.Client) (model.LLM, error) {
+	return buildModelWithOptions(ctx, profile, apiKey, httpClient, false, nil, nil)
+}
+
+func buildModelWithOptions(
+	ctx context.Context,
+	profile engine.ModelProfile,
+	apiKey string,
+	httpClient *http.Client,
+	airgapped bool,
+	gcpAuth *gcpAuthProvider,
+	scrubber *redact.Scrubber,
+) (model.LLM, error) {
 	if strings.TrimSpace(profile.Model) == "" {
 		return nil, fmt.Errorf("profile %q has empty model", profile.Name)
 	}
@@ -66,6 +90,53 @@ func BuildModel(ctx context.Context, profile engine.ModelProfile, apiKey string,
 		}
 		return gemini.NewModel(ctx, profile.Model, cfg)
 
+	case engine.ProviderVertex:
+		if airgapped {
+			return nil, airgapCheck(profile)
+		}
+		if gcpAuth == nil {
+			gcpAuth = newGCPAuthProvider(gcpAuthOptions{
+				airgapped:  airgapped,
+				httpClient: httpClient,
+				scrubber:   scrubber,
+			})
+		}
+		project, err := resolveVertexProject(ctx, profile, gcpAuth)
+		if err != nil {
+			return nil, err
+		}
+		location := strings.TrimSpace(profile.Location)
+		if location == "" {
+			location = config.DefaultAutoVertexLocation
+		}
+		if !IsValidVertexLocation(location) {
+			return nil, fmt.Errorf("vertex profile %q has invalid location %q", profile.Name, location)
+		}
+		creds := newVertexCredentialsFromProvider(gcpAuth)
+		timeout := 30 * time.Second
+		if httpClient.Timeout > 0 {
+			timeout = httpClient.Timeout
+		}
+		authedClient := cloneGuardedHTTPClient(httpClient, airgapped, timeout)
+		if err := httptransport.AddAuthorizationMiddleware(authedClient, creds); err != nil {
+			return nil, fmt.Errorf("configure vertex auth middleware: %w", err)
+		}
+		cfg := &genai.ClientConfig{
+			Backend:     genai.BackendVertexAI,
+			Project:     project,
+			Location:    location,
+			Credentials: creds,
+			HTTPClient:  authedClient,
+			APIKey:      "",
+		}
+		if base := strings.TrimSpace(profile.BaseURL); base != "" {
+			if err := validateRuntimeHTTPURL(base, airgapped); err != nil {
+				return nil, err
+			}
+			cfg.HTTPOptions = genai.HTTPOptions{BaseURL: base}
+		}
+		return gemini.NewModel(ctx, profile.Model, cfg)
+
 	case engine.ProviderAnthropic:
 		base := strings.TrimRight(profile.BaseURL, "/")
 		if base == "" {
@@ -79,7 +150,7 @@ func BuildModel(ctx context.Context, profile engine.ModelProfile, apiKey string,
 	case engine.ProviderOpenAICompat:
 		base := strings.TrimRight(profile.BaseURL, "/")
 		if base == "" {
-			base = "http://127.0.0.1:11434/v1"
+			base = openAICompatDefaultEndpoint(profile)
 		}
 		if apiKey == "" {
 			if !isLocalURL(base) {

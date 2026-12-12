@@ -1664,7 +1664,7 @@ func TestCtrlLRedrawKeyMatrixAndModelClearScreen(t *testing.T) {
 	t.Parallel()
 
 	km := tui.DefaultKeyMap()
-	for _, overlay := range []tui.OverlayKind{tui.OverlayNone, tui.OverlayHelp, tui.OverlayPayload, tui.OverlayColumns, tui.OverlaySecretDecode} {
+	for _, overlay := range []tui.OverlayKind{tui.OverlayNone, tui.OverlayHelp, tui.OverlayPayload, tui.OverlayColumns, tui.OverlaySecretDecode, tui.OverlayConnect} {
 		for _, focus := range []tui.FocusMode{tui.FocusCanvas, tui.FocusChat, tui.FocusCommand, tui.FocusFilter} {
 			if got := tui.ResolveKey(overlay, focus, keyMsg("ctrl+l"), km); got != tui.ActionRedraw {
 				t.Errorf("ResolveKey(overlay=%v, focus=%v, ctrl+l) = %v, want ActionRedraw", overlay, focus, got)
@@ -1687,5 +1687,34 @@ func TestCtrlLRedrawKeyMatrixAndModelClearScreen(t *testing.T) {
 	msgs := execCmd(t, cmd)
 	if len(msgs) < 2 {
 		t.Fatalf("expected Ctrl+L redraw batch to emit ClearScreen + RequestWindowSize messages, got %d (%#v)", len(msgs), msgs)
+	}
+}
+
+func TestOverlayConnectKeyRoutingAndGlobalCtrlPreserved(t *testing.T) {
+	t.Parallel()
+
+	km := tui.DefaultKeyMap()
+	cases := map[string]tui.KeyAction{
+		"ctrl+c": tui.ActionCtrlC,
+		"ctrl+l": tui.ActionRedraw,
+		"esc":    tui.ActionOverlayClose,
+		"enter":  tui.ActionSubmit,
+		"tab":    tui.ActionDelegateInput,
+		"i":      tui.ActionDelegateInput,
+		"q":      tui.ActionDelegateInput,
+		"/":      tui.ActionDelegateInput,
+		"n":      tui.ActionDelegateInput,
+		"ctrl+v": tui.ActionDelegateInput,
+		"ctrl+t": tui.ActionDelegateInput,
+	}
+	for k, want := range cases {
+		for _, focus := range []tui.FocusMode{tui.FocusCanvas, tui.FocusChat, tui.FocusCommand, tui.FocusFilter} {
+			if got := tui.ResolveKey(tui.OverlayConnect, focus, keyMsg(k), km); got != want {
+				t.Errorf("ResolveKey(OverlayConnect, %v, %q) = %v, want %v", focus, k, got, want)
+			}
+		}
+		if got := tui.ResolveOverlayKeyWithSearch(tui.OverlayConnect, keyMsg(k), km, false, false); got != want {
+			t.Errorf("ResolveOverlayKeyWithSearch(OverlayConnect, %q) = %v, want %v", k, got, want)
+		}
 	}
 }

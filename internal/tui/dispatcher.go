@@ -41,3 +41,10 @@ type RemoteExecutorProvider interface {
 type PortForwardProvider interface {
 	PortForwardManager() engine.PortForwardManager
 }
+
+// KopilotConnector is optionally implemented by Dispatchers supporting live
+// Ollama tag probing and zero-restart in-TUI Kopilot provider connection.
+type KopilotConnector interface {
+	ProbeOllamaModels(ctx context.Context) ([]string, error)
+	ConnectKopilot(ctx context.Context, req engine.ConnectRequest) (engine.ConnectResult, error)
+}

@@ -933,7 +933,17 @@ func (m *Model) handleCanvasKey(action KeyAction) (tea.Model, tea.Cmd) {
 		return m, nil
 	case ActionCopy:
 		return m.handleCopyAction()
-	case ActionSwitchFocus, ActionFocusChat:
+	case ActionSwitchFocus:
+		m.drawerOpen = true
+		m.userToggledDrawer = true
+		m.setFocus(FocusChat)
+		m.syncChatInputDimensions()
+		m.clampAllScrollOffsets()
+		return m, nil
+	case ActionFocusChat:
+		if isKopilotLabelUnconfigured(m.activeKopilotLabel()) {
+			return m.openConnectOverlay()
+		}
 		m.drawerOpen = true
 		m.userToggledDrawer = true
 		m.setFocus(FocusChat)

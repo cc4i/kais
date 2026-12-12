@@ -358,7 +358,7 @@ func TestS3NonBlockingLeftPaneBrowsingDuringAIStream(t *testing.T) {
 		}
 	}
 
-	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", S2Label: "gemini-3.8-flash"})
 	initAndResize(t, m, 132, 36)
 
 	// Start Kopilot AI stream in FocusChat.
@@ -935,7 +935,7 @@ func TestS3UniversalSearchCanvasOverlaysAndKopilotChat(t *testing.T) {
 		}, nil
 	}
 
-	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po"})
+	m := tui.NewModel(tui.Options{Dispatcher: disp, InitialView: ":po", S2Label: "gemini-3.8-flash"})
 	initAndResize(t, m, 132, 24)
 
 	// 1. Table column predicate search: status=CrashLoopBackOff.

@@ -581,3 +581,69 @@ func TestIsSensitiveKeyExemptsPaginationAndSchemaKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisterStaticSecretSurvivesExactSecretRingEvictions(t *testing.T) {
+	t.Parallel()
+
+	s, err := redact.NewScrubber(redact.Options{Mode: engine.RedactionSafeProjection})
+	if err != nil {
+		t.Fatalf("NewScrubber: %v", err)
+	}
+
+	// Short static secrets (< 8 bytes) are ignored to avoid false positives.
+	s.RegisterStaticSecret("tiny")
+	if got := s.ScrubText("tiny stays"); got != "tiny stays" {
+		t.Fatalf("short static secret altered text: %q", got)
+	}
+
+	staticA := "saved-opaque-credential-alpha-1111"
+	staticB := "saved-opaque-credential-alpha-1111-ext"
+	s.RegisterStaticSecret(staticA)
+	s.RegisterStaticSecrets(map[string]string{"KEY_B": staticB, "EMPTY": ""})
+
+	// Rotate 25 dynamic tokens through ExactSecretRing (exceeding 16-slot capacity).
+	for i := range 25 {
+		s.RegisterExactSecret(fmt.Sprintf("dynamic-oauth-token-%04d", i))
+	}
+
+	// Static secrets must never be evicted, and longest-first replacement must leave no suffix.
+	raw := "key=" + staticB + " alt=" + staticA + " oldest=dynamic-oauth-token-0000"
+	gotText := s.ScrubText(raw)
+	if strings.Contains(gotText, staticA) || strings.Contains(gotText, "-ext") {
+		t.Fatalf("ScrubText leaked static secret after ring rotations: %q", gotText)
+	}
+	gotExplicit := s.ScrubExplicitPatterns("err calling " + staticA)
+	if strings.Contains(gotExplicit, staticA) {
+		t.Fatalf("ScrubExplicitPatterns leaked static secret: %q", gotExplicit)
+	}
+	gotInline := s.ScrubInlineKV("token=" + staticA)
+	if strings.Contains(gotInline, staticA) {
+		t.Fatalf("ScrubInlineKV leaked static secret: %q", gotInline)
+	}
+	if !s.HasExplicitSecret("prefix " + staticA) {
+		t.Errorf("HasExplicitSecret should report true for static secret")
+	}
+	if !s.HasUnredactedSecret("prefix " + staticB) {
+		t.Errorf("HasUnredactedSecret should report true for static secret")
+	}
+
+	// Concurrent RegisterStaticSecret + RegisterExactSecret + Scrub* must be race-free.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 30 {
+				sec := fmt.Sprintf("static-concurrent-%02d-%03d", id, j)
+				s.RegisterStaticSecret(sec)
+				s.RegisterExactSecret(fmt.Sprintf("dyn-concurrent-%02d-%03d", id, j))
+				if out := s.ScrubText("leak " + sec + " and " + staticA); strings.Contains(out, sec) || strings.Contains(out, staticA) {
+					t.Errorf("concurrent ScrubText leaked secret: %q", out)
+				}
+				_ = s.ScrubExplicitPatterns("explicit " + sec)
+				_ = s.ScrubInlineKV("auth=" + sec)
+			}
+		}(g)
+	}
+	wg.Wait()
+}

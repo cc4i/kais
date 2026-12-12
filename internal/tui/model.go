@@ -62,6 +62,7 @@ type Options struct {
 	DefaultDebugImage     string
 	SecretIdleTTL         time.Duration
 	WatchDebounce         time.Duration
+	Airgapped             bool
 	// ConfirmReturnDelay is the countdown before an applied/rejected confirmation outcome returns to
 	// the previous screen (DefaultConfirmReturnDelay in production). <= 0 disables the countdown;
 	// Esc/Enter still return. Failure outcomes never auto-return.
@@ -116,6 +117,7 @@ type Model struct {
 	defaultDebugImage string
 	secretIdleTTL     time.Duration
 	watchDebounce     time.Duration
+	airgapped         bool
 
 	width              int
 	height             int
@@ -194,6 +196,11 @@ type Model struct {
 
 	remotePrepReqID  uint64
 	remotePrepCancel context.CancelFunc
+
+	connectReqID      uint64
+	connectCancel     context.CancelFunc
+	ollamaProbeReqID  uint64
+	ollamaProbeCancel context.CancelFunc
 
 	statusMsg string
 }
@@ -322,6 +329,7 @@ func NewModel(opts Options) *Model {
 		defaultDebugImage:   strings.TrimSpace(opts.DefaultDebugImage),
 		secretIdleTTL:       opts.SecretIdleTTL,
 		watchDebounce:       opts.WatchDebounce,
+		airgapped:           opts.Airgapped,
 		focus:               FocusCanvas,
 		overlays:            OverlayModel{priorFocus: FocusCanvas, searchInput: ovSearchIn},
 		palette:             CommandPaletteModel{cmdInput: cmdIn, filterInput: fltIn},
@@ -539,6 +547,12 @@ func (m *Model) updateInternal(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case sessionHistoryLoadedMsg:
 		return m.handleSessionHistoryLoaded(msg)
 
+	case ollamaTagsLoadedMsg:
+		return m.handleOllamaTagsLoaded(msg)
+
+	case connectProbeDoneMsg:
+		return m.handleConnectProbeDone(msg)
+
 	case tea.PasteMsg:
 		return m.handlePaste(msg)
 
@@ -575,6 +589,9 @@ func (m *Model) syncLayoutAndCaches() {
 		m.kopilot.scrollBack = min(max(m.kopilot.scrollBack, 0), maxB)
 	}
 	if m.overlays.kind != OverlayNone && lm.OverlayW > 0 && lm.OverlayH > 0 {
+		if m.overlays.kind == OverlayConnect {
+			m.overlays.connect.syncInputSnapshots(lm.OverlayW)
+		}
 		m.overlays.syncSearchInputSnapshot()
 		m.overlays.ensurePrepared(m.keyMap, ws, m.redactionMode, m.version, m.theme, lm.OverlayW, lm.OverlayH)
 		maxO := m.overlays.maxScrollOffset(m.keyMap, ws, m.redactionMode, m.version, m.viewsDir, m.canvas.currentView, m.theme, lm.OverlayW, lm.OverlayH)
@@ -806,6 +823,8 @@ func (m *Model) reconcileWorkspaceState(ws engine.WorkspaceState, clusterChanged
 				lowNotice := strings.ToLower(m.startupNotice)
 				if strings.Contains(lowNotice, "tier-0 mode: s2 profile") ||
 					strings.Contains(lowNotice, "api key") ||
+					strings.Contains(lowNotice, "missing") ||
+					strings.Contains(lowNotice, "credentials.yaml") ||
 					strings.Contains(lowNotice, "system 2 disabled") {
 					m.startupNotice = ""
 				}
@@ -865,6 +884,9 @@ func isNarrativeOnlyAIView(v *engine.ViewSpec) bool {
 
 func (m *Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	if m.overlays.kind != OverlayNone {
+		if m.overlays.kind == OverlayConnect {
+			return m.handleConnectOverlayPaste(msg.Content)
+		}
 		if m.overlays.searchInputActive {
 			m.insertSingleLinePaste(&m.overlays.searchInput, msg.Content)
 			m.overlays.searchQuery = m.overlays.searchInput.Value()
@@ -1077,7 +1099,7 @@ func (m *Model) handleCtrlC() (tea.Model, tea.Cmd) {
 		m.statusMsg = "Confirmation cancelled (press Ctrl-C again to quit)"
 		return m, nil
 	}
-	hadActive := m.aiStreaming || m.tier0Loading || m.logFollowing
+	hadActive := m.aiStreaming || m.tier0Loading || m.logFollowing || m.connectCancel != nil
 	if !hadActive {
 		m.cancelBothLanes(false)
 		return m, tea.Quit
@@ -1085,6 +1107,7 @@ func (m *Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	wasAI := m.aiStreaming
 	wasT0 := m.tier0Loading
 	wasLog := m.logFollowing
+	wasConnect := m.connectCancel != nil
 	m.cancelBothLanes(wasAI)
 	switch {
 	case wasAI:
@@ -1093,6 +1116,8 @@ func (m *Model) handleCtrlC() (tea.Model, tea.Cmd) {
 		m.statusMsg = "Tier-0 request cancelled"
 	case wasLog:
 		m.statusMsg = "Log stream cancelled"
+	case wasConnect:
+		m.statusMsg = "Kopilot connection probe cancelled"
 	}
 	return m, nil
 }
@@ -1105,8 +1130,148 @@ func (m *Model) cancelBothLanes(appendChatCancel bool) {
 	m.stopLogStream()
 	m.stopWatchSubscription()
 	m.cancelRemotePrep()
+	m.cancelConnect()
 	m.wipeAndCloseSecretOverlay("")
 	m.sel.cancelCopy()
+}
+
+func (m *Model) cancelConnect() {
+	if m.connectCancel != nil {
+		m.connectCancel()
+		m.connectCancel = nil
+	}
+	m.connectReqID++
+	if m.ollamaProbeCancel != nil {
+		m.ollamaProbeCancel()
+		m.ollamaProbeCancel = nil
+	}
+	m.ollamaProbeReqID++
+	m.overlays.connect.probing = false
+	m.overlays.connect.ollamaLoading = false
+}
+
+func (m *Model) startOllamaProbe(conn KopilotConnector) tea.Cmd {
+	if m.ollamaProbeCancel != nil {
+		m.ollamaProbeCancel()
+	}
+	m.ollamaProbeReqID++
+	reqCtx, cancel := context.WithTimeout(m.baseCtx, DefaultOllamaProbeTimeout)
+	m.ollamaProbeCancel = cancel
+	m.overlays.connect.ollamaLoading = true
+	return probeOllamaModelsCmd(reqCtx, cancel, m.ollamaProbeReqID, conn)
+}
+
+func (m *Model) startConnectProbe(conn KopilotConnector, req engine.ConnectRequest) tea.Cmd {
+	if m.connectCancel != nil {
+		m.connectCancel()
+	}
+	m.connectReqID++
+	reqCtx, cancel := context.WithTimeout(m.baseCtx, DefaultConnectProbeTimeout)
+	m.connectCancel = cancel
+	m.overlays.connect.probing = true
+	m.overlays.connect.errMsg = ""
+	return connectKopilotCmd(reqCtx, cancel, m.connectReqID, conn, req)
+}
+
+func (m *Model) handleOllamaTagsLoaded(msg ollamaTagsLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.reqID != m.ollamaProbeReqID || m.overlays.kind != OverlayConnect {
+		return m, nil
+	}
+	m.ollamaProbeCancel = nil
+	m.overlays.connect.setOllamaModels(msg.models, msg.err)
+	return m, nil
+}
+
+func (m *Model) handleConnectProbeDone(msg connectProbeDoneMsg) (tea.Model, tea.Cmd) {
+	if msg.reqID != m.connectReqID || m.overlays.kind != OverlayConnect {
+		return m, nil
+	}
+	m.connectCancel = nil
+	m.overlays.connect.probing = false
+	if msg.err != nil {
+		errText := m.overlays.connect.sanitizeErrorText(msg.err.Error())
+		m.overlays.connect.errMsg = errText
+		m.statusMsg = "Connect failed: " + errText
+		return m, nil
+	}
+
+	ws := msg.result.Workspace
+	if m.disp != nil {
+		dispWS := m.disp.Workspace()
+		if strings.TrimSpace(ws.ClusterContext) == "" {
+			ws.ClusterContext = dispWS.ClusterContext
+		}
+		if strings.TrimSpace(ws.Namespace) == "" {
+			ws.Namespace = dispWS.Namespace
+		}
+		if ws.PolicyMode == "" {
+			ws.PolicyMode = dispWS.PolicyMode
+		}
+		if strings.TrimSpace(ws.ActiveKopilotProfile) == "" {
+			ws.ActiveKopilotProfile = dispWS.ActiveKopilotProfile
+		}
+		if strings.TrimSpace(ws.ActiveKopilotModel) == "" {
+			ws.ActiveKopilotModel = dispWS.ActiveKopilotModel
+		}
+		if rm := strings.TrimSpace(dispWS.ActiveRouterModel); rm != "" &&
+			(strings.TrimSpace(ws.ActiveRouterModel) == "" || (strings.EqualFold(strings.TrimSpace(ws.ActiveRouterModel), "off") && !strings.EqualFold(rm, "off"))) {
+			ws.ActiveRouterModel = dispWS.ActiveRouterModel
+		}
+	}
+
+	standaloneS1 := msg.result.Profile.Provider == engine.ProviderGeminiDecision ||
+		(strings.TrimSpace(msg.result.Profile.Model) == "" && msg.result.RouterProfile != nil)
+	if !standaloneS1 {
+		if strings.TrimSpace(ws.ActiveKopilotModel) == "" && strings.TrimSpace(msg.result.Profile.Model) != "" {
+			ws.ActiveKopilotModel = msg.result.Profile.Model
+		}
+		if strings.TrimSpace(ws.ActiveKopilotProfile) == "" && strings.TrimSpace(msg.result.Profile.Name) != "" {
+			ws.ActiveKopilotProfile = msg.result.Profile.Name
+		}
+	}
+	if strings.TrimSpace(ws.ActiveRouterModel) == "" || strings.EqualFold(strings.TrimSpace(ws.ActiveRouterModel), "off") {
+		switch {
+		case msg.result.RouterProfile != nil && strings.TrimSpace(msg.result.RouterProfile.Model) != "":
+			ws.ActiveRouterModel = msg.result.RouterProfile.Model
+		case standaloneS1 && strings.TrimSpace(msg.result.Profile.Model) != "":
+			ws.ActiveRouterModel = msg.result.Profile.Model
+		}
+	}
+
+	m.reconcileWorkspaceState(ws, false)
+	if !isKopilotLabelUnconfigured(m.activeKopilotLabel()) {
+		lowNotice := strings.ToLower(m.startupNotice)
+		if strings.Contains(lowNotice, "tier-0 mode: s2 profile") ||
+			strings.Contains(lowNotice, "api key") ||
+			strings.Contains(lowNotice, "missing") ||
+			strings.Contains(lowNotice, "credentials.yaml") ||
+			strings.Contains(lowNotice, "system 2 disabled") {
+			m.startupNotice = ""
+		}
+	}
+	prior := m.overlays.close()
+	if standaloneS1 && isKopilotLabelUnconfigured(m.activeKopilotLabel()) {
+		m.setFocus(prior)
+	} else {
+		m.drawerOpen = true
+		m.userToggledDrawer = true
+		m.setFocus(FocusChat)
+		m.syncChatInputDimensions()
+	}
+	m.clampAllScrollOffsets()
+	if standaloneS1 {
+		s1Model := msg.result.Profile.Model
+		if msg.result.RouterProfile != nil && strings.TrimSpace(msg.result.RouterProfile.Model) != "" {
+			s1Model = msg.result.RouterProfile.Model
+		}
+		m.statusMsg = fmt.Sprintf("Decision Router (S1) connected: + S1 %s", SanitizeInline(s1Model))
+	} else {
+		m.statusMsg = fmt.Sprintf("Kopilot connected: %s (%s)", SanitizeInline(msg.result.Profile.Model), SanitizeInline(msg.result.Profile.Provider))
+		if msg.result.RouterProfile != nil && strings.TrimSpace(msg.result.RouterProfile.Model) != "" {
+			m.statusMsg += " + S1 " + SanitizeInline(msg.result.RouterProfile.Model)
+		}
+	}
+	return m, nil
 }
 
 func (m *Model) cancelTier0() {

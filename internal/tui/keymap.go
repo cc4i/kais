@@ -33,6 +33,8 @@ const (
 	OverlayColumns
 	// OverlaySecretDecode displays the ephemeral local-only "x" Secret decode modal.
 	OverlaySecretDecode
+	// OverlayConnect displays the ":connect" zero-friction Kopilot onboarding modal.
+	OverlayConnect
 )
 
 // KeyAction identifies the normalized intent resolved from a key press in a given focus/overlay.
@@ -327,6 +329,8 @@ func ResolveKey(overlay OverlayKind, focus FocusMode, msg tea.KeyPressMsg, km Ke
 		return resolveColumnsOverlayKey(msg, km)
 	case OverlaySecretDecode:
 		return resolveSecretOverlayKey(msg, km)
+	case OverlayConnect:
+		return resolveConnectOverlayKey(msg, km)
 	case OverlayNone:
 	}
 
@@ -389,6 +393,8 @@ func ResolveOverlayKeyWithSearch(overlay OverlayKind, msg tea.KeyPressMsg, km Ke
 		return resolveColumnsOverlayKey(msg, km)
 	case OverlaySecretDecode:
 		return resolveSecretOverlayKey(msg, km)
+	case OverlayConnect:
+		return resolveConnectOverlayKey(msg, km)
 	default:
 		return ActionIgnore
 	}
@@ -547,6 +553,17 @@ func resolveSecretOverlayKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
 		return ActionSecretToggleReveal
 	default:
 		return resolveScrollKey(msg, km)
+	}
+}
+
+func resolveConnectOverlayKey(msg tea.KeyPressMsg, km KeyMap) KeyAction {
+	switch {
+	case key.Matches(msg, km.OverlayEsc):
+		return ActionOverlayClose
+	case key.Matches(msg, km.Enter):
+		return ActionSubmit
+	default:
+		return ActionDelegateInput
 	}
 }
 

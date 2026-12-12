@@ -208,8 +208,15 @@ func Load(opts LoadOptions) (*Config, error) {
 		}
 	}
 
+	if len(opts.FallbackSecrets) > 0 {
+		cfg.FallbackSecrets = make(map[string]string, len(opts.FallbackSecrets))
+		for k, v := range opts.FallbackSecrets {
+			cfg.FallbackSecrets[k] = v
+		}
+	}
+
 	if opts.AutoBootstrap && len(cfg.AI.Profiles) == 0 {
-		applyAutoBootstrap(cfg, opts.OllamaProbe)
+		applyAutoBootstrap(cfg, opts.OllamaProbe, opts.VertexProbe)
 	}
 
 	if cfg.K9sFallback.Enabled {
@@ -329,6 +336,9 @@ func parseAndValidateYAML(data []byte, cfg *Config) error {
 		cfg.AI.Profiles = make(map[string]engine.ModelProfile, len(raw.AI.Profiles))
 		for name, prof := range raw.AI.Profiles {
 			prof.Name = name
+			if prof.Provider == engine.ProviderVertex && strings.TrimSpace(prof.Location) == "" {
+				prof.Location = DefaultAutoVertexLocation
+			}
 			cfg.AI.Profiles[name] = prof
 		}
 	}
@@ -743,88 +753,195 @@ const (
 	ollamaProbeMaxBodyBytes = 64 * 1024
 )
 
-func applyAutoBootstrap(cfg *Config, probe func(context.Context) (string, bool)) {
+func applyAutoBootstrap(cfg *Config, probe func(context.Context) (string, bool), vertexProbe func() (string, bool)) {
 	if cfg == nil || len(cfg.AI.Profiles) > 0 {
 		return
 	}
+	lookup := func(envName string) bool {
+		if strings.TrimSpace(os.Getenv(envName)) != "" {
+			return true
+		}
+		return strings.TrimSpace(cfg.FallbackSecrets[envName]) != ""
+	}
+
+	var priority []string
+	register := func(prof engine.ModelProfile) {
+		if cfg.AI.Profiles == nil {
+			cfg.AI.Profiles = make(map[string]engine.ModelProfile, 4)
+		}
+		cfg.AI.Profiles[prof.Name] = prof
+		priority = append(priority, prof.Name)
+	}
+
 	if !cfg.Airgapped {
-		if strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" {
-			setAutoProfile(cfg, engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
+		var geminiEnv string
+		switch {
+		case lookup("GEMINI_API_KEY"):
+			geminiEnv = "GEMINI_API_KEY"
+		case lookup("GOOGLE_API_KEY"):
+			geminiEnv = "GOOGLE_API_KEY"
+		}
+		if geminiEnv != "" {
+			register(engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
 				Name:      "auto-gemini",
 				Provider:  engine.ProviderGemini,
 				Model:     DefaultAutoGeminiModel,
-				APIKeyEnv: "GEMINI_API_KEY",
+				APIKeyEnv: geminiEnv,
 			})
-			return
+			cfg.AI.Profiles["auto-decision"] = engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
+				Name:      "auto-decision",
+				Provider:  engine.ProviderGeminiDecision,
+				Model:     DefaultAutoDecisionModel,
+				APIKeyEnv: geminiEnv,
+			}
+			cfg.AI.System1Profile = "auto-decision"
 		}
-		if strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != "" {
-			setAutoProfile(cfg, engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
-				Name:      "auto-gemini",
-				Provider:  engine.ProviderGemini,
-				Model:     DefaultAutoGeminiModel,
-				APIKeyEnv: "GOOGLE_API_KEY",
-			})
-			return
-		}
-		if strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != "" {
-			setAutoProfile(cfg, engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
+		if lookup("ANTHROPIC_API_KEY") {
+			register(engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
 				Name:      "auto-anthropic",
 				Provider:  engine.ProviderAnthropic,
 				Model:     DefaultAutoAnthropicModel,
 				APIKeyEnv: "ANTHROPIC_API_KEY",
 			})
-			return
 		}
-	}
-	if probe != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), ollamaProbeTimeout)
-		defer cancel()
-		if model, ok := probe(ctx); ok && strings.TrimSpace(model) != "" {
-			setAutoProfile(cfg, engine.ModelProfile{
-				Name:     "auto-ollama",
-				Provider: engine.ProviderOpenAICompat,
-				Model:    strings.TrimSpace(model),
-				BaseURL:  DefaultOllamaBaseURL,
+		if lookup("OPENAI_API_KEY") {
+			register(engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
+				Name:      "auto-openai",
+				Provider:  engine.ProviderOpenAICompat,
+				Model:     DefaultAutoOpenAIModel,
+				BaseURL:   DefaultOpenAIBaseURL,
+				APIKeyEnv: "OPENAI_API_KEY",
 			})
 		}
 	}
-}
 
-func setAutoProfile(cfg *Config, prof engine.ModelProfile) {
-	if cfg.AI.Profiles == nil {
-		cfg.AI.Profiles = make(map[string]engine.ModelProfile, 1)
+	if probe != nil {
+		if _, baseURL, ok := ResolveOllamaTagsURL(); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), ollamaProbeTimeout)
+			model, found := probe(ctx)
+			cancel()
+			if found && strings.TrimSpace(model) != "" {
+				if baseURL == "" {
+					baseURL = DefaultOllamaBaseURL
+				}
+				register(engine.ModelProfile{
+					Name:     "auto-ollama",
+					Provider: engine.ProviderOpenAICompat,
+					Model:    strings.TrimSpace(model),
+					BaseURL:  baseURL,
+				})
+			}
+		}
 	}
-	cfg.AI.Profiles[prof.Name] = prof
-	cfg.AI.DefaultProfile = prof.Name
-	cfg.AI.System2Profile = prof.Name
-	cfg.AI.AutoBootstrapped = true
+
+	if !cfg.Airgapped && vertexProbe != nil {
+		if project, ok := vertexProbe(); ok && IsValidGCPProjectID(project) {
+			register(engine.ModelProfile{
+				Name:     "auto-vertex",
+				Provider: engine.ProviderVertex,
+				Model:    DefaultAutoVertexModel,
+				Project:  strings.TrimSpace(project),
+				Location: DefaultAutoVertexLocation,
+			})
+		}
+	}
+
+	if len(priority) > 0 {
+		primary := priority[0]
+		cfg.AI.DefaultProfile = primary
+		cfg.AI.System2Profile = primary
+		cfg.AI.AutoBootstrapped = true
+	}
 }
 
-// DefaultOllamaProbe probes the loopback Ollama /api/tags endpoint with strict bounds.
-func DefaultOllamaProbe(ctx context.Context) (string, bool) {
-	return ProbeOllamaTagsURL(ctx, DefaultOllamaTagsURL)
-}
-
-// ProbeOllamaTagsURL probes an Ollama /api/tags endpoint strictly on loopback with zero redirects,
-// a 300ms bound, and a 64 KiB body cap, returning the lexicographically first model name.
-func ProbeOllamaTagsURL(ctx context.Context, tagsURL string) (string, bool) {
-	u, err := url.Parse(strings.TrimSpace(tagsURL))
-	if err != nil {
-		return "", false
+// ResolveOllamaTagsURL resolves OLLAMA_HOST (or DefaultOllamaTagsURL when unset), validates
+// scheme and loopback/private host safety, and returns normalized /api/tags and /v1 URLs.
+func ResolveOllamaTagsURL() (tagsURL, baseURL string, ok bool) {
+	raw := strings.TrimSpace(os.Getenv("OLLAMA_HOST"))
+	if raw == "" {
+		return DefaultOllamaTagsURL, DefaultOllamaBaseURL, true
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return "", "", false
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	host := u.Hostname()
+	if host == "" || !IsAllowedAirgappedHost(host) {
+		return "", "", false
+	}
+	root := scheme + "://" + u.Host
+	return root + "/api/tags", root + "/v1", true
+}
+
+// FilterChatOllamaModels sorts candidate Ollama model tags lexicographically and strips
+// embedding-only model families so auto-bootstrap never binds an embedding model as chat.
+func FilterChatOllamaModels(models []string) []string {
+	out := make([]string, 0, len(models))
+	seen := make(map[string]struct{}, len(models))
+	for _, m := range models {
+		trimmed := strings.TrimSpace(m)
+		if trimmed == "" || isEmbeddingOllamaModel(trimmed) {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isEmbeddingOllamaModel(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	base := lower
+	if idx := strings.IndexByte(lower, ':'); idx >= 0 {
+		base = lower[:idx]
+	}
+	for _, candidate := range []string{lower, base} {
+		if strings.Contains(candidate, "embed") {
+			return true
+		}
+		for _, prefix := range []string{"bge-", "all-minilm", "mxbai-", "snowflake-arctic-embed"} {
+			if strings.HasPrefix(candidate, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// DefaultOllamaProbe probes the resolved Ollama /api/tags endpoint with strict bounds.
+func DefaultOllamaProbe(ctx context.Context) (string, bool) {
+	tagsURL, _, ok := ResolveOllamaTagsURL()
+	if !ok {
 		return "", false
+	}
+	return ProbeOllamaTagsURL(ctx, tagsURL)
+}
+
+// ProbeOllamaModelsURL probes an Ollama /api/tags endpoint on a validated loopback or RFC1918/ULA
+// host with zero redirects, a 300ms bound, and a 64 KiB body cap, returning filtered chat models.
+func ProbeOllamaModelsURL(ctx context.Context, tagsURL string) ([]string, error) {
+	u, err := url.Parse(strings.TrimSpace(tagsURL))
+	if err != nil {
+		return nil, err
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("unsupported scheme %q", u.Scheme)
 	}
 	host := normalizeHost(u.Hostname())
-	if host == "" {
-		return "", false
-	}
-	if host != "localhost" {
-		addr, parseErr := netip.ParseAddr(host)
-		if parseErr != nil || !addr.WithZone("").Unmap().IsLoopback() {
-			return "", false
-		}
+	if host == "" || !IsAllowedAirgappedHost(host) {
+		return nil, fmt.Errorf("blocked non-local ollama host %q", u.Hostname())
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, ollamaProbeTimeout)
@@ -840,12 +957,12 @@ func ProbeOllamaTagsURL(ctx context.Context, tagsURL string) (string, bool) {
 			}
 			ips, lookupErr := net.DefaultResolver.LookupNetIP(dctx, "ip", h)
 			if lookupErr != nil || len(ips) == 0 {
-				return nil, errors.New("loopback lookup failed")
+				return nil, errors.New("ollama host lookup failed")
 			}
 			for _, ip := range ips {
 				unmapped := ip.WithZone("").Unmap()
-				if !unmapped.IsLoopback() {
-					return nil, errors.New("non-loopback ollama target blocked")
+				if IsCloudMetadataHost(unmapped.String()) || (!unmapped.IsLoopback() && !unmapped.IsPrivate()) {
+					return nil, errors.New("non-local ollama target blocked")
 				}
 			}
 			var lastErr error
@@ -873,21 +990,21 @@ func ProbeOllamaTagsURL(ctx context.Context, tagsURL string) (string, bool) {
 	}
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return "", false
+		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", false
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return "", false
+		return nil, fmt.Errorf("ollama returned status %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, ollamaProbeMaxBodyBytes+1))
 	if err != nil || len(body) > ollamaProbeMaxBodyBytes {
-		return "", false
+		return nil, errors.New("ollama response unreadable or too large")
 	}
 
 	var parsed struct {
@@ -896,7 +1013,7 @@ func ProbeOllamaTagsURL(ctx context.Context, tagsURL string) (string, bool) {
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", false
+		return nil, err
 	}
 	names := make([]string, 0, len(parsed.Models))
 	for _, m := range parsed.Models {
@@ -904,11 +1021,17 @@ func ProbeOllamaTagsURL(ctx context.Context, tagsURL string) (string, bool) {
 			names = append(names, n)
 		}
 	}
-	if len(names) == 0 {
+	return FilterChatOllamaModels(names), nil
+}
+
+// ProbeOllamaTagsURL probes an Ollama /api/tags endpoint and returns the lexicographically first
+// non-embedding chat model name.
+func ProbeOllamaTagsURL(ctx context.Context, tagsURL string) (string, bool) {
+	models, err := ProbeOllamaModelsURL(ctx, tagsURL)
+	if err != nil || len(models) == 0 {
 		return "", false
 	}
-	sort.Strings(names)
-	return names[0], true
+	return models[0], true
 }
 
 const starterKaisYAML = `apiVersion: kais.io/v1alpha1
@@ -919,10 +1042,15 @@ redaction:
   mode: safe-projection
 ai:
   defaultProfile: gemini
+  system1Profile: gemini-decision
   system2Profile: gemini
   asyncEnrichment: true
   googleSearch: true
   profiles:
+    gemini-decision:
+      provider: gemini-decision
+      model: ` + DefaultAutoDecisionModel + `
+      apiKeyEnv: GEMINI_API_KEY
     gemini:
       provider: gemini
       model: ` + DefaultAutoGeminiModel + `
@@ -1557,6 +1685,13 @@ func validateProfileReferences(ai AIConfig) error {
 func validateAirgappedProfiles(profiles map[string]engine.ModelProfile) error {
 	for _, name := range sortedProfileNames(profiles) {
 		prof := profiles[name]
+		if prof.Provider == engine.ProviderVertex {
+			return &AirgappedViolationError{
+				Profile:  name,
+				Endpoint: prof.BaseURL,
+				Reason:   "vertex AI provider is blocked in airgapped mode",
+			}
+		}
 		if strings.TrimSpace(prof.BaseURL) == "" {
 			return &AirgappedViolationError{
 				Profile:  name,

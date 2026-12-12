@@ -25,7 +25,10 @@ import (
 	"sync"
 	"time"
 
+	"cloud.google.com/go/auth"
+
 	"github.com/cc4i/kais/kaiscore/pkg/config"
+	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/redact"
 )
 
@@ -55,8 +58,9 @@ type gcpOAuthToken struct {
 }
 
 var (
-	reGCPProjectID = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
-	reGKEContext   = regexp.MustCompile(`^gke_([a-z][a-z0-9-]{4,28}[a-z0-9])_[^_]+_.+$`)
+	reGCPProjectID   = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+	reGKEContext     = regexp.MustCompile(`^gke_([a-z][a-z0-9-]{4,28}[a-z0-9])_[^_]+_.+$`)
+	reVertexLocation = regexp.MustCompile(`^[a-z0-9-]+$`)
 )
 
 // IsValidGCPProjectID reports whether project is a valid Google Cloud project ID
@@ -66,6 +70,180 @@ func IsValidGCPProjectID(project string) bool {
 		return false
 	}
 	return reGCPProjectID.MatchString(strings.TrimSpace(project))
+}
+
+// IsValidVertexLocation reports whether loc is a valid Vertex AI location slug
+// free of CR/LF/NUL control characters.
+func IsValidVertexLocation(loc string) bool {
+	if hasCRLFNUL(loc) {
+		return false
+	}
+	return reVertexLocation.MatchString(strings.TrimSpace(loc))
+}
+
+// gcpAuthTokenProvider adapts gcpAuthProvider to cloud.google.com/go/auth.TokenProvider.
+type gcpAuthTokenProvider struct {
+	provider *gcpAuthProvider
+}
+
+func (tp *gcpAuthTokenProvider) Token(ctx context.Context) (*auth.Token, error) {
+	if tp == nil || tp.provider == nil {
+		return nil, errors.New("GCP auth provider is nil")
+	}
+	tok, err := tp.provider.BearerToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &auth.Token{
+		Value: tok,
+		Type:  "Bearer",
+	}, nil
+}
+
+// NewVertexCredentials wraps a hardened gcpAuthProvider in cloud.google.com/go/auth.Credentials
+// for genai.BackendVertexAI authentication without ambient ADC bypasses.
+func NewVertexCredentials(airgapped bool, httpClient *http.Client, scrubber *redact.Scrubber) *auth.Credentials {
+	return newVertexCredentialsFromProvider(newGCPAuthProvider(gcpAuthOptions{
+		airgapped:  airgapped,
+		httpClient: httpClient,
+		scrubber:   scrubber,
+	}))
+}
+
+func newVertexCredentialsFromProvider(p *gcpAuthProvider) *auth.Credentials {
+	if p == nil {
+		return nil
+	}
+	return auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: &gcpAuthTokenProvider{provider: p},
+	})
+}
+
+// ResolveVertexProjectAndADC resolves a GCP project ID from kubeContext (gke_*),
+// GOOGLE_CLOUD_PROJECT, CLOUDSDK_CORE_PROJECT, or local gcloud config, and verifies
+// local ADC or gcloud token readiness without dialing GCE IMDS or leaking tokens.
+func ResolveVertexProjectAndADC(ctx context.Context, kubeContext string, airgapped bool, scrubber *redact.Scrubber) (string, bool) {
+	if airgapped {
+		return "", false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p := newGCPAuthProvider(gcpAuthOptions{
+		airgapped: airgapped,
+		scrubber:  scrubber,
+		gceTokenFn: func(_ context.Context) (string, time.Duration, error) {
+			return "", 0, errors.New("IMDS skipped in local Vertex readiness check")
+		},
+	})
+	return resolveVertexProjectAndADCWithProvider(ctx, kubeContext, p)
+}
+
+func resolveVertexProjectAndADCWithProvider(ctx context.Context, kubeContext string, p *gcpAuthProvider) (string, bool) {
+	if p == nil || p.airgapped {
+		return "", false
+	}
+	proj := ""
+	if gkeProj, ok := ExtractGKEProjectFromContext(kubeContext); ok {
+		proj = gkeProj
+	} else if envProj := strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_PROJECT")); IsValidGCPProjectID(envProj) {
+		proj = envProj
+	} else if envProj := strings.TrimSpace(os.Getenv("CLOUDSDK_CORE_PROJECT")); IsValidGCPProjectID(envProj) {
+		proj = envProj
+	} else if gcProj := p.cachedGcloudProject(ctx); IsValidGCPProjectID(gcProj) {
+		proj = gcProj
+	}
+	if !IsValidGCPProjectID(proj) {
+		return "", false
+	}
+
+	if adcPath := strings.TrimSpace(p.adcPathFn()); adcPath != "" {
+		if _, _, err := readAndValidateADCJSON(adcPath); err == nil {
+			return proj, true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+	}
+
+	if p.gcloudTokenFn != nil {
+		if _, lookErr := exec.LookPath("gcloud"); lookErr == nil {
+			gCtx, cancel := context.WithTimeout(ctx, gcpGcloudTokenTimeout)
+			tok, err := p.gcloudTokenFn(gCtx)
+			cancel()
+			if err == nil && strings.TrimSpace(tok) != "" && !hasCRLFNUL(tok) {
+				if p.scrubber != nil {
+					p.scrubber.RegisterExactSecret(strings.TrimSpace(tok))
+				}
+				return proj, true
+			}
+		}
+	}
+	return "", false
+}
+
+func resolveVertexProject(ctx context.Context, profile engine.ModelProfile, p *gcpAuthProvider) (string, error) {
+	if explicit := strings.TrimSpace(profile.Project); explicit != "" {
+		if !IsValidGCPProjectID(explicit) {
+			return "", fmt.Errorf("vertex profile %q has invalid GCP project ID %q", profile.Name, explicit)
+		}
+		return explicit, nil
+	}
+	if envProj := strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_PROJECT")); IsValidGCPProjectID(envProj) {
+		return envProj, nil
+	}
+	if envProj := strings.TrimSpace(os.Getenv("CLOUDSDK_CORE_PROJECT")); IsValidGCPProjectID(envProj) {
+		return envProj, nil
+	}
+	if p != nil {
+		if gcProj := p.cachedGcloudProject(ctx); IsValidGCPProjectID(gcProj) {
+			return gcProj, nil
+		}
+	}
+	return "", fmt.Errorf("vertex profile %q requires a valid GCP project ID (set project in kais.yaml or GOOGLE_CLOUD_PROJECT)", profile.Name)
+}
+
+func checkVertexLocalReadiness(p *gcpAuthProvider, profile engine.ModelProfile) (bool, string) {
+	if p == nil || p.airgapped {
+		return false, "blocked (--airgapped)"
+	}
+	proj := strings.TrimSpace(profile.Project)
+	if proj == "" {
+		if envProj := strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_PROJECT")); IsValidGCPProjectID(envProj) {
+			proj = envProj
+		} else if envProj := strings.TrimSpace(os.Getenv("CLOUDSDK_CORE_PROJECT")); IsValidGCPProjectID(envProj) {
+			proj = envProj
+		}
+	}
+	if !IsValidGCPProjectID(proj) {
+		return false, "missing GCP project"
+	}
+	if adcPath := strings.TrimSpace(p.adcPathFn()); adcPath != "" {
+		if _, _, err := readAndValidateADCJSON(adcPath); err == nil {
+			return true, "ready"
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, "invalid ADC credentials"
+		}
+	}
+	p.mu.Lock()
+	cached := p.cachedToken != "" && p.now().Add(gcpTokenRefreshWindow).Before(p.tokenExpiry)
+	p.mu.Unlock()
+	if cached {
+		return true, "ready"
+	}
+	if p.gcloudTokenFn != nil {
+		if _, lookErr := exec.LookPath("gcloud"); lookErr == nil {
+			gCtx, cancel := context.WithTimeout(context.Background(), gcpGcloudTokenTimeout)
+			tok, err := p.gcloudTokenFn(gCtx)
+			cancel()
+			if err == nil && strings.TrimSpace(tok) != "" && !hasCRLFNUL(tok) {
+				if p.scrubber != nil {
+					p.scrubber.RegisterExactSecret(strings.TrimSpace(tok))
+				}
+				return true, "ready"
+			}
+		}
+	}
+	return false, "ADC not configured (run gcloud auth application-default login)"
 }
 
 // ExtractGKEProjectFromContext parses the GCP project ID from a standard GKE kube context

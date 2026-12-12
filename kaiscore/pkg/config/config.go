@@ -51,10 +51,16 @@ const (
 	DefaultLocalExecTimeoutSeconds = 15
 
 	// Default auto-bootstrap models and local Ollama endpoints (used only when LoadOptions.AutoBootstrap is enabled).
+	DefaultAutoDecisionModel  = "gemini-decision-1"
 	DefaultAutoGeminiModel    = "gemini-3.8-flash"
 	DefaultAutoAnthropicModel = "claude-sonnet-5"
+	DefaultAutoOpenAIModel    = "gpt-5.4"
+	DefaultOpenAIBaseURL      = "https://api.openai.com/v1"
+	DefaultAutoVertexModel    = "gemini-3.8-flash"
+	DefaultAutoVertexLocation = "global"
 	DefaultOllamaBaseURL      = "http://127.0.0.1:11434/v1"
 	DefaultOllamaTagsURL      = "http://127.0.0.1:11434/api/tags"
+	CredentialsFileName       = "credentials.yaml"
 
 	// Remote private transport modes configured per kube context.
 	RemoteTransportDirect    = "direct"
@@ -72,12 +78,14 @@ const (
 
 // LoadOptions controls configuration paths and CLI security overrides.
 type LoadOptions struct {
-	ConfigDir     string // overrides KAIS_CONFIG_DIR / XDG_CONFIG_HOME/kais
-	K9sConfigDir  string // overrides K9S_CONFIG_DIR / XDG_CONFIG_HOME/k9s
-	Airgapped     bool   // CLI --airgapped override (OR'd with file airgapped)
-	ReadOnly      bool   // CLI --readonly override (forces PolicyObserve)
-	AutoBootstrap bool   // opt-in ephemeral AI profile bootstrap when no profiles are configured
-	OllamaProbe   func(context.Context) (string, bool)
+	ConfigDir       string // overrides KAIS_CONFIG_DIR / XDG_CONFIG_HOME/kais
+	K9sConfigDir    string // overrides K9S_CONFIG_DIR / XDG_CONFIG_HOME/k9s
+	Airgapped       bool   // CLI --airgapped override (OR'd with file airgapped)
+	ReadOnly        bool   // CLI --readonly override (forces PolicyObserve)
+	AutoBootstrap   bool   // opt-in ephemeral AI profile bootstrap when no profiles are configured
+	FallbackSecrets map[string]string
+	OllamaProbe     func(context.Context) (string, bool)
+	VertexProbe     func() (project string, ok bool)
 }
 
 // PolicyConfig configures cluster write guardrails globally and per context.
@@ -273,19 +281,20 @@ type RemoteConfig struct {
 
 // Config is the immutable, validated runtime configuration returned by Load.
 type Config struct {
-	APIVersion  string
-	Airgapped   bool
-	Policy      PolicyConfig
-	Redaction   RedactionConfig
-	AI          AIConfig
-	MCP         MCPConfig
-	LocalExec   LocalExecConfig
-	K9sFallback K9sFallbackConfig
-	UI          UIConfig
-	Remote      RemoteConfig
-	Fallback    FallbackPaths
-	ConfigDir   string
-	SourceFile  string
+	APIVersion      string
+	Airgapped       bool
+	Policy          PolicyConfig
+	Redaction       RedactionConfig
+	AI              AIConfig
+	MCP             MCPConfig
+	LocalExec       LocalExecConfig
+	K9sFallback     K9sFallbackConfig
+	UI              UIConfig
+	Remote          RemoteConfig
+	Fallback        FallbackPaths
+	FallbackSecrets map[string]string `json:"-" yaml:"-"`
+	ConfigDir       string
+	SourceFile      string
 }
 
 // ValidationError reports a schema or semantic validation failure on kais.yaml.

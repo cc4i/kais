@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1112,4 +1113,394 @@ func TestModelManagerDegradedStartupSurfacesSkillsSessionsAndSkillWarnings(t *te
 	if svc1 == nil || svc1 != svc2 || svc1 != mgr.sharedSessSvc {
 		t.Fatalf("SwitchKopilot did not reuse shared JSONLSessionService: svc1=%p svc2=%p shared=%p", svc1, svc2, mgr.sharedSessSvc)
 	}
+}
+
+func TestAirgapCheckAndModelManagerRejectVertexEvenWithLocalBaseURL(t *testing.T) {
+	t.Parallel()
+
+	localVertex := engine.ModelProfile{
+		Name:     "v-local",
+		Provider: engine.ProviderVertex,
+		Model:    "gemini-3.8-flash",
+		Project:  "my-gcp-proj",
+		Location: "global",
+		BaseURL:  "http://127.0.0.1:8080",
+	}
+
+	// 1. airgapCheck must reject ProviderVertex even with a loopback BaseURL.
+	if err := airgapCheck(localVertex); err == nil || !strings.Contains(err.Error(), "airgapped") {
+		t.Fatalf("airgapCheck(vertex with local baseURL) = %v, want airgapped rejection", err)
+	}
+
+	// 2. CheckConfiguredModelsWithSecrets must mark airgapped ProviderVertex as disallowed.
+	checks := CheckConfiguredModelsWithSecrets(context.Background(), config.AIConfig{
+		Profiles: map[string]engine.ModelProfile{"v-local": localVertex},
+	}, true, nil, nil, nil)
+	if len(checks) != 1 || checks[0].AirgappedAllowed || checks[0].Healthy {
+		t.Fatalf("CheckConfiguredModelsWithSecrets(airgap vertex) = %+v, want AirgappedAllowed=false Healthy=false", checks)
+	}
+
+	// 3. NewModelManager must fail fast when System2Profile is ProviderVertex under airgap.
+	if _, err := NewModelManager(context.Background(), ModelManagerConfig{
+		AIConfig: config.AIConfig{
+			System2Profile: "v-local",
+			Profiles:       map[string]engine.ModelProfile{"v-local": localVertex},
+		},
+		Airgapped:  true,
+		SessionDir: t.TempDir(),
+	}); err == nil || !strings.Contains(err.Error(), "airgapped") {
+		t.Fatalf("NewModelManager(airgap vertex) = %v, want airgapped rejection", err)
+	}
+
+	// 4. Airgapped ModelManager ListModels and UpsertAndActivateKopilot must reject ProviderVertex even with local BaseURL.
+	localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer localSrv.Close()
+	mgr, err := NewModelManager(context.Background(), ModelManagerConfig{
+		AIConfig: config.AIConfig{
+			System2Profile: "ollama",
+			Profiles: map[string]engine.ModelProfile{
+				"ollama":  {Name: "ollama", Provider: engine.ProviderOpenAICompat, Model: "gemma-4-26b-a4b-it", BaseURL: localSrv.URL + "/v1"},
+				"v-local": localVertex,
+			},
+		},
+		Airgapped:  true,
+		SessionDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewModelManager(ollama): %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	for _, mp := range mgr.ListModels() {
+		if mp.Profile == "v-local" && (mp.AirgappedAllowed || mp.Ready) {
+			t.Fatalf("ListModels(v-local under airgap) = %+v, want AirgappedAllowed=false Ready=false", mp)
+		}
+	}
+	if err := mgr.UpsertAndActivateKopilot(context.Background(), localVertex, nil); err == nil || !strings.Contains(err.Error(), "airgapped") {
+		t.Fatalf("UpsertAndActivateKopilot(airgap vertex) = %v, want airgapped rejection", err)
+	}
+	if prof, _, _ := mgr.ActiveKopilot(); prof != "ollama" {
+		t.Fatalf("failed UpsertAndActivateKopilot must preserve active ollama, got %q", prof)
+	}
+}
+
+func TestModelManagerAndCLIMergeFallbackSecretsAndVertexReadiness(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	t.Setenv("CLOUDSDK_CORE_PROJECT", "")
+
+	dir := t.TempDir()
+	adcPath := filepath.Join(dir, "adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+
+	var seenRouterKey atomic.Value
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Hostname() == "oauth2.googleapis.com" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       http.NoBody,
+				}, nil
+			}
+			if r.URL.Hostname() == "decision.example.com" {
+				seenRouterKey.Store(r.Header.Get("x-goog-api-key"))
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"viewKind":"dynamic-table","viewConfidence":0.9,"escalateScore":0.1}`)),
+				}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
+		}),
+	}
+
+	mgr, err := NewModelManager(context.Background(), ModelManagerConfig{
+		AIConfig: config.AIConfig{
+			System2Profile: "anth-fb",
+			Profiles: map[string]engine.ModelProfile{
+				"anth-fb":       {Name: "anth-fb", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", APIKeyEnv: "ANTHROPIC_API_KEY"},
+				"auto-vertex":   {Name: "auto-vertex", Provider: engine.ProviderVertex, Model: "gemini-3.8-flash", Project: "my-gcp-proj", Location: "global"},
+				"vertex-noproj": {Name: "vertex-noproj", Provider: engine.ProviderVertex, Model: "gemini-3.8-flash", Location: "global"},
+				"s1-fb":         {Name: "s1-fb", Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", APIKeyEnv: "GEMINI_API_KEY", BaseURL: "https://decision.example.com/decide"},
+			},
+		},
+		FallbackSecrets: map[string]string{
+			"ANTHROPIC_API_KEY": "fb-anth-secret-1234",
+			"GEMINI_API_KEY":    "fb-gem-router-5678",
+		},
+		HTTPClient: mockClient,
+		SessionDir: filepath.Join(dir, "sessions"),
+	})
+	if err != nil {
+		t.Fatalf("NewModelManager with FallbackSecrets: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	var _ engine.KopilotUpserter = mgr
+
+	byName := make(map[string]engine.ModelProfileInfo)
+	for _, mp := range mgr.ListModels() {
+		byName[mp.Profile] = mp
+	}
+	if !byName["anth-fb"].Active || !byName["anth-fb"].Ready {
+		t.Errorf("anth-fb should be active and ready via FallbackSecrets, got %+v", byName["anth-fb"])
+	}
+	if !byName["auto-vertex"].Ready {
+		t.Errorf("auto-vertex with valid project + ADC should be Ready, got %+v", byName["auto-vertex"])
+	}
+	if byName["vertex-noproj"].Ready {
+		t.Errorf("vertex-noproj without project must not be Ready, got %+v", byName["vertex-noproj"])
+	}
+	if !byName["s1-fb"].Ready {
+		t.Errorf("s1-fb should be Ready via FallbackSecrets, got %+v", byName["s1-fb"])
+	}
+
+	if err := mgr.SwitchRouter("s1-fb"); err != nil {
+		t.Fatalf("SwitchRouter(s1-fb) with FallbackSecrets: %v", err)
+	}
+	if _, err := mgr.DecisionRouter().Route(context.Background(), engine.DecisionRequest{Query: "pods"}); err != nil {
+		t.Fatalf("DecisionRouter.Route: %v", err)
+	}
+	if got, _ := seenRouterKey.Load().(string); got != "fb-gem-router-5678" {
+		t.Errorf("DecisionRouter key = %q, want fb-gem-router-5678", got)
+	}
+}
+
+func TestModelManagerCloneAndUpsertFallbackSecretsRaceFree(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	var sawAuth atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "chat-race",
+			"choices": []any{map[string]any{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "ok"},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	// 1. Cold degraded startup (kopilotKeyMissing) -> ProbeModelProfile -> UpsertAndActivateKopilot.
+	initFallback := map[string]string{"UNSET_INITIAL": "init-val-123456"}
+	mgr, err := NewModelManager(context.Background(), ModelManagerConfig{
+		AIConfig: config.AIConfig{
+			System2Profile: "missing",
+			Profiles: map[string]engine.ModelProfile{
+				"missing": {Name: "missing", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", APIKeyEnv: "ANTHROPIC_API_KEY"},
+			},
+		},
+		FallbackSecrets: initFallback,
+		SessionDir:      t.TempDir(),
+	})
+	if !errors.Is(err, ErrMissingAPIKey) || mgr == nil {
+		t.Fatalf("expected degraded ModelManager, got (%v, %v)", mgr, err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	// Mutating caller map after NewModelManager must NOT affect cloned FallbackSecrets.
+	initFallback["ANTHROPIC_API_KEY"] = "mutated-after-init"
+	if err := mgr.SwitchKopilot(context.Background(), "missing"); !errors.Is(err, ErrMissingAPIKey) {
+		t.Fatalf("caller map mutation leaked into ModelManager: %v", err)
+	}
+
+	probeProf := engine.ModelProfile{
+		Name:      "connected-oai",
+		Provider:  engine.ProviderOpenAICompat,
+		Model:     "gpt-5.4",
+		APIKeyEnv: "OPENAI_API_KEY",
+		BaseURL:   srv.URL + "/v1",
+	}
+	upsertSecrets := map[string]string{"OPENAI_API_KEY": "sk-live-upsert-12345"}
+	if err := mgr.ProbeModelProfile(context.Background(), probeProf, upsertSecrets); err != nil {
+		t.Fatalf("ProbeModelProfile failed: %v", err)
+	}
+	if err := mgr.UpsertAndActivateKopilot(context.Background(), probeProf, upsertSecrets); err != nil {
+		t.Fatalf("UpsertAndActivateKopilot failed: %v", err)
+	}
+	// Mutating upsertSecrets after call must NOT affect mgr.cfg.FallbackSecrets.
+	upsertSecrets["OPENAI_API_KEY"] = "mutated-after-upsert"
+
+	if p, model, status := mgr.ActiveKopilot(); p != "connected-oai" || model != "gpt-5.4" || status != "active" {
+		t.Fatalf("ActiveKopilot = (%q, %q, %q), want (connected-oai, gpt-5.4, active)", p, model, status)
+	}
+	if _, err := mgr.DeepAgent().Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query:     "hi",
+		Workspace: engine.WorkspaceState{ClusterContext: "dev", Namespace: "default", PolicyMode: engine.PolicyObserve, SessionID: "s-upsert"},
+	}, nil); err != nil {
+		t.Fatalf("Analyze after UpsertAndActivateKopilot: %v", err)
+	}
+	if gotAuth, _ := sawAuth.Load().(string); gotAuth != "Bearer sk-live-upsert-12345" {
+		t.Fatalf("Authorization after UpsertAndActivateKopilot = %q, want Bearer sk-live-upsert-12345", gotAuth)
+	}
+
+	// 2. Failed UpsertAndActivateKopilot (e.g. invalid empty model or missing key) must preserve oldRT.
+	rtBefore := mgr.currentRT()
+	badProf := engine.ModelProfile{Name: "bad-cloud", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", APIKeyEnv: "UNSET_BAD_KEY"}
+	if err := mgr.UpsertAndActivateKopilot(context.Background(), badProf, nil); err == nil {
+		t.Fatalf("UpsertAndActivateKopilot(missing key) succeeded, want error")
+	}
+	if mgr.currentRT() != rtBefore {
+		t.Fatalf("failed UpsertAndActivateKopilot replaced activeRT")
+	}
+
+	// 2b. Verify zero FallbackSecrets leakage to local_exec, mcp_stdio, and resolveMCPUserSecret.
+	if got := resolveMCPUserSecret("OPENAI_API_KEY", nil, nil); got != "" {
+		t.Fatalf("resolveMCPUserSecret unexpectedly read OPENAI_API_KEY=%q", got)
+	}
+	for _, kv := range append(buildMinimalLocalExecEnv("kubectl", ""), buildBaselineStdioEnv()...) {
+		if strings.Contains(kv, "sk-live-upsert-12345") || strings.HasPrefix(kv, "OPENAI_API_KEY=") || strings.HasPrefix(kv, "UNSET_INITIAL=") {
+			t.Fatalf("subprocess env leaked secret/key: %q", kv)
+		}
+	}
+
+	// 2c. Busy Analyze refuses UpsertAndActivateKopilot and preserves oldRT.
+	mgr.mu.Lock()
+	mgr.inFlight++
+	mgr.mu.Unlock()
+	if err := mgr.UpsertAndActivateKopilot(context.Background(), probeProf, map[string]string{"OPENAI_API_KEY": "sk-live-upsert-12345"}); err == nil || !strings.Contains(err.Error(), "in progress") {
+		t.Fatalf("busy UpsertAndActivateKopilot err = %v, want in-progress refusal", err)
+	}
+	mgr.mu.Lock()
+	mgr.inFlight--
+	mgr.mu.Unlock()
+	if mgr.currentRT() != rtBefore {
+		t.Fatalf("busy UpsertAndActivateKopilot replaced activeRT")
+	}
+
+	// 3. Concurrent UpsertAndActivateKopilot + ListModels + ActiveKopilot + DeepAgent must be -race clean.
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_ = mgr.ListModels()
+			_, _, _ = mgr.ActiveKopilot()
+			_ = mgr.DeepAgent()
+			if idx%2 == 0 {
+				p := probeProf
+				p.Name = "connected-oai"
+				_ = mgr.UpsertAndActivateKopilot(context.Background(), p, map[string]string{"OPENAI_API_KEY": "sk-live-upsert-12345"})
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestModelManagerUpsertAndActivateRouterRaceAndAirgap(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	var sawRouterKey atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawRouterKey.Store(r.Header.Get("x-goog-api-key"))
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/models") {
+			_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-decision-1"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"viewKind":"dynamic-table","viewConfidence":0.9,"escalateScore":0.1}`))
+	}))
+	defer srv.Close()
+
+	// 1. Cold start with no router -> ProbeModelProfile (ProviderGeminiDecision) -> UpsertAndActivateRouter.
+	mgr, err := NewModelManager(context.Background(), ModelManagerConfig{
+		AIConfig:   config.AIConfig{Profiles: map[string]engine.ModelProfile{}},
+		HTTPClient: srv.Client(),
+		SessionDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewModelManager empty: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	s1Prof := engine.ModelProfile{
+		Name:      "connect-decision",
+		Provider:  engine.ProviderGeminiDecision,
+		Model:     config.DefaultAutoDecisionModel,
+		APIKeyEnv: "GEMINI_API_KEY",
+		BaseURL:   srv.URL + "/v1beta/models/gemini-decision-1:decide",
+	}
+	secrets := map[string]string{"GEMINI_API_KEY": "AIzaRouterUpsertKey123456"}
+	if err := mgr.ProbeModelProfile(context.Background(), s1Prof, secrets); err != nil {
+		t.Fatalf("ProbeModelProfile(ProviderGeminiDecision) failed: %v", err)
+	}
+	if err := mgr.UpsertAndActivateRouter(s1Prof, secrets); err != nil {
+		t.Fatalf("UpsertAndActivateRouter failed: %v", err)
+	}
+	secrets["GEMINI_API_KEY"] = "mutated-after-upsert"
+
+	rp, rm, rs := mgr.ActiveRouter()
+	if rp != "connect-decision" || rm != config.DefaultAutoDecisionModel || rs != "active" {
+		t.Fatalf("ActiveRouter = (%q, %q, %q), want (connect-decision, %s, active)", rp, rm, rs, config.DefaultAutoDecisionModel)
+	}
+	if _, err := mgr.DecisionRouter().Route(context.Background(), engine.DecisionRequest{Query: "pods"}); err != nil {
+		t.Fatalf("DecisionRouter.Route after UpsertAndActivateRouter: %v", err)
+	}
+	if gotKey, _ := sawRouterKey.Load().(string); gotKey != "AIzaRouterUpsertKey123456" {
+		t.Fatalf("router x-goog-api-key = %q, want AIzaRouterUpsertKey123456", gotKey)
+	}
+
+	// 2. Missing API key on cloud endpoint must fail with ErrMissingAPIKey and keep active router intact.
+	missingKeyProf := engine.ModelProfile{
+		Name:      "cloud-missing",
+		Provider:  engine.ProviderGeminiDecision,
+		Model:     "gemini-decision-1",
+		APIKeyEnv: "UNSET_GEMINI_ROUTER_KEY",
+	}
+	if err := mgr.UpsertAndActivateRouter(missingKeyProf, nil); !errors.Is(err, ErrMissingAPIKey) {
+		t.Fatalf("UpsertAndActivateRouter(missing key) err = %v, want ErrMissingAPIKey", err)
+	}
+	if p, _, _ := mgr.ActiveRouter(); p != "connect-decision" {
+		t.Fatalf("failed UpsertAndActivateRouter overwrote active router: %q", p)
+	}
+
+	// 3. Airgapped ModelManager blocks non-local ProviderGeminiDecision.
+	airMgr, err := NewModelManager(context.Background(), ModelManagerConfig{
+		Airgapped:  true,
+		AIConfig:   config.AIConfig{Profiles: map[string]engine.ModelProfile{}},
+		SessionDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewModelManager airgapped: %v", err)
+	}
+	defer func() { _ = airMgr.Close() }()
+
+	cloudRouter := engine.ModelProfile{
+		Name:      "cloud-s1",
+		Provider:  engine.ProviderGeminiDecision,
+		Model:     "gemini-decision-1",
+		APIKeyEnv: "GEMINI_API_KEY",
+	}
+	if err := airMgr.UpsertAndActivateRouter(cloudRouter, map[string]string{"GEMINI_API_KEY": "AIzaBlockedAirgap12345"}); err == nil || !strings.Contains(err.Error(), "airgapped") {
+		t.Fatalf("airgapped UpsertAndActivateRouter err = %v, want airgapped rejection", err)
+	}
+
+	// 4. Concurrent UpsertAndActivateRouter + ListModels + ActiveRouter + DecisionRouter must be -race clean.
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_ = mgr.ListModels()
+			_, _, _ = mgr.ActiveRouter()
+			_ = mgr.DecisionRouter()
+			if idx%2 == 0 {
+				_ = mgr.UpsertAndActivateRouter(s1Prof, map[string]string{"GEMINI_API_KEY": "AIzaRouterUpsertKey123456"})
+			}
+		}(i)
+	}
+	wg.Wait()
 }

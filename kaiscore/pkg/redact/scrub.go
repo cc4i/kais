@@ -94,20 +94,36 @@ func (r *ExactSecretRing) Add(secret string) {
 	r.secrets = append(r.secrets, trimmed)
 }
 
+func (r *ExactSecretRing) snapshot() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.secrets) == 0 {
+		return nil
+	}
+	snap := make([]string, len(r.secrets))
+	copy(snap, r.secrets)
+	return snap
+}
+
 // Scrub replaces every registered exact secret in text (longest first) with <REDACTED>.
 func (r *ExactSecretRing) Scrub(in string) string {
 	if r == nil || in == "" {
 		return in
 	}
-	r.mu.RLock()
-	if len(r.secrets) == 0 {
-		r.mu.RUnlock()
+	snap := r.snapshot()
+	if len(snap) == 0 {
 		return in
 	}
-	snap := make([]string, len(r.secrets))
-	copy(snap, r.secrets)
-	r.mu.RUnlock()
+	return scrubSnapshot(in, snap)
+}
 
+func scrubSnapshot(in string, snap []string) string {
+	if in == "" || len(snap) == 0 {
+		return in
+	}
 	sort.Slice(snap, func(i, j int) bool { return len(snap[i]) > len(snap[j]) })
 	out := in
 	for _, sec := range snap {
@@ -116,6 +132,44 @@ func (r *ExactSecretRing) Scrub(in string) string {
 		}
 	}
 	return out
+}
+
+type staticSecretStore struct {
+	mu      sync.RWMutex
+	secrets map[string]struct{}
+}
+
+func newStaticSecretStore() *staticSecretStore {
+	return &staticSecretStore{secrets: make(map[string]struct{})}
+}
+
+func (st *staticSecretStore) add(secret string) {
+	if st == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(secret)
+	if len(trimmed) < minExactSecretRingLength {
+		return
+	}
+	st.mu.Lock()
+	st.secrets[trimmed] = struct{}{}
+	st.mu.Unlock()
+}
+
+func (st *staticSecretStore) snapshot() []string {
+	if st == nil {
+		return nil
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	if len(st.secrets) == 0 {
+		return nil
+	}
+	snap := make([]string, 0, len(st.secrets))
+	for sec := range st.secrets {
+		snap = append(snap, sec)
+	}
+	return snap
 }
 
 // StripANSI removes ANSI CSI/OSC escape sequences and unsafe C0/DEL control bytes while
@@ -166,6 +220,7 @@ type Scrubber struct {
 	opts   Options
 	custom []*regexp.Regexp
 	ring   *ExactSecretRing
+	static *staticSecretStore
 }
 
 // NewScrubber compiles optional custom regexes and returns a concurrency-safe Scrubber.
@@ -187,12 +242,35 @@ func NewScrubber(opts Options) (*Scrubber, error) {
 		}
 		compiled = append(compiled, re)
 	}
-	return &Scrubber{opts: opts, custom: compiled, ring: NewExactSecretRing()}, nil
+	return &Scrubber{opts: opts, custom: compiled, ring: NewExactSecretRing(), static: newStaticSecretStore()}, nil
 }
 
 // DefaultScrubber returns a SafeProjection scrubber with default baseline rules.
 func DefaultScrubber() *Scrubber {
-	return &Scrubber{opts: Options{Mode: engine.RedactionSafeProjection}, ring: NewExactSecretRing()}
+	return &Scrubber{
+		opts:   Options{Mode: engine.RedactionSafeProjection},
+		ring:   NewExactSecretRing(),
+		static: newStaticSecretStore(),
+	}
+}
+
+// RegisterStaticSecret records a non-evicting static secret (such as credentials.yaml or APIKeys)
+// so dynamic ExactSecretRing rotations never evict long-lived API keys.
+func (s *Scrubber) RegisterStaticSecret(secret string) {
+	if s == nil || s.static == nil {
+		return
+	}
+	s.static.add(secret)
+}
+
+// RegisterStaticSecrets records every non-empty secret value in secrets in the non-evicting store.
+func (s *Scrubber) RegisterStaticSecrets(secrets map[string]string) {
+	if s == nil || len(secrets) == 0 {
+		return
+	}
+	for _, sec := range secrets {
+		s.RegisterStaticSecret(sec)
+	}
 }
 
 // RegisterExactSecret records a dynamically obtained secret (e.g. rotated OAuth2 Bearer token)
@@ -225,10 +303,18 @@ func (s *Scrubber) WithExactSecretRing(ring *ExactSecretRing) *Scrubber {
 }
 
 func (s *Scrubber) scrubExactSecrets(in string) string {
-	if s == nil || s.ring == nil || in == "" {
+	if s == nil || in == "" {
 		return in
 	}
-	return s.ring.Scrub(in)
+	ringSnap := s.ring.snapshot()
+	staticSnap := s.static.snapshot()
+	if len(ringSnap) == 0 && len(staticSnap) == 0 {
+		return in
+	}
+	combined := make([]string, 0, len(ringSnap)+len(staticSnap))
+	combined = append(combined, ringSnap...)
+	combined = append(combined, staticSnap...)
+	return scrubSnapshot(in, combined)
 }
 
 // ScrubExplicitPatterns scrubs explicit credential signatures (PEM, JWT, cloud/API keys,

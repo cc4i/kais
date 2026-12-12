@@ -37,6 +37,7 @@ type RuntimeConfig struct {
 	LocalExecConfig config.LocalExecConfig
 	Airgapped       bool
 	APIKeys         map[string]string
+	FallbackSecrets map[string]string
 	// ContextManager is the single owner of the active kube context and reader. When set,
 	// Reader and ClusterContext are ignored in favour of the manager's live state.
 	ContextManager      engine.ContextManager
@@ -236,6 +237,9 @@ func presetCapabilityHint(preset string) string {
 }
 
 func airgapCheck(profile engine.ModelProfile) error {
+	if profile.Provider == engine.ProviderVertex {
+		return fmt.Errorf("airgapped: vertex AI profile %q is blocked in airgapped mode", profile.Name)
+	}
 	if profile.Provider == engine.ProviderOpenAICompat && strings.TrimSpace(profile.BaseURL) == "" {
 		return fmt.Errorf("airgapped: profile %q must set an explicit local baseURL", profile.Name)
 	}
@@ -259,6 +263,8 @@ func newRuntime(
 	if cfg.Scrubber == nil {
 		cfg.Scrubber = redact.DefaultScrubber()
 	}
+	cfg.Scrubber.RegisterStaticSecrets(cfg.APIKeys)
+	cfg.Scrubber.RegisterStaticSecrets(cfg.FallbackSecrets)
 	ring := cfg.Scrubber.ExactSecretRing()
 	if ring == nil {
 		ring = redact.NewExactSecretRing()
@@ -288,7 +294,19 @@ func newRuntime(
 		}
 	}
 
-	primaryLLM, err := BuildModel(ctx, profile, resolveProfileAPIKey(profile, cfg.APIKeys), cfg.HTTPClient)
+	gcpAuth := cfg.gcpAuthOverride
+	if gcpAuth == nil {
+		gcpAuth = newGCPAuthProvider(gcpAuthOptions{
+			airgapped:  cfg.Airgapped,
+			httpClient: cfg.HTTPClient,
+			scrubber:   cfg.Scrubber,
+		})
+	} else if gcpAuth.scrubber == nil {
+		gcpAuth.scrubber = cfg.Scrubber
+	}
+
+	primaryKey := resolveProfileAPIKey(profile, cfg.APIKeys, cfg.FallbackSecrets)
+	primaryLLM, err := buildModelWithOptions(ctx, profile, primaryKey, cfg.HTTPClient, cfg.Airgapped, gcpAuth, cfg.Scrubber)
 	if err != nil {
 		return nil, fmt.Errorf("build primary model %q: %w", profile.Name, err)
 	}
@@ -301,7 +319,8 @@ func newRuntime(
 					return nil, fmt.Errorf("fallback: %w", err)
 				}
 			}
-			if fb, fbErr := BuildModel(ctx, fbProf, resolveProfileAPIKey(fbProf, cfg.APIKeys), cfg.HTTPClient); fbErr == nil {
+			fbKey := resolveProfileAPIKey(fbProf, cfg.APIKeys, cfg.FallbackSecrets)
+			if fb, fbErr := buildModelWithOptions(ctx, fbProf, fbKey, cfg.HTTPClient, cfg.Airgapped, gcpAuth, cfg.Scrubber); fbErr == nil {
 				fallbackLLM = fb
 			}
 		}
@@ -332,16 +351,6 @@ func newRuntime(
 		return nil, fmt.Errorf("initialize policy patch toolset: %w", err)
 	}
 
-	gcpAuth := cfg.gcpAuthOverride
-	if gcpAuth == nil {
-		gcpAuth = newGCPAuthProvider(gcpAuthOptions{
-			airgapped:  cfg.Airgapped,
-			httpClient: cfg.HTTPClient,
-			scrubber:   cfg.Scrubber,
-		})
-	} else if gcpAuth.scrubber == nil {
-		gcpAuth.scrubber = cfg.Scrubber
-	}
 	localExecTS, err := newLocalExecToolset(localExecToolsetOptions{
 		cfg:            cfg.LocalExecConfig,
 		gcpCfg:         cfg.MCPConfig.GCP,
@@ -404,7 +413,7 @@ func newRuntime(
 	toolsets = append(toolsets, mcpBuilt.toolsets...)
 
 	var genCfg *genai.GenerateContentConfig
-	if profile.Provider == engine.ProviderGemini {
+	if profile.Provider == engine.ProviderGemini || profile.Provider == engine.ProviderVertex {
 		genCfg = &genai.GenerateContentConfig{
 			ThinkingConfig: &genai.ThinkingConfig{IncludeThoughts: true},
 		}
@@ -814,7 +823,7 @@ func (r *Runtime) ResetOutboundPayload() {
 
 // CheckModels probes every configured model profile in AIConfig for authenticated health and airgap compliance.
 func (r *Runtime) CheckModels(ctx context.Context) ([]engine.ModelHealth, error) {
-	return CheckConfiguredModelsWithKeys(ctx, r.cfg.AIConfig, r.cfg.Airgapped, r.cfg.APIKeys, r.cfg.HTTPClient), nil
+	return CheckConfiguredModelsWithSecrets(ctx, r.cfg.AIConfig, r.cfg.Airgapped, r.cfg.APIKeys, r.cfg.FallbackSecrets, r.cfg.HTTPClient), nil
 }
 
 // ListConfiguredModels returns configured profile metadata and airgap compliance without network probes.
@@ -828,8 +837,11 @@ func ListConfiguredModels(aiCfg config.AIConfig, airgapped bool) []engine.ModelH
 	results := make([]engine.ModelHealth, 0, len(names))
 	for _, name := range names {
 		p := aiCfg.Profiles[name]
+		if strings.TrimSpace(p.Name) == "" {
+			p.Name = name
+		}
 		ep := resolveDefaultEndpoint(p)
-		airOK := !airgapped || isLocalURL(ep)
+		airOK := !airgapped || airgapCheck(p) == nil
 		msg := "configured (not probed)"
 		if !airOK {
 			msg = "blocked by --airgapped policy"
@@ -859,7 +871,19 @@ func resolveDefaultEndpoint(p engine.ModelProfile) string {
 	case engine.ProviderAnthropic:
 		return "https://api.anthropic.com"
 	case engine.ProviderOpenAICompat:
-		return "http://127.0.0.1:11434/v1"
+		return openAICompatDefaultEndpoint(p)
+	case engine.ProviderVertex:
+		loc := strings.ToLower(strings.TrimSpace(p.Location))
+		if loc == "" || loc == "global" {
+			return "https://aiplatform.googleapis.com"
+		}
+		if loc == "us" || loc == "eu" {
+			return fmt.Sprintf("https://aiplatform.%s.rep.googleapis.com", loc)
+		}
+		if !IsValidVertexLocation(loc) {
+			return ""
+		}
+		return fmt.Sprintf("https://%s-aiplatform.googleapis.com", loc)
 	default:
 		return ""
 	}
@@ -867,15 +891,29 @@ func resolveDefaultEndpoint(p engine.ModelProfile) string {
 
 // CheckConfiguredModels inspects all profiles in aiCfg without requiring an initialized ADK Runtime.
 func CheckConfiguredModels(ctx context.Context, aiCfg config.AIConfig, airgapped bool, httpClient *http.Client) []engine.ModelHealth {
-	return CheckConfiguredModelsWithKeys(ctx, aiCfg, airgapped, nil, httpClient)
+	return CheckConfiguredModelsWithSecrets(ctx, aiCfg, airgapped, nil, nil, httpClient)
 }
 
 // CheckConfiguredModelsWithKeys probes all profiles in aiCfg using per-provider header authentication,
 // optional apiKeys overrides, redirect refusal, and dial-time metadata/airgap IP guards.
 func CheckConfiguredModelsWithKeys(ctx context.Context, aiCfg config.AIConfig, airgapped bool, apiKeys map[string]string, httpClient *http.Client) []engine.ModelHealth {
+	return CheckConfiguredModelsWithSecrets(ctx, aiCfg, airgapped, apiKeys, nil, httpClient)
+}
+
+// CheckConfiguredModelsWithSecrets probes all profiles in aiCfg using strict secret precedence
+// (apiKeys > os.Getenv > fallbackSecrets), Vertex AI ADC auth, redirect refusal, and dial-time SSRF/airgap guards.
+func CheckConfiguredModelsWithSecrets(
+	ctx context.Context,
+	aiCfg config.AIConfig,
+	airgapped bool,
+	apiKeys map[string]string,
+	fallbackSecrets map[string]string,
+	httpClient *http.Client,
+) []engine.ModelHealth {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	scrubber := newProbeScrubber(apiKeys, fallbackSecrets)
 	names := make([]string, 0, len(aiCfg.Profiles))
 	for name := range aiCfg.Profiles {
 		names = append(names, name)
@@ -888,29 +926,64 @@ func CheckConfiguredModelsWithKeys(ctx context.Context, aiCfg config.AIConfig, a
 		if strings.TrimSpace(p.Name) == "" {
 			p.Name = name
 		}
-		ep := resolveDefaultEndpoint(p)
-		airOK := !airgapped || isLocalURL(ep)
-		mh := engine.ModelHealth{
-			Profile:          name,
-			Provider:         p.Provider,
-			Model:            p.Model,
-			Endpoint:         sanitizeEndpointURL(ep),
-			AirgappedAllowed: airOK,
-		}
-		if !airOK {
-			mh.Healthy = false
-			mh.Message = "blocked by --airgapped policy"
-			results = append(results, mh)
-			continue
-		}
-		apiKey := resolveProfileAPIKey(p, apiKeys)
-		ok, lat, msg := probeModelProfile(ctx, httpClient, p, apiKey, airgapped)
-		mh.Healthy = ok
-		mh.LatencyMs = lat
-		mh.Message = msg
-		results = append(results, mh)
+		results = append(results, probeConfiguredProfile(ctx, p, airgapped, apiKeys, fallbackSecrets, httpClient, scrubber))
 	}
 	return results
+}
+
+// ProbeModelProfileWithSecrets probes a single ModelProfile with strict secret precedence
+// (apiKeys > os.Getenv > fallbackSecrets), 3s timeout, no redirects, dial-time SSRF/airgap guard, and scrubbed errors.
+func ProbeModelProfileWithSecrets(
+	ctx context.Context,
+	profile engine.ModelProfile,
+	airgapped bool,
+	apiKeys map[string]string,
+	fallbackSecrets map[string]string,
+	httpClient *http.Client,
+) engine.ModelHealth {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	scrubber := newProbeScrubber(apiKeys, fallbackSecrets)
+	return probeConfiguredProfile(ctx, profile, airgapped, apiKeys, fallbackSecrets, httpClient, scrubber)
+}
+
+func newProbeScrubber(apiKeys, fallbackSecrets map[string]string) *redact.Scrubber {
+	scrubber := redact.DefaultScrubber()
+	scrubber.RegisterStaticSecrets(apiKeys)
+	scrubber.RegisterStaticSecrets(fallbackSecrets)
+	return scrubber
+}
+
+func probeConfiguredProfile(
+	ctx context.Context,
+	p engine.ModelProfile,
+	airgapped bool,
+	apiKeys map[string]string,
+	fallbackSecrets map[string]string,
+	httpClient *http.Client,
+	scrubber *redact.Scrubber,
+) engine.ModelHealth {
+	ep := resolveDefaultEndpoint(p)
+	airOK := !airgapped || airgapCheck(p) == nil
+	mh := engine.ModelHealth{
+		Profile:          p.Name,
+		Provider:         p.Provider,
+		Model:            p.Model,
+		Endpoint:         sanitizeEndpointURL(ep),
+		AirgappedAllowed: airOK,
+	}
+	if !airOK {
+		mh.Healthy = false
+		mh.Message = "blocked by --airgapped policy"
+		return mh
+	}
+	apiKey := resolveProfileAPIKey(p, apiKeys, fallbackSecrets)
+	ok, lat, msg := probeModelProfileWithOptions(ctx, httpClient, p, apiKey, airgapped, nil, scrubber)
+	mh.Healthy = ok
+	mh.LatencyMs = lat
+	mh.Message = msg
+	return mh
 }
 
 func buildUserMessage(req engine.DeepAnalysisRequest, scrubber *redact.Scrubber) string {
