@@ -667,6 +667,9 @@ func TestGoReleaserV2SchemaSizeGuardAndCaskSteps(t *testing.T) {
 					InstallSteps string `yaml:"install_steps"`
 				} `yaml:"post"`
 			} `yaml:"hooks"`
+			Zap struct {
+				Trash []string `yaml:"trash"`
+			} `yaml:"zap"`
 		} `yaml:"homebrew_casks"`
 	}
 
@@ -749,6 +752,11 @@ func TestGoReleaserV2SchemaSizeGuardAndCaskSteps(t *testing.T) {
 	} {
 		if !strings.Contains(cask.Hooks.Post.InstallSteps, want) {
 			t.Errorf("homebrew_casks hooks.post.install_steps missing %q:\n%s", want, cask.Hooks.Post.InstallSteps)
+		}
+	}
+	for _, wantTrash := range []string{"~/.config/kais", "~/.local/state/kais"} {
+		if !slices.Contains(cask.Zap.Trash, wantTrash) {
+			t.Errorf("homebrew_casks zap.trash missing %q (omitting zap emits zap :not_required, breaking Homebrew < 7.0.11): %v", wantTrash, cask.Zap.Trash)
 		}
 	}
 

@@ -104,3 +104,7 @@ homebrew_casks:
             run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/kais"]
             run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/kais-cli"]
           end
+    zap:
+      trash:
+        - "~/.config/kais"
+        - "~/.local/state/kais"
