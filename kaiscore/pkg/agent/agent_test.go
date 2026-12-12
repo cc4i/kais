@@ -4695,3 +4695,416 @@ func TestAgentViewSpecSubModeTargetAndScopeParity(t *testing.T) {
 		})
 	}
 }
+
+func TestFallbackSecretsPrecedenceAndZeroSubprocessOrMCPLeakage(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("CUSTOM_FALLBACK_ENV", "")
+
+	var mu sync.Mutex
+	seenHeaders := make(map[string]string)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenHeaders[r.URL.Path] = strings.Join([]string{
+			r.Header.Get("x-goog-api-key"),
+			r.Header.Get("x-api-key"),
+			r.Header.Get("Authorization"),
+		}, "|")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	fallback := map[string]string{
+		"GEMINI_API_KEY":      "fb-gemini-secret-1234",
+		"ANTHROPIC_API_KEY":   "fb-anth-secret-5678",
+		"OPENAI_API_KEY":      "fb-openai-secret-9012",
+		"CUSTOM_FALLBACK_ENV": "fb-custom-secret-3456",
+	}
+
+	// 1. FallbackSecrets used when APIKeys and os.Getenv are unset.
+	mhFB := agent.ProbeModelProfileWithSecrets(
+		context.Background(),
+		engine.ModelProfile{Name: "p-fb", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", APIKeyEnv: "ANTHROPIC_API_KEY", BaseURL: srv.URL + "/fb"},
+		false, nil, fallback, srv.Client(),
+	)
+	if !mhFB.Healthy {
+		t.Fatalf("ProbeModelProfileWithSecrets(FallbackSecrets) unhealthy: %+v", mhFB)
+	}
+
+	// 2. os.Getenv strictly beats FallbackSecrets.
+	t.Setenv("OPENAI_API_KEY", "env-openai-secret-1111")
+	mhEnv := agent.ProbeModelProfileWithSecrets(
+		context.Background(),
+		engine.ModelProfile{Name: "p-env", Provider: engine.ProviderOpenAICompat, Model: "gpt-5.4", APIKeyEnv: "OPENAI_API_KEY", BaseURL: srv.URL + "/env"},
+		false, nil, fallback, srv.Client(),
+	)
+	if !mhEnv.Healthy {
+		t.Fatalf("ProbeModelProfileWithSecrets(os.Getenv) unhealthy: %+v", mhEnv)
+	}
+
+	// 3. Explicit APIKeys strictly beats os.Getenv and FallbackSecrets.
+	mhOverride := agent.ProbeModelProfileWithSecrets(
+		context.Background(),
+		engine.ModelProfile{Name: "p-ovr", Provider: engine.ProviderOpenAICompat, Model: "gpt-5.4", APIKeyEnv: "OPENAI_API_KEY", BaseURL: srv.URL + "/ovr"},
+		false,
+		map[string]string{"OPENAI_API_KEY": "override-openai-secret-2222"},
+		fallback,
+		srv.Client(),
+	)
+	if !mhOverride.Healthy {
+		t.Fatalf("ProbeModelProfileWithSecrets(APIKeys) unhealthy: %+v", mhOverride)
+	}
+
+	mu.Lock()
+	gotFB := seenHeaders["/fb/v1/models"]
+	gotEnv := seenHeaders["/env/v1/models"]
+	gotOvr := seenHeaders["/ovr/v1/models"]
+	mu.Unlock()
+	if gotFB != "|fb-anth-secret-5678|" {
+		t.Errorf("FallbackSecrets header = %q, want |fb-anth-secret-5678|", gotFB)
+	}
+	if gotEnv != "||Bearer env-openai-secret-1111" {
+		t.Errorf("os.Getenv header = %q, want ||Bearer env-openai-secret-1111", gotEnv)
+	}
+	if gotOvr != "||Bearer override-openai-secret-2222" {
+		t.Errorf("APIKeys override header = %q, want ||Bearer override-openai-secret-2222", gotOvr)
+	}
+
+	// 4. os.Getenv must NEVER be populated via os.Setenv by FallbackSecrets.
+	if v := os.Getenv("CUSTOM_FALLBACK_ENV"); v != "" {
+		t.Fatalf("FallbackSecrets leaked into process env CUSTOM_FALLBACK_ENV=%q", v)
+	}
+
+	// 5. DecisionConfig.FallbackSecrets routes System 1 cleanly without mutating env.
+	decSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-goog-api-key") != "fb-gemini-secret-1234" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"viewKind":"dynamic-table","viewConfidence":0.9,"escalateScore":0.1}`))
+	}))
+	defer decSrv.Close()
+	dr := agent.NewDecisionRouter(agent.DecisionConfig{
+		Profile:         engine.ModelProfile{Name: "s1", Provider: engine.ProviderGeminiDecision, Model: "gemini-decision-1", APIKeyEnv: "GEMINI_API_KEY", BaseURL: decSrv.URL},
+		FallbackSecrets: fallback,
+		HTTPClient:      decSrv.Client(),
+		Scrubber:        redact.DefaultScrubber(),
+	})
+	if _, err := dr.Route(context.Background(), engine.DecisionRequest{Query: "pods"}); err != nil {
+		t.Fatalf("DecisionRouter.Route with FallbackSecrets failed: %v", err)
+	}
+
+	// 6. CheckConfiguredModelsWithSecrets must scrub secret values from errors and honor FallbackSecrets.
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer errSrv.Close()
+	secretVal := "fb-secret-must-never-leak-98765"
+	errRes := agent.CheckConfiguredModelsWithSecrets(context.Background(), config.AIConfig{
+		Profiles: map[string]engine.ModelProfile{
+			"p1": {Name: "p1", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", APIKeyEnv: "CUSTOM_FALLBACK_ENV", BaseURL: errSrv.URL},
+		},
+	}, false, nil, map[string]string{"CUSTOM_FALLBACK_ENV": secretVal}, errSrv.Client())
+	if len(errRes) != 1 || errRes[0].Healthy || strings.Contains(errRes[0].Message, secretVal) {
+		t.Fatalf("CheckConfiguredModelsWithSecrets error = %+v, must fail without leaking secret", errRes)
+	}
+
+	// 7. ProbeHTTPMCPServerWithOptions must NOT read FallbackSecrets (APIKeys/os.Getenv only).
+	var gotMCPAuth string
+	mcpProbeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMCPAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mcpProbeSrv.Close()
+	_ = agent.ProbeHTTPMCPServerWithOptions(context.Background(), config.MCPServerConfig{
+		Name:           "prom",
+		Transport:      config.MCPTransportHTTP,
+		URL:            mcpProbeSrv.URL,
+		BearerTokenEnv: "CUSTOM_FALLBACK_ENV",
+		ReadOnly:       true,
+	}, agent.HTTPMCPProbeOptions{
+		HTTPClient: mcpProbeSrv.Client(),
+		Scrubber:   redact.DefaultScrubber(),
+	})
+	if gotMCPAuth != "" {
+		t.Fatalf("MCP HTTP probe received unexpected Authorization %q from FallbackSecrets", gotMCPAuth)
+	}
+}
+
+func TestBuildProviderProbeSpecVertexGlobalAndRegionalEndpoints(t *testing.T) {
+	dir := t.TempDir()
+	adcPath := filepath.Join(dir, "adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+
+	var (
+		mu       sync.Mutex
+		gotURLs  []string
+		gotAuths []string
+		gotProj  []string
+	)
+	client := &http.Client{
+		Transport: roundTripFuncTest(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "oauth2.googleapis.com" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"ya29.vertex-probe-secret-tok","expires_in":3600}`)),
+				}, nil
+			}
+			mu.Lock()
+			gotURLs = append(gotURLs, req.Method+" "+req.URL.String())
+			gotAuths = append(gotAuths, req.Header.Get("Authorization"))
+			gotProj = append(gotProj, req.Header.Get("X-Goog-User-Project"))
+			mu.Unlock()
+			if strings.Contains(req.URL.Hostname(), "europe-west1") {
+				return &http.Response{
+					StatusCode: http.StatusForbidden,
+					Body:       io.NopCloser(strings.NewReader("denied ya29.vertex-probe-secret-tok")),
+					Header:     make(http.Header),
+				}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}")), Header: make(http.Header)}, nil
+		}),
+	}
+
+	globalProf := engine.ModelProfile{Name: "v-global", Provider: engine.ProviderVertex, Model: "gemini-3.8-flash", Project: "my-gcp-proj", Location: "global"}
+	regionalProf := engine.ModelProfile{Name: "v-regional", Provider: engine.ProviderVertex, Model: "gemini-3.8-flash", Project: "my-gcp-proj", Location: "us-central1"}
+	multiProf := engine.ModelProfile{Name: "v-multi", Provider: engine.ProviderVertex, Model: "gemini-3.8-flash", Project: "my-gcp-proj", Location: "us"}
+	deniedProf := engine.ModelProfile{Name: "v-denied", Provider: engine.ProviderVertex, Model: "gemini-3.8-flash", Project: "my-gcp-proj", Location: "europe-west1"}
+
+	mhG := agent.ProbeModelProfileWithSecrets(context.Background(), globalProf, false, nil, nil, client)
+	mhR := agent.ProbeModelProfileWithSecrets(context.Background(), regionalProf, false, nil, nil, client)
+	mhM := agent.ProbeModelProfileWithSecrets(context.Background(), multiProf, false, nil, nil, client)
+	mhD := agent.ProbeModelProfileWithSecrets(context.Background(), deniedProf, false, nil, nil, client)
+
+	if !mhG.Healthy || !mhR.Healthy || !mhM.Healthy {
+		t.Fatalf("expected healthy global/regional/multi Vertex probes, got global=%+v regional=%+v multi=%+v", mhG, mhR, mhM)
+	}
+	if mhD.Healthy || strings.Contains(mhD.Message, "ya29.vertex-probe-secret-tok") {
+		t.Fatalf("expected denied Vertex probe to fail without token leak, got %+v", mhD)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantURLs := []string{
+		"GET https://aiplatform.googleapis.com/v1beta1/publishers/google/models",
+		"GET https://us-central1-aiplatform.googleapis.com/v1beta1/publishers/google/models",
+		"GET https://aiplatform.us.rep.googleapis.com/v1beta1/publishers/google/models",
+		"GET https://europe-west1-aiplatform.googleapis.com/v1beta1/publishers/google/models",
+	}
+	if !slices.Equal(gotURLs, wantURLs) {
+		t.Errorf("Vertex probe URLs = %v, want %v", gotURLs, wantURLs)
+	}
+	for i, authHdr := range gotAuths {
+		if authHdr != "Bearer ya29.vertex-probe-secret-tok" {
+			t.Errorf("probe[%d] Authorization = %q, want Bearer ya29.vertex-probe-secret-tok", i, authHdr)
+		}
+		if gotProj[i] != "my-gcp-proj" {
+			t.Errorf("probe[%d] X-Goog-User-Project = %q, want my-gcp-proj", i, gotProj[i])
+		}
+	}
+}
+
+func TestProviderVertexBuildModelAndResolveVertexProjectAndADC(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "should-not-be-sent-on-vertex")
+	t.Setenv("GOOGLE_API_KEY", "should-not-be-sent-on-vertex")
+
+	dir := t.TempDir()
+	adcPath := filepath.Join(dir, "adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symADC := filepath.Join(dir, "sym-adc.json")
+	if err := os.Symlink(adcPath, symADC); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ResolveVertexProjectAndADC detects GKE context and fails closed on airgap or symlinked ADC.
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+	if proj, ok := agent.ResolveVertexProjectAndADC(context.Background(), "gke_my-gke-proj_us-central1_prod", false, redact.DefaultScrubber()); !ok || proj != "my-gke-proj" {
+		t.Fatalf("ResolveVertexProjectAndADC(gke) = (%q, %v), want (my-gke-proj, true)", proj, ok)
+	}
+	if _, ok := agent.ResolveVertexProjectAndADC(context.Background(), "gke_my-gke-proj_us-central1_prod", true, redact.DefaultScrubber()); ok {
+		t.Fatalf("ResolveVertexProjectAndADC must return false when airgapped=true")
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", symADC)
+	if _, ok := agent.ResolveVertexProjectAndADC(context.Background(), "gke_my-gke-proj_us-central1_prod", false, redact.DefaultScrubber()); ok {
+		t.Fatalf("ResolveVertexProjectAndADC must reject symlinked ADC")
+	}
+
+	// 2. BuildModel with ProviderVertex constructs BackendVertexAI, APIKey="", and sends Bearer auth.
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+	var (
+		mu         sync.Mutex
+		reqURL     string
+		reqAuth    string
+		reqGoogKey string
+	)
+	client := &http.Client{
+		Transport: roundTripFuncTest(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "oauth2.googleapis.com" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"ya29.vertex-llm-token-42","expires_in":3600}`)),
+				}, nil
+			}
+			mu.Lock()
+			reqURL = req.URL.String()
+			reqAuth = req.Header.Get("Authorization")
+			reqGoogKey = req.Header.Get("x-goog-api-key")
+			mu.Unlock()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"vertex ok"}]},"finishReason":"STOP"}]}`)),
+			}, nil
+		}),
+	}
+
+	llm, err := agent.BuildModel(context.Background(), engine.ModelProfile{
+		Name:     "auto-vertex",
+		Provider: engine.ProviderVertex,
+		Model:    "gemini-3.8-flash",
+		Project:  "my-gke-proj",
+		Location: "global",
+	}, "", client)
+	if err != nil {
+		t.Fatalf("BuildModel(ProviderVertex): %v", err)
+	}
+	var gotResp *adkmodel.LLMResponse
+	for resp, gErr := range llm.GenerateContent(context.Background(), &adkmodel.LLMRequest{
+		Contents: []*genai.Content{genai.NewContentFromText("hello", genai.RoleUser)},
+	}, false) {
+		if gErr != nil {
+			t.Fatalf("Vertex GenerateContent: %v", gErr)
+		}
+		gotResp = resp
+	}
+	if gotResp == nil || gotResp.Content == nil || len(gotResp.Content.Parts) == 0 || gotResp.Content.Parts[0].Text != "vertex ok" {
+		t.Fatalf("unexpected Vertex response: %+v", gotResp)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reqAuth != "Bearer ya29.vertex-llm-token-42" {
+		t.Errorf("Vertex request Authorization = %q, want Bearer ya29.vertex-llm-token-42", reqAuth)
+	}
+	if reqGoogKey != "" {
+		t.Errorf("Vertex request must not send x-goog-api-key, got %q", reqGoogKey)
+	}
+	if !strings.HasPrefix(reqURL, "https://aiplatform.googleapis.com/") || !strings.Contains(reqURL, "projects/my-gke-proj/locations/global/") {
+		t.Errorf("unexpected Vertex request URL = %q", reqURL)
+	}
+	if creds := agent.NewVertexCredentials(false, client, redact.DefaultScrubber()); creds == nil {
+		t.Errorf("NewVertexCredentials returned nil")
+	}
+}
+
+func TestBuildGoogleSearchToolSupportsProviderVertexWithoutAPIKey(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	dir := t.TempDir()
+	adcPath := filepath.Join(dir, "adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+
+	var (
+		mu       sync.Mutex
+		sawTools []string
+	)
+	client := &http.Client{
+		Transport: roundTripFuncTest(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() == "oauth2.googleapis.com" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"ya29.vertex-search-tok","expires_in":3600}`)),
+				}, nil
+			}
+			var body map[string]any
+			_ = json.NewDecoder(req.Body).Decode(&body)
+			mu.Lock()
+			if tools, ok := body["tools"].([]any); ok {
+				for _, tItem := range tools {
+					if tm, ok := tItem.(map[string]any); ok {
+						if decls, ok := tm["functionDeclarations"].([]any); ok {
+							for _, d := range decls {
+								if dm, ok := d.(map[string]any); ok {
+									if name, _ := dm["name"].(string); name != "" {
+										sawTools = append(sawTools, name)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			mu.Unlock()
+			if strings.Contains(req.URL.Path, ":streamGenerateContent") {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+					Body:       io.NopCloser(strings.NewReader("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"vertex search ok\"}]},\"finishReason\":\"STOP\"}]}\n\n")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"vertex search ok"}]},"finishReason":"STOP"}]}`)),
+			}, nil
+		}),
+	}
+
+	rt, err := agent.NewRuntime(context.Background(), agent.RuntimeConfig{
+		AIConfig: config.AIConfig{
+			System2Profile: "auto-vertex",
+			GoogleSearch:   true,
+			Profiles: map[string]engine.ModelProfile{
+				"auto-vertex": {
+					Name:     "auto-vertex",
+					Provider: engine.ProviderVertex,
+					Model:    "gemini-3.8-flash",
+					Project:  "my-gke-proj",
+					Location: "global",
+				},
+			},
+		},
+		MCPConfig:  config.MCPConfig{GCP: config.GCPMCPConfig{Mode: config.GCPMCPModeDisabled}},
+		Reader:     newAgentReader("dev"),
+		SessionDir: filepath.Join(t.TempDir(), "sessions"),
+		HTTPClient: client,
+		Scrubber:   redact.DefaultScrubber(),
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime(ProviderVertex): %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	if _, err := rt.Analyze(context.Background(), engine.DeepAnalysisRequest{
+		Query: "what is the latest kubernetes release?",
+		Workspace: engine.WorkspaceState{
+			ClusterContext: "dev-gke",
+			Namespace:      "default",
+			PolicyMode:     engine.PolicyObserve,
+			SessionID:      "sess-vertex-search",
+		},
+	}, nil); err != nil {
+		t.Fatalf("Analyze(ProviderVertex): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Contains(sawTools, "google_search") {
+		t.Fatalf("expected google_search tool registered on ProviderVertex without APIKey, saw tools=%v", sawTools)
+	}
+}

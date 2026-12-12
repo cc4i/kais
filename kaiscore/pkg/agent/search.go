@@ -30,7 +30,7 @@ func buildGoogleSearchTool(
 	}
 
 	var searchLLM model.LLM
-	if activeProfile.Provider == engine.ProviderGemini && primaryLLM != nil {
+	if (activeProfile.Provider == engine.ProviderGemini || activeProfile.Provider == engine.ProviderVertex) && primaryLLM != nil {
 		searchLLM = primaryLLM
 	} else {
 		names := make([]string, 0, len(cfg.AIConfig.Profiles))
@@ -40,16 +40,26 @@ func buildGoogleSearchTool(
 		sort.Strings(names)
 		for _, name := range names {
 			prof := cfg.AIConfig.Profiles[name]
-			if prof.Provider != engine.ProviderGemini {
-				continue
+			if prof.Name == "" {
+				prof.Name = name
 			}
-			key := resolveProfileAPIKey(prof, cfg.APIKeys)
-			if key == "" {
-				continue
+			switch prof.Provider {
+			case engine.ProviderGemini:
+				key := resolveProfileAPIKey(prof, cfg.APIKeys, cfg.FallbackSecrets)
+				if key == "" {
+					continue
+				}
+				m, err := buildModelWithOptions(ctx, prof, key, cfg.HTTPClient, cfg.Airgapped, cfg.gcpAuthOverride, scrubber)
+				if err == nil {
+					searchLLM = m
+				}
+			case engine.ProviderVertex:
+				m, err := buildModelWithOptions(ctx, prof, "", cfg.HTTPClient, cfg.Airgapped, cfg.gcpAuthOverride, scrubber)
+				if err == nil {
+					searchLLM = m
+				}
 			}
-			m, err := BuildModel(ctx, prof, key, cfg.HTTPClient)
-			if err == nil {
-				searchLLM = m
+			if searchLLM != nil {
 				break
 			}
 		}

@@ -48,6 +48,7 @@ type cliDeps struct {
 	auditPath                     string
 	sessionDir                    string
 	isTTY                         func() bool
+	readPassword                  func() ([]byte, error)
 	stopSignal                    func()
 	rolloutWatchTimeout           time.Duration
 	rolloutPollInterval           time.Duration
@@ -57,6 +58,7 @@ type cliDeps struct {
 	remoteExecutor                engine.RemoteExecutor
 	portForwardManager            engine.PortForwardManager
 	ollamaProbe                   func(context.Context) (string, bool)
+	vertexProbe                   func(ctx context.Context, kubeContext string, airgapped bool, scrubber *redact.Scrubber) (string, bool)
 	httpClient                    *http.Client
 }
 
@@ -159,12 +161,17 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 	}
 
 	buildOrch := func(ctx context.Context, opts buildOptions) (*orchestrator.Orchestrator, func(), error) {
+		fallbackSecrets, credErr := config.LoadCredentials(flags.configDir)
+		if credErr != nil {
+			fallbackSecrets = nil
+		}
+
 		cfg, err := config.Load(config.LoadOptions{
-			ConfigDir:     flags.configDir,
-			Airgapped:     flags.airgapped,
-			ReadOnly:      flags.readOnly,
-			AutoBootstrap: opts.autoBootstrap,
-			OllamaProbe:   deps.ollamaProbe,
+			ConfigDir:       flags.configDir,
+			Airgapped:       flags.airgapped,
+			ReadOnly:        flags.readOnly,
+			AutoBootstrap:   false,
+			FallbackSecrets: fallbackSecrets,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -176,6 +183,10 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		})
 		if err != nil {
 			return nil, nil, err
+		}
+		scrubber.RegisterStaticSecrets(fallbackSecrets)
+		if credErr != nil && deps.stderr != nil {
+			_, _ = fmt.Fprintf(deps.stderr, "warning: credentials.yaml: %s\n", scrubber.ScrubText(redact.SanitizeURLsInText(credErr.Error())))
 		}
 
 		auditPath := deps.auditPath
@@ -221,9 +232,32 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			ac.SetAirgapped(cfg.Airgapped)
 		}
 
+		if opts.autoBootstrap && len(cfg.AI.Profiles) == 0 {
+			var vertexProbe func() (string, bool)
+			if deps.vertexProbe != nil {
+				vertexProbe = func() (string, bool) {
+					return deps.vertexProbe(ctx, ctxName, cfg.Airgapped, scrubber)
+				}
+			}
+			bootCfg, bootErr := config.Load(config.LoadOptions{
+				ConfigDir:       flags.configDir,
+				Airgapped:       flags.airgapped,
+				ReadOnly:        flags.readOnly,
+				AutoBootstrap:   true,
+				FallbackSecrets: fallbackSecrets,
+				OllamaProbe:     deps.ollamaProbe,
+				VertexProbe:     vertexProbe,
+			})
+			if bootErr != nil {
+				cleanup()
+				return nil, nil, bootErr
+			}
+			cfg.AI = bootCfg.AI
+		}
+
 		var s1 engine.DecisionRouter
 		if p, ok := cfg.AI.Profiles[cfg.AI.System1Profile]; ok && p.Provider == engine.ProviderGeminiDecision {
-			s1 = agent.NewDecisionRouter(agent.DecisionConfig{Profile: p, Airgapped: cfg.Airgapped, Scrubber: scrubber})
+			s1 = agent.NewDecisionRouter(agent.DecisionConfig{Profile: p, FallbackSecrets: fallbackSecrets, Airgapped: cfg.Airgapped, HTTPClient: deps.httpClient, Scrubber: scrubber})
 		}
 
 		var sessSvc *agent.JSONLSessionService
@@ -259,6 +293,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 				MCPConfig:           cfg.MCP,
 				LocalExecConfig:     cfg.LocalExec,
 				Airgapped:           cfg.Airgapped,
+				FallbackSecrets:     fallbackSecrets,
 				ContextManager:      mgr,
 				Reader:              reader,
 				PolicyGate:          gate,
@@ -268,6 +303,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 				SessionDir:          sessDir,
 				SessionService:      sessSvc,
 				UserSkillsDir:       userSkills,
+				HTTPClient:          deps.httpClient,
 				RolloutWatchTimeout: deps.rolloutWatchTimeout,
 				RolloutPollInterval: deps.rolloutPollInterval,
 			})
@@ -295,6 +331,16 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			}
 		}
 
+		var orchOllamaProbe func(context.Context) ([]string, error)
+		if deps.ollamaProbe != nil {
+			orchOllamaProbe = func(pCtx context.Context) ([]string, error) {
+				if m, ok := deps.ollamaProbe(pCtx); ok && strings.TrimSpace(m) != "" {
+					return []string{m}, nil
+				}
+				return nil, nil
+			}
+		}
+
 		orch := orchestrator.New(orchestrator.Dependencies{
 			ContextManager:     mgr,
 			Reader:             reader,
@@ -311,6 +357,10 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 			RemoteExecutor:     remoteExec,
 			PortForwardManager: pfMgr,
 			DefaultDebugImage:  cfg.Remote.DefaultDebugImage,
+			ConfigDir:          cfg.ConfigDir,
+			Airgapped:          cfg.Airgapped,
+			FallbackSecrets:    fallbackSecrets,
+			OllamaProbe:        orchOllamaProbe,
 		})
 		return orch, cleanup, nil
 	}
@@ -524,12 +574,27 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		Use:   "models",
 		Short: "Inspect and probe configured System 1 / System 2 AI model profiles",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			fallbackSecrets, credErr := config.LoadCredentials(flags.configDir)
+			if credErr != nil {
+				if deps.stderr != nil {
+					_, _ = fmt.Fprintf(deps.stderr, "warning: credentials.yaml: %s\n", redact.DefaultScrubber().ScrubText(redact.SanitizeURLsInText(credErr.Error())))
+				}
+				fallbackSecrets = nil
+			}
+			var vertexProbe func() (string, bool)
+			if deps.vertexProbe != nil {
+				vertexProbe = func() (string, bool) {
+					return deps.vertexProbe(cmd.Context(), flags.context, flags.airgapped, nil)
+				}
+			}
 			cfg, err := config.Load(config.LoadOptions{
-				ConfigDir:     flags.configDir,
-				Airgapped:     flags.airgapped,
-				ReadOnly:      flags.readOnly,
-				AutoBootstrap: checkFlag,
-				OllamaProbe:   deps.ollamaProbe,
+				ConfigDir:       flags.configDir,
+				Airgapped:       flags.airgapped,
+				ReadOnly:        flags.readOnly,
+				AutoBootstrap:   checkFlag,
+				FallbackSecrets: fallbackSecrets,
+				OllamaProbe:     deps.ollamaProbe,
+				VertexProbe:     vertexProbe,
 			})
 			if err != nil {
 				return err
@@ -540,7 +605,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 				if client == nil {
 					client = &http.Client{Timeout: 3 * time.Second}
 				}
-				results = agent.CheckConfiguredModels(cmd.Context(), cfg.AI, cfg.Airgapped, client)
+				results = agent.CheckConfiguredModelsWithSecrets(cmd.Context(), cfg.AI, cfg.Airgapped, nil, fallbackSecrets, client)
 			} else {
 				results = agent.ListConfiguredModels(cfg.AI, cfg.Airgapped)
 			}
@@ -718,11 +783,62 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 
 	// 13. init
 	var initForce bool
+	var initNonInteractive bool
 	initCmd := &cobra.Command{
 		Use:   "init",
-		Short: "Write a schema-valid starter kais.yaml (0600, env-var references only)",
+		Short: "Interactive Kopilot setup on a TTY, or write a starter kais.yaml under --non-interactive",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if isStdinTTY(deps) && !initNonInteractive {
+				in := deps.stdin
+				if in == nil {
+					in = os.Stdin
+				}
+				out := deps.stdout
+				if out == nil {
+					out = cmd.OutOrStdout()
+				}
+				errOut := deps.stderr
+				if errOut == nil {
+					errOut = cmd.ErrOrStderr()
+				}
+				_, err := config.RunInteractiveInit(cmd.Context(), config.InitOptions{
+					ConfigDir:    flags.configDir,
+					Airgapped:    flags.airgapped,
+					Force:        initForce,
+					Stdin:        in,
+					Stdout:       out,
+					Stderr:       errOut,
+					ReadPassword: deps.readPassword,
+					Probe: func(pCtx context.Context, profile engine.ModelProfile, fb map[string]string) error {
+						h := agent.ProbeModelProfileWithSecrets(pCtx, profile, flags.airgapped, nil, fb, deps.httpClient)
+						if !h.Healthy {
+							return errors.New(h.Message)
+						}
+						return nil
+					},
+					OllamaModels: func(oCtx context.Context) ([]string, error) {
+						if deps.ollamaProbe != nil {
+							if m, ok := deps.ollamaProbe(oCtx); ok && strings.TrimSpace(m) != "" {
+								return []string{m}, nil
+							}
+							return nil, nil
+						}
+						tagsURL, _, ok := config.ResolveOllamaTagsURL()
+						if !ok {
+							return nil, errors.New("invalid or blocked OLLAMA_HOST")
+						}
+						return config.ProbeOllamaModelsURL(oCtx, tagsURL)
+					},
+					VertexProject: func() (string, bool) {
+						if deps.vertexProbe != nil {
+							return deps.vertexProbe(cmd.Context(), flags.context, flags.airgapped, nil)
+						}
+						return "", false
+					},
+				})
+				return err
+			}
 			path, err := config.WriteStarterConfig(flags.configDir, initForce)
 			if err != nil {
 				return err
@@ -736,6 +852,7 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 		},
 	}
 	initCmd.Flags().BoolVar(&initForce, "force", false, "atomically overwrite an existing regular kais.yaml")
+	initCmd.Flags().BoolVar(&initNonInteractive, "non-interactive", false, "write starter kais.yaml without interactive TTY prompts")
 
 	// 14. doctor
 	doctorCmd := &cobra.Command{
@@ -750,12 +867,18 @@ func newRootCmd(deps cliDeps) *cobra.Command {
 					return r, err
 				}
 			}
+			fallbackSecrets, credErr := config.LoadCredentials(flags.configDir)
+			if credErr != nil {
+				fallbackSecrets = nil
+			}
 			rep := doctor.Run(cmd.Context(), doctor.Options{
 				ConfigDir:             flags.configDir,
 				Kubeconfig:            flags.kubeconfig,
 				Context:               flags.context,
 				Airgapped:             flags.airgapped,
 				ReadOnly:              flags.readOnly,
+				FallbackSecrets:       fallbackSecrets,
+				CredentialsErr:        credErr,
 				ContextManagerFactory: deps.contextManagerFactory,
 				ReaderFactory:         readerFn,
 				OllamaProbe:           deps.ollamaProbe,
@@ -1540,15 +1663,7 @@ func isStdinTTY(deps cliDeps) bool {
 	if deps.isTTY != nil {
 		return deps.isTTY()
 	}
-	f, ok := deps.stdin.(*os.File)
-	if !ok || f == nil {
-		return false
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return (info.Mode() & os.ModeCharDevice) != 0
+	return config.IsTerminalReader(deps.stdin)
 }
 
 type promptLineResult struct {

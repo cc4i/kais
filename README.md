@@ -62,9 +62,13 @@ kais-cli health           # Run all 17 deterministic cluster analyzers (0 LLM to
 kais-cli dash sre         # Open the SRE incident & upgrade readiness cockpit
 ```
 
-### 3. Unlock `Kopilot` AI Triage (Optional)
+### 3. Unlock `Kopilot` AI Triage (Optional — 0s Auto-Bootstrap or ~10s `:connect`)
 
-Export an API key (or point at local Ollama) and add `~/.config/kais/kais.yaml` — see [Configure](#configure) below. Switch profiles live anytime with `:models` or `:model`.
+`kais` works out of the box with zero `kais.yaml`:
+
+- **Automatic Zero-YAML Bootstrap**: Export `GEMINI_API_KEY` (`GOOGLE_API_KEY`), `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`, run local Ollama (`127.0.0.1:11434` or validated `OLLAMA_HOST`), or authenticate GKE/GCP ADC (`gcloud auth application-default login`). `kais` registers all detected providers automatically in deterministic priority order (`auto-gemini` → `auto-anthropic` → `auto-openai` → `auto-ollama` → `auto-vertex`).
+- **In-TUI `:connect` (or `i` when unconfigured)**: Launch `kais` and press `i` (or run `:connect` / `:setup` in the palette) to pick a provider or paste an API key, verify connectivity in 3 seconds, save keys to a `0600` `~/.config/kais/credentials.yaml`, and hot-activate Kopilot with zero restart.
+- **Interactive Terminal Setup (`kais init`)**: Run `kais init` (or `kais-cli init`) on a TTY for a 3-step guided setup (`--non-interactive` writes a static starter `kais.yaml`). Run `kais doctor` anytime to verify cluster, credential, and provider readiness, and switch profiles live with `:models` or `:model`.
 
 ---
 
@@ -123,7 +127,7 @@ Tailor every Kubernetes table interactively, keep your existing `k9s/views.yaml`
 | **Workloads & APIs** | `:po` `:deploy` `:svc` `:no` `:ns` `:ev` `:ing` `:sts` `:ds` `:job` `:pvc` `:hpa` `:pdb` `:netpol` `:crd` |
 | **Gateway & DPv2** | `:gtw` `:gc` `:httproute` `:grpcroute` `:refgrant` `:fqdnnp` `:netlog` `:sneg` `:flows` (`:hubble`) |
 | **Cockpits & Diag** | `:dash [sre\|compute\|topo\|net]` `:perf` `:topo` `:diagnose` `:health` `:upgrade-check` |
-| **AI, Safety & Layout** | `:models` `:model` `:policy` `:ctx` `:skills` `:sessions` `:new` `:audit` `:undo` `:split` `:cols` `:sort` `:copy` `:mouse` |
+| **AI, Safety & Layout** | `:connect` (`:setup`) `:models` `:model` `:policy` `:ctx` `:skills` `:sessions` `:new` `:audit` `:undo` `:split` `:cols` `:sort` `:copy` `:mouse` |
 
 ---
 
@@ -166,7 +170,9 @@ kais-cli undo <audit-id> --yes
 
 ## Configure
 
-`kais` reads `~/.config/kais/kais.yaml` (override with `--config <dir>`). Below is a schema-validated starter config supporting Gemini, Claude, and air-gapped local Ollama:
+`kais` reads optional `~/.config/kais/kais.yaml` (override with `--config <dir>`) for profiles and `~/.config/kais/credentials.yaml` (`0600`, symlink-safe) for saved API keys (`APIKeys` override > `os.Getenv` > `credentials.yaml`). If no profiles are declared in `kais.yaml`, `kais` auto-bootstraps all detected ambient providers (`GEMINI_API_KEY`/`GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` → `gpt-5.4`, local Ollama skipping embedding-only models, and Vertex AI ADC).
+
+Run `kais init` (interactive 3-step TTY setup; pass `--non-interactive` for static starter generation) or press `i` / run `:connect` inside the TUI to create both files safely. Below is a schema-validated, secret-free `kais.yaml` covering Gemini, Claude, OpenAI, Vertex AI ADC, and air-gapped local Ollama:
 
 ```yaml
 apiVersion: kais.io/v1alpha1
@@ -185,6 +191,16 @@ ai:
       provider: anthropic
       model: claude-sonnet-5
       apiKeyEnv: ANTHROPIC_API_KEY
+    openai-prod:
+      provider: openai-compat
+      model: gpt-5.4
+      baseURL: https://api.openai.com/v1
+      apiKeyEnv: OPENAI_API_KEY
+    vertex-prod:
+      provider: vertex
+      model: gemini-3.8-flash
+      project: my-gcp-project-id
+      location: global
     local-ollama:
       provider: openai-compat
       model: gemma-4-26b-a4b-it
@@ -192,8 +208,8 @@ ai:
 ```
 
 ### Runtime Modes & Guardrails
-- **Cloud Providers**: Export `GEMINI_API_KEY` or `ANTHROPIC_API_KEY`, then run `kais` or `kais-cli ask`. Switch models live with `:models` or `:model [kopilot|router] <profile|off>`.
-- **Air-Gapped Mode (`kais --airgapped`)**: Enforces local/loopback/RFC1918 endpoints across all declared profiles in `kais.yaml` (keep only local profiles such as `local-ollama` when running with `--airgapped`).
+- **Cloud Providers & Credential Store**: Export `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`, save keys via `:connect` / `kais init` into `0600` `~/.config/kais/credentials.yaml`, or use Vertex AI via `gcloud auth application-default login` (`provider: vertex`). Saved keys are scrubbed everywhere, never leak to subprocesses or MCP servers, and never appear inside `kais.yaml`. Verify health anytime with `kais doctor` or `kais-cli models --check`, and switch models live with `:models` or `:model [kopilot|router] <profile|off>`.
+- **Air-Gapped Mode (`kais --airgapped`)**: Enforces validated loopback/RFC1918/`.local`/`.internal` endpoints (`OLLAMA_HOST` validated against SSRF/metadata IPs) and blocks all cloud providers including `vertex`. Keep only local profiles such as `local-ollama` when running with `--airgapped`.
 - **Policy Modes (`:policy` / `:mode`)**: Defaults to `observe` (strictly read-only). Switch to `propose` for human-approved Dry-Run patches; launch with `--readonly` to lock out all writes for the session.
 - **Mouse Opt-Out**: Mouse drag, pane selection, divider resize, and wheel scrolling are enabled by default; disable anytime via `--mouse=false`, `:mouse off`, or `ui.mouse: false`.
 

@@ -1095,6 +1095,33 @@ type ModelManager interface {
 	Close() error
 }
 
+// ConnectRequest captures user-supplied provider connection inputs for in-TUI :connect and CLI init.
+// APIKey is transient in-memory only and is never serialized to YAML, JSON, or logs.
+type ConnectRequest struct {
+	Provider    string `json:"provider"`
+	ProfileName string `json:"profileName,omitempty"`
+	Model       string `json:"model"`
+	BaseURL     string `json:"baseURL,omitempty"`
+	APIKeyEnv   string `json:"apiKeyEnv,omitempty"`
+	APIKey      string `json:"-" yaml:"-"`
+	Project     string `json:"project,omitempty"`
+	Location    string `json:"location,omitempty"`
+}
+
+// ConnectResult reports the persisted and live-activated outcome of ConnectKopilot.
+type ConnectResult struct {
+	Profile          ModelProfile   `json:"profile"`
+	SavedCredentials bool           `json:"savedCredentials"`
+	SavedConfig      bool           `json:"savedConfig"`
+	Workspace        WorkspaceState `json:"workspace"`
+}
+
+// KopilotUpserter optionally extends ModelManager with live profile probing and hot-activation.
+type KopilotUpserter interface {
+	ProbeModelProfile(ctx context.Context, profile ModelProfile, fallbackSecrets map[string]string) error
+	UpsertAndActivateKopilot(ctx context.Context, profile ModelProfile, fallbackSecrets map[string]string) error
+}
+
 // MaxDiscoveredPaletteResources bounds in-memory server-discovered resources exposed to TUI palette.
 const MaxDiscoveredPaletteResources = 512
 

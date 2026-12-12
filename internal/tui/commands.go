@@ -127,6 +127,7 @@ var commandSpecs = []CommandSpec{
 	{Verb: "dash", Aliases: []string{"dashboard"}, Category: CategoryCockpits, Usage: ":dash [sre|compute|topo|net|accel]", Summary: "Live SRE cockpit", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"sre", "compute", "topo", "net", "accel"}},
 
 	// AI, Policy, Context & Audit (ordered so "mo" completes models -> model -> mode -> mouse)
+	{Verb: "connect", Aliases: []string{"setup"}, Category: CategoryAIAndPolicy, Usage: ":connect", Summary: "Connect AI model/key"},
 	{Verb: "models", Category: CategoryAIAndPolicy, Usage: ":models", Summary: "AI model profiles picker"},
 	{Verb: "model", Category: CategoryAIAndPolicy, Usage: ":model [kopilot|router] <p|off>", Summary: "Switch active Kopilot/Router", TakesArgs: true, ArgKind: ArgModel},
 	{Verb: "policy", Aliases: []string{"mode"}, Category: CategoryAIAndPolicy, Usage: ":policy [observe|propose|auto-safe]", Summary: "Session policy mode", TakesArgs: true, ArgKind: ArgStatic, StaticArgs: []string{"observe", "propose", "auto-safe"}},
@@ -1110,6 +1111,13 @@ func RenderHelpCommands(theme Theme, width, maxLines int) []string {
 		if sp.Category == CategoryAIAndPolicy {
 			name := sp.Verb
 			switch sp.Verb {
+			case "connect":
+				name = "connect / setup"
+			case "model":
+				continue
+			case "models":
+				appendEntry("models / model", "Pick or switch AI model")
+				continue
 			case "policy":
 				name = "policy / mode"
 			case "new":

@@ -22,6 +22,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/cc4i/kais/internal/tui"
+	"github.com/cc4i/kais/kaiscore/pkg/agent"
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
@@ -2510,4 +2511,179 @@ contexts:
 			t.Fatalf("--no-restore applied state: override=%q\n%s", override, plain)
 		}
 	})
+}
+
+func TestRunTUIVertexAutoBootstrapDetectsGKEContext(t *testing.T) {
+	isolateTUIEnv(t)
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	t.Setenv("CLOUDSDK_CORE_PROJECT", "")
+
+	adcPath := filepath.Join(t.TempDir(), "adc.json")
+	adcJSON := `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","token_uri":"https://oauth2.googleapis.com/token"}`
+	if err := os.WriteFile(adcPath, []byte(adcJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Persist lastContext = gke_my-vertex-proj-1_us-central1_prod while kais.yaml is absent.
+	if err := os.WriteFile(filepath.Join(cfgDir, config.StateFileName), []byte("version: 1\nlastContext: gke_my-vertex-proj-1_us-central1_prod\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var captured *tui.Model
+	cmd := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(tmp, "audit.jsonl"),
+		sessionDir: filepath.Join(tmp, "sessions"),
+		contextManagerFactory: func(_ string, ctxOverride string) (engine.ContextManager, error) {
+			if ctxOverride == "gke_my-vertex-proj-1_us-central1_prod" {
+				return k8s.NewStaticContextManager("gke_my-vertex-proj-1_us-central1_prod",
+					k8s.StaticContext{Name: "kind-local", Cluster: "kind", Reader: newFakeTUIReader()},
+					k8s.StaticContext{Name: "gke_my-vertex-proj-1_us-central1_prod", Cluster: "gke", Reader: newFakeTUIReader()}), nil
+			}
+			return k8s.NewStaticContextManager("kind-local",
+				k8s.StaticContext{Name: "kind-local", Cluster: "kind", Reader: newFakeTUIReader()}), nil
+		},
+		ollamaProbe: func(context.Context) (string, bool) { return "", false },
+		vertexProbe: agent.ResolveVertexProjectAndADC,
+		runProgram: func(model tea.Model) error {
+			captured = model.(*tui.Model)
+			captured, _ = driveModel(t, captured, 160, 40)
+			return nil
+		},
+	})
+	cmd.SetArgs([]string{"--config", cfgDir})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("runTUI vertex auto-bootstrap failed: %v", err)
+	}
+	plain := tui.SanitizeMultiline(captured.View().Content)
+	if !strings.Contains(plain, config.DefaultAutoVertexModel) {
+		t.Fatalf("I5: expected restored GKE context to auto-bootstrap %s in TUI header, got:\n%s", config.DefaultAutoVertexModel, plain)
+	}
+	if strings.Contains(plain, "Tier-0 Only") {
+		t.Fatalf("I5: TUI remained Tier-0 Only despite valid restored GKE context + ADC:\n%s", plain)
+	}
+}
+
+func TestUnconfiguredWelcomeCardAndNonInteractiveInitParity(t *testing.T) {
+	isolateTUIEnv(t)
+	t.Setenv("OPENAI_API_KEY", "")
+
+	// 1. --non-interactive preserves static WriteStarterConfig even when isTTY is true.
+	nonIntDir := filepath.Join(t.TempDir(), "non-interactive")
+	var nonIntOut bytes.Buffer
+	cmdNonInt := newRootCmd(tuiDeps{
+		stdout: &nonIntOut,
+		stderr: io.Discard,
+		isTTY:  func() bool { return true },
+	})
+	cmdNonInt.SetArgs([]string{"--config", nonIntDir, "init", "--non-interactive"})
+	if err := cmdNonInt.Execute(); err != nil {
+		t.Fatalf("kais init --non-interactive failed: %v", err)
+	}
+	wantLine := fmt.Sprintf("Wrote %s (0600). Export GEMINI_API_KEY or ANTHROPIC_API_KEY and run 'kais doctor'.", filepath.Join(nonIntDir, "kais.yaml"))
+	if !strings.Contains(nonIntOut.String(), wantLine) {
+		t.Fatalf("--non-interactive stdout = %q, want %q", nonIntOut.String(), wantLine)
+	}
+
+	// 2. TTY init without --non-interactive runs 3-step interactive wizard with ProbeModelProfileWithSecrets.
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk-proj-tui-init-secret-999" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5.4"}]}`))
+	}))
+	defer probeSrv.Close()
+
+	ttyDir := filepath.Join(t.TempDir(), "tty-init")
+	var ttyOut, ttyErr bytes.Buffer
+	cmdTTY := newRootCmd(tuiDeps{
+		stdin:        strings.NewReader("3\n" + probeSrv.URL + "/v1\n\n"),
+		stdout:       &ttyOut,
+		stderr:       &ttyErr,
+		isTTY:        func() bool { return true },
+		readPassword: func() ([]byte, error) { return []byte("sk-proj-tui-init-secret-999"), nil },
+		httpClient:   probeSrv.Client(),
+	})
+	cmdTTY.SetArgs([]string{"--config", ttyDir, "init"})
+	if err := cmdTTY.Execute(); err != nil {
+		t.Fatalf("TTY kais init failed: %v (stderr=%s)", err, ttyErr.String())
+	}
+	creds, err := config.LoadCredentials(ttyDir)
+	if err != nil || creds["OPENAI_API_KEY"] != "sk-proj-tui-init-secret-999" {
+		t.Fatalf("TTY init credentials mismatch: creds=%+v err=%v", creds, err)
+	}
+	if strings.Contains(ttyOut.String(), "sk-proj-tui-init-secret-999") {
+		t.Fatalf("TTY init stdout leaked secret: %s", ttyOut.String())
+	}
+
+	// 3. runTUI loads FallbackSecrets from 0600 credentials.yaml without os.Getenv.
+	var captured *tui.Model
+	cmdTUI := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(t.TempDir(), "audit.jsonl"),
+		sessionDir: filepath.Join(t.TempDir(), "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return k8s.NewStaticContextManager("kind-dev", k8s.StaticContext{Name: "kind-dev", Cluster: "kind", Reader: newFakeTUIReader()}), nil
+		},
+		ollamaProbe: func(context.Context) (string, bool) { return "", false },
+		vertexProbe: agent.ResolveVertexProjectAndADC,
+		runProgram: func(model tea.Model) error {
+			captured = model.(*tui.Model)
+			captured, _ = driveModel(t, captured, 160, 40)
+			return nil
+		},
+	})
+	cmdTUI.SetArgs([]string{"--config", ttyDir})
+	if err := cmdTUI.Execute(); err != nil {
+		t.Fatalf("runTUI with FallbackSecrets failed: %v", err)
+	}
+	if plain := tui.SanitizeMultiline(captured.View().Content); !strings.Contains(plain, config.DefaultAutoOpenAIModel) {
+		t.Fatalf("expected FallbackSecrets profile %s active in TUI, got:\n%s", config.DefaultAutoOpenAIModel, plain)
+	}
+
+	// 4. Corrupt/permissive credentials.yaml degrades cleanly with startup warning in runTUI.
+	badCredDir := filepath.Join(t.TempDir(), "bad-creds")
+	if err := os.MkdirAll(badCredDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badCredDir, config.CredentialsFileName), []byte("OPENAI_API_KEY: bad-perm-secret-123\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var badCaptured *tui.Model
+	cmdBad := newRootCmd(tuiDeps{
+		stdout:     io.Discard,
+		stderr:     io.Discard,
+		auditPath:  filepath.Join(t.TempDir(), "audit.jsonl"),
+		sessionDir: filepath.Join(t.TempDir(), "sessions"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return k8s.NewStaticContextManager("kind-dev", k8s.StaticContext{Name: "kind-dev", Cluster: "kind", Reader: newFakeTUIReader()}), nil
+		},
+		ollamaProbe: func(context.Context) (string, bool) { return "", false },
+		vertexProbe: agent.ResolveVertexProjectAndADC,
+		runProgram: func(model tea.Model) error {
+			badCaptured = model.(*tui.Model)
+			badCaptured, _ = driveModel(t, badCaptured, 160, 40)
+			return nil
+		},
+	})
+	cmdBad.SetArgs([]string{"--config", badCredDir})
+	if err := cmdBad.Execute(); err != nil {
+		t.Fatalf("runTUI must degrade gracefully on wide credentials.yaml, got err=%v", err)
+	}
+	if plain := tui.SanitizeMultiline(badCaptured.View().Content); !strings.Contains(plain, "credentials.yaml") {
+		t.Fatalf("expected startup notice about credentials.yaml, got:\n%s", plain)
+	}
 }

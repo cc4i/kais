@@ -510,6 +510,14 @@ func (m *Model) handleLocalWorkspaceCommand(norm string) (bool, tea.Model, tea.C
 		next, cmd := m.handleCopyCommand(fields[1:])
 		return true, next, cmd
 
+	case "connect", "setup":
+		if len(fields) > 1 {
+			m.statusMsg = "Usage: :connect"
+			return true, m, nil
+		}
+		next, cmd := m.openConnectOverlay()
+		return true, next, cmd
+
 	default:
 		return false, m, nil
 	}

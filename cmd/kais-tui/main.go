@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/cc4i/kais/kaiscore/pkg/agent"
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/k8s"
@@ -48,6 +49,7 @@ func main() {
 		contextManagerFactory:            newLocalContextManager,
 		contextManagerWithOptionsFactory: newLocalContextManagerWithOptions,
 		ollamaProbe:                      config.DefaultOllamaProbe,
+		vertexProbe:                      agent.ResolveVertexProjectAndADC,
 	}, nil); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

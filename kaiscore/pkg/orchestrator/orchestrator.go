@@ -7,10 +7,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
@@ -21,7 +26,10 @@ import (
 	"github.com/cc4i/kais/kaiscore/pkg/signals"
 )
 
-const tier0Mode = "tier0-local"
+const (
+	tier0Mode           = "tier0-local"
+	connectProbeTimeout = 3 * time.Second
+)
 
 var rePEMCertBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*CERTIFICATE-----(?:.*?-----END [A-Z0-9 ]*CERTIFICATE-----|[\sA-Za-z0-9+/=]*)`)
 
@@ -73,13 +81,18 @@ type Dependencies struct {
 	DefaultDebugImage  string
 	// StateStore, when non-nil, persists session choices (context, namespace, view, policy,
 	// Kopilot/router profiles) for restore on the next TUI launch.
-	StateStore *config.StateStore
+	StateStore      *config.StateStore
+	ConfigDir       string
+	Airgapped       bool
+	FallbackSecrets map[string]string
+	OllamaProbe     func(context.Context) ([]string, error)
 }
 
 // Orchestrator owns the single shared WorkspaceState and unified Action dispatch bus.
 type Orchestrator struct {
 	deps Dependencies
 
+	connectMu              sync.Mutex
 	mu                     sync.RWMutex
 	workspace              engine.WorkspaceState
 	contextEpoch           uint64
@@ -121,6 +134,12 @@ func New(deps Dependencies) *Orchestrator {
 	}
 	if deps.EscalateThreshold <= 0 {
 		deps.EscalateThreshold = 0.60
+	}
+	if len(deps.FallbackSecrets) > 0 {
+		cloned := make(map[string]string, len(deps.FallbackSecrets))
+		maps.Copy(cloned, deps.FallbackSecrets)
+		deps.FallbackSecrets = cloned
+		deps.Scrubber.RegisterStaticSecrets(cloned)
 	}
 	deps.Namespace = normalizeNamespace(deps.Namespace)
 	o := &Orchestrator{
@@ -1700,4 +1719,350 @@ func (o *Orchestrator) modelPersistenceLabel() string {
 		return "Saved for next launch"
 	}
 	return "Session-only"
+}
+
+// ProbeOllamaModels discovers local Ollama chat models (filtering out embedding-only tags).
+func (o *Orchestrator) ProbeOllamaModels(ctx context.Context) ([]string, error) {
+	if o.deps.OllamaProbe != nil {
+		models, err := o.deps.OllamaProbe(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return config.FilterChatOllamaModels(models), nil
+	}
+	tagsURL, _, ok := config.ResolveOllamaTagsURL()
+	if !ok {
+		return nil, errors.New("invalid or blocked OLLAMA_HOST")
+	}
+	return config.ProbeOllamaModelsURL(ctx, tagsURL)
+}
+
+// ConnectKopilot validates, probes (3s), atomically persists credentials.yaml (0600) and
+// secret-free kais.yaml (0600), and hot-activates the Kopilot runtime with full rollback on failure.
+func (o *Orchestrator) ConnectKopilot(ctx context.Context, req engine.ConnectRequest) (engine.ConnectResult, error) {
+	o.connectMu.Lock()
+	defer o.connectMu.Unlock()
+
+	upserter, ok := o.deps.ModelManager.(engine.KopilotUpserter)
+	if !ok || upserter == nil {
+		return engine.ConnectResult{}, errors.New("live Kopilot activation unavailable: ModelManager does not support ConnectKopilot")
+	}
+	if o.isModelSwapBusy() {
+		return engine.ConnectResult{}, errors.New("cannot connect Kopilot model while an AI turn or confirmation is in progress")
+	}
+
+	profile, updates, err := o.normalizeConnectRequest(req)
+	if err != nil {
+		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+	}
+
+	// Register transient API key before probing so probe errors never expose secrets.
+	for _, sec := range updates {
+		o.deps.Scrubber.RegisterStaticSecret(sec)
+	}
+
+	probeSecrets := o.fallbackSecretsSnapshot()
+	maps.Copy(probeSecrets, updates)
+
+	probeCtx, cancel := context.WithTimeout(ctx, connectProbeTimeout)
+	defer cancel()
+	if err := upserter.ProbeModelProfile(probeCtx, profile, probeSecrets); err != nil {
+		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+	}
+
+	cfgDir := strings.TrimSpace(o.deps.ConfigDir)
+	if cfgDir == "" {
+		cfgDir = config.DefaultConfigDir()
+	}
+	if cfgDir == "" {
+		return engine.ConnectResult{}, errors.New("cannot resolve kais configuration directory")
+	}
+
+	credPath := filepath.Join(cfgDir, config.CredentialsFileName)
+	cfgPath := filepath.Join(cfgDir, "kais.yaml")
+	credSnap, err := snapshotRegularFile(credPath)
+	if err != nil {
+		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+	}
+	cfgSnap, err := snapshotRegularFile(cfgPath)
+	if err != nil {
+		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+	}
+
+	if len(updates) > 0 {
+		if err := config.SaveCredentials(cfgDir, updates); err != nil {
+			return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+		}
+	}
+
+	if err := config.UpsertProfile(cfgDir, profile, true); err != nil {
+		if len(updates) > 0 {
+			_ = restoreFileSnapshot(credSnap)
+		}
+		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+	}
+
+	if err := upserter.UpsertAndActivateKopilot(ctx, profile, probeSecrets); err != nil {
+		if len(updates) > 0 {
+			_ = restoreFileSnapshot(credSnap)
+		}
+		_ = restoreFileSnapshot(cfgSnap)
+		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+	}
+
+	if len(updates) > 0 {
+		o.mu.Lock()
+		if o.deps.FallbackSecrets == nil {
+			o.deps.FallbackSecrets = make(map[string]string, len(updates))
+		}
+		maps.Copy(o.deps.FallbackSecrets, updates)
+		o.mu.Unlock()
+	}
+
+	afterProf, afterModel, _ := o.deps.ModelManager.ActiveKopilot()
+	if strings.TrimSpace(afterProf) == "" {
+		afterProf = profile.Name
+	}
+	if strings.TrimSpace(afterModel) == "" {
+		afterModel = profile.Model
+	}
+	o.mu.Lock()
+	o.workspace.ActiveKopilotProfile = afterProf
+	o.workspace.ActiveKopilotModel = afterModel
+	o.workspace.LastPayload = ""
+	o.workspace.SessionID = ""
+	o.mu.Unlock()
+
+	o.resetAgentOutbound()
+	_ = o.deps.StateStore.SetKopilotProfile(afterProf)
+
+	return engine.ConnectResult{
+		Profile:          profile,
+		SavedCredentials: len(updates) > 0,
+		SavedConfig:      true,
+		Workspace:        o.Workspace(),
+	}, nil
+}
+
+func (o *Orchestrator) normalizeConnectRequest(req engine.ConnectRequest) (engine.ModelProfile, map[string]string, error) {
+	provider := strings.TrimSpace(req.Provider)
+	apiKey := strings.TrimSpace(req.APIKey)
+	if provider == "" && apiKey != "" {
+		if detectedProv, _, _, _, ok := config.DetectAPIKeyProvider(apiKey); ok {
+			provider = detectedProv
+		}
+	}
+	if !engine.ValidProvider(provider) {
+		return engine.ModelProfile{}, nil, fmt.Errorf("unsupported AI provider %q", req.Provider)
+	}
+
+	model := strings.TrimSpace(req.Model)
+	baseURL := strings.TrimSpace(req.BaseURL)
+	apiKeyEnv := strings.TrimSpace(req.APIKeyEnv)
+	project := strings.TrimSpace(req.Project)
+	location := strings.TrimSpace(req.Location)
+
+	switch provider {
+	case engine.ProviderGemini, engine.ProviderGeminiDecision:
+		if o.deps.Airgapped {
+			return engine.ModelProfile{}, nil, &config.AirgappedViolationError{
+				Profile:  provider,
+				Endpoint: baseURL,
+				Reason:   "cloud AI providers are blocked in --airgapped mode",
+			}
+		}
+		if model == "" {
+			model = config.DefaultAutoGeminiModel
+		}
+		if apiKeyEnv == "" {
+			apiKeyEnv = "GEMINI_API_KEY" //nolint:gosec // env var name only, no credential value
+		}
+	case engine.ProviderAnthropic:
+		if o.deps.Airgapped {
+			return engine.ModelProfile{}, nil, &config.AirgappedViolationError{
+				Profile:  provider,
+				Endpoint: baseURL,
+				Reason:   "cloud AI providers are blocked in --airgapped mode",
+			}
+		}
+		if model == "" {
+			model = config.DefaultAutoAnthropicModel
+		}
+		if apiKeyEnv == "" {
+			apiKeyEnv = "ANTHROPIC_API_KEY" //nolint:gosec // env var name only, no credential value
+		}
+	case engine.ProviderOpenAICompat:
+		if baseURL == "" {
+			if apiKey == "" && apiKeyEnv == "" {
+				if _, resolvedBase, ok := config.ResolveOllamaTagsURL(); ok && resolvedBase != "" {
+					baseURL = resolvedBase
+				} else {
+					baseURL = config.DefaultOllamaBaseURL
+				}
+			} else {
+				baseURL = config.DefaultOpenAIBaseURL
+			}
+		}
+		u, err := url.Parse(baseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Hostname() == "" {
+			return engine.ModelProfile{}, nil, errors.New("invalid OpenAI-compatible baseURL")
+		}
+		if config.IsCloudMetadataHost(u.Hostname()) {
+			return engine.ModelProfile{}, nil, &config.AirgappedViolationError{
+				Profile:  provider,
+				Endpoint: redact.SanitizeURLsInText(baseURL),
+				Reason:   "cloud metadata host is blocked",
+			}
+		}
+		if o.deps.Airgapped && !config.IsAllowedAirgappedHost(u.Hostname()) {
+			return engine.ModelProfile{}, nil, &config.AirgappedViolationError{
+				Profile:  provider,
+				Endpoint: redact.SanitizeURLsInText(baseURL),
+				Reason:   "non-local endpoint is blocked in --airgapped mode",
+			}
+		}
+		if model == "" {
+			model = config.DefaultAutoOpenAIModel
+		}
+		if apiKey != "" && apiKeyEnv == "" {
+			apiKeyEnv = "OPENAI_API_KEY" //nolint:gosec // env var name only, no credential value
+		}
+	case engine.ProviderVertex:
+		if o.deps.Airgapped {
+			return engine.ModelProfile{}, nil, &config.AirgappedViolationError{
+				Profile:  provider,
+				Endpoint: baseURL,
+				Reason:   "vertex AI provider is blocked in --airgapped mode",
+			}
+		}
+		if !config.IsValidGCPProjectID(project) {
+			return engine.ModelProfile{}, nil, fmt.Errorf("invalid GCP project ID %q", req.Project)
+		}
+		if location == "" {
+			location = config.DefaultAutoVertexLocation
+		}
+		if model == "" {
+			model = config.DefaultAutoVertexModel
+		}
+		apiKeyEnv = ""
+		apiKey = ""
+	}
+
+	profileName := strings.TrimSpace(req.ProfileName)
+	if profileName == "" {
+		switch provider {
+		case engine.ProviderOpenAICompat:
+			if apiKeyEnv == "" && apiKey == "" {
+				profileName = "connect-ollama"
+			} else {
+				profileName = "connect-openai"
+			}
+		default:
+			profileName = "connect-" + provider
+		}
+	}
+
+	updates := map[string]string{}
+	if apiKey != "" && apiKeyEnv != "" {
+		updates[apiKeyEnv] = apiKey
+	}
+
+	return engine.ModelProfile{
+		Name:      profileName,
+		Provider:  provider,
+		Model:     model,
+		BaseURL:   baseURL,
+		APIKeyEnv: apiKeyEnv,
+		Project:   project,
+		Location:  location,
+	}, updates, nil
+}
+
+func (o *Orchestrator) fallbackSecretsSnapshot() map[string]string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	out := make(map[string]string, len(o.deps.FallbackSecrets))
+	maps.Copy(out, o.deps.FallbackSecrets)
+	return out
+}
+
+func (o *Orchestrator) scrubConnectError(err error) string {
+	if err == nil {
+		return ""
+	}
+	clean := redact.SanitizeURLsInText(err.Error())
+	if o.deps.Scrubber != nil {
+		clean = o.deps.Scrubber.ScrubInlineKV(o.deps.Scrubber.ScrubText(clean))
+	}
+	return clean
+}
+
+type fileSnapshot struct {
+	path    string
+	existed bool
+	mode    os.FileMode
+	data    []byte
+}
+
+func snapshotRegularFile(path string) (fileSnapshot, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return fileSnapshot{path: path, existed: false}, nil
+	}
+	if err != nil {
+		return fileSnapshot{}, fmt.Errorf("inspect %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fileSnapshot{}, fmt.Errorf("refusing to modify symlink or non-regular file %s", path)
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // path validated locally via os.Lstat
+	if err != nil {
+		return fileSnapshot{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	return fileSnapshot{
+		path:    path,
+		existed: true,
+		mode:    info.Mode().Perm(),
+		data:    data,
+	}, nil
+}
+
+func restoreFileSnapshot(snap fileSnapshot) error {
+	if !snap.existed {
+		if err := os.Remove(snap.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	dir := filepath.Dir(snap.path)
+	tmp, err := os.CreateTemp(dir, ".rollback-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	mode := snap.mode
+	if mode == 0 {
+		mode = 0o600
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(snap.data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, snap.path)
 }

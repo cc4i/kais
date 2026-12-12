@@ -21,6 +21,10 @@ const (
 	DefaultLiveRefreshInterval = 5 * time.Second
 	// DefaultWatchDebounce coalesces bursty Informer watch notifications before refreshing.
 	DefaultWatchDebounce = 500 * time.Millisecond
+	// DefaultOllamaProbeTimeout bounds local Ollama tag discovery in OverlayConnect.
+	DefaultOllamaProbeTimeout = 300 * time.Millisecond
+	// DefaultConnectProbeTimeout bounds live provider validation and activation in OverlayConnect.
+	DefaultConnectProbeTimeout = 3 * time.Second
 	// MaxLogRingLines bounds lines retained in the TUI live streaming log ring buffer.
 	MaxLogRingLines = 5000
 	// MaxLogRingBytes bounds total bytes retained in the TUI live streaming log ring buffer (4 MiB).
@@ -121,6 +125,18 @@ type remoteExecPreparedMsg struct {
 	execReq  engine.ExecRequest
 	debugReq engine.DebugRequest
 	err      error
+}
+
+type ollamaTagsLoadedMsg struct {
+	reqID  uint64
+	models []string
+	err    error
+}
+
+type connectProbeDoneMsg struct {
+	reqID  uint64
+	result engine.ConnectResult
+	err    error
 }
 
 func runTier0Cmd(
@@ -501,6 +517,50 @@ func runPrepareRemoteDebugCmd(
 			mode:     RemoteExecModeDebug,
 			debugReq: resolved,
 			err:      err,
+		}
+	}
+}
+
+func probeOllamaModelsCmd(
+	reqCtx context.Context,
+	cancel context.CancelFunc,
+	reqID uint64,
+	conn KopilotConnector,
+) tea.Cmd {
+	return func() tea.Msg {
+		defer cancel()
+		if conn == nil {
+			return ollamaTagsLoadedMsg{reqID: reqID}
+		}
+		models, err := conn.ProbeOllamaModels(reqCtx)
+		return ollamaTagsLoadedMsg{
+			reqID:  reqID,
+			models: models,
+			err:    err,
+		}
+	}
+}
+
+func connectKopilotCmd(
+	reqCtx context.Context,
+	cancel context.CancelFunc,
+	reqID uint64,
+	conn KopilotConnector,
+	req engine.ConnectRequest,
+) tea.Cmd {
+	return func() tea.Msg {
+		defer cancel()
+		if conn == nil {
+			return connectProbeDoneMsg{
+				reqID: reqID,
+				err:   context.Canceled,
+			}
+		}
+		res, err := conn.ConnectKopilot(reqCtx, req)
+		return connectProbeDoneMsg{
+			reqID:  reqID,
+			result: res,
+			err:    err,
 		}
 	}
 }

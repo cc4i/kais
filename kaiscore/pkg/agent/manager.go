@@ -23,6 +23,7 @@ type ModelManagerConfig struct {
 	LocalExecConfig     config.LocalExecConfig
 	Airgapped           bool
 	APIKeys             map[string]string
+	FallbackSecrets     map[string]string
 	ContextManager      engine.ContextManager
 	Reader              engine.ClusterReader
 	PolicyGate          *policy.Gate
@@ -49,6 +50,7 @@ type ModelManager struct {
 	kopilotKeyMissing    bool
 
 	sharedSessSvc       *JSONLSessionService
+	gcpAuth             *gcpAuthProvider
 	baseSkillInfos      []engine.SkillInfo
 	baseStartupWarnings []string
 
@@ -63,6 +65,7 @@ type ModelManager struct {
 
 var (
 	_ engine.ModelManager           = (*ModelManager)(nil)
+	_ engine.KopilotUpserter        = (*ModelManager)(nil)
 	_ engine.SkillCatalogProvider   = (*ModelManager)(nil)
 	_ engine.SessionCatalogProvider = (*ModelManager)(nil)
 )
@@ -73,6 +76,9 @@ var (
 // --airgapped violations fail fast with (nil, err).
 func NewModelManager(ctx context.Context, cfg ModelManagerConfig) (*ModelManager, error) {
 	cloned := cloneManagerConfig(cfg)
+	cloned.Scrubber.RegisterStaticSecrets(cloned.APIKeys)
+	cloned.Scrubber.RegisterStaticSecrets(cloned.FallbackSecrets)
+
 	sessSvc, err := NewJSONLSessionService(cloned.SessionDir, cloned.Scrubber)
 	if err != nil {
 		return nil, fmt.Errorf("create JSONLSessionService: %w", err)
@@ -81,9 +87,15 @@ func NewModelManager(ctx context.Context, cfg ModelManagerConfig) (*ModelManager
 		UserSkillsDir: cloned.UserSkillsDir,
 		Scrubber:      cloned.Scrubber,
 	})
+	gcpAuth := newGCPAuthProvider(gcpAuthOptions{
+		airgapped:  cloned.Airgapped,
+		httpClient: cloned.HTTPClient,
+		scrubber:   cloned.Scrubber,
+	})
 	m := &ModelManager{
 		cfg:                 cloned,
 		sharedSessSvc:       sessSvc,
+		gcpAuth:             gcpAuth,
 		baseSkillInfos:      baseSkills,
 		baseStartupWarnings: baseSkillWarns,
 	}
@@ -95,14 +107,15 @@ func NewModelManager(ctx context.Context, cfg ModelManagerConfig) (*ModelManager
 			if cloned.Airgapped && !isLocalURL(ep) {
 				return nil, fmt.Errorf("airgapped: system1 profile %q endpoint %q is not a local or private address", s1Profile, sanitizeEndpointURL(ep))
 			}
-			apiKey := resolveProfileAPIKey(p, cloned.APIKeys)
+			apiKey := resolveProfileAPIKey(p, cloned.APIKeys, cloned.FallbackSecrets)
 			if apiKey != "" || isLocalURL(ep) {
 				m.activeRouter = NewDecisionRouter(DecisionConfig{
-					Profile:    p,
-					APIKey:     apiKey,
-					Airgapped:  cloned.Airgapped,
-					HTTPClient: cloned.HTTPClient,
-					Scrubber:   cloned.Scrubber,
+					Profile:         p,
+					APIKey:          apiKey,
+					FallbackSecrets: cloned.FallbackSecrets,
+					Airgapped:       cloned.Airgapped,
+					HTTPClient:      cloned.HTTPClient,
+					Scrubber:        cloned.Scrubber,
 				})
 				m.activeRouterProfile = s1Profile
 			}
@@ -130,6 +143,31 @@ func NewModelManager(ctx context.Context, cfg ModelManagerConfig) (*ModelManager
 	return m, nil
 }
 
+func cloneStringMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func mergeStringMaps(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		out[k] = v
+	}
+	return out
+}
+
 func cloneManagerConfig(cfg ModelManagerConfig) ModelManagerConfig {
 	out := cfg
 	if len(cfg.AIConfig.Profiles) > 0 {
@@ -142,41 +180,45 @@ func cloneManagerConfig(cfg ModelManagerConfig) ModelManagerConfig {
 		}
 		out.AIConfig.Profiles = profiles
 	}
-	if len(cfg.APIKeys) > 0 {
-		keys := make(map[string]string, len(cfg.APIKeys))
-		for k, v := range cfg.APIKeys {
-			keys[k] = v
-		}
-		out.APIKeys = keys
-	}
+	out.APIKeys = cloneStringMap(cfg.APIKeys)
+	out.FallbackSecrets = cloneStringMap(cfg.FallbackSecrets)
 	if out.Scrubber == nil {
 		out.Scrubber = redact.DefaultScrubber()
 	}
 	return out
 }
 
-func (m *ModelManager) runtimeConfigForProfile(profileName string) RuntimeConfig {
-	aiCfg := m.cfg.AIConfig
+func runtimeConfigFromSnapshot(cfg ModelManagerConfig, profileName string, sessSvc *JSONLSessionService) RuntimeConfig {
+	aiCfg := cfg.AIConfig
 	aiCfg.System2Profile = profileName
 	return RuntimeConfig{
 		AIConfig:            aiCfg,
-		MCPConfig:           m.cfg.MCPConfig,
-		LocalExecConfig:     m.cfg.LocalExecConfig,
-		Airgapped:           m.cfg.Airgapped,
-		APIKeys:             m.cfg.APIKeys,
-		ContextManager:      m.cfg.ContextManager,
-		Reader:              m.cfg.Reader,
-		PolicyGate:          m.cfg.PolicyGate,
-		Scrubber:            m.cfg.Scrubber,
-		ClusterContext:      m.cfg.ClusterContext,
-		KubeconfigPath:      m.cfg.KubeconfigPath,
-		SessionDir:          m.cfg.SessionDir,
-		SessionService:      m.sharedSessSvc,
-		UserSkillsDir:       m.cfg.UserSkillsDir,
-		HTTPClient:          m.cfg.HTTPClient,
-		RolloutWatchTimeout: m.cfg.RolloutWatchTimeout,
-		RolloutPollInterval: m.cfg.RolloutPollInterval,
+		MCPConfig:           cfg.MCPConfig,
+		LocalExecConfig:     cfg.LocalExecConfig,
+		Airgapped:           cfg.Airgapped,
+		APIKeys:             cfg.APIKeys,
+		FallbackSecrets:     cfg.FallbackSecrets,
+		ContextManager:      cfg.ContextManager,
+		Reader:              cfg.Reader,
+		PolicyGate:          cfg.PolicyGate,
+		Scrubber:            cfg.Scrubber,
+		ClusterContext:      cfg.ClusterContext,
+		KubeconfigPath:      cfg.KubeconfigPath,
+		SessionDir:          cfg.SessionDir,
+		SessionService:      sessSvc,
+		UserSkillsDir:       cfg.UserSkillsDir,
+		HTTPClient:          cfg.HTTPClient,
+		RolloutWatchTimeout: cfg.RolloutWatchTimeout,
+		RolloutPollInterval: cfg.RolloutPollInterval,
 	}
+}
+
+func (m *ModelManager) runtimeConfigForProfile(profileName string) RuntimeConfig {
+	m.mu.RLock()
+	cfgSnap := cloneManagerConfig(m.cfg)
+	sessSvc := m.sharedSessSvc
+	m.mu.RUnlock()
+	return runtimeConfigFromSnapshot(cfgSnap, profileName, sessSvc)
 }
 
 // StartupWarnings returns scrubbed startup warnings for explicit user mcp.servers[] and user skill issues,
@@ -232,29 +274,46 @@ func (m *ModelManager) ListModels() []engine.ModelProfileInfo {
 	hasRT := !m.closed && m.activeRT != nil
 	hasRouter := !m.closed && m.activeRouter != nil
 	closed := m.closed
+	cfgSnap := cloneManagerConfig(m.cfg)
+	gcpAuth := m.gcpAuth
 	m.mu.RUnlock()
 
-	names := make([]string, 0, len(m.cfg.AIConfig.Profiles))
-	for name := range m.cfg.AIConfig.Profiles {
+	names := make([]string, 0, len(cfgSnap.AIConfig.Profiles))
+	for name := range cfgSnap.AIConfig.Profiles {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 
 	out := make([]engine.ModelProfileInfo, 0, len(names)+1)
 	for _, name := range names {
-		p := m.cfg.AIConfig.Profiles[name]
+		p := cfgSnap.AIConfig.Profiles[name]
 		role := engine.ModelRoleKopilot
 		if p.Provider == engine.ProviderGeminiDecision {
 			role = engine.ModelRoleRouter
 		}
 		supported := isSupportedProfileProvider(p.Provider)
 		ep := resolveDefaultEndpoint(p)
-		airOK := m.profileAirgapAllowed(p)
-		hasKey := isLocalURL(ep) || resolveProfileAPIKey(p, m.cfg.APIKeys) != ""
+		airOK := profileAirgapAllowed(cfgSnap.Airgapped, cfgSnap.AIConfig.Profiles, p)
 
 		active := (role == engine.ModelRoleKopilot && hasRT && name == activeKopilot) ||
 			(role == engine.ModelRoleRouter && hasRouter && name == activeRouter)
-		ready := !closed && supported && airOK && hasKey
+
+		var hasCreds bool
+		var notReadyReason string
+		if p.Provider == engine.ProviderVertex {
+			if active {
+				hasCreds = true
+			} else if airOK {
+				hasCreds, notReadyReason = checkVertexLocalReadiness(gcpAuth, p)
+			}
+		} else {
+			hasCreds = isLocalURL(ep) || resolveProfileAPIKey(p, cfgSnap.APIKeys, cfgSnap.FallbackSecrets) != ""
+			if !hasCreds {
+				notReadyReason = fmt.Sprintf("missing key (%s)", profileAPIKeyEnvName(p))
+			}
+		}
+
+		ready := !closed && supported && airOK && hasCreds
 
 		status := "ready"
 		switch {
@@ -266,8 +325,8 @@ func (m *ModelManager) ListModels() []engine.ModelProfileInfo {
 			status = "unsupported provider"
 		case !airOK:
 			status = "blocked (--airgapped)"
-		case !hasKey:
-			status = fmt.Sprintf("missing key (%s)", profileAPIKeyEnvName(p))
+		case !hasCreds:
+			status = notReadyReason
 		}
 
 		out = append(out, engine.ModelProfileInfo{
@@ -300,15 +359,15 @@ func (m *ModelManager) ListModels() []engine.ModelProfileInfo {
 	return out
 }
 
-func (m *ModelManager) profileAirgapAllowed(p engine.ModelProfile) bool {
-	if !m.cfg.Airgapped {
+func profileAirgapAllowed(airgapped bool, profiles map[string]engine.ModelProfile, p engine.ModelProfile) bool {
+	if !airgapped {
 		return true
 	}
 	if err := airgapCheck(p); err != nil {
 		return false
 	}
 	if p.FallbackProfile != "" {
-		if fb, ok := m.cfg.AIConfig.Profiles[p.FallbackProfile]; ok {
+		if fb, ok := profiles[p.FallbackProfile]; ok {
 			if err := airgapCheck(fb); err != nil {
 				return false
 			}
@@ -319,7 +378,7 @@ func (m *ModelManager) profileAirgapAllowed(p engine.ModelProfile) bool {
 
 func isSupportedProfileProvider(provider string) bool {
 	switch provider {
-	case engine.ProviderGemini, engine.ProviderAnthropic, engine.ProviderOpenAICompat, engine.ProviderGeminiDecision:
+	case engine.ProviderGemini, engine.ProviderAnthropic, engine.ProviderOpenAICompat, engine.ProviderGeminiDecision, engine.ProviderVertex:
 		return true
 	default:
 		return false
@@ -407,7 +466,18 @@ func (m *ModelManager) SwitchKopilot(ctx context.Context, profileName string) er
 	if target == "off" {
 		return errors.New("kopilot cannot be turned off (select a configured kopilot profile)")
 	}
-	prof, ok := m.cfg.AIConfig.Profiles[target]
+
+	m.mu.RLock()
+	closed := m.closed
+	inFlight := m.inFlight
+	activeRT := m.activeRT
+	activeProfile := m.activeKopilotProfile
+	hook := m.postBuildHook
+	cfgSnap := cloneManagerConfig(m.cfg)
+	sessSvc := m.sharedSessSvc
+	m.mu.RUnlock()
+
+	prof, ok := cfgSnap.AIConfig.Profiles[target]
 	if !ok {
 		return fmt.Errorf("unknown model profile %q", target)
 	}
@@ -417,14 +487,6 @@ func (m *ModelManager) SwitchKopilot(ctx context.Context, profileName string) er
 	if !isSupportedProfileProvider(prof.Provider) {
 		return fmt.Errorf("unsupported Kopilot provider %q on profile %q", prof.Provider, target)
 	}
-
-	m.mu.RLock()
-	closed := m.closed
-	inFlight := m.inFlight
-	activeRT := m.activeRT
-	activeProfile := m.activeKopilotProfile
-	hook := m.postBuildHook
-	m.mu.RUnlock()
 
 	if closed {
 		return errors.New("model manager is closed")
@@ -436,12 +498,12 @@ func (m *ModelManager) SwitchKopilot(ctx context.Context, profileName string) er
 		return nil
 	}
 
-	if m.cfg.Airgapped {
+	if cfgSnap.Airgapped {
 		if err := airgapCheck(prof); err != nil {
 			return err
 		}
 		if prof.FallbackProfile != "" {
-			if fb, exists := m.cfg.AIConfig.Profiles[prof.FallbackProfile]; exists {
+			if fb, exists := cfgSnap.AIConfig.Profiles[prof.FallbackProfile]; exists {
 				if err := airgapCheck(fb); err != nil {
 					return fmt.Errorf("fallback: %w", err)
 				}
@@ -449,13 +511,15 @@ func (m *ModelManager) SwitchKopilot(ctx context.Context, profileName string) er
 		}
 	}
 
-	ep := resolveDefaultEndpoint(prof)
-	if !isLocalURL(ep) && resolveProfileAPIKey(prof, m.cfg.APIKeys) == "" {
-		return fmt.Errorf("%w: profile %q requires an API key for non-local endpoint %q (set %s or apiKeyEnv in kais.yaml)",
-			ErrMissingAPIKey, target, sanitizeEndpointURL(ep), profileAPIKeyEnvName(prof))
+	if prof.Provider != engine.ProviderVertex {
+		ep := resolveDefaultEndpoint(prof)
+		if !isLocalURL(ep) && resolveProfileAPIKey(prof, cfgSnap.APIKeys, cfgSnap.FallbackSecrets) == "" {
+			return fmt.Errorf("%w: profile %q requires an API key for non-local endpoint %q (set %s or apiKeyEnv in kais.yaml)",
+				ErrMissingAPIKey, target, sanitizeEndpointURL(ep), profileAPIKeyEnvName(prof))
+		}
 	}
 
-	newRT, err := NewRuntime(ctx, m.runtimeConfigForProfile(target))
+	newRT, err := NewRuntime(ctx, runtimeConfigFromSnapshot(cfgSnap, target, sessSvc))
 	if err != nil {
 		return sanitizeAgentError(err)
 	}
@@ -486,6 +550,150 @@ func (m *ModelManager) SwitchKopilot(ctx context.Context, profileName string) er
 	return nil
 }
 
+// ProbeModelProfile validates and probes profile with temporary fallbackSecrets (3s, no redirects,
+// dial-guarded, scrubbed errors) without mutating ModelManager state.
+func (m *ModelManager) ProbeModelProfile(ctx context.Context, profile engine.ModelProfile, fallbackSecrets map[string]string) error {
+	m.mu.RLock()
+	closed := m.closed
+	cfgSnap := cloneManagerConfig(m.cfg)
+	m.mu.RUnlock()
+
+	if closed {
+		return errors.New("model manager is closed")
+	}
+	if strings.TrimSpace(profile.Model) == "" {
+		return errors.New("kopilot model must not be empty")
+	}
+	if !isSupportedProfileProvider(profile.Provider) || profile.Provider == engine.ProviderGeminiDecision {
+		return fmt.Errorf("unsupported Kopilot provider %q", profile.Provider)
+	}
+
+	cfgSnap.Scrubber.RegisterStaticSecrets(fallbackSecrets)
+	mergedFallback := mergeStringMaps(cfgSnap.FallbackSecrets, fallbackSecrets)
+	mh := ProbeModelProfileWithSecrets(ctx, profile, cfgSnap.Airgapped, cfgSnap.APIKeys, mergedFallback, cfgSnap.HTTPClient)
+	if !mh.Healthy {
+		if cfgSnap.Airgapped && !mh.AirgappedAllowed {
+			return fmt.Errorf("airgapped: %s", mh.Message)
+		}
+		return errors.New(scrubTextFull(mh.Message, cfgSnap.Scrubber))
+	}
+	return nil
+}
+
+// UpsertAndActivateKopilot atomically builds a new ADK Runtime for profile (with merged fallbackSecrets),
+// swaps it in under lock, commits the updated AIConfig/FallbackSecrets, and closes the old Runtime.
+// On busy or build failure, the previously active Runtime and config remain completely untouched.
+func (m *ModelManager) UpsertAndActivateKopilot(ctx context.Context, profile engine.ModelProfile, fallbackSecrets map[string]string) error {
+	target := strings.TrimSpace(profile.Name)
+	if target == "" {
+		return errors.New("kopilot profile name must not be empty")
+	}
+	if target == "off" {
+		return errors.New("kopilot profile name cannot be \"off\"")
+	}
+	if profile.Provider == engine.ProviderGeminiDecision {
+		return fmt.Errorf("profile %q is a router profile (cannot activate as Kopilot)", target)
+	}
+	if !isSupportedProfileProvider(profile.Provider) {
+		return fmt.Errorf("unsupported Kopilot provider %q on profile %q", profile.Provider, target)
+	}
+	if strings.TrimSpace(profile.Model) == "" {
+		return fmt.Errorf("kopilot profile %q model must not be empty", target)
+	}
+	profile.Name = target
+	if profile.Provider == engine.ProviderVertex && strings.TrimSpace(profile.Location) == "" {
+		profile.Location = config.DefaultAutoVertexLocation
+	}
+
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+
+	m.mu.RLock()
+	closed := m.closed
+	inFlight := m.inFlight
+	activeRT := m.activeRT
+	hook := m.postBuildHook
+	cfgSnap := cloneManagerConfig(m.cfg)
+	sessSvc := m.sharedSessSvc
+	m.mu.RUnlock()
+
+	if closed {
+		return errors.New("model manager is closed")
+	}
+	if inFlight > 0 || (activeRT != nil && activeRT.IsBusy()) {
+		return errors.New("cannot activate Kopilot model while an AI turn or confirmation is in progress")
+	}
+
+	if cfgSnap.Airgapped {
+		if err := airgapCheck(profile); err != nil {
+			return err
+		}
+		if profile.FallbackProfile != "" {
+			if fb, exists := cfgSnap.AIConfig.Profiles[profile.FallbackProfile]; exists {
+				if err := airgapCheck(fb); err != nil {
+					return fmt.Errorf("fallback: %w", err)
+				}
+			}
+		}
+	}
+
+	cfgSnap.Scrubber.RegisterStaticSecrets(fallbackSecrets)
+	mergedFallback := mergeStringMaps(cfgSnap.FallbackSecrets, fallbackSecrets)
+
+	if profile.Provider != engine.ProviderVertex {
+		ep := resolveDefaultEndpoint(profile)
+		if !isLocalURL(ep) && resolveProfileAPIKey(profile, cfgSnap.APIKeys, mergedFallback) == "" {
+			return fmt.Errorf("%w: profile %q requires an API key for non-local endpoint %q (set %s or apiKeyEnv in kais.yaml)",
+				ErrMissingAPIKey, target, sanitizeEndpointURL(ep), profileAPIKeyEnvName(profile))
+		}
+	}
+
+	if cfgSnap.AIConfig.Profiles == nil {
+		cfgSnap.AIConfig.Profiles = make(map[string]engine.ModelProfile, 1)
+	}
+	cfgSnap.AIConfig.Profiles[target] = profile
+	cfgSnap.AIConfig.DefaultProfile = target
+	cfgSnap.AIConfig.System2Profile = target
+	cfgSnap.FallbackSecrets = mergedFallback
+
+	newRT, err := NewRuntime(ctx, runtimeConfigFromSnapshot(cfgSnap, target, sessSvc))
+	if err != nil {
+		return sanitizeAgentError(err)
+	}
+	if hook != nil {
+		hook(newRT)
+	}
+
+	m.mu.Lock()
+	if m.closed || m.inFlight > 0 || (m.activeRT != nil && m.activeRT.IsBusy()) {
+		isClosed := m.closed
+		m.mu.Unlock()
+		_ = newRT.Close()
+		if isClosed {
+			return errors.New("model manager is closed")
+		}
+		return errors.New("cannot activate Kopilot model while an AI turn or confirmation is in progress")
+	}
+	oldRT := m.activeRT
+	if m.cfg.AIConfig.Profiles == nil {
+		m.cfg.AIConfig.Profiles = make(map[string]engine.ModelProfile, 1)
+	}
+	m.cfg.AIConfig.Profiles[target] = profile
+	m.cfg.AIConfig.DefaultProfile = target
+	m.cfg.AIConfig.System2Profile = target
+	m.cfg.FallbackSecrets = cloneStringMap(mergedFallback)
+	m.activeRT = newRT
+	m.activeKopilotProfile = target
+	m.kopilotKeyMissing = false
+	m.mu.Unlock()
+
+	if oldRT != nil {
+		_ = oldRT.InvalidatePending("kopilot-model-switched")
+		_ = oldRT.Close()
+	}
+	return nil
+}
+
 // SwitchRouter switches System 1 routing to a configured gemini-decision profile or "off".
 // Kopilot Runtime and SessionID remain untouched.
 func (m *ModelManager) SwitchRouter(profileName string) error {
@@ -501,6 +709,7 @@ func (m *ModelManager) SwitchRouter(profileName string) error {
 	closed := m.closed
 	inFlight := m.inFlight
 	activeRT := m.activeRT
+	cfgSnap := cloneManagerConfig(m.cfg)
 	m.mu.RUnlock()
 
 	if closed {
@@ -526,7 +735,7 @@ func (m *ModelManager) SwitchRouter(profileName string) error {
 		return nil
 	}
 
-	prof, ok := m.cfg.AIConfig.Profiles[target]
+	prof, ok := cfgSnap.AIConfig.Profiles[target]
 	if !ok {
 		return fmt.Errorf("unknown router profile %q", target)
 	}
@@ -535,21 +744,22 @@ func (m *ModelManager) SwitchRouter(profileName string) error {
 	}
 
 	ep := resolveDefaultEndpoint(prof)
-	if m.cfg.Airgapped && !isLocalURL(ep) {
+	if cfgSnap.Airgapped && !isLocalURL(ep) {
 		return fmt.Errorf("airgapped: profile %q endpoint %q is not a local or private address", target, sanitizeEndpointURL(ep))
 	}
-	apiKey := resolveProfileAPIKey(prof, m.cfg.APIKeys)
+	apiKey := resolveProfileAPIKey(prof, cfgSnap.APIKeys, cfgSnap.FallbackSecrets)
 	if apiKey == "" && !isLocalURL(ep) {
 		return fmt.Errorf("%w: router profile %q requires an API key for non-local endpoint %q (set %s or apiKeyEnv in kais.yaml)",
 			ErrMissingAPIKey, target, sanitizeEndpointURL(ep), profileAPIKeyEnvName(prof))
 	}
 
 	newRouter := NewDecisionRouter(DecisionConfig{
-		Profile:    prof,
-		APIKey:     apiKey,
-		Airgapped:  m.cfg.Airgapped,
-		HTTPClient: m.cfg.HTTPClient,
-		Scrubber:   m.cfg.Scrubber,
+		Profile:         prof,
+		APIKey:          apiKey,
+		FallbackSecrets: cfgSnap.FallbackSecrets,
+		Airgapped:       cfgSnap.Airgapped,
+		HTTPClient:      cfgSnap.HTTPClient,
+		Scrubber:        cfgSnap.Scrubber,
 	})
 
 	m.mu.Lock()
@@ -651,7 +861,10 @@ func (a *managedDeepAgent) Analyze(ctx context.Context, req engine.DeepAnalysisR
 func (a *managedDeepAgent) CheckModels(ctx context.Context) ([]engine.ModelHealth, error) {
 	rt := a.mgr.currentRT()
 	if rt == nil {
-		return CheckConfiguredModelsWithKeys(ctx, a.mgr.cfg.AIConfig, a.mgr.cfg.Airgapped, a.mgr.cfg.APIKeys, a.mgr.cfg.HTTPClient), nil
+		a.mgr.mu.RLock()
+		cfgSnap := cloneManagerConfig(a.mgr.cfg)
+		a.mgr.mu.RUnlock()
+		return CheckConfiguredModelsWithSecrets(ctx, cfgSnap.AIConfig, cfgSnap.Airgapped, cfgSnap.APIKeys, cfgSnap.FallbackSecrets, cfgSnap.HTTPClient), nil
 	}
 	return rt.CheckModels(ctx)
 }

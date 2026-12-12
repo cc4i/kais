@@ -252,12 +252,13 @@ const (
 	ProviderGemini         = "gemini"
 	ProviderAnthropic      = "anthropic"
 	ProviderOpenAICompat   = "openai-compat"
+	ProviderVertex         = "vertex"
 )
 
 // ValidProvider reports whether provider is a supported kais.yaml AI provider.
 func ValidProvider(provider string) bool {
 	switch provider {
-	case ProviderGeminiDecision, ProviderGemini, ProviderAnthropic, ProviderOpenAICompat:
+	case ProviderGeminiDecision, ProviderGemini, ProviderAnthropic, ProviderOpenAICompat, ProviderVertex:
 		return true
 	default:
 		return false
@@ -267,9 +268,11 @@ func ValidProvider(provider string) bool {
 // ModelProfile configures a named System 1 or System 2 AI model endpoint.
 type ModelProfile struct {
 	Name            string `json:"name" yaml:"name"`
-	Provider        string `json:"provider" yaml:"provider"` // gemini-decision | gemini | anthropic | openai-compat
+	Provider        string `json:"provider" yaml:"provider"` // gemini-decision | gemini | anthropic | openai-compat | vertex
 	Model           string `json:"model" yaml:"model"`
 	BaseURL         string `json:"baseURL,omitempty" yaml:"baseURL,omitempty"`
 	APIKeyEnv       string `json:"apiKeyEnv,omitempty" yaml:"apiKeyEnv,omitempty"`
+	Project         string `json:"project,omitempty" yaml:"project,omitempty"`
+	Location        string `json:"location,omitempty" yaml:"location,omitempty"`
 	FallbackProfile string `json:"fallbackProfile,omitempty" yaml:"fallbackProfile,omitempty"`
 }

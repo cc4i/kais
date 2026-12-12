@@ -31,6 +31,7 @@ var ErrDecisionUnavailable = engine.ErrDecisionUnavailable
 type DecisionConfig struct {
 	Profile           engine.ModelProfile
 	APIKey            string
+	FallbackSecrets   map[string]string
 	Airgapped         bool
 	EscalateThreshold float64
 	HTTPClient        *http.Client
@@ -140,8 +141,8 @@ func (r *DecisionRouter) Route(ctx context.Context, req engine.DecisionRequest) 
 		return nil, unavailable("--airgapped blocks non-local decision endpoint")
 	}
 	apiKey := r.cfg.APIKey
-	if apiKey == "" && r.cfg.Profile.APIKeyEnv != "" {
-		apiKey = os.Getenv(r.cfg.Profile.APIKeyEnv)
+	if apiKey == "" {
+		apiKey = resolveProfileAPIKey(r.cfg.Profile, nil, r.cfg.FallbackSecrets)
 	}
 	if apiKey == "" && !isLocalURL(endpoint) {
 		return nil, unavailable("no API key configured for decision endpoint")
@@ -303,54 +304,97 @@ func sanitizeURLsInErrorText(s string) string {
 	return redact.SanitizeURLsInText(s)
 }
 
-func resolveProfileAPIKey(profile engine.ModelProfile, overrides map[string]string) string {
+func defaultProviderAPIKeyEnvs(provider string) []string {
+	switch provider {
+	case engine.ProviderGemini, engine.ProviderGeminiDecision:
+		return []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}
+	case engine.ProviderAnthropic:
+		return []string{"ANTHROPIC_API_KEY"}
+	case engine.ProviderOpenAICompat:
+		return []string{"OPENAI_API_KEY"}
+	default:
+		return nil
+	}
+}
+
+func resolveProfileAPIKey(profile engine.ModelProfile, overrides, fallbackSecrets map[string]string) string {
+	if profile.Provider == engine.ProviderVertex {
+		return ""
+	}
+	envName := strings.TrimSpace(profile.APIKeyEnv)
+	isGemini := profile.Provider == engine.ProviderGemini || profile.Provider == engine.ProviderGeminiDecision
+
+	// 1. Explicit APIKeys overrides (highest precedence).
 	if overrides != nil {
 		if k := strings.TrimSpace(overrides[profile.Name]); k != "" {
 			return k
 		}
-		if envName := strings.TrimSpace(profile.APIKeyEnv); envName != "" {
+		if envName != "" {
 			if k := strings.TrimSpace(overrides[envName]); k != "" {
 				return k
 			}
-		}
-	}
-	if envName := strings.TrimSpace(profile.APIKeyEnv); envName != "" {
-		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
-			return v
-		}
-		if (profile.Provider == engine.ProviderGemini || profile.Provider == engine.ProviderGeminiDecision) && envName == "GEMINI_API_KEY" {
-			if overrides != nil {
+			if isGemini && envName == "GEMINI_API_KEY" {
 				if k := strings.TrimSpace(overrides["GOOGLE_API_KEY"]); k != "" {
 					return k
 				}
 			}
-			return strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+		} else {
+			for _, cand := range defaultProviderAPIKeyEnvs(profile.Provider) {
+				if k := strings.TrimSpace(overrides[cand]); k != "" {
+					return k
+				}
+			}
 		}
-		return ""
 	}
-	switch profile.Provider {
-	case engine.ProviderGemini, engine.ProviderGeminiDecision:
-		if v := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); v != "" {
+
+	// 2. Live process environment (os.Getenv).
+	if envName != "" {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
 			return v
 		}
-		return strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
-	case engine.ProviderAnthropic:
-		return strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
-	case engine.ProviderOpenAICompat:
-		return strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+		if isGemini && envName == "GEMINI_API_KEY" {
+			if v := strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")); v != "" {
+				return v
+			}
+		}
+	} else {
+		for _, cand := range defaultProviderAPIKeyEnvs(profile.Provider) {
+			if v := strings.TrimSpace(os.Getenv(cand)); v != "" {
+				return v
+			}
+		}
+	}
+
+	// 3. FallbackSecrets from 0600 credentials.yaml (lowest precedence).
+	if fallbackSecrets != nil {
+		if envName != "" {
+			if k := strings.TrimSpace(fallbackSecrets[envName]); k != "" {
+				return k
+			}
+			if isGemini && envName == "GEMINI_API_KEY" {
+				if k := strings.TrimSpace(fallbackSecrets["GOOGLE_API_KEY"]); k != "" {
+					return k
+				}
+			}
+		} else {
+			for _, cand := range defaultProviderAPIKeyEnvs(profile.Provider) {
+				if k := strings.TrimSpace(fallbackSecrets[cand]); k != "" {
+					return k
+				}
+			}
+		}
 	}
 	return ""
 }
 
 const modelProbeTimeout = 3 * time.Second
 
-func cloneModelProbeHTTPClient(base *http.Client, airgapped bool) *http.Client {
+func cloneGuardedHTTPClient(base *http.Client, airgapped bool, timeout time.Duration) *http.Client {
 	var client http.Client
 	if base != nil {
 		client = *base
 	}
-	// Enforce per-profile 3s timeout via context.WithTimeout and refuse ALL 3xx redirects.
-	client.Timeout = 0
+	client.Timeout = timeout
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
@@ -369,6 +413,11 @@ func cloneModelProbeHTTPClient(base *http.Client, airgapped bool) *http.Client {
 		client.Transport = &mcpGuardRoundTripper{base: tr, airgapped: airgapped}
 	}
 	return &client
+}
+
+func cloneModelProbeHTTPClient(base *http.Client, airgapped bool) *http.Client {
+	// Enforce per-profile 3s timeout via context.WithTimeout and refuse ALL 3xx redirects.
+	return cloneGuardedHTTPClient(base, airgapped, 0)
 }
 
 func buildProviderProbeSpec(prof engine.ModelProfile, endpoint, apiKey string) (string, map[string]string, error) {
@@ -448,12 +497,29 @@ func buildProviderProbeSpec(prof engine.ModelProfile, endpoint, apiKey string) (
 		}
 		return baseURL.String(), headers, nil
 
+	case engine.ProviderVertex:
+		switch {
+		case strings.HasSuffix(trimmedPath, "/models"):
+			baseURL.Path = trimmedPath
+		case strings.HasSuffix(trimmedPath, "/v1beta1"), strings.HasSuffix(trimmedPath, "/v1"):
+			baseURL.Path = trimmedPath + "/publishers/google/models"
+		default:
+			baseURL.Path = trimmedPath + "/v1beta1/publishers/google/models"
+		}
+		if apiKey != "" {
+			headers["Authorization"] = "Bearer " + apiKey
+		}
+		if proj := strings.TrimSpace(prof.Project); proj != "" {
+			headers["X-Goog-User-Project"] = proj
+		}
+		return baseURL.String(), headers, nil
+
 	default:
 		return "", nil, fmt.Errorf("unsupported provider %q", prof.Provider)
 	}
 }
 
-func scrubModelProbeError(raw, apiKey string) string {
+func scrubModelProbeError(raw, apiKey string, scrubber *redact.Scrubber) string {
 	out := raw
 	if apiKey != "" {
 		out = strings.ReplaceAll(out, apiKey, redactedValue)
@@ -463,39 +529,80 @@ func scrubModelProbeError(raw, apiKey string) string {
 	if apiKey != "" {
 		secrets = []string{apiKey}
 	}
-	redactor := newMCPSecretRedactor(redact.DefaultScrubber(), secrets)
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
+	redactor := newMCPSecretRedactor(scrubber, secrets)
 	return scrubAndTruncateMCPError(out, redactor)
 }
 
-func probeModelProfile(ctx context.Context, baseClient *http.Client, prof engine.ModelProfile, apiKey string, airgapped bool) (bool, int64, string) {
+func probeModelProfileWithOptions(
+	ctx context.Context,
+	baseClient *http.Client,
+	prof engine.ModelProfile,
+	apiKey string,
+	airgapped bool,
+	gcpAuth *gcpAuthProvider,
+	scrubber *redact.Scrubber,
+) (bool, int64, string) {
+	if scrubber == nil {
+		scrubber = redact.DefaultScrubber()
+	}
 	if !isSupportedProfileProvider(prof.Provider) {
 		return false, 0, fmt.Sprintf("unsupported provider %q", prof.Provider)
+	}
+	if airgapped && prof.Provider == engine.ProviderVertex {
+		return false, 0, "blocked by --airgapped policy"
 	}
 	ep := strings.TrimSpace(resolveDefaultEndpoint(prof))
 	if ep == "" {
 		return false, 0, "no endpoint URL configured"
 	}
 	if err := validateRuntimeHTTPURL(ep, airgapped); err != nil {
-		return false, 0, scrubModelProbeError(err.Error(), apiKey)
-	}
-	if apiKey == "" && !isLocalURL(ep) {
-		return false, 0, fmt.Sprintf("missing %s", profileAPIKeyEnvName(prof))
-	}
-	if hasCRLFNUL(apiKey) {
-		return false, 0, "API key contains CR/LF/NUL characters"
-	}
-
-	probeURL, headers, err := buildProviderProbeSpec(prof, ep, apiKey)
-	if err != nil {
-		return false, 0, scrubModelProbeError(err.Error(), apiKey)
+		return false, 0, scrubModelProbeError(err.Error(), apiKey, scrubber)
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, modelProbeTimeout)
 	defer cancel()
 
+	if prof.Provider == engine.ProviderVertex {
+		if gcpAuth == nil {
+			gcpAuth = newGCPAuthProvider(gcpAuthOptions{
+				airgapped:  airgapped,
+				httpClient: baseClient,
+				scrubber:   scrubber,
+			})
+		}
+		proj, err := resolveVertexProject(probeCtx, prof, gcpAuth)
+		if err != nil {
+			return false, 0, scrubModelProbeError(err.Error(), "", scrubber)
+		}
+		prof.Project = proj
+		if loc := strings.TrimSpace(prof.Location); loc != "" && !IsValidVertexLocation(loc) {
+			return false, 0, fmt.Sprintf("invalid vertex location %q", loc)
+		}
+		tok, err := gcpAuth.BearerToken(probeCtx)
+		if err != nil {
+			return false, 0, scrubModelProbeError(err.Error(), "", scrubber)
+		}
+		apiKey = tok
+	} else {
+		if apiKey == "" && !isLocalURL(ep) {
+			return false, 0, fmt.Sprintf("missing %s", profileAPIKeyEnvName(prof))
+		}
+		if hasCRLFNUL(apiKey) {
+			return false, 0, "API key contains CR/LF/NUL characters"
+		}
+	}
+
+	probeURL, headers, err := buildProviderProbeSpec(prof, ep, apiKey)
+	if err != nil {
+		return false, 0, scrubModelProbeError(err.Error(), apiKey, scrubber)
+	}
+
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
 	if err != nil {
-		return false, 0, scrubModelProbeError(err.Error(), apiKey)
+		return false, 0, scrubModelProbeError(err.Error(), apiKey, scrubber)
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -506,7 +613,7 @@ func probeModelProfile(ctx context.Context, baseClient *http.Client, prof engine
 	resp, err := client.Do(req)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
-		return false, lat, scrubModelProbeError(err.Error(), apiKey)
+		return false, lat, scrubModelProbeError(err.Error(), apiKey, scrubber)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -517,6 +624,9 @@ func probeModelProfile(ctx context.Context, baseClient *http.Client, prof engine
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
 		return false, lat, fmt.Sprintf("HTTP %d (redirect refused)", resp.StatusCode)
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		if prof.Provider == engine.ProviderVertex {
+			return false, lat, fmt.Sprintf("HTTP %d (Vertex AI authentication/IAM failed — run 'gcloud auth application-default login' and verify roles/aiplatform.user)", resp.StatusCode)
+		}
 		return false, lat, fmt.Sprintf("HTTP %d (authentication failed)", resp.StatusCode)
 	case resp.StatusCode == http.StatusTooManyRequests:
 		return false, lat, "HTTP 429 (rate limited)"

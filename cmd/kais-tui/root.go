@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -46,15 +47,19 @@ type remoteLifecycle interface {
 type remoteManagerFactoryFunc func(kubeconfigPath string, cfg config.RemoteConfig, airgapped bool, gate *policy.Gate, scrubber *redact.Scrubber) remoteLifecycle
 
 type tuiDeps struct {
+	stdin                            io.Reader
 	stdout                           io.Writer
 	stderr                           io.Writer
 	auditPath                        string
 	sessionDir                       string
+	isTTY                            func() bool
+	readPassword                     func() ([]byte, error)
 	readerFactory                    readerFactoryFunc
 	contextManagerFactory            contextManagerFactoryFunc
 	contextManagerWithOptionsFactory contextManagerWithOptionsFactoryFunc
 	remoteManagerFactory             remoteManagerFactoryFunc
 	ollamaProbe                      func(context.Context) (string, bool)
+	vertexProbe                      func(ctx context.Context, kubeContext string, airgapped bool, scrubber *redact.Scrubber) (string, bool)
 	httpClient                       *http.Client
 	runProgram                       func(model tea.Model) error
 }
@@ -113,11 +118,54 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 	})
 
 	var initForce bool
+	var initNonInteractive bool
 	initCmd := &cobra.Command{
 		Use:   "init",
-		Short: "Write a schema-valid starter kais.yaml (0600, env-var references only)",
+		Short: "Interactive Kopilot setup on a TTY, or write a starter kais.yaml under --non-interactive",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if isTUIInitTTY(deps) && !initNonInteractive {
+				in := deps.stdin
+				if in == nil {
+					in = os.Stdin
+				}
+				_, err := config.RunInteractiveInit(cmd.Context(), config.InitOptions{
+					ConfigDir:    flags.configDir,
+					Airgapped:    flags.airgapped,
+					Force:        initForce,
+					Stdin:        in,
+					Stdout:       cmd.OutOrStdout(),
+					Stderr:       cmd.ErrOrStderr(),
+					ReadPassword: deps.readPassword,
+					Probe: func(pCtx context.Context, profile engine.ModelProfile, fb map[string]string) error {
+						h := agent.ProbeModelProfileWithSecrets(pCtx, profile, flags.airgapped, nil, fb, deps.httpClient)
+						if !h.Healthy {
+							return errors.New(h.Message)
+						}
+						return nil
+					},
+					OllamaModels: func(oCtx context.Context) ([]string, error) {
+						if deps.ollamaProbe != nil {
+							if m, ok := deps.ollamaProbe(oCtx); ok && strings.TrimSpace(m) != "" {
+								return []string{m}, nil
+							}
+							return nil, nil
+						}
+						tagsURL, _, ok := config.ResolveOllamaTagsURL()
+						if !ok {
+							return nil, errors.New("invalid or blocked OLLAMA_HOST")
+						}
+						return config.ProbeOllamaModelsURL(oCtx, tagsURL)
+					},
+					VertexProject: func() (string, bool) {
+						if deps.vertexProbe != nil {
+							return deps.vertexProbe(cmd.Context(), flags.context, flags.airgapped, nil)
+						}
+						return falseProject()
+					},
+				})
+				return err
+			}
 			path, err := config.WriteStarterConfig(flags.configDir, initForce)
 			if err != nil {
 				return err
@@ -127,6 +175,7 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 		},
 	}
 	initCmd.Flags().BoolVar(&initForce, "force", false, "atomically overwrite an existing regular kais.yaml")
+	initCmd.Flags().BoolVar(&initNonInteractive, "non-interactive", false, "write starter kais.yaml without interactive TTY prompts")
 
 	var doctorFormat string
 	doctorCmd := &cobra.Command{
@@ -144,12 +193,18 @@ func newRootCmd(deps tuiDeps) *cobra.Command {
 					return r, err
 				}
 			}
+			fallbackSecrets, credErr := config.LoadCredentials(flags.configDir)
+			if credErr != nil {
+				fallbackSecrets = nil
+			}
 			rep := doctor.Run(cmd.Context(), doctor.Options{
 				ConfigDir:             flags.configDir,
 				Kubeconfig:            flags.kubeconfig,
 				Context:               flags.context,
 				Airgapped:             flags.airgapped,
 				ReadOnly:              flags.readOnly,
+				FallbackSecrets:       fallbackSecrets,
+				CredentialsErr:        credErr,
 				ContextManagerFactory: deps.contextManagerFactory,
 				ReaderFactory:         readerFn,
 				OllamaProbe:           deps.ollamaProbe,
@@ -212,12 +267,17 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		}
 	}
 
+	fallbackSecrets, credErr := config.LoadCredentials(flags.configDir)
+	if credErr != nil {
+		fallbackSecrets = nil
+	}
+
 	cfg, err := config.Load(config.LoadOptions{
-		ConfigDir:     flags.configDir,
-		Airgapped:     flags.airgapped,
-		ReadOnly:      flags.readOnly,
-		AutoBootstrap: true,
-		OllamaProbe:   deps.ollamaProbe,
+		ConfigDir:       flags.configDir,
+		Airgapped:       flags.airgapped,
+		ReadOnly:        flags.readOnly,
+		AutoBootstrap:   false,
+		FallbackSecrets: fallbackSecrets,
 	})
 	if err != nil {
 		return err
@@ -239,6 +299,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	if err != nil {
 		return err
 	}
+	scrubber.RegisterStaticSecrets(fallbackSecrets)
 
 	auditPath := deps.auditPath
 	if auditPath == "" {
@@ -285,6 +346,29 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		ac.SetAirgapped(cfg.Airgapped)
 	}
 
+	if len(cfg.AI.Profiles) == 0 {
+		var vertexProbe func() (string, bool)
+		if deps.vertexProbe != nil {
+			vertexProbe = func() (string, bool) {
+				return deps.vertexProbe(cmd.Context(), ctxName, cfg.Airgapped, scrubber)
+			}
+		}
+		bootCfg, bootErr := config.Load(config.LoadOptions{
+			ConfigDir:       flags.configDir,
+			Airgapped:       flags.airgapped,
+			ReadOnly:        flags.readOnly,
+			AutoBootstrap:   true,
+			FallbackSecrets: fallbackSecrets,
+			OllamaProbe:     deps.ollamaProbe,
+			VertexProbe:     vertexProbe,
+		})
+		if bootErr != nil {
+			return bootErr
+		}
+		cfg.AI = bootCfg.AI
+		restoredNotices = config.ApplyPersistedConfig(cfg, savedState, flags.readOnly)
+	}
+
 	sessDir := deps.sessionDir
 	if sessDir == "" {
 		sessDir = agent.DefaultSessionDir()
@@ -304,6 +388,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		MCPConfig:       cfg.MCP,
 		LocalExecConfig: cfg.LocalExec,
 		Airgapped:       cfg.Airgapped,
+		FallbackSecrets: fallbackSecrets,
 		ContextManager:  mgr,
 		Reader:          reader,
 		PolicyGate:      gate,
@@ -312,6 +397,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		KubeconfigPath:  flags.kubeconfig,
 		SessionDir:      sessDir,
 		UserSkillsDir:   userSkills,
+		HTTPClient:      deps.httpClient,
 	})
 	if modelMgr != nil {
 		prevCleanup := cleanup
@@ -340,6 +426,9 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 	appendNotice(viewWarns...)
 	appendNotice(stateWarns...)
 	appendNotice(savedCtxNotice)
+	if credErr != nil {
+		appendNotice("credentials.yaml warning: " + scrubber.ScrubText(redact.SanitizeURLsInText(credErr.Error())))
+	}
 
 	restoredWS := config.RestoreWorkspace(savedState, ctxName, config.RestoreOptions{
 		ReadOnly:     flags.readOnly,
@@ -382,6 +471,16 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		s2Label = "unconfigured"
 	}
 
+	var orchOllamaProbe func(context.Context) ([]string, error)
+	if deps.ollamaProbe != nil {
+		orchOllamaProbe = func(pCtx context.Context) ([]string, error) {
+			if m, ok := deps.ollamaProbe(pCtx); ok && strings.TrimSpace(m) != "" {
+				return []string{m}, nil
+			}
+			return nil, nil
+		}
+	}
+
 	orch := orchestrator.New(orchestrator.Dependencies{
 		ContextManager:     mgr,
 		Reader:             reader,
@@ -397,6 +496,10 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		PortForwardManager: pfMgr,
 		DefaultDebugImage:  cfg.Remote.DefaultDebugImage,
 		StateStore:         stateStore,
+		ConfigDir:          cfg.ConfigDir,
+		Airgapped:          cfg.Airgapped,
+		FallbackSecrets:    fallbackSecrets,
+		OllamaProbe:        orchOllamaProbe,
 	})
 
 	initialView := strings.TrimSpace(flags.view)
@@ -478,6 +581,7 @@ func runTUI(cmd *cobra.Command, deps tuiDeps, flags tuiFlags) error {
 		PortForwardManager:    pfMgr,
 		ContextManager:        mgr,
 		DefaultDebugImage:     cfg.Remote.DefaultDebugImage,
+		Airgapped:             cfg.Airgapped,
 	})
 
 	runFn := deps.runProgram
@@ -583,3 +687,16 @@ func missingAPIKeyEnv(p engine.ModelProfile) string {
 		return "API_KEY"
 	}
 }
+
+func isTUIInitTTY(deps tuiDeps) bool {
+	if deps.isTTY != nil {
+		return deps.isTTY()
+	}
+	in := deps.stdin
+	if in == nil {
+		in = os.Stdin
+	}
+	return config.IsTerminalReader(in)
+}
+
+func falseProject() (string, bool) { return "", false }

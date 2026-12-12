@@ -2711,3 +2711,239 @@ func (s *cliStubConfirmAgent) ConfirmPending(ctx context.Context, sessionID stri
 }
 func (s *cliStubConfirmAgent) InvalidatePending(string) bool                        { return false }
 func (s *cliStubConfirmAgent) InvalidatePendingIfStale(string, uint64, string) bool { return false }
+
+func TestUnconfiguredWelcomeCardAndNonInteractiveInitParity(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "nonexistent-kubeconfig.yaml"))
+
+	// 1. --non-interactive preserves exact static WriteStarterConfig output even when isTTY is true.
+	cfgDir := filepath.Join(t.TempDir(), "cli-non-interactive")
+	var out bytes.Buffer
+	cmdNonInt := newRootCmd(cliDeps{
+		stdin:  strings.NewReader(""),
+		stdout: &out,
+		stderr: io.Discard,
+		isTTY:  func() bool { return true },
+	})
+	cmdNonInt.SetArgs([]string{"--config", cfgDir, "init", "--non-interactive"})
+	if err := cmdNonInt.Execute(); err != nil {
+		t.Fatalf("kais-cli init --non-interactive failed: %v", err)
+	}
+	wantLine := fmt.Sprintf("Wrote %s (0600). Export GEMINI_API_KEY or ANTHROPIC_API_KEY and run 'kais doctor'.", filepath.Join(cfgDir, "kais.yaml"))
+	if !strings.Contains(out.String(), wantLine) {
+		t.Fatalf("non-interactive stdout = %q, want %q", out.String(), wantLine)
+	}
+
+	// 2. TTY init without --non-interactive runs interactive wizard, probes, and writes 0600 credentials.yaml + secret-free kais.yaml.
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk-proj-cli-tty-init-999" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5.4"}]}`))
+	}))
+	defer probeSrv.Close()
+
+	ttyDir := filepath.Join(t.TempDir(), "cli-tty-init")
+	var ttyOut, ttyErr bytes.Buffer
+	cmdTTY := newRootCmd(cliDeps{
+		stdin:        strings.NewReader("3\n" + probeSrv.URL + "/v1\n\n"),
+		stdout:       &ttyOut,
+		stderr:       &ttyErr,
+		isTTY:        func() bool { return true },
+		readPassword: func() ([]byte, error) { return []byte("sk-proj-cli-tty-init-999"), nil },
+		httpClient:   probeSrv.Client(),
+	})
+	cmdTTY.SetArgs([]string{"--config", ttyDir, "init"})
+	if err := cmdTTY.Execute(); err != nil {
+		t.Fatalf("TTY kais-cli init failed: %v (stderr=%s)", err, ttyErr.String())
+	}
+	creds, err := config.LoadCredentials(ttyDir)
+	if err != nil || creds["OPENAI_API_KEY"] != "sk-proj-cli-tty-init-999" {
+		t.Fatalf("TTY init credentials mismatch: creds=%+v err=%v", creds, err)
+	}
+	rawKais, err := os.ReadFile(filepath.Join(ttyDir, "kais.yaml"))
+	if err != nil || strings.Contains(string(rawKais), "sk-proj-cli-tty-init-999") {
+		t.Fatalf("kais.yaml invalid or leaked key: err=%v content=%s", err, rawKais)
+	}
+}
+
+func TestModelManagerAndCLIMergeFallbackSecretsAndVertexReadiness(t *testing.T) {
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "nonexistent-kubeconfig.yaml"))
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	t.Setenv("CLOUDSDK_CORE_PROJECT", "")
+
+	// Fake OpenAI endpoint checking FallbackSecrets Authorization header (models + chat/completions).
+	oaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sk-proj-cli-fallback-777" {
+			http.Error(w, "bad key", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/chat/completions") {
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"fallback-secret-ask-ok"},"finish_reason":"stop"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-5.4"}]}`))
+	}))
+	defer oaSrv.Close()
+
+	// Hermetic HTTP client routing oauth2/aiplatform to in-memory responses and localhost to oaSrv.
+	hermeticClient := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: cliRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Hostname() {
+			case "oauth2.googleapis.com":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"ya29.hermetic-cli-vertex-tok","expires_in":3600,"token_type":"Bearer"}`)),
+					Request:    req,
+				}, nil
+			case "aiplatform.googleapis.com":
+				if req.Header.Get("Authorization") != "Bearer ya29.hermetic-cli-vertex-tok" {
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Body:       io.NopCloser(strings.NewReader(`{"error":"missing bearer"}`)),
+						Request:    req,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"models":[]}`)),
+					Request:    req,
+				}, nil
+			default:
+				return oaSrv.Client().Transport.RoundTrip(req)
+			}
+		}),
+	}
+
+	// Valid local ADC file for Vertex readiness.
+	adcPath := filepath.Join(t.TempDir(), "adc.json")
+	adcJSON := `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","token_uri":"https://oauth2.googleapis.com/token"}`
+	if err := os.WriteFile(adcPath, []byte(adcJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "my-cli-vertex-proj-1")
+
+	cfgDir := filepath.Join(t.TempDir(), "cli-fb-vertex")
+	if err := config.SaveCredentials(cfgDir, map[string]string{
+		"OPENAI_API_KEY": "sk-proj-cli-fallback-777",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.UpsertProfile(cfgDir, engine.ModelProfile{
+		Name:      "saved-openai",
+		Provider:  engine.ProviderOpenAICompat,
+		Model:     "gpt-5.4",
+		BaseURL:   oaSrv.URL + "/v1",
+		APIKeyEnv: "OPENAI_API_KEY",
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.UpsertProfile(cfgDir, engine.ModelProfile{
+		Name:     "saved-vertex",
+		Provider: engine.ProviderVertex,
+		Model:    config.DefaultAutoVertexModel,
+		Project:  "my-cli-vertex-proj-1",
+		Location: config.DefaultAutoVertexLocation,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. kais-cli models --check=true probes using FallbackSecrets + Vertex readiness.
+	var modelsOut, modelsErr bytes.Buffer
+	cmdModels := newRootCmd(cliDeps{
+		stdin:      strings.NewReader(""),
+		stdout:     &modelsOut,
+		stderr:     &modelsErr,
+		httpClient: hermeticClient,
+	})
+	cmdModels.SetArgs([]string{"--config", cfgDir, "--format", "json", "models", "--check"})
+	if err := cmdModels.Execute(); err != nil {
+		t.Fatalf("kais-cli models --check failed: %v\n%s", err, modelsErr.String())
+	}
+	var healthList []engine.ModelHealth
+	if err := json.Unmarshal(modelsOut.Bytes(), &healthList); err != nil {
+		t.Fatalf("decode models JSON: %v\n%s", err, modelsOut.String())
+	}
+	byProf := map[string]engine.ModelHealth{}
+	for _, h := range healthList {
+		byProf[h.Profile] = h
+	}
+	if !byProf["saved-openai"].Healthy {
+		t.Fatalf("I4: expected saved-openai healthy via FallbackSecrets, got %+v", byProf["saved-openai"])
+	}
+	if !byProf["saved-vertex"].Healthy {
+		t.Fatalf("I4: expected saved-vertex healthy via ADC, got %+v", byProf["saved-vertex"])
+	}
+
+	// 2. kais-cli ask uses FallbackSecrets from credentials.yaml cleanly without os.Getenv.
+	var askOut, askErr bytes.Buffer
+	cmdAsk := newRootCmd(cliDeps{
+		stdin:      strings.NewReader(""),
+		stdout:     &askOut,
+		stderr:     &askErr,
+		sessionDir: t.TempDir(),
+		auditPath:  filepath.Join(t.TempDir(), "audit.jsonl"),
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return k8s.NewStaticContextManager("gke_my-cli-vertex-proj-1_us-central1_c",
+				k8s.StaticContext{Name: "gke_my-cli-vertex-proj-1_us-central1_c", Cluster: "gke", Reader: newCLIFixture()}), nil
+		},
+		httpClient: hermeticClient,
+	})
+	cmdAsk.SetArgs([]string{"--config", cfgDir, "ask", "check status"})
+	if err := cmdAsk.Execute(); err != nil {
+		t.Fatalf("kais-cli ask with FallbackSecrets failed: %v\n%s", err, askErr.String())
+	}
+	if !strings.Contains(askOut.String(), "fallback-secret-ask-ok") {
+		t.Fatalf("expected ask reply using FallbackSecrets, got:\n%s", askOut.String())
+	}
+
+	// 3. kais-cli doctor --format json probes with FallbackSecrets and scrubs secrets.
+	var docOut bytes.Buffer
+	cmdDoc := newRootCmd(cliDeps{
+		stdin:  strings.NewReader(""),
+		stdout: &docOut,
+		stderr: io.Discard,
+		contextManagerFactory: func(string, string) (engine.ContextManager, error) {
+			return k8s.NewStaticContextManager("gke_my-cli-vertex-proj-1_us-central1_c",
+				k8s.StaticContext{Name: "gke_my-cli-vertex-proj-1_us-central1_c", Cluster: "gke", Reader: newCLIFixture()}), nil
+		},
+		ollamaProbe: func(context.Context) (string, bool) { return "", false },
+		httpClient:  hermeticClient,
+	})
+	cmdDoc.SetArgs([]string{"--config", cfgDir, "--format", "json", "doctor"})
+	_ = cmdDoc.Execute()
+	if strings.Contains(docOut.String(), "sk-proj-cli-fallback-777") || strings.Contains(docOut.String(), "ya29.hermetic-cli-vertex-tok") {
+		t.Fatalf("doctor leaked secret: %s", docOut.String())
+	}
+	var docRep engine.DoctorReport
+	if err := json.Unmarshal(docOut.Bytes(), &docRep); err != nil {
+		t.Fatalf("decode doctor JSON: %v\n%s", err, docOut.String())
+	}
+	foundAI := false
+	for _, c := range docRep.Checks {
+		if c.Name == "ai-profiles" {
+			foundAI = true
+			if c.Status != engine.DoctorStatusPass || !strings.Contains(c.Summary, "2/2 AI profile(s) healthy") {
+				t.Errorf("doctor ai-profiles expected 2/2 healthy pass, got %+v", c)
+			}
+		}
+	}
+	if !foundAI {
+		t.Fatalf("doctor report missing ai-profiles check: %+v", docRep)
+	}
+}
+
+type cliRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f cliRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}

@@ -1126,3 +1126,62 @@ func TestCommandPaletteS3VerbsStage2HintsAndUncappedHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandPaletteConnectPreservesCoOrderAndHelpCeiling(t *testing.T) {
+	t.Parallel()
+
+	specs := tui.CommandSpecs()
+	byVerb := make(map[string]tui.CommandSpec, len(specs))
+	for _, sp := range specs {
+		byVerb[sp.Verb] = sp
+	}
+
+	sp, ok := byVerb["connect"]
+	if !ok {
+		t.Fatal("CommandSpecs missing \"connect\"")
+	}
+	if sp.Category != tui.CategoryAIAndPolicy {
+		t.Errorf("CommandSpec(\"connect\").Category = %q, want %q", sp.Category, tui.CategoryAIAndPolicy)
+	}
+	if !slices.Contains(sp.Aliases, "setup") {
+		t.Errorf("CommandSpec(\"connect\").Aliases = %v, missing \"setup\"", sp.Aliases)
+	}
+
+	cache := tui.PaletteCacheData{}
+	if m := tui.MatchPalette("connect", 0, cache); len(m.Candidates) == 0 || m.Candidates[0].Text != "connect" {
+		t.Errorf("MatchPalette(\"connect\") top = %+v, want \"connect\"", m.Candidates)
+	}
+	if m := tui.MatchPalette("setup", 0, cache); len(m.Candidates) == 0 || m.Candidates[0].Text != "setup" {
+		t.Errorf("MatchPalette(\"setup\") top = %+v, want \"setup\"", m.Candidates)
+	}
+
+	coMatch := tui.MatchPalette("co", 0, cache)
+	coTexts := make([]string, 0, len(coMatch.Candidates))
+	for _, c := range coMatch.Candidates {
+		coTexts = append(coTexts, c.Text)
+	}
+	for _, want := range []string{"connect", "cols", "copy"} {
+		if !slices.Contains(coTexts, want) {
+			t.Errorf("MatchPalette(\"co\") = %v, missing %q", coTexts, want)
+		}
+	}
+	if slices.Index(coTexts, "cols") >= slices.Index(coTexts, "copy") {
+		t.Errorf("MatchPalette(\"co\") = %v, want \"cols\" ahead of \"copy\"", coTexts)
+	}
+
+	lines := tui.RenderHelpCommands(tui.DefaultTheme(), 40, 34)
+	if len(lines) == 0 || len(lines) > 34 {
+		t.Fatalf("RenderHelpCommands(40, 34) len = %d, want 1..34", len(lines))
+	}
+	for i, line := range lines {
+		if w := lipgloss.Width(line); w > 40 {
+			t.Errorf("RenderHelpCommands(40, 34) line %d width = %d > 40: %q", i, w, line)
+		}
+	}
+	joined := tui.SanitizeMultiline(strings.Join(lines, "\n"))
+	for _, want := range []string{"connect", "models", "refgrant", "sneg"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("RenderHelpCommands(40, 34) missing %q in:\n%s", want, joined)
+		}
+	}
+}

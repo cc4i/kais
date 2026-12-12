@@ -672,3 +672,123 @@ func TestDoctorGCPMCPReadinessActiveCtxAmbientIsolationAndLocalCLICheck(t *testi
 		t.Errorf("local GCP doctor checks made %d HTTP dials, want 0", dialed.Load())
 	}
 }
+
+func TestDoctorFallbackSecretsProbeScrubbingAndVertexReadiness(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("CUSTOM_DOC_AI_KEY", "")
+
+	dir := t.TempDir()
+	adcPath := filepath.Join(dir, "adc.json")
+	if err := os.WriteFile(adcPath, []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+
+	fbSecret := "fb-doctor-secret-leak-guard-9999" //nolint:gosec // synthetic test secret
+	var sawAnthKey atomic.Value
+	var sawVertexAuth atomic.Value
+
+	client := &http.Client{
+		Transport: roundTripFuncDoctor(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Hostname() {
+			case "oauth2.googleapis.com":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"ya29.doc-vertex-tok","expires_in":3600}`)),
+				}, nil
+			case "aiplatform.googleapis.com":
+				sawVertexAuth.Store(req.Header.Get("Authorization"))
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}")), Header: make(http.Header)}, nil
+			case "api.anthropic.com":
+				sawAnthKey.Store(req.Header.Get("x-api-key"))
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}")), Header: make(http.Header)}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			}
+		}),
+	}
+
+	cfg := &config.Config{
+		AI: config.AIConfig{
+			DefaultProfile: "anth-fb",
+			System2Profile: "anth-fb",
+			Profiles: map[string]engine.ModelProfile{
+				"anth-fb":     {Name: "anth-fb", Provider: engine.ProviderAnthropic, Model: "claude-sonnet-5", APIKeyEnv: "CUSTOM_DOC_AI_KEY"},
+				"auto-vertex": {Name: "auto-vertex", Provider: engine.ProviderVertex, Model: "gemini-3.8-flash", Project: "my-gcp-proj", Location: "global"},
+			},
+		},
+	}
+
+	rep := doctor.Run(context.Background(), doctor.Options{
+		ConfigDir:       dir,
+		Config:          cfg,
+		FallbackSecrets: map[string]string{"CUSTOM_DOC_AI_KEY": fbSecret},
+		HTTPClient:      client,
+		ReaderFactory: func(_, _ string) (engine.ClusterReader, error) {
+			return &fakeDoctorReader{capsErr: errors.New("cluster failed with secret=" + fbSecret)}, nil
+		},
+	})
+
+	aiChk := findCheck(t, rep, "ai-profiles")
+	if aiChk.Status != engine.DoctorStatusPass {
+		t.Fatalf("ai-profiles with FallbackSecrets + Vertex = (%q, %q), want pass", aiChk.Status, aiChk.Summary)
+	}
+	if got, _ := sawAnthKey.Load().(string); got != fbSecret {
+		t.Errorf("anthropic probe key = %q, want FallbackSecrets value", got)
+	}
+	if got, _ := sawVertexAuth.Load().(string); got != "Bearer ya29.doc-vertex-tok" {
+		t.Errorf("vertex probe auth = %q, want Bearer ya29.doc-vertex-tok", got)
+	}
+	for _, chk := range rep.Checks {
+		if strings.Contains(chk.Summary, fbSecret) || strings.Contains(chk.Hint, fbSecret) {
+			t.Fatalf("check %q leaked FallbackSecrets value: summary=%q hint=%q", chk.Name, chk.Summary, chk.Hint)
+		}
+	}
+
+	// Corrupt/insecure CredentialsErr emits scrubbed warning without raw secret bytes.
+	repWarn := doctor.Run(context.Background(), doctor.Options{
+		ConfigDir:       dir,
+		Config:          &config.Config{AI: config.AIConfig{Profiles: map[string]engine.ModelProfile{}}},
+		FallbackSecrets: map[string]string{"CUSTOM_DOC_AI_KEY": fbSecret},
+		CredentialsErr:  errors.New("credentials.yaml insecure perms 0644: " + fbSecret),
+		ReaderFactory: func(_, _ string) (engine.ClusterReader, error) {
+			return &fakeDoctorReader{caps: &engine.ServerCapabilities{ServerVersion: "v1.34.0"}}, nil
+		},
+	})
+	warnAIChk := findCheck(t, repWarn, "ai-profiles")
+	if warnAIChk.Status != engine.DoctorStatusWarn || !strings.Contains(warnAIChk.Summary, "credentials.yaml") {
+		t.Fatalf("expected credentials.yaml warning in ai-profiles, got (%q, %q)", warnAIChk.Status, warnAIChk.Summary)
+	}
+	if strings.Contains(warnAIChk.Summary, fbSecret) || strings.Contains(warnAIChk.Hint, fbSecret) {
+		t.Fatalf("CredentialsErr warning leaked FallbackSecrets value: %+v", warnAIChk)
+	}
+
+	// Airgapped skips ProviderVertex profile cleanly.
+	repAir := doctor.Run(context.Background(), doctor.Options{
+		ConfigDir: dir,
+		Airgapped: true,
+		Config: &config.Config{
+			AI: config.AIConfig{
+				Profiles: map[string]engine.ModelProfile{
+					"auto-vertex": {Name: "auto-vertex", Provider: engine.ProviderVertex, Model: "gemini-3.8-flash", Project: "my-gcp-proj", Location: "global"},
+				},
+			},
+		},
+		HTTPClient: client,
+		ReaderFactory: func(_, _ string) (engine.ClusterReader, error) {
+			return &fakeDoctorReader{caps: &engine.ServerCapabilities{ServerVersion: "v1.34.0"}}, nil
+		},
+	})
+	airAIChk := findCheck(t, repAir, "ai-profiles")
+	if airAIChk.Status != engine.DoctorStatusSkip {
+		t.Fatalf("airgapped Vertex ai-profiles = (%q, %q), want skip", airAIChk.Status, airAIChk.Summary)
+	}
+}
+
+type roundTripFuncDoctor func(*http.Request) (*http.Response, error)
+
+func (f roundTripFuncDoctor) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

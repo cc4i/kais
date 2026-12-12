@@ -162,6 +162,7 @@ func TestValidProvider(t *testing.T) {
 		engine.ProviderGemini,
 		engine.ProviderAnthropic,
 		engine.ProviderOpenAICompat,
+		engine.ProviderVertex,
 	} {
 		if !engine.ValidProvider(p) {
 			t.Errorf("ValidProvider(%q) = false, want true", p)

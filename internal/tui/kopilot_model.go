@@ -294,16 +294,22 @@ func (k *KopilotModel) renderTranscriptLines(aiStreaming bool, kopilotLabel stri
 	if len(k.entries) == 0 && !aiStreaming && k.streamingText == "" && k.streamingThoughts == "" && len(k.streamTools) == 0 && len(k.streamToolSteps) == 0 {
 		mutedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(pal.MutedFg))
 		if isKopilotLabelUnconfigured(kopilotLabel) {
+			headStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(theme.StatusHighlight)).Bold(true)
 			rawLines := []string{
-				"Tier-0 mode (no AI model configured).",
-				"Set GEMINI_API_KEY / ANTHROPIC_API_KEY",
-				"or Ollama; run 'kais init'/'kais doctor'.",
+				"Kopilot not connected (Tier-0 mode).",
+				"Press 'i' or run :connect to add",
+				"Gemini, Claude, OpenAI, Ollama, ADC.",
+				"Or run 'kais init' / 'kais doctor'.",
 			}
 			out := make([]SelectableLine, 0, len(rawLines))
-			for _, raw := range rawLines {
+			for i, raw := range rawLines {
+				st := mutedStyle
+				if i == 0 {
+					st = headStyle
+				}
 				for _, wl := range wrapPlainLinesWithMeta(raw, width) {
 					out = append(out, SelectableLine{
-						Styled:         mutedStyle.Render(fitPlainCell(wl.Styled, width)),
+						Styled:         st.Render(fitPlainCell(wl.Styled, width)),
 						WrapJoin:       wl.WrapJoin,
 						ContPrefixCols: wl.ContPrefixCols,
 					})
