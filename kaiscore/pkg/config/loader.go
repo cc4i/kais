@@ -774,21 +774,27 @@ func applyAutoBootstrap(cfg *Config, probe func(context.Context) (string, bool),
 	}
 
 	if !cfg.Airgapped {
+		var geminiEnv string
 		switch {
 		case lookup("GEMINI_API_KEY"):
-			register(engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
-				Name:      "auto-gemini",
-				Provider:  engine.ProviderGemini,
-				Model:     DefaultAutoGeminiModel,
-				APIKeyEnv: "GEMINI_API_KEY",
-			})
+			geminiEnv = "GEMINI_API_KEY"
 		case lookup("GOOGLE_API_KEY"):
+			geminiEnv = "GOOGLE_API_KEY"
+		}
+		if geminiEnv != "" {
 			register(engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
 				Name:      "auto-gemini",
 				Provider:  engine.ProviderGemini,
 				Model:     DefaultAutoGeminiModel,
-				APIKeyEnv: "GOOGLE_API_KEY",
+				APIKeyEnv: geminiEnv,
 			})
+			cfg.AI.Profiles["auto-decision"] = engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
+				Name:      "auto-decision",
+				Provider:  engine.ProviderGeminiDecision,
+				Model:     DefaultAutoDecisionModel,
+				APIKeyEnv: geminiEnv,
+			}
+			cfg.AI.System1Profile = "auto-decision"
 		}
 		if lookup("ANTHROPIC_API_KEY") {
 			register(engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
@@ -1036,10 +1042,15 @@ redaction:
   mode: safe-projection
 ai:
   defaultProfile: gemini
+  system1Profile: gemini-decision
   system2Profile: gemini
   asyncEnrichment: true
   googleSearch: true
   profiles:
+    gemini-decision:
+      provider: gemini-decision
+      model: ` + DefaultAutoDecisionModel + `
+      apiKeyEnv: GEMINI_API_KEY
     gemini:
       provider: gemini
       model: ` + DefaultAutoGeminiModel + `

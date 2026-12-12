@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -2084,6 +2085,9 @@ func TestTUIRootAutoBootstrapHermeticWithInjectedOllamaProbe(t *testing.T) {
 	if !strings.Contains(gemHeader, config.DefaultAutoGeminiModel) {
 		t.Errorf("expected auto-gemini model %s in header:\n%s", config.DefaultAutoGeminiModel, gemHeader)
 	}
+	if !strings.Contains(gemHeader, "Router: "+config.DefaultAutoDecisionModel) {
+		t.Errorf("expected default-ON auto-decision model %s in header:\n%s", config.DefaultAutoDecisionModel, gemHeader)
+	}
 }
 
 func TestTUIAndCLIInitDoctorFlagInheritanceAndFormatValidation(t *testing.T) {
@@ -2609,7 +2613,7 @@ func TestUnconfiguredWelcomeCardAndNonInteractiveInitParity(t *testing.T) {
 	ttyDir := filepath.Join(t.TempDir(), "tty-init")
 	var ttyOut, ttyErr bytes.Buffer
 	cmdTTY := newRootCmd(tuiDeps{
-		stdin:        strings.NewReader("3\n" + probeSrv.URL + "/v1\n\n"),
+		stdin:        strings.NewReader("3\n" + probeSrv.URL + "/v1\n\nn\n"),
 		stdout:       &ttyOut,
 		stderr:       &ttyErr,
 		isTTY:        func() bool { return true },
@@ -2686,4 +2690,46 @@ func TestUnconfiguredWelcomeCardAndNonInteractiveInitParity(t *testing.T) {
 	if plain := tui.SanitizeMultiline(badCaptured.View().Content); !strings.Contains(plain, "credentials.yaml") {
 		t.Fatalf("expected startup notice about credentials.yaml, got:\n%s", plain)
 	}
+
+	// 5. TTY Gemini init defaults System 1 decision router ON (connect-decision: gemini-decision-1) and runTUI activates it.
+	gemInitDir := filepath.Join(t.TempDir(), "tty-gemini-s1")
+	var gemInitOut, gemInitErr bytes.Buffer
+	gemProbeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-goog-api-key") != "AIzaTuiGeminiInitS1Key12345" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-3.8-flash"}]}`))
+	}))
+	defer gemProbeSrv.Close()
+	cmdGemInit := newRootCmd(tuiDeps{
+		stdin:        strings.NewReader("1\n\n\n\n"),
+		stdout:       &gemInitOut,
+		stderr:       &gemInitErr,
+		isTTY:        func() bool { return true },
+		readPassword: func() ([]byte, error) { return []byte("AIzaTuiGeminiInitS1Key12345"), nil },
+		httpClient: &http.Client{
+			Transport: tuiRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				req := r.Clone(r.Context())
+				u, _ := url.Parse(gemProbeSrv.URL + r.URL.Path)
+				req.URL = u
+				return gemProbeSrv.Client().Transport.RoundTrip(req)
+			}),
+		},
+	})
+	cmdGemInit.SetArgs([]string{"--config", gemInitDir, "init"})
+	if err := cmdGemInit.Execute(); err != nil {
+		t.Fatalf("TTY Gemini init failed: %v (stderr=%s)", err, gemInitErr.String())
+	}
+	loadedGemCfg, err := config.Load(config.LoadOptions{ConfigDir: gemInitDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load after TTY Gemini init: %v", err)
+	}
+	if loadedGemCfg.AI.System2Profile != "connect-gemini" || loadedGemCfg.AI.System1Profile != "connect-decision" {
+		t.Fatalf("expected connect-gemini + connect-decision, got %+v", loadedGemCfg.AI)
+	}
 }
+
+type tuiRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f tuiRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

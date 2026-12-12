@@ -30,6 +30,7 @@ const (
 	connectProviderOpenAI
 	connectProviderOllama
 	connectProviderVertex
+	connectProviderDecision
 )
 
 type connectProviderSpec struct {
@@ -90,29 +91,45 @@ var connectProviders = []connectProviderSpec{
 		cloud:           true,
 		hint:            "Pure-Go ADC / gcloud login (no API key)",
 	},
+	{ //nolint:gosec // apiKeyEnv stores env var names, not secrets
+		kind:           connectProviderDecision,
+		label:          "Gemini Decision Router (S1)",
+		engineProvider: engine.ProviderGeminiDecision,
+		apiKeyEnv:      "GEMINI_API_KEY",
+		defaultModel:   config.DefaultAutoDecisionModel,
+		cloud:          true,
+		hint:           "AIza... API key (fast System 1 classifier)",
+	},
 }
 
 // ConnectOverlayState owns the 3-step :connect wizard state, masked text inputs,
 // Update-managed input view snapshots, and asynchronous probe/error state.
 type ConnectOverlayState struct {
-	step           connectStep
-	providerCursor int
-	airgapped      bool
-	fieldCursor    int
+	step            connectStep
+	providerCursor  int
+	airgapped       bool
+	hasActiveRouter bool
+	fieldCursor     int
 
-	apiKeyInput   textinput.Model
-	modelInput    textinput.Model
-	baseURLInput  textinput.Model
-	projectInput  textinput.Model
-	locationInput textinput.Model
+	apiKeyInput        textinput.Model
+	modelInput         textinput.Model
+	baseURLInput       textinput.Model
+	projectInput       textinput.Model
+	locationInput      textinput.Model
+	decisionModelInput textinput.Model
+	decisionKeyInput   textinput.Model
 
-	apiKeyView   string
-	modelView    string
-	baseURLView  string
-	projectView  string
-	locationView string
+	apiKeyView        string
+	modelView         string
+	baseURLView       string
+	projectView       string
+	locationView      string
+	decisionModelView string
+	decisionKeyView   string
 
-	modelCustomized bool
+	modelCustomized      bool
+	decisionEnabled      bool
+	decisionDefaultedFor connectProviderKind
 
 	ollamaModels  []string
 	ollamaCursor  int
@@ -125,7 +142,7 @@ type ConnectOverlayState struct {
 }
 
 // Open resets and initializes the 3-step :connect overlay state.
-func (c *ConnectOverlayState) Open(theme Theme, airgapped bool) {
+func (c *ConnectOverlayState) Open(theme Theme, airgapped bool, routerActive bool) {
 	styles := BuildTextInputStyles(theme)
 	newInput := func(placeholder string, masked bool) textinput.Model {
 		ti := textinput.New()
@@ -142,6 +159,7 @@ func (c *ConnectOverlayState) Open(theme Theme, airgapped bool) {
 
 	c.step = connectStepProvider
 	c.airgapped = airgapped
+	c.hasActiveRouter = routerActive
 	c.providerCursor = int(connectProviderGemini)
 	if airgapped {
 		c.providerCursor = int(connectProviderOllama)
@@ -152,13 +170,19 @@ func (c *ConnectOverlayState) Open(theme Theme, airgapped bool) {
 	c.baseURLInput = newInput("https://api.openai.com/v1", false)
 	c.projectInput = newInput("my-gcp-project", false)
 	c.locationInput = newInput(config.DefaultAutoVertexLocation, false)
+	c.decisionModelInput = newInput(config.DefaultAutoDecisionModel, false)
+	c.decisionModelInput.SetValue(config.DefaultAutoDecisionModel)
+	c.decisionKeyInput = newInput("Optional if GEMINI_API_KEY already set...", true)
 
 	c.apiKeyView = ""
 	c.modelView = ""
 	c.baseURLView = ""
 	c.projectView = ""
 	c.locationView = ""
+	c.decisionModelView = ""
+	c.decisionKeyView = ""
 	c.modelCustomized = false
+	c.decisionEnabled = false
 
 	c.ollamaModels = nil
 	c.ollamaCursor = 0
@@ -176,15 +200,21 @@ func (c *ConnectOverlayState) Open(theme Theme, airgapped bool) {
 func (c *ConnectOverlayState) Close() {
 	c.apiKeyInput.SetValue("")
 	c.apiKeyInput.Blur()
+	c.decisionKeyInput.SetValue("")
+	c.decisionKeyInput.Blur()
 	c.modelInput.Blur()
 	c.baseURLInput.Blur()
 	c.projectInput.Blur()
 	c.locationInput.Blur()
+	c.decisionModelInput.Blur()
 	c.apiKeyView = ""
 	c.modelView = ""
 	c.baseURLView = ""
 	c.projectView = ""
 	c.locationView = ""
+	c.decisionModelView = ""
+	c.decisionKeyView = ""
+	c.decisionEnabled = false
 	c.probing = false
 	c.ollamaLoading = false
 	c.errMsg = ""
@@ -234,19 +264,44 @@ func (c *ConnectOverlayState) applyProviderDefaults(forceModel bool) {
 	default:
 		c.baseURLInput.SetValue("")
 	}
+	if forceModel || c.decisionDefaultedFor != spec.kind {
+		c.applyDecisionDefault()
+	}
+}
+
+func (c *ConnectOverlayState) applyDecisionDefault() {
+	spec := c.selectedSpec()
+	c.decisionEnabled = spec.kind == connectProviderGemini && !c.airgapped && !c.hasActiveRouter
+	c.decisionDefaultedFor = spec.kind
+	if strings.TrimSpace(c.decisionModelInput.Value()) == "" {
+		c.decisionModelInput.SetValue(config.DefaultAutoDecisionModel)
+	}
 }
 
 func (c *ConnectOverlayState) fieldIDs() []string {
+	var ids []string
 	switch c.selectedProvider() {
 	case connectProviderOpenAI:
-		return []string{"apikey", "model", "baseurl"}
+		ids = []string{"apikey", "model", "baseurl"}
 	case connectProviderOllama:
-		return []string{"model", "baseurl"}
+		ids = []string{"model", "baseurl"}
 	case connectProviderVertex:
-		return []string{"project", "location", "model"}
-	default:
+		ids = []string{"project", "location", "model"}
+	case connectProviderDecision:
 		return []string{"apikey", "model"}
+	default:
+		ids = []string{"apikey", "model"}
 	}
+	if !c.airgapped {
+		ids = append(ids, "decision_toggle")
+		if c.decisionEnabled {
+			ids = append(ids, "decision_model")
+			if c.selectedProvider() != connectProviderGemini {
+				ids = append(ids, "decision_apikey")
+			}
+		}
+	}
+	return ids
 }
 
 func (c *ConnectOverlayState) activeFieldInput() (*textinput.Model, string) {
@@ -266,8 +321,12 @@ func (c *ConnectOverlayState) activeFieldInput() (*textinput.Model, string) {
 		return &c.projectInput, id
 	case "location":
 		return &c.locationInput, id
+	case "decision_model":
+		return &c.decisionModelInput, id
+	case "decision_apikey":
+		return &c.decisionKeyInput, id
 	default:
-		return nil, ""
+		return nil, id
 	}
 }
 
@@ -277,6 +336,8 @@ func (c *ConnectOverlayState) syncFieldFocus() {
 	c.baseURLInput.Blur()
 	c.projectInput.Blur()
 	c.locationInput.Blur()
+	c.decisionModelInput.Blur()
+	c.decisionKeyInput.Blur()
 	if c.step != connectStepConfigure {
 		return
 	}
@@ -296,6 +357,8 @@ func (c *ConnectOverlayState) syncInputSnapshots(overlayW int) {
 	c.baseURLView = syncOne(&c.baseURLInput)
 	c.projectView = syncOne(&c.projectInput)
 	c.locationView = syncOne(&c.locationInput)
+	c.decisionModelView = syncOne(&c.decisionModelInput)
+	c.decisionKeyView = syncOne(&c.decisionKeyInput)
 }
 
 func (c *ConnectOverlayState) setOllamaModels(models []string, err error) {
@@ -337,11 +400,18 @@ func (c *ConnectOverlayState) applySmartDetectFromKey(allowSwitch bool) {
 		c.errMsg = "Cloud API keys are blocked in --airgapped mode (use Local Ollama)"
 		return
 	}
+	if c.selectedProvider() == connectProviderDecision && target == connectProviderGemini {
+		if strings.TrimSpace(c.modelInput.Value()) == "" {
+			c.modelInput.SetValue(config.DefaultAutoDecisionModel)
+		}
+		return
+	}
 	if allowSwitch && target != c.selectedProvider() {
 		c.providerCursor = int(target)
 		c.modelInput.SetValue(detModel)
 		c.baseURLInput.SetValue(detBaseURL)
 		c.modelCustomized = false
+		c.applyDecisionDefault()
 		c.infoMsg = "Smart-paste detected " + c.selectedSpec().label
 		c.errMsg = ""
 		c.syncFieldFocus()
@@ -357,8 +427,13 @@ func (c *ConnectOverlayState) applySmartDetectFromKey(allowSwitch bool) {
 
 func (c *ConnectOverlayState) sanitizeErrorText(raw string) string {
 	clean := SanitizeInline(raw)
-	if key := strings.TrimSpace(c.apiKeyInput.Value()); len(key) >= 4 {
-		clean = strings.ReplaceAll(clean, key, "<REDACTED>")
+	for _, key := range []string{
+		strings.TrimSpace(c.apiKeyInput.Value()),
+		strings.TrimSpace(c.decisionKeyInput.Value()),
+	} {
+		if len(key) >= 4 {
+			clean = strings.ReplaceAll(clean, key, "<REDACTED>")
+		}
 	}
 	return clean
 }
@@ -386,7 +461,7 @@ func (c *ConnectOverlayState) buildConnectRequest() (engine.ConnectRequest, erro
 	}
 
 	switch spec.kind {
-	case connectProviderGemini, connectProviderAnthropic:
+	case connectProviderGemini, connectProviderAnthropic, connectProviderDecision:
 		key := strings.TrimSpace(c.apiKeyInput.Value())
 		if key == "" {
 			return engine.ConnectRequest{}, fmt.Errorf("enter or paste %s", spec.apiKeyEnv)
@@ -442,6 +517,18 @@ func (c *ConnectOverlayState) buildConnectRequest() (engine.ConnectRequest, erro
 		req.Project = proj
 		req.Location = loc
 	}
+	if spec.kind != connectProviderDecision && !c.airgapped && c.decisionEnabled {
+		decModel := strings.TrimSpace(c.decisionModelInput.Value())
+		if decModel == "" {
+			decModel = config.DefaultAutoDecisionModel
+		}
+		req.EnableDecisionRouter = true
+		req.DecisionModel = decModel
+		req.DecisionAPIKeyEnv = "GEMINI_API_KEY"
+		if spec.kind != connectProviderGemini {
+			req.DecisionAPIKey = strings.TrimSpace(c.decisionKeyInput.Value())
+		}
+	}
 	return req, nil
 }
 
@@ -479,9 +566,9 @@ func (c *ConnectOverlayState) renderReadOnly(theme Theme, width, height, scrollO
 			if i == c.providerCursor {
 				prefix = "▸ "
 			}
-			line := fmt.Sprintf("%s%-21s  %s", prefix, sp.label, sp.hint)
+			line := fmt.Sprintf("%s%-27s  %s", prefix, sp.label, sp.hint)
 			if c.isProviderDisabled(sp) {
-				line = fmt.Sprintf("%s%-21s  [disabled: --airgapped]", prefix, sp.label)
+				line = fmt.Sprintf("%s%-27s  [disabled: --airgapped]", prefix, sp.label)
 			}
 			switch {
 			case c.isProviderDisabled(sp):
@@ -522,6 +609,19 @@ func (c *ConnectOverlayState) renderReadOnly(theme Theme, width, height, scrollO
 			case "location":
 				lbl = "Location:"
 				valView = c.locationView
+			case "decision_toggle":
+				lbl = "Decision (S1):"
+				if c.decisionEnabled {
+					valView = "[x] Enabled  (Space/←/→ to toggle)"
+				} else {
+					valView = "[ ] Disabled (Space/←/→ to toggle)"
+				}
+			case "decision_model":
+				lbl = "S1 Model Slug:"
+				valView = c.decisionModelView
+			case "decision_apikey":
+				lbl = "S1 Key (GEMINI_API_KEY):"
+				valView = c.decisionKeyView
 			}
 			if active {
 				body = append(body, labelStyle.Render(marker+lbl)+" "+valView)
@@ -552,8 +652,14 @@ func (c *ConnectOverlayState) renderReadOnly(theme Theme, width, height, scrollO
 			}
 		case connectProviderVertex:
 			body = append(body, "", mutedStyle.Render("  Uses Application Default Credentials (gcloud auth application-default login); no API key."))
+		case connectProviderDecision:
+			body = append(body, "", mutedStyle.Render("  Configures standalone System 1 decision router (gemini-decision-1) without replacing Kopilot (S2)."))
 		}
-		footer = "Tab next field | Shift+Tab back | Enter review & probe | Esc cancel"
+		if !c.airgapped && spec.kind != connectProviderDecision {
+			footer = "Tab next field | Shift+Tab back | Space toggle S1 | Enter review & probe | Esc cancel"
+		} else {
+			footer = "Tab next field | Shift+Tab back | Enter review & probe | Esc cancel"
+		}
 
 	case connectStepProbe:
 		spec := c.selectedSpec()
@@ -574,12 +680,32 @@ func (c *ConnectOverlayState) renderReadOnly(theme Theme, width, height, scrollO
 			keyLen := len(strings.TrimSpace(c.apiKeyInput.Value()))
 			body = append(body, labelStyle.Render("  API Key:  ")+fmt.Sprintf("•••••••• (%d chars, masked)", keyLen))
 		}
+		if spec.kind != connectProviderDecision {
+			if !c.airgapped && c.decisionEnabled {
+				decModel := strings.TrimSpace(c.decisionModelInput.Value())
+				if decModel == "" {
+					decModel = config.DefaultAutoDecisionModel
+				}
+				body = append(body, labelStyle.Render("  Decision (S1): ")+SanitizeInline(decModel)+" (enabled)")
+				if spec.kind != connectProviderGemini {
+					if decKeyLen := len(strings.TrimSpace(c.decisionKeyInput.Value())); decKeyLen > 0 {
+						body = append(body, labelStyle.Render("  S1 API Key:    ")+fmt.Sprintf("•••••••• (%d chars, masked)", decKeyLen))
+					} else {
+						body = append(body, labelStyle.Render("  S1 API Key:    ")+"existing GEMINI_API_KEY (env/credentials)")
+					}
+				}
+			} else {
+				body = append(body, labelStyle.Render("  Decision (S1): ")+"off")
+			}
+		}
 		body = append(body, "")
 		switch {
 		case c.probing:
-			body = append(body, infoStyle.Render("  ▸ Probing endpoint & activating Kopilot runtime (3s timeout)..."))
+			body = append(body, infoStyle.Render("  ▸ Probing endpoint & activating runtime (3s timeout)..."))
 		case c.errMsg != "":
 			body = append(body, infoStyle.Render("  Ready to retry — draft fields preserved."))
+		case spec.kind == connectProviderDecision:
+			body = append(body, infoStyle.Render("  Press Enter to Test & Connect (writes 0600 credentials.yaml + activates Decision Router)."))
 		default:
 			body = append(body, infoStyle.Render("  Press Enter to Test & Connect (writes 0600 credentials.yaml + hot-swaps Kopilot)."))
 		}
@@ -614,7 +740,8 @@ func (m *Model) openConnectOverlay() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	airgap := m.airgapped || strings.Contains(strings.ToLower(m.activeKopilotLabel()), "airgap-blocked")
-	m.overlays.connect.Open(m.theme, airgap)
+	routerActive := m.s1Label != "" && m.s1Label != "off"
+	m.overlays.connect.Open(m.theme, airgap, routerActive)
 	m.openOverlay(OverlayConnect)
 
 	if conn, ok := m.disp.(KopilotConnector); ok && conn != nil {
@@ -659,6 +786,7 @@ func (m *Model) handleConnectOverlayPaste(raw string) (tea.Model, tea.Cmd) {
 		c.modelInput.SetValue(detModel)
 		c.baseURLInput.SetValue(detBaseURL)
 		c.modelCustomized = false
+		c.applyDecisionDefault()
 		c.syncFieldFocus()
 		m.insertSingleLinePaste(&c.apiKeyInput, safe)
 		c.infoMsg = "Smart-paste detected " + c.selectedSpec().label
@@ -779,6 +907,20 @@ func (m *Model) handleConnectOverlayAction(action KeyAction, msg tea.KeyPressMsg
 			if c.fieldCursor > 0 {
 				c.fieldCursor--
 				c.syncFieldFocus()
+			}
+			return m, nil
+
+		case ids[clampIndex(c.fieldCursor, len(ids))] == "decision_toggle" &&
+			(msg.Code == tea.KeySpace || msg.String() == " " || msg.String() == "space" ||
+				msg.String() == "left" || msg.String() == "right" ||
+				msg.Code == tea.KeyLeft || msg.Code == tea.KeyRight):
+			if !c.airgapped {
+				c.decisionEnabled = !c.decisionEnabled
+				if c.decisionEnabled && strings.TrimSpace(c.decisionModelInput.Value()) == "" {
+					c.decisionModelInput.SetValue(config.DefaultAutoDecisionModel)
+				}
+				c.fieldCursor = clampIndex(c.fieldCursor, len(c.fieldIDs()))
+				c.errMsg = ""
 			}
 			return m, nil
 		}

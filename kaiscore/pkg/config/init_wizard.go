@@ -46,6 +46,7 @@ type InitOptions struct {
 // InitResult summarizes the profile and files created by RunInteractiveInit.
 type InitResult struct {
 	Profile          engine.ModelProfile
+	RouterProfile    *engine.ModelProfile
 	ConfigPath       string
 	CredentialsPath  string
 	SavedCredentials bool
@@ -301,6 +302,68 @@ func RunInteractiveInit(ctx context.Context, opts InitOptions) (InitResult, erro
 		transientSecrets[profile.APIKeyEnv] = secretVal
 	}
 
+	var routerProfile *engine.ModelProfile
+	var separateDecisionKey bool
+	var routerAPIKeyEnv string
+	if !opts.Airgapped {
+		defaultDecisionOn := profile.Provider == engine.ProviderGemini
+		s1Prompt := fmt.Sprintf("Enable System 1 decision router (%s)? [y/N]: ", DefaultAutoDecisionModel)
+		if defaultDecisionOn {
+			s1Prompt = fmt.Sprintf("Enable System 1 decision router (%s)? [Y/n]: ", DefaultAutoDecisionModel)
+		}
+		s1Ans, s1Err := readLine(s1Prompt)
+		if s1Err != nil {
+			return InitResult{}, s1Err
+		}
+		enableS1 := defaultDecisionOn
+		if s1Ans != "" {
+			lowerAns := strings.ToLower(s1Ans)
+			enableS1 = lowerAns == "y" || lowerAns == "yes"
+		}
+		if enableS1 {
+			switch {
+			case profile.Provider == engine.ProviderGemini && secretVal != "":
+				routerAPIKeyEnv = profile.APIKeyEnv
+			default:
+				if envName, found := findExistingGeminiKey(cfgDir); found {
+					routerAPIKeyEnv = envName
+				} else {
+					_, _ = fmt.Fprint(stdout, "Enter GEMINI_API_KEY for System 1 (input hidden): ")
+					rawDec, dErr := readSecret()
+					_, _ = fmt.Fprintln(stdout)
+					if dErr != nil {
+						return InitResult{}, dErr
+					}
+					decSecret := strings.TrimSpace(string(rawDec))
+					for i := range rawDec {
+						rawDec[i] = 0
+					}
+					if decSecret == "" {
+						return InitResult{}, errors.New("GEMINI_API_KEY for System 1 must not be empty")
+					}
+					scrubber.RegisterStaticSecret(decSecret)
+					routerAPIKeyEnv = "GEMINI_API_KEY" //nolint:gosec // env var name only, no credential value
+					transientSecrets[routerAPIKeyEnv] = decSecret
+					separateDecisionKey = true
+				}
+			}
+
+			routerModel, rmErr := readLine(fmt.Sprintf("Decision router model slug [%s]: ", DefaultAutoDecisionModel))
+			if rmErr != nil {
+				return InitResult{}, rmErr
+			}
+			if routerModel == "" {
+				routerModel = DefaultAutoDecisionModel
+			}
+			routerProfile = &engine.ModelProfile{ //nolint:gosec // env var name only, no credential value
+				Name:      "connect-decision",
+				Provider:  engine.ProviderGeminiDecision,
+				Model:     routerModel,
+				APIKeyEnv: routerAPIKeyEnv,
+			}
+		}
+	}
+
 	if opts.Probe != nil {
 		_, _ = fmt.Fprintln(stdout, "Verifying connection (3s timeout)...")
 		pctx, cancel := context.WithTimeout(ctx, initProbeTimeout)
@@ -314,33 +377,53 @@ func RunInteractiveInit(ctx context.Context, opts InitOptions) (InitResult, erro
 				return InitResult{}, fmt.Errorf("aborted: %s", cleanErr)
 			}
 		}
+		if routerProfile != nil && separateDecisionKey {
+			_, _ = fmt.Fprintln(stdout, "Verifying System 1 decision router connection (3s timeout)...")
+			rctx, rcancel := context.WithTimeout(ctx, initProbeTimeout)
+			rProbeErr := opts.Probe(rctx, *routerProfile, transientSecrets)
+			rcancel()
+			if rProbeErr != nil {
+				cleanErr := scrubber.ScrubText(sanitizeURLsInText(rProbeErr.Error()))
+				_, _ = fmt.Fprintf(stderr, "System 1 probe failed: %s\n", cleanErr)
+				ans, aErr := readLine("Save System 1 decision router anyway? [y/N]: ")
+				if aErr != nil || (strings.ToLower(ans) != "y" && strings.ToLower(ans) != "yes") {
+					routerProfile = nil
+					if routerAPIKeyEnv != profile.APIKeyEnv {
+						delete(transientSecrets, routerAPIKeyEnv)
+					}
+				}
+			}
+		}
 	}
 
-	var prevCreds []byte
-	var hadCreds bool
 	credPath := filepath.Join(cfgDir, CredentialsFileName)
-	if len(transientSecrets) > 0 {
-		if raw, err := os.ReadFile(credPath); err == nil { //nolint:gosec // path is local config dir
-			prevCreds = raw
-			hadCreds = true
+	cfgPath := filepath.Join(cfgDir, "kais.yaml")
+	prevCreds, hadCreds := snapshotRegularFile(credPath)
+	prevKais, hadKais := snapshotRegularFile(cfgPath)
+	rollback := func() {
+		if len(transientSecrets) > 0 {
+			restoreFileSnapshot(cfgDir, credPath, ".credentials.yaml.tmp-*", prevCreds, hadCreds)
 		}
+		restoreFileSnapshot(cfgDir, cfgPath, ".kais.yaml.tmp-*", prevKais, hadKais)
+	}
+
+	if len(transientSecrets) > 0 {
 		if err := SaveCredentials(cfgDir, transientSecrets); err != nil {
 			return InitResult{}, err
 		}
 	}
 
 	if err := UpsertProfile(cfgDir, profile, true); err != nil {
-		if len(transientSecrets) > 0 {
-			if hadCreds {
-				_ = os.WriteFile(credPath, prevCreds, 0o600) //nolint:gosec // rollback of local config dir credentials.yaml
-			} else {
-				_ = os.Remove(credPath)
-			}
-		}
+		rollback()
 		return InitResult{}, err
 	}
+	if routerProfile != nil {
+		if err := UpsertProfile(cfgDir, *routerProfile, true); err != nil {
+			rollback()
+			return InitResult{}, err
+		}
+	}
 
-	cfgPath := filepath.Join(cfgDir, "kais.yaml")
 	_, _ = fmt.Fprintf(stdout, "Wrote %s (0600, secret-free)", cfgPath)
 	if len(transientSecrets) > 0 {
 		_, _ = fmt.Fprintf(stdout, " and %s (0600)", credPath)
@@ -349,8 +432,42 @@ func RunInteractiveInit(ctx context.Context, opts InitOptions) (InitResult, erro
 
 	return InitResult{
 		Profile:          profile,
+		RouterProfile:    routerProfile,
 		ConfigPath:       cfgPath,
 		CredentialsPath:  credPath,
 		SavedCredentials: len(transientSecrets) > 0,
 	}, nil
+}
+
+func findExistingGeminiKey(cfgDir string) (string, bool) {
+	creds, _ := LoadCredentials(cfgDir)
+	for _, envName := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"} {
+		if strings.TrimSpace(os.Getenv(envName)) != "" {
+			return envName, true
+		}
+		if strings.TrimSpace(creds[envName]) != "" {
+			return envName, true
+		}
+	}
+	return "", false
+}
+
+func snapshotRegularFile(path string) ([]byte, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, false
+	}
+	raw, err := os.ReadFile(path) //nolint:gosec // path is validated regular file in local config dir
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+func restoreFileSnapshot(dir, path, tmpPattern string, prev []byte, existed bool) {
+	if existed {
+		_ = writeFileAtomicSecure(dir, path, tmpPattern, prev)
+		return
+	}
+	_ = os.Remove(path)
 }

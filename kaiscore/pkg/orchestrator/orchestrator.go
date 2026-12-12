@@ -1756,18 +1756,34 @@ func (o *Orchestrator) ConnectKopilot(ctx context.Context, req engine.ConnectReq
 		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
 	}
 
-	// Register transient API key before probing so probe errors never expose secrets.
+	probeSecrets := o.fallbackSecretsSnapshot()
+	maps.Copy(probeSecrets, updates)
+
+	var routerProfile *engine.ModelProfile
+	if profile.Provider != engine.ProviderGeminiDecision && req.EnableDecisionRouter {
+		rp, rUpdates, rErr := o.normalizeDecisionRouterRequest(req, profile, probeSecrets)
+		if rErr != nil {
+			return engine.ConnectResult{}, errors.New(o.scrubConnectError(rErr))
+		}
+		routerProfile = &rp
+		maps.Copy(updates, rUpdates)
+		maps.Copy(probeSecrets, rUpdates)
+	}
+
+	// Register transient API keys before probing so probe errors never expose secrets.
 	for _, sec := range updates {
 		o.deps.Scrubber.RegisterStaticSecret(sec)
 	}
-
-	probeSecrets := o.fallbackSecretsSnapshot()
-	maps.Copy(probeSecrets, updates)
 
 	probeCtx, cancel := context.WithTimeout(ctx, connectProbeTimeout)
 	defer cancel()
 	if err := upserter.ProbeModelProfile(probeCtx, profile, probeSecrets); err != nil {
 		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+	}
+	if routerProfile != nil {
+		if err := upserter.ProbeModelProfile(probeCtx, *routerProfile, probeSecrets); err != nil {
+			return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+		}
 	}
 
 	cfgDir := strings.TrimSpace(o.deps.ConfigDir)
@@ -1788,6 +1804,12 @@ func (o *Orchestrator) ConnectKopilot(ctx context.Context, req engine.ConnectReq
 	if err != nil {
 		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
 	}
+	rollbackAll := func() {
+		if len(updates) > 0 {
+			_ = restoreFileSnapshot(credSnap)
+		}
+		_ = restoreFileSnapshot(cfgSnap)
+	}
 
 	if len(updates) > 0 {
 		if err := config.SaveCredentials(cfgDir, updates); err != nil {
@@ -1801,23 +1823,44 @@ func (o *Orchestrator) ConnectKopilot(ctx context.Context, req engine.ConnectReq
 		}
 		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
 	}
+	if routerProfile != nil {
+		if err := config.UpsertProfile(cfgDir, *routerProfile, true); err != nil {
+			rollbackAll()
+			return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+		}
+	}
+
+	if profile.Provider == engine.ProviderGeminiDecision {
+		if err := upserter.UpsertAndActivateRouter(profile, probeSecrets); err != nil {
+			rollbackAll()
+			return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
+		}
+		o.commitConnectedSecrets(updates)
+		afterRouterProf, afterRouterModel := o.syncRouterWorkspace(profile)
+		_ = o.deps.StateStore.SetRouterProfile(afterRouterProf)
+		routerCopy := profile
+		routerCopy.Model = afterRouterModel
+		return engine.ConnectResult{
+			Profile:          profile,
+			RouterProfile:    &routerCopy,
+			SavedCredentials: len(updates) > 0,
+			SavedConfig:      true,
+			Workspace:        o.Workspace(),
+		}, nil
+	}
 
 	if err := upserter.UpsertAndActivateKopilot(ctx, profile, probeSecrets); err != nil {
-		if len(updates) > 0 {
-			_ = restoreFileSnapshot(credSnap)
-		}
-		_ = restoreFileSnapshot(cfgSnap)
+		rollbackAll()
 		return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
 	}
-
-	if len(updates) > 0 {
-		o.mu.Lock()
-		if o.deps.FallbackSecrets == nil {
-			o.deps.FallbackSecrets = make(map[string]string, len(updates))
+	if routerProfile != nil {
+		if err := upserter.UpsertAndActivateRouter(*routerProfile, probeSecrets); err != nil {
+			rollbackAll()
+			return engine.ConnectResult{}, errors.New(o.scrubConnectError(err))
 		}
-		maps.Copy(o.deps.FallbackSecrets, updates)
-		o.mu.Unlock()
 	}
+
+	o.commitConnectedSecrets(updates)
 
 	afterProf, afterModel, _ := o.deps.ModelManager.ActiveKopilot()
 	if strings.TrimSpace(afterProf) == "" {
@@ -1836,12 +1879,83 @@ func (o *Orchestrator) ConnectKopilot(ctx context.Context, req engine.ConnectReq
 	o.resetAgentOutbound()
 	_ = o.deps.StateStore.SetKopilotProfile(afterProf)
 
+	if routerProfile != nil {
+		afterRouterProf, _ := o.syncRouterWorkspace(*routerProfile)
+		_ = o.deps.StateStore.SetRouterProfile(afterRouterProf)
+	}
+
 	return engine.ConnectResult{
 		Profile:          profile,
+		RouterProfile:    routerProfile,
 		SavedCredentials: len(updates) > 0,
 		SavedConfig:      true,
 		Workspace:        o.Workspace(),
 	}, nil
+}
+
+func (o *Orchestrator) commitConnectedSecrets(updates map[string]string) {
+	if len(updates) == 0 {
+		return
+	}
+	o.mu.Lock()
+	if o.deps.FallbackSecrets == nil {
+		o.deps.FallbackSecrets = make(map[string]string, len(updates))
+	}
+	maps.Copy(o.deps.FallbackSecrets, updates)
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) syncRouterWorkspace(profile engine.ModelProfile) (afterProf, afterModel string) {
+	afterProf, afterModel, _ = o.deps.ModelManager.ActiveRouter()
+	if strings.TrimSpace(afterProf) == "" {
+		afterProf = profile.Name
+	}
+	if strings.TrimSpace(afterModel) == "" || afterModel == "off" {
+		afterModel = profile.Model
+	}
+	o.mu.Lock()
+	o.workspace.ActiveRouterModel = afterModel
+	o.mu.Unlock()
+	return afterProf, afterModel
+}
+
+func (o *Orchestrator) normalizeDecisionRouterRequest(req engine.ConnectRequest, primary engine.ModelProfile, probeSecrets map[string]string) (engine.ModelProfile, map[string]string, error) {
+	if o.deps.Airgapped {
+		return engine.ModelProfile{}, nil, &config.AirgappedViolationError{
+			Profile: engine.ProviderGeminiDecision,
+			Reason:  "decision router is blocked in --airgapped mode",
+		}
+	}
+	model := strings.TrimSpace(req.DecisionModel)
+	if model == "" {
+		model = config.DefaultAutoDecisionModel
+	}
+	apiKey := strings.TrimSpace(req.DecisionAPIKey)
+	apiKeyEnv := strings.TrimSpace(req.DecisionAPIKeyEnv)
+	if apiKeyEnv == "" {
+		switch {
+		case primary.Provider == engine.ProviderGemini && strings.TrimSpace(primary.APIKeyEnv) != "":
+			apiKeyEnv = primary.APIKeyEnv
+		case apiKey != "":
+			apiKeyEnv = "GEMINI_API_KEY" //nolint:gosec // env var name only, no credential value
+		case strings.TrimSpace(os.Getenv("GEMINI_API_KEY")) != "" || strings.TrimSpace(probeSecrets["GEMINI_API_KEY"]) != "":
+			apiKeyEnv = "GEMINI_API_KEY" //nolint:gosec // env var name only, no credential value
+		case strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != "" || strings.TrimSpace(probeSecrets["GOOGLE_API_KEY"]) != "":
+			apiKeyEnv = "GOOGLE_API_KEY" //nolint:gosec // env var name only, no credential value
+		default:
+			apiKeyEnv = "GEMINI_API_KEY" //nolint:gosec // env var name only, no credential value
+		}
+	}
+	updates := map[string]string{}
+	if apiKey != "" {
+		updates[apiKeyEnv] = apiKey
+	}
+	return engine.ModelProfile{
+		Name:      "connect-decision",
+		Provider:  engine.ProviderGeminiDecision,
+		Model:     model,
+		APIKeyEnv: apiKeyEnv,
+	}, updates, nil
 }
 
 func (o *Orchestrator) normalizeConnectRequest(req engine.ConnectRequest) (engine.ModelProfile, map[string]string, error) {
@@ -1872,7 +1986,11 @@ func (o *Orchestrator) normalizeConnectRequest(req engine.ConnectRequest) (engin
 			}
 		}
 		if model == "" {
-			model = config.DefaultAutoGeminiModel
+			if provider == engine.ProviderGeminiDecision {
+				model = config.DefaultAutoDecisionModel
+			} else {
+				model = config.DefaultAutoGeminiModel
+			}
 		}
 		if apiKeyEnv == "" {
 			apiKeyEnv = "GEMINI_API_KEY" //nolint:gosec // env var name only, no credential value
@@ -1951,6 +2069,8 @@ func (o *Orchestrator) normalizeConnectRequest(req engine.ConnectRequest) (engin
 	profileName := strings.TrimSpace(req.ProfileName)
 	if profileName == "" {
 		switch provider {
+		case engine.ProviderGeminiDecision:
+			profileName = "connect-decision"
 		case engine.ProviderOpenAICompat:
 			if apiKeyEnv == "" && apiKey == "" {
 				profileName = "connect-ollama"

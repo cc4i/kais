@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -2746,7 +2747,7 @@ func TestUnconfiguredWelcomeCardAndNonInteractiveInitParity(t *testing.T) {
 	ttyDir := filepath.Join(t.TempDir(), "cli-tty-init")
 	var ttyOut, ttyErr bytes.Buffer
 	cmdTTY := newRootCmd(cliDeps{
-		stdin:        strings.NewReader("3\n" + probeSrv.URL + "/v1\n\n"),
+		stdin:        strings.NewReader("3\n" + probeSrv.URL + "/v1\n\nn\n"),
 		stdout:       &ttyOut,
 		stderr:       &ttyErr,
 		isTTY:        func() bool { return true },
@@ -2764,6 +2765,44 @@ func TestUnconfiguredWelcomeCardAndNonInteractiveInitParity(t *testing.T) {
 	rawKais, err := os.ReadFile(filepath.Join(ttyDir, "kais.yaml"))
 	if err != nil || strings.Contains(string(rawKais), "sk-proj-cli-tty-init-999") {
 		t.Fatalf("kais.yaml invalid or leaked key: err=%v content=%s", err, rawKais)
+	}
+
+	// 3. TTY Gemini init defaults S1 ON (connect-decision: gemini-decision-1), and auto-bootstrap enables auto-decision.
+	gemDir := filepath.Join(t.TempDir(), "cli-tty-gemini-s1")
+	var gemOut, gemErr bytes.Buffer
+	gemProbeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-goog-api-key") != "AIzaCliGeminiInitS1Key12345" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-3.8-flash"}]}`))
+	}))
+	defer gemProbeSrv.Close()
+	cmdGemTTY := newRootCmd(cliDeps{
+		stdin:        strings.NewReader("1\n\n\n\n"),
+		stdout:       &gemOut,
+		stderr:       &gemErr,
+		isTTY:        func() bool { return true },
+		readPassword: func() ([]byte, error) { return []byte("AIzaCliGeminiInitS1Key12345"), nil },
+		httpClient: &http.Client{
+			Transport: cliRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				req := r.Clone(r.Context())
+				u, _ := url.Parse(gemProbeSrv.URL + r.URL.Path)
+				req.URL = u
+				return gemProbeSrv.Client().Transport.RoundTrip(req)
+			}),
+		},
+	})
+	cmdGemTTY.SetArgs([]string{"--config", gemDir, "init"})
+	if err := cmdGemTTY.Execute(); err != nil {
+		t.Fatalf("TTY Gemini kais-cli init failed: %v (stderr=%s)", err, gemErr.String())
+	}
+	loadedGem, err := config.Load(config.LoadOptions{ConfigDir: gemDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load after TTY Gemini init: %v", err)
+	}
+	if loadedGem.AI.System2Profile != "connect-gemini" || loadedGem.AI.System1Profile != "connect-decision" {
+		t.Fatalf("expected connect-gemini + connect-decision, got %+v", loadedGem.AI)
 	}
 }
 

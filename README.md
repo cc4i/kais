@@ -66,9 +66,9 @@ kais-cli dash sre         # Open the SRE incident & upgrade readiness cockpit
 
 `kais` works out of the box with zero `kais.yaml`:
 
-- **Automatic Zero-YAML Bootstrap**: Export `GEMINI_API_KEY` (`GOOGLE_API_KEY`), `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`, run local Ollama (`127.0.0.1:11434` or validated `OLLAMA_HOST`), or authenticate GKE/GCP ADC (`gcloud auth application-default login`). `kais` registers all detected providers automatically in deterministic priority order (`auto-gemini` → `auto-anthropic` → `auto-openai` → `auto-ollama` → `auto-vertex`).
-- **In-TUI `:connect` (or `i` when unconfigured)**: Launch `kais` and press `i` (or run `:connect` / `:setup` in the palette) to pick a provider or paste an API key, verify connectivity in 3 seconds, save keys to a `0600` `~/.config/kais/credentials.yaml`, and hot-activate Kopilot with zero restart.
-- **Interactive Terminal Setup (`kais init`)**: Run `kais init` (or `kais-cli init`) on a TTY for a 3-step guided setup (`--non-interactive` writes a static starter `kais.yaml`). Run `kais doctor` anytime to verify cluster, credential, and provider readiness, and switch profiles live with `:models` or `:model`.
+- **Automatic Zero-YAML Bootstrap**: Export `GEMINI_API_KEY` (`GOOGLE_API_KEY`), `ANTHROPIC_API_KEY`, or `OPENAI_API_KEY`, run local Ollama (`127.0.0.1:11434` or validated `OLLAMA_HOST`), or authenticate GKE/GCP ADC (`gcloud auth application-default login`). `kais` registers all detected providers automatically in deterministic priority order (`auto-gemini` → `auto-anthropic` → `auto-openai` → `auto-ollama` → `auto-vertex`), and enables the System 1 decision router (`auto-decision`: `gemini-decision-1`) by default whenever `GEMINI_API_KEY`/`GOOGLE_API_KEY` is present (disable anytime with `:model router off`).
+- **In-TUI `:connect` (or `i` when unconfigured)**: Launch `kais` and press `i` (or run `:connect` / `:setup` in the palette) to pick a provider (including standalone `Gemini Decision Router (S1)`) or paste an API key, toggle System 1 (`gemini-decision-1`, default ON for Gemini and opt-in for other providers), verify connectivity in 3 seconds, save keys to a `0600` `~/.config/kais/credentials.yaml`, and hot-activate Kopilot/System 1 with zero restart.
+- **Interactive Terminal Setup (`kais init`)**: Run `kais init` (or `kais-cli init`) on a TTY for a 3-step guided setup including System 1 (`gemini-decision-1`) prompts (`--non-interactive` writes a static starter `kais.yaml` with `gemini-decision` pre-configured). Run `kais doctor` anytime to verify cluster, credential, and provider readiness, and switch profiles live with `:models` or `:model`.
 
 ---
 
@@ -170,9 +170,9 @@ kais-cli undo <audit-id> --yes
 
 ## Configure
 
-`kais` reads optional `~/.config/kais/kais.yaml` (override with `--config <dir>`) for profiles and `~/.config/kais/credentials.yaml` (`0600`, symlink-safe) for saved API keys (`APIKeys` override > `os.Getenv` > `credentials.yaml`). If no profiles are declared in `kais.yaml`, `kais` auto-bootstraps all detected ambient providers (`GEMINI_API_KEY`/`GOOGLE_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` → `gpt-5.4`, local Ollama skipping embedding-only models, and Vertex AI ADC).
+`kais` reads optional `~/.config/kais/kais.yaml` (override with `--config <dir>`) for profiles and `~/.config/kais/credentials.yaml` (`0600`, symlink-safe) for saved API keys (`APIKeys` override > `os.Getenv` > `credentials.yaml`). If no profiles are declared in `kais.yaml`, `kais` auto-bootstraps all detected ambient providers (`GEMINI_API_KEY`/`GOOGLE_API_KEY` — also enabling `auto-decision` `gemini-decision-1` by default — `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` → `gpt-5.4`, local Ollama skipping embedding-only models, and Vertex AI ADC).
 
-Run `kais init` (interactive 3-step TTY setup; pass `--non-interactive` for static starter generation) or press `i` / run `:connect` inside the TUI to create both files safely. Below is a schema-validated, secret-free `kais.yaml` covering Gemini, Claude, OpenAI, Vertex AI ADC, and air-gapped local Ollama:
+Run `kais init` (interactive 3-step TTY setup with System 1 `gemini-decision-1` prompt; pass `--non-interactive` for static starter generation) or press `i` / run `:connect` inside the TUI to create both files safely. Below is a schema-validated, secret-free `kais.yaml` covering System 1 (`gemini-decision`), Gemini, Claude, OpenAI, Vertex AI ADC, and air-gapped local Ollama:
 
 ```yaml
 apiVersion: kais.io/v1alpha1
@@ -181,8 +181,13 @@ policy:
 redaction:
   mode: safe-projection
 ai:
+  system1Profile: gemini-decision
   system2Profile: gemini-prod
   profiles:
+    gemini-decision:
+      provider: gemini-decision
+      model: gemini-decision-1
+      apiKeyEnv: GEMINI_API_KEY
     gemini-prod:
       provider: gemini
       model: gemini-3.8-flash

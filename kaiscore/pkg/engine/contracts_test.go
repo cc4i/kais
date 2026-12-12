@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -972,3 +973,63 @@ func TestS2ViewSubModeValidationAndDiscoveredPaletteContracts(t *testing.T) {
 type stubDiscoveredProvider struct{}
 
 func (stubDiscoveredProvider) DiscoveredResources() []engine.DiscoveredResource { return nil }
+
+type stubKopilotUpserter struct{}
+
+func (stubKopilotUpserter) ProbeModelProfile(context.Context, engine.ModelProfile, map[string]string) error {
+	return nil
+}
+
+func (stubKopilotUpserter) UpsertAndActivateKopilot(context.Context, engine.ModelProfile, map[string]string) error {
+	return nil
+}
+
+func (stubKopilotUpserter) UpsertAndActivateRouter(engine.ModelProfile, map[string]string) error {
+	return nil
+}
+
+func TestConnectRequestDecisionRouterSecretNeverSerializes(t *testing.T) {
+	t.Parallel()
+
+	var _ engine.KopilotUpserter = stubKopilotUpserter{}
+
+	req := engine.ConnectRequest{
+		Provider:             engine.ProviderGemini,
+		Model:                "gemini-3.8-flash",
+		APIKeyEnv:            "GEMINI_API_KEY",
+		APIKey:               "AIzaSuperSecretPrimary",
+		EnableDecisionRouter: true,
+		DecisionModel:        "gemini-decision-1",
+		DecisionAPIKeyEnv:    "GEMINI_API_KEY",
+		DecisionAPIKey:       "AIzaSuperSecretDecision",
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal ConnectRequest: %v", err)
+	}
+	for _, secret := range []string{"AIzaSuperSecretPrimary", "AIzaSuperSecretDecision"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("ConnectRequest JSON leaked secret %q: %s", secret, string(raw))
+		}
+	}
+	if !strings.Contains(string(raw), `"enableDecisionRouter":true`) || !strings.Contains(string(raw), `"decisionModel":"gemini-decision-1"`) {
+		t.Fatalf("ConnectRequest JSON missing decision fields: %s", string(raw))
+	}
+
+	res := engine.ConnectResult{
+		Profile: engine.ModelProfile{Name: "connect-gemini", Provider: engine.ProviderGemini, Model: "gemini-3.8-flash"},
+		RouterProfile: &engine.ModelProfile{
+			Name:      "connect-decision",
+			Provider:  engine.ProviderGeminiDecision,
+			Model:     "gemini-decision-1",
+			APIKeyEnv: "GEMINI_API_KEY",
+		},
+	}
+	resRaw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal ConnectResult: %v", err)
+	}
+	if !strings.Contains(string(resRaw), `"routerProfile":{`) {
+		t.Fatalf("ConnectResult JSON missing routerProfile: %s", string(resRaw))
+	}
+}

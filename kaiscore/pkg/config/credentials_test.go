@@ -257,7 +257,7 @@ func TestRunInteractiveInitSuccessAndProbeFailureAbort(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	res, err := config.RunInteractiveInit(context.Background(), config.InitOptions{
 		ConfigDir:    cfgDir,
-		Stdin:        strings.NewReader("3\n\n\n"),
+		Stdin:        strings.NewReader("3\n\n\nn\n"),
 		Stdout:       &stdout,
 		Stderr:       &stderr,
 		ReadPassword: func() ([]byte, error) { return []byte("sk-proj-init-secret-999999"), nil },
@@ -297,7 +297,7 @@ func TestRunInteractiveInitSuccessAndProbeFailureAbort(t *testing.T) {
 	var abortOut, abortErr bytes.Buffer
 	_, err = config.RunInteractiveInit(context.Background(), config.InitOptions{
 		ConfigDir:    abortDir,
-		Stdin:        strings.NewReader("1\n\nn\n"),
+		Stdin:        strings.NewReader("1\n\nn\nn\n"),
 		Stdout:       &abortOut,
 		Stderr:       &abortErr,
 		ReadPassword: func() ([]byte, error) { return []byte("AIzaBadSecretValue1234567890"), nil },
@@ -316,5 +316,128 @@ func TestRunInteractiveInitSuccessAndProbeFailureAbort(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(abortDir, "kais.yaml")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("aborted init must not write kais.yaml")
+	}
+}
+
+func TestRunInteractiveInitDecisionRouterPromptsAndRollback(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	// 1. Gemini defaults S1 ON ([Y/n]) and reuses entered GEMINI_API_KEY without extra probe.
+	gemDir := t.TempDir()
+	var gemOut, gemErr bytes.Buffer
+	var probedProfiles []string
+	resGem, err := config.RunInteractiveInit(context.Background(), config.InitOptions{
+		ConfigDir:    gemDir,
+		Stdin:        strings.NewReader("1\n\n\n\n"),
+		Stdout:       &gemOut,
+		Stderr:       &gemErr,
+		ReadPassword: func() ([]byte, error) { return []byte("AIzaGeminiInitPrimary123456"), nil },
+		Probe: func(_ context.Context, prof engine.ModelProfile, fb map[string]string) error {
+			probedProfiles = append(probedProfiles, prof.Name)
+			if fb["GEMINI_API_KEY"] != "AIzaGeminiInitPrimary123456" {
+				t.Fatalf("missing GEMINI_API_KEY during probe: %+v", fb)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Gemini init with default-ON S1: %v (stderr=%s)", err, gemErr.String())
+	}
+	if resGem.RouterProfile == nil || resGem.RouterProfile.Name != "connect-decision" || resGem.RouterProfile.Model != config.DefaultAutoDecisionModel {
+		t.Fatalf("unexpected RouterProfile: %+v", resGem.RouterProfile)
+	}
+	if len(probedProfiles) != 1 || probedProfiles[0] != "connect-gemini" {
+		t.Fatalf("expected single probe for reused Gemini key, got %v", probedProfiles)
+	}
+	loadedGem, err := config.Load(config.LoadOptions{ConfigDir: gemDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load after Gemini init: %v", err)
+	}
+	if loadedGem.AI.System2Profile != "connect-gemini" || loadedGem.AI.System1Profile != "connect-decision" {
+		t.Fatalf("unexpected AI profiles after Gemini init: %+v", loadedGem.AI)
+	}
+
+	// 2. Gemini with explicit "n" disables S1.
+	gemOffDir := t.TempDir()
+	resGemOff, err := config.RunInteractiveInit(context.Background(), config.InitOptions{
+		ConfigDir:    gemOffDir,
+		Stdin:        strings.NewReader("1\n\nn\n"),
+		Stdout:       &bytes.Buffer{},
+		Stderr:       &bytes.Buffer{},
+		ReadPassword: func() ([]byte, error) { return []byte("AIzaGeminiInitNoRouter12345"), nil },
+	})
+	if err != nil {
+		t.Fatalf("Gemini init with S1 off: %v", err)
+	}
+	if resGemOff.RouterProfile != nil {
+		t.Fatalf("expected nil RouterProfile when declined, got %+v", resGemOff.RouterProfile)
+	}
+
+	// 3. Non-Gemini (Anthropic) defaults S1 OFF ([y/N]); enabling with missing GEMINI_API_KEY prompts hidden, probes connect-decision, and saves both.
+	anthDir := t.TempDir()
+	pwCalls := 0
+	var anthProbes []string
+	resAnth, err := config.RunInteractiveInit(context.Background(), config.InitOptions{
+		ConfigDir: anthDir,
+		Stdin:     strings.NewReader("2\n\ny\ngemini-decision-1\n"),
+		Stdout:    &bytes.Buffer{},
+		Stderr:    &bytes.Buffer{},
+		ReadPassword: func() ([]byte, error) {
+			pwCalls++
+			if pwCalls == 1 {
+				return []byte("sk-ant-init-primary-123456"), nil
+			}
+			return []byte("AIzaDecisionSeparateKey12345"), nil
+		},
+		Probe: func(_ context.Context, prof engine.ModelProfile, fb map[string]string) error {
+			anthProbes = append(anthProbes, prof.Name)
+			if prof.Name == "connect-decision" && fb["GEMINI_API_KEY"] != "AIzaDecisionSeparateKey12345" {
+				t.Fatalf("connect-decision probe missing separate GEMINI_API_KEY: %+v", fb)
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Anthropic init with S1 enabled: %v", err)
+	}
+	if resAnth.RouterProfile == nil || resAnth.RouterProfile.Model != "gemini-decision-1" {
+		t.Fatalf("unexpected Anthropic RouterProfile: %+v", resAnth.RouterProfile)
+	}
+	if len(anthProbes) != 2 || anthProbes[0] != "connect-anthropic" || anthProbes[1] != "connect-decision" {
+		t.Fatalf("expected probes [connect-anthropic connect-decision], got %v", anthProbes)
+	}
+	credsAnth, err := config.LoadCredentials(anthDir)
+	if err != nil || credsAnth["ANTHROPIC_API_KEY"] != "sk-ant-init-primary-123456" || credsAnth["GEMINI_API_KEY"] != "AIzaDecisionSeparateKey12345" {
+		t.Fatalf("saved credentials mismatch: creds=%+v err=%v", credsAnth, err)
+	}
+
+	// 4. Rollback of BOTH kais.yaml and credentials.yaml when connect-decision UpsertProfile fails.
+	rbDir := t.TempDir()
+	priorKais := "apiVersion: kais.io/v1alpha1\npolicy:\n  defaultMode: propose\n"
+	priorCreds := "OPENAI_API_KEY: sk-prior-123456\n"
+	if err := os.WriteFile(filepath.Join(rbDir, "kais.yaml"), []byte(priorKais), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rbDir, config.CredentialsFileName), []byte(priorCreds), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, rbErr := config.RunInteractiveInit(context.Background(), config.InitOptions{
+		ConfigDir:    rbDir,
+		Stdin:        strings.NewReader("1\n\ny\nbad\x00model\n"),
+		Stdout:       &bytes.Buffer{},
+		Stderr:       &bytes.Buffer{},
+		ReadPassword: func() ([]byte, error) { return []byte("AIzaRollbackTestKey123456"), nil },
+	})
+	if rbErr == nil {
+		t.Fatalf("expected UpsertProfile failure on NUL-containing router model")
+	}
+	gotKais, _ := os.ReadFile(filepath.Join(rbDir, "kais.yaml"))
+	if string(gotKais) != priorKais {
+		t.Fatalf("kais.yaml not rolled back:\ngot:\n%s\nwant:\n%s", string(gotKais), priorKais)
+	}
+	gotCreds, _ := os.ReadFile(filepath.Join(rbDir, config.CredentialsFileName))
+	if string(gotCreds) != priorCreds {
+		t.Fatalf("credentials.yaml not rolled back:\ngot:\n%s\nwant:\n%s", string(gotCreds), priorCreds)
 	}
 }

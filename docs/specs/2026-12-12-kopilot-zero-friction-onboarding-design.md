@@ -44,7 +44,7 @@ parent: docs/intent/2026-12-12-kopilot-zero-friction-onboarding-intent.md
   - Storing raw API keys or credentials inside `kais.yaml` or Kubernetes `Secret` objects.
   - Modifying user shell dotfiles (`~/.zshrc`, `~/.bashrc`, `config.fish`).
   - Blocking startup on a mandatory first-run setup wizard.
-  - Cross-machine credential synchronization or System 1 router setup inside `:connect`.
+  - Cross-machine credential synchronization.
 
 ---
 
@@ -565,3 +565,22 @@ Additive secret-free extensions inside `properties.ai.properties.profiles.additi
 - **Spec Gate Verdict**: [x] PASSED — Round 2 (`spec-reviewer`: 0 confirmed Blockers, Round <= 3 per `REVIEW.md`; `I1`–`I8` Validation Carry-Over queued in Stage 2b Plan)
 - **Sign-off**: [x] Approved by @cc4i on 2026-12-12
 - **Ready for Stage 3 (Build)**: [`docs/plans/2026-12-12-kopilot-zero-friction-onboarding-plan.md`](../plans/2026-12-12-kopilot-zero-friction-onboarding-plan.md)
+
+---
+
+## 7. Amendment — System 1 Decision Router (`gemini-decision-1`) Onboarding (2026-12-12)
+
+- **Scope Extension**: Extends Milestone `021` onboarding so System 1 (`gemini-decision-1`) is configured automatically alongside Gemini API keys and interactively inside `kais init` and `:connect` (`OverlayConnect`).
+- **Engine Contracts (`kaiscore/pkg/engine/contracts.go`)**:
+  - Extend `ConnectRequest` with `EnableDecisionRouter bool`, `DecisionModel string`, `DecisionAPIKeyEnv string`, and `DecisionAPIKey string` (`json:"-" yaml:"-"`, never serialized).
+  - Extend `ConnectResult` with `RouterProfile *ModelProfile` (`json:"routerProfile,omitempty"`).
+  - Extend `KopilotUpserter` with `UpsertAndActivateRouter(profile ModelProfile, fallbackSecrets map[string]string) error`.
+- **Config & Interactive Wizard (`kaiscore/pkg/config/`)**:
+  - Export `DefaultAutoDecisionModel = "gemini-decision-1"`.
+  - `applyAutoBootstrap`: when `!cfg.Airgapped` and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is detected (env or `FallbackSecrets`), register `auto-decision` (`ProviderGeminiDecision`, `DefaultAutoDecisionModel`, matching `APIKeyEnv`) and set `cfg.AI.System1Profile = "auto-decision"` without adding `auto-decision` to `System2Profile` priority. `state.yaml` `routerProfile: "off"` and `--airgapped` continue to override/block it.
+  - `starterKaisYAML`: include `system1Profile: gemini-decision` and `gemini-decision` profile (`ProviderGeminiDecision`, `DefaultAutoDecisionModel`, `GEMINI_API_KEY`) while preserving exact `WriteStarterConfig` stdout.
+  - `RunInteractiveInit`: add `RouterProfile *engine.ModelProfile` to `InitResult`; when `!opts.Airgapped`, prompt `Enable System 1 decision router (gemini-decision-1)? [Y/n]: ` (default ON) for Gemini and `[y/N]: ` (default OFF) for non-Gemini providers, reusing detected `GEMINI_API_KEY`/`GOOGLE_API_KEY` or prompting hidden for `GEMINI_API_KEY`, probing `connect-decision` if a separate key was entered, allowing editable model slug `[gemini-decision-1]`, and persisting `connect-decision` via `UpsertProfile(..., true)` with full rollback of both `kais.yaml` and `credentials.yaml` on error.
+- **Agent, Orchestrator & TUI (`pkg/agent`, `pkg/orchestrator`, `internal/tui`)**:
+  - `agent.ProbeModelProfile` permits `ProviderGeminiDecision`; `ModelManager.UpsertAndActivateRouter` atomically activates or swaps the live System 1 router (`swapMu`/`m.mu`, airgap check, `FallbackSecrets` merge, `Scrubber.RegisterStaticSecrets`, `ErrMissingAPIKey` guard).
+  - `Orchestrator.ConnectKopilot` handles both paired Kopilot + S1 (`EnableDecisionRouter: true` -> `connect-decision`) and standalone S1 (`req.Provider == engine.ProviderGeminiDecision`), probing before disk writes, persisting `SaveCredentials` + `UpsertProfile` with snapshot rollback (removing newly created files on failure), calling `UpsertAndActivateRouter`, and syncing `WorkspaceState.ActiveRouterModel` and `StateStore.SetRouterProfile`.
+  - `OverlayConnect` (`internal/tui/overlay_connect.go`, `model.go`) adds standalone `Gemini Decision Router (S1)` (6th provider) and Step 2 `decision_toggle` (default ON on first-time Gemini / `AIza...` smart-paste, default OFF on other providers, hidden under `--airgapped`) with Step 3 review and `m.s1Label` / `+ S1 <model>` status reconciliation.

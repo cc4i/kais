@@ -1398,3 +1398,109 @@ func TestModelManagerCloneAndUpsertFallbackSecretsRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestModelManagerUpsertAndActivateRouterRaceAndAirgap(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	var sawRouterKey atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawRouterKey.Store(r.Header.Get("x-goog-api-key"))
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/models") {
+			_, _ = w.Write([]byte(`{"models":[{"name":"models/gemini-decision-1"}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"viewKind":"dynamic-table","viewConfidence":0.9,"escalateScore":0.1}`))
+	}))
+	defer srv.Close()
+
+	// 1. Cold start with no router -> ProbeModelProfile (ProviderGeminiDecision) -> UpsertAndActivateRouter.
+	mgr, err := NewModelManager(context.Background(), ModelManagerConfig{
+		AIConfig:   config.AIConfig{Profiles: map[string]engine.ModelProfile{}},
+		HTTPClient: srv.Client(),
+		SessionDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewModelManager empty: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	s1Prof := engine.ModelProfile{
+		Name:      "connect-decision",
+		Provider:  engine.ProviderGeminiDecision,
+		Model:     config.DefaultAutoDecisionModel,
+		APIKeyEnv: "GEMINI_API_KEY",
+		BaseURL:   srv.URL + "/v1beta/models/gemini-decision-1:decide",
+	}
+	secrets := map[string]string{"GEMINI_API_KEY": "AIzaRouterUpsertKey123456"}
+	if err := mgr.ProbeModelProfile(context.Background(), s1Prof, secrets); err != nil {
+		t.Fatalf("ProbeModelProfile(ProviderGeminiDecision) failed: %v", err)
+	}
+	if err := mgr.UpsertAndActivateRouter(s1Prof, secrets); err != nil {
+		t.Fatalf("UpsertAndActivateRouter failed: %v", err)
+	}
+	secrets["GEMINI_API_KEY"] = "mutated-after-upsert"
+
+	rp, rm, rs := mgr.ActiveRouter()
+	if rp != "connect-decision" || rm != config.DefaultAutoDecisionModel || rs != "active" {
+		t.Fatalf("ActiveRouter = (%q, %q, %q), want (connect-decision, %s, active)", rp, rm, rs, config.DefaultAutoDecisionModel)
+	}
+	if _, err := mgr.DecisionRouter().Route(context.Background(), engine.DecisionRequest{Query: "pods"}); err != nil {
+		t.Fatalf("DecisionRouter.Route after UpsertAndActivateRouter: %v", err)
+	}
+	if gotKey, _ := sawRouterKey.Load().(string); gotKey != "AIzaRouterUpsertKey123456" {
+		t.Fatalf("router x-goog-api-key = %q, want AIzaRouterUpsertKey123456", gotKey)
+	}
+
+	// 2. Missing API key on cloud endpoint must fail with ErrMissingAPIKey and keep active router intact.
+	missingKeyProf := engine.ModelProfile{
+		Name:      "cloud-missing",
+		Provider:  engine.ProviderGeminiDecision,
+		Model:     "gemini-decision-1",
+		APIKeyEnv: "UNSET_GEMINI_ROUTER_KEY",
+	}
+	if err := mgr.UpsertAndActivateRouter(missingKeyProf, nil); !errors.Is(err, ErrMissingAPIKey) {
+		t.Fatalf("UpsertAndActivateRouter(missing key) err = %v, want ErrMissingAPIKey", err)
+	}
+	if p, _, _ := mgr.ActiveRouter(); p != "connect-decision" {
+		t.Fatalf("failed UpsertAndActivateRouter overwrote active router: %q", p)
+	}
+
+	// 3. Airgapped ModelManager blocks non-local ProviderGeminiDecision.
+	airMgr, err := NewModelManager(context.Background(), ModelManagerConfig{
+		Airgapped:  true,
+		AIConfig:   config.AIConfig{Profiles: map[string]engine.ModelProfile{}},
+		SessionDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewModelManager airgapped: %v", err)
+	}
+	defer func() { _ = airMgr.Close() }()
+
+	cloudRouter := engine.ModelProfile{
+		Name:      "cloud-s1",
+		Provider:  engine.ProviderGeminiDecision,
+		Model:     "gemini-decision-1",
+		APIKeyEnv: "GEMINI_API_KEY",
+	}
+	if err := airMgr.UpsertAndActivateRouter(cloudRouter, map[string]string{"GEMINI_API_KEY": "AIzaBlockedAirgap12345"}); err == nil || !strings.Contains(err.Error(), "airgapped") {
+		t.Fatalf("airgapped UpsertAndActivateRouter err = %v, want airgapped rejection", err)
+	}
+
+	// 4. Concurrent UpsertAndActivateRouter + ListModels + ActiveRouter + DecisionRouter must be -race clean.
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_ = mgr.ListModels()
+			_, _, _ = mgr.ActiveRouter()
+			_ = mgr.DecisionRouter()
+			if idx%2 == 0 {
+				_ = mgr.UpsertAndActivateRouter(s1Prof, map[string]string{"GEMINI_API_KEY": "AIzaRouterUpsertKey123456"})
+			}
+		}(i)
+	}
+	wg.Wait()
+}

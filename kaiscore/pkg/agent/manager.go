@@ -564,8 +564,8 @@ func (m *ModelManager) ProbeModelProfile(ctx context.Context, profile engine.Mod
 	if strings.TrimSpace(profile.Model) == "" {
 		return errors.New("kopilot model must not be empty")
 	}
-	if !isSupportedProfileProvider(profile.Provider) || profile.Provider == engine.ProviderGeminiDecision {
-		return fmt.Errorf("unsupported Kopilot provider %q", profile.Provider)
+	if !isSupportedProfileProvider(profile.Provider) {
+		return fmt.Errorf("unsupported provider %q", profile.Provider)
 	}
 
 	cfgSnap.Scrubber.RegisterStaticSecrets(fallbackSecrets)
@@ -691,6 +691,85 @@ func (m *ModelManager) UpsertAndActivateKopilot(ctx context.Context, profile eng
 		_ = oldRT.InvalidatePending("kopilot-model-switched")
 		_ = oldRT.Close()
 	}
+	return nil
+}
+
+// UpsertAndActivateRouter atomically configures or swaps the live System 1 DecisionRouter
+// with merged fallbackSecrets, enforcing airgap and missing-API-key guards without disturbing
+// the active Kopilot Runtime.
+func (m *ModelManager) UpsertAndActivateRouter(profile engine.ModelProfile, fallbackSecrets map[string]string) error {
+	target := strings.TrimSpace(profile.Name)
+	if target == "" {
+		return errors.New("router profile name must not be empty")
+	}
+	if target == "off" {
+		return errors.New("router profile name cannot be \"off\"")
+	}
+	if profile.Provider != engine.ProviderGeminiDecision {
+		return fmt.Errorf("profile %q has provider %q (router requires %q)", target, profile.Provider, engine.ProviderGeminiDecision)
+	}
+	if strings.TrimSpace(profile.Model) == "" {
+		return fmt.Errorf("router profile %q model must not be empty", target)
+	}
+	profile.Name = target
+
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+
+	m.mu.RLock()
+	closed := m.closed
+	inFlight := m.inFlight
+	activeRT := m.activeRT
+	cfgSnap := cloneManagerConfig(m.cfg)
+	m.mu.RUnlock()
+
+	if closed {
+		return errors.New("model manager is closed")
+	}
+	if inFlight > 0 || (activeRT != nil && activeRT.IsBusy()) {
+		return errors.New("cannot activate router model while an AI turn or confirmation is in progress")
+	}
+
+	ep := resolveDefaultEndpoint(profile)
+	if cfgSnap.Airgapped && !isLocalURL(ep) {
+		return fmt.Errorf("airgapped: profile %q endpoint %q is not a local or private address", target, sanitizeEndpointURL(ep))
+	}
+
+	cfgSnap.Scrubber.RegisterStaticSecrets(fallbackSecrets)
+	mergedFallback := mergeStringMaps(cfgSnap.FallbackSecrets, fallbackSecrets)
+	apiKey := resolveProfileAPIKey(profile, cfgSnap.APIKeys, mergedFallback)
+	if apiKey == "" && !isLocalURL(ep) {
+		return fmt.Errorf("%w: router profile %q requires an API key for non-local endpoint %q (set %s or apiKeyEnv in kais.yaml)",
+			ErrMissingAPIKey, target, sanitizeEndpointURL(ep), profileAPIKeyEnvName(profile))
+	}
+
+	newRouter := NewDecisionRouter(DecisionConfig{
+		Profile:         profile,
+		APIKey:          apiKey,
+		FallbackSecrets: mergedFallback,
+		Airgapped:       cfgSnap.Airgapped,
+		HTTPClient:      cfgSnap.HTTPClient,
+		Scrubber:        cfgSnap.Scrubber,
+	})
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return errors.New("model manager is closed")
+	}
+	if m.inFlight > 0 || (m.activeRT != nil && m.activeRT.IsBusy()) {
+		m.mu.Unlock()
+		return errors.New("cannot activate router model while an AI turn or confirmation is in progress")
+	}
+	if m.cfg.AIConfig.Profiles == nil {
+		m.cfg.AIConfig.Profiles = make(map[string]engine.ModelProfile, 1)
+	}
+	m.cfg.AIConfig.Profiles[target] = profile
+	m.cfg.AIConfig.System1Profile = target
+	m.cfg.FallbackSecrets = cloneStringMap(mergedFallback)
+	m.activeRouter = newRouter
+	m.activeRouterProfile = target
+	m.mu.Unlock()
 	return nil
 }
 

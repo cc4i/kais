@@ -1838,3 +1838,89 @@ func TestOllamaEmbeddingFilterAndOllamaHostValidation(t *testing.T) {
 		t.Fatalf("ProbeOllamaTagsURL must reject metadata IP")
 	}
 }
+
+func TestAutoBootstrapDecisionRouterDefaultOnAndStateOffOverride(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "AIzaEnvGeminiKey1234567890")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	// 1. Default-ON auto-decision when GEMINI_API_KEY is present, without changing System2Profile priority.
+	cfg, err := config.Load(config.LoadOptions{
+		ConfigDir:     t.TempDir(),
+		K9sConfigDir:  t.TempDir(),
+		AutoBootstrap: true,
+	})
+	if err != nil {
+		t.Fatalf("Load(GEMINI_API_KEY): %v", err)
+	}
+	if cfg.AI.System2Profile != "auto-gemini" || cfg.AI.DefaultProfile != "auto-gemini" {
+		t.Fatalf("System2/DefaultProfile = (%q, %q), want auto-gemini", cfg.AI.System2Profile, cfg.AI.DefaultProfile)
+	}
+	if cfg.AI.System1Profile != "auto-decision" {
+		t.Fatalf("System1Profile = %q, want auto-decision", cfg.AI.System1Profile)
+	}
+	s1 := cfg.AI.Profiles["auto-decision"]
+	if s1.Provider != engine.ProviderGeminiDecision || s1.Model != config.DefaultAutoDecisionModel || s1.APIKeyEnv != "GEMINI_API_KEY" {
+		t.Fatalf("unexpected auto-decision profile: %+v", s1)
+	}
+
+	// 2. state.yaml routerProfile: "off" overrides default-ON auto-decision.
+	notices := config.ApplyPersistedConfig(cfg, config.SessionState{RouterProfile: "off"}, false)
+	if cfg.AI.System1Profile != "" || len(notices) == 0 {
+		t.Fatalf("ApplyPersistedConfig(routerProfile=off) failed: sys1=%q notices=%v", cfg.AI.System1Profile, notices)
+	}
+
+	// 3. GOOGLE_API_KEY in FallbackSecrets also triggers auto-decision with APIKeyEnv="GOOGLE_API_KEY".
+	t.Setenv("GEMINI_API_KEY", "")
+	cfgFB, err := config.Load(config.LoadOptions{
+		ConfigDir:       t.TempDir(),
+		K9sConfigDir:    t.TempDir(),
+		AutoBootstrap:   true,
+		FallbackSecrets: map[string]string{"GOOGLE_API_KEY": "AIzaFallbackGoogleKey123"},
+	})
+	if err != nil {
+		t.Fatalf("Load(FallbackSecrets GOOGLE_API_KEY): %v", err)
+	}
+	if cfgFB.AI.System1Profile != "auto-decision" {
+		t.Fatalf("System1Profile = %q, want auto-decision", cfgFB.AI.System1Profile)
+	}
+	if p := cfgFB.AI.Profiles["auto-decision"]; p.APIKeyEnv != "GOOGLE_API_KEY" || p.Model != "gemini-decision-1" {
+		t.Fatalf("unexpected FallbackSecrets auto-decision profile: %+v", p)
+	}
+
+	// 4. --airgapped blocks auto-decision even when GEMINI_API_KEY is present.
+	t.Setenv("GEMINI_API_KEY", "AIzaEnvGeminiKey1234567890")
+	cfgAir, err := config.Load(config.LoadOptions{
+		ConfigDir:     t.TempDir(),
+		K9sConfigDir:  t.TempDir(),
+		Airgapped:     true,
+		AutoBootstrap: true,
+	})
+	if err != nil {
+		t.Fatalf("Load(Airgapped): %v", err)
+	}
+	if cfgAir.AI.System1Profile != "" {
+		t.Fatalf("airgapped mode must leave System1Profile empty, got %q", cfgAir.AI.System1Profile)
+	}
+	if _, exists := cfgAir.AI.Profiles["auto-decision"]; exists {
+		t.Fatalf("airgapped mode must not register auto-decision")
+	}
+
+	// 5. WriteStarterConfig includes system1Profile: gemini-decision and gemini-decision profile.
+	starterDir := t.TempDir()
+	if _, err := config.WriteStarterConfig(starterDir, false); err != nil {
+		t.Fatalf("WriteStarterConfig: %v", err)
+	}
+	starterCfg, err := config.Load(config.LoadOptions{ConfigDir: starterDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load starter kais.yaml: %v", err)
+	}
+	if starterCfg.AI.System1Profile != "gemini-decision" {
+		t.Fatalf("starter System1Profile = %q, want gemini-decision", starterCfg.AI.System1Profile)
+	}
+	starterS1 := starterCfg.AI.Profiles["gemini-decision"]
+	if starterS1.Provider != engine.ProviderGeminiDecision || starterS1.Model != config.DefaultAutoDecisionModel || starterS1.APIKeyEnv != "GEMINI_API_KEY" {
+		t.Fatalf("unexpected starter gemini-decision profile: %+v", starterS1)
+	}
+}

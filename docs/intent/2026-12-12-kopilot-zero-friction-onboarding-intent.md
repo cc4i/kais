@@ -79,7 +79,12 @@ status: accepted
   - Auto-editing shell rc files.
   - Mandatory first-run setup gates.
   - Cross-machine credential sync.
-  - System 1 router wizard setup.
+
+### Addendum — System 1 Decision Router (`gemini-decision-1`) Onboarding (2026-12-12)
+
+- **Auto-Bootstrap Default-ON**: When `!cfg.Airgapped` and `GEMINI_API_KEY` or `GOOGLE_API_KEY` is detected (process env or `FallbackSecrets`), `applyAutoBootstrap` automatically registers `auto-decision` (`provider: gemini-decision`, `model: gemini-decision-1`, matching `apiKeyEnv`) and sets `cfg.AI.System1Profile = "auto-decision"` (without altering `System2Profile` priority). Users can disable it via `state.yaml` (`routerProfile: "off"`) or `:model router off`.
+- **Starter Config Parity**: `starterKaisYAML` (`kais init --non-interactive` / piped stdin) includes `system1Profile: gemini-decision` and a `gemini-decision` profile (`gemini-decision-1`, `GEMINI_API_KEY`).
+- **Interactive Setup (`kais init` & `:connect`)**: Both `RunInteractiveInit` and in-TUI `OverlayConnect` support System 1 (`gemini-decision-1`) when `!airgapped` — defaulting **ON** (`[Y/n]`) for Gemini (including `AIza...` smart-paste) and **OFF** (`[y/N]`) for non-Gemini providers, plus a standalone `Gemini Decision Router (S1)` option in `:connect`. If enabled without an existing Gemini key, users can enter a masked `GEMINI_API_KEY` (probed and saved to `0600` `credentials.yaml` + `connect-decision` in `kais.yaml` with full atomic rollback on error) and hot-activate it live via `UpsertAndActivateRouter`.
 
 ---
 

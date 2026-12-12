@@ -17,6 +17,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/cc4i/kais/internal/tui"
+	"github.com/cc4i/kais/kaiscore/pkg/config"
 	"github.com/cc4i/kais/kaiscore/pkg/engine"
 	"github.com/cc4i/kais/kaiscore/pkg/orchestrator"
 )
@@ -7515,4 +7516,99 @@ func sendAndDrainDropConfirmTicks(t *testing.T, m *tui.Model, msg tea.Msg) {
 		}
 		queue = append(queue, execCmd(t, cmd)...)
 	}
+}
+
+func TestModelConnectReconcilesS1LabelAndStandaloneDrawer(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reconciles_s1_and_s2_from_dispatcher_workspace", func(t *testing.T) {
+		t.Parallel()
+		disp := newStubConnectorDispatcher("prod-gke", "default")
+		disp.connectFunc = func(_ context.Context, req engine.ConnectRequest) (engine.ConnectResult, error) {
+			disp.mu.Lock()
+			disp.ws.ActiveKopilotProfile = "connect-gemini"
+			disp.ws.ActiveKopilotModel = req.Model
+			disp.ws.ActiveRouterModel = config.DefaultAutoDecisionModel
+			disp.mu.Unlock()
+			// Return partial Workspace so handleConnectProbeDone must reconcile from m.disp.Workspace().
+			return engine.ConnectResult{
+				Profile: engine.ModelProfile{
+					Name:     "connect-gemini",
+					Provider: req.Provider,
+					Model:    req.Model,
+				},
+				RouterProfile: &engine.ModelProfile{
+					Name:     "connect-decision",
+					Provider: engine.ProviderGeminiDecision,
+					Model:    config.DefaultAutoDecisionModel,
+				},
+				Workspace: engine.WorkspaceState{
+					ClusterContext: "prod-gke",
+					Namespace:      "default",
+					PolicyMode:     engine.PolicyObserve,
+				},
+			}, nil
+		}
+
+		m := tui.NewModel(tui.Options{
+			Dispatcher:  disp,
+			InitialView: ":po",
+			S1Label:     "off",
+			S2Label:     "unconfigured",
+		})
+		initAndResize(t, m, 120, 34)
+
+		sendAndDrain(t, m, keyMsg("i"))
+		sendAndDrain(t, m, tea.PasteMsg{Content: "AIzaSyReconcileWorkspace123"})
+		sendAndDrain(t, m, keyMsg("enter")) // Step 2 -> Step 3
+		sendAndDrain(t, m, keyMsg("enter")) // Step 3 -> Connect
+
+		if m.Overlay() != tui.OverlayNone {
+			t.Fatalf("expected OverlayNone, got %v", m.Overlay())
+		}
+		if !m.DrawerOpen() || m.Focus() != tui.FocusChat {
+			t.Fatalf("expected drawer open and FocusChat for S2+S1 connect, drawer=%v focus=%v", m.DrawerOpen(), m.Focus())
+		}
+		if !strings.Contains(m.StatusMessage(), "+ S1 "+config.DefaultAutoDecisionModel) {
+			t.Fatalf("expected + S1 %s in statusMsg, got %q", config.DefaultAutoDecisionModel, m.StatusMessage())
+		}
+
+		// Clear disp.ws.ActiveRouterModel temporarily? No, verify m.View() and also verify S1 survives even when disp.ws only had it at connect time.
+		plain := tui.SanitizeMultiline(m.View().Content)
+		if !strings.Contains(plain, config.DefaultAutoGeminiModel) || !strings.Contains(plain, config.DefaultAutoDecisionModel) {
+			t.Fatalf("expected both S2 (%s) and S1 (%s) in rendered header:\n%s", config.DefaultAutoGeminiModel, config.DefaultAutoDecisionModel, plain)
+		}
+	})
+
+	t.Run("standalone_s1_with_configured_kopilot_preserves_s2_and_updates_s1", func(t *testing.T) {
+		t.Parallel()
+		disp := newStubConnectorDispatcher("prod-gke", "default")
+		disp.ws.ActiveKopilotProfile = "connect-anthropic"
+		disp.ws.ActiveKopilotModel = "claude-sonnet-5"
+
+		m := tui.NewModel(tui.Options{
+			Dispatcher:  disp,
+			InitialView: ":po",
+			S1Label:     "off",
+			S2Label:     "claude-sonnet-5",
+		})
+		initAndResize(t, m, 120, 34)
+
+		typeCommand(t, m, "connect")
+		for range 5 {
+			sendAndDrain(t, m, keyMsg("j"))
+		}
+		sendAndDrain(t, m, keyMsg("enter")) // Step 2
+		typeTextOverlay(t, m, "AIzaSyStandaloneWithClaude123")
+		sendAndDrain(t, m, keyMsg("enter")) // Step 2 -> Step 3
+		sendAndDrain(t, m, keyMsg("enter")) // Step 3 -> Connect
+
+		if !strings.Contains(m.StatusMessage(), "+ S1 "+config.DefaultAutoDecisionModel) {
+			t.Fatalf("expected + S1 %s in statusMsg, got %q", config.DefaultAutoDecisionModel, m.StatusMessage())
+		}
+		plain := tui.SanitizeMultiline(m.View().Content)
+		if !strings.Contains(plain, "claude-sonnet-5") || !strings.Contains(plain, config.DefaultAutoDecisionModel) {
+			t.Fatalf("expected preserved S2=claude-sonnet-5 and updated S1=%s:\n%s", config.DefaultAutoDecisionModel, plain)
+		}
+	})
 }

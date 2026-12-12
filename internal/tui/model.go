@@ -1196,14 +1196,46 @@ func (m *Model) handleConnectProbeDone(msg connectProbeDoneMsg) (tea.Model, tea.
 	}
 
 	ws := msg.result.Workspace
-	if m.disp != nil && strings.TrimSpace(ws.ActiveKopilotModel) == "" {
-		ws = m.disp.Workspace()
+	if m.disp != nil {
+		dispWS := m.disp.Workspace()
+		if strings.TrimSpace(ws.ClusterContext) == "" {
+			ws.ClusterContext = dispWS.ClusterContext
+		}
+		if strings.TrimSpace(ws.Namespace) == "" {
+			ws.Namespace = dispWS.Namespace
+		}
+		if ws.PolicyMode == "" {
+			ws.PolicyMode = dispWS.PolicyMode
+		}
+		if strings.TrimSpace(ws.ActiveKopilotProfile) == "" {
+			ws.ActiveKopilotProfile = dispWS.ActiveKopilotProfile
+		}
+		if strings.TrimSpace(ws.ActiveKopilotModel) == "" {
+			ws.ActiveKopilotModel = dispWS.ActiveKopilotModel
+		}
+		if rm := strings.TrimSpace(dispWS.ActiveRouterModel); rm != "" &&
+			(strings.TrimSpace(ws.ActiveRouterModel) == "" || (strings.EqualFold(strings.TrimSpace(ws.ActiveRouterModel), "off") && !strings.EqualFold(rm, "off"))) {
+			ws.ActiveRouterModel = dispWS.ActiveRouterModel
+		}
 	}
-	if strings.TrimSpace(ws.ActiveKopilotModel) == "" && strings.TrimSpace(msg.result.Profile.Model) != "" {
-		ws.ActiveKopilotModel = msg.result.Profile.Model
+
+	standaloneS1 := msg.result.Profile.Provider == engine.ProviderGeminiDecision ||
+		(strings.TrimSpace(msg.result.Profile.Model) == "" && msg.result.RouterProfile != nil)
+	if !standaloneS1 {
+		if strings.TrimSpace(ws.ActiveKopilotModel) == "" && strings.TrimSpace(msg.result.Profile.Model) != "" {
+			ws.ActiveKopilotModel = msg.result.Profile.Model
+		}
+		if strings.TrimSpace(ws.ActiveKopilotProfile) == "" && strings.TrimSpace(msg.result.Profile.Name) != "" {
+			ws.ActiveKopilotProfile = msg.result.Profile.Name
+		}
 	}
-	if strings.TrimSpace(ws.ActiveKopilotProfile) == "" && strings.TrimSpace(msg.result.Profile.Name) != "" {
-		ws.ActiveKopilotProfile = msg.result.Profile.Name
+	if strings.TrimSpace(ws.ActiveRouterModel) == "" || strings.EqualFold(strings.TrimSpace(ws.ActiveRouterModel), "off") {
+		switch {
+		case msg.result.RouterProfile != nil && strings.TrimSpace(msg.result.RouterProfile.Model) != "":
+			ws.ActiveRouterModel = msg.result.RouterProfile.Model
+		case standaloneS1 && strings.TrimSpace(msg.result.Profile.Model) != "":
+			ws.ActiveRouterModel = msg.result.Profile.Model
+		}
 	}
 
 	m.reconcileWorkspaceState(ws, false)
@@ -1217,13 +1249,28 @@ func (m *Model) handleConnectProbeDone(msg connectProbeDoneMsg) (tea.Model, tea.
 			m.startupNotice = ""
 		}
 	}
-	m.overlays.close()
-	m.drawerOpen = true
-	m.userToggledDrawer = true
-	m.setFocus(FocusChat)
-	m.syncChatInputDimensions()
+	prior := m.overlays.close()
+	if standaloneS1 && isKopilotLabelUnconfigured(m.activeKopilotLabel()) {
+		m.setFocus(prior)
+	} else {
+		m.drawerOpen = true
+		m.userToggledDrawer = true
+		m.setFocus(FocusChat)
+		m.syncChatInputDimensions()
+	}
 	m.clampAllScrollOffsets()
-	m.statusMsg = fmt.Sprintf("Kopilot connected: %s (%s)", SanitizeInline(msg.result.Profile.Model), SanitizeInline(msg.result.Profile.Provider))
+	if standaloneS1 {
+		s1Model := msg.result.Profile.Model
+		if msg.result.RouterProfile != nil && strings.TrimSpace(msg.result.RouterProfile.Model) != "" {
+			s1Model = msg.result.RouterProfile.Model
+		}
+		m.statusMsg = fmt.Sprintf("Decision Router (S1) connected: + S1 %s", SanitizeInline(s1Model))
+	} else {
+		m.statusMsg = fmt.Sprintf("Kopilot connected: %s (%s)", SanitizeInline(msg.result.Profile.Model), SanitizeInline(msg.result.Profile.Provider))
+		if msg.result.RouterProfile != nil && strings.TrimSpace(msg.result.RouterProfile.Model) != "" {
+			m.statusMsg += " + S1 " + SanitizeInline(msg.result.RouterProfile.Model)
+		}
+	}
 	return m, nil
 }
 

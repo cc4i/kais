@@ -4647,18 +4647,22 @@ func TestOrchestratorRecordsAndRestoresSessionState(t *testing.T) {
 
 type fakeUpserterModelManager struct {
 	*fakeModelManager
-	probeErr     error
-	upsertErr    error
-	probeCalls   int
-	lastProbeSec map[string]string
-	lastUpsert   engine.ModelProfile
-	lastUpSec    map[string]string
+	probeErr        error
+	upsertErr       error
+	upsertRouterErr error
+	probeCalls      int
+	probedProfiles  []engine.ModelProfile
+	lastProbeSec    map[string]string
+	lastUpsert      engine.ModelProfile
+	lastUpsertRtr   engine.ModelProfile
+	lastUpSec       map[string]string
 }
 
-func (f *fakeUpserterModelManager) ProbeModelProfile(_ context.Context, _ engine.ModelProfile, fallbackSecrets map[string]string) error {
+func (f *fakeUpserterModelManager) ProbeModelProfile(_ context.Context, prof engine.ModelProfile, fallbackSecrets map[string]string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.probeCalls++
+	f.probedProfiles = append(f.probedProfiles, prof)
 	f.lastProbeSec = make(map[string]string, len(fallbackSecrets))
 	for k, v := range fallbackSecrets {
 		f.lastProbeSec[k] = v
@@ -4695,6 +4699,43 @@ func (f *fakeUpserterModelManager) UpsertAndActivateKopilot(_ context.Context, p
 		f.models = append(f.models, engine.ModelProfileInfo{
 			Profile:  profile.Name,
 			Role:     engine.ModelRoleKopilot,
+			Provider: profile.Provider,
+			Model:    profile.Model,
+			Ready:    true,
+			Status:   "active",
+		})
+	}
+	return nil
+}
+
+func (f *fakeUpserterModelManager) UpsertAndActivateRouter(profile engine.ModelProfile, fallbackSecrets map[string]string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastUpsertRtr = profile
+	f.lastUpSec = make(map[string]string, len(fallbackSecrets))
+	for k, v := range fallbackSecrets {
+		f.lastUpSec[k] = v
+	}
+	if f.upsertRouterErr != nil {
+		return f.upsertRouterErr
+	}
+	f.routerProf = profile.Name
+	f.routerModel = profile.Model
+	f.routerStatus = "active"
+	found := false
+	for i := range f.models {
+		if f.models[i].Role == engine.ModelRoleRouter && f.models[i].Profile == profile.Name {
+			f.models[i].Model = profile.Model
+			f.models[i].Provider = profile.Provider
+			f.models[i].Ready = true
+			found = true
+			break
+		}
+	}
+	if !found {
+		f.models = append(f.models, engine.ModelProfileInfo{
+			Profile:  profile.Name,
+			Role:     engine.ModelRoleRouter,
 			Provider: profile.Provider,
 			Model:    profile.Model,
 			Ready:    true,
@@ -4916,5 +4957,160 @@ func TestConnectKopilotActivationFailureRemovesNewlyCreatedFiles(t *testing.T) {
 	}
 	if gotKais, _ := os.ReadFile(filepath.Join(existingDir, "kais.yaml")); string(gotKais) != origKais {
 		t.Fatalf("kais.yaml not restored: got=%q want=%q", gotKais, origKais)
+	}
+}
+
+func TestOrchestratorConnectKopilotPairedAndStandaloneDecisionRouter(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Paired Gemini Kopilot + S1 decision router reuses GEMINI_API_KEY, saves connect-gemini + connect-decision,
+	// activates both Kopilot and Router, and updates StateStore KopilotProfile & RouterProfile.
+	pairedDir := t.TempDir()
+	pairedStore, _ := config.LoadStateStore(pairedDir)
+	pairedMM := &fakeUpserterModelManager{
+		fakeModelManager: &fakeModelManager{
+			kopilotProf: "", kopilotModel: "", kopilotStatus: "unconfigured",
+			routerProf: "", routerModel: "off", routerStatus: "disabled",
+		},
+	}
+	pairedOrch := orchestrator.New(orchestrator.Dependencies{
+		ContextManager: newFakeCtxMgr(map[string]engine.ClusterReader{"dev-gke": newTestFixtureReader("dev")}),
+		ModelManager:   pairedMM,
+		StateStore:     pairedStore,
+		Scrubber:       redact.DefaultScrubber(),
+		ConfigDir:      pairedDir,
+	})
+
+	pairedRes, err := pairedOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider:             engine.ProviderGemini,
+		Model:                config.DefaultAutoGeminiModel,
+		APIKey:               "AIzaPairedGeminiSecret123456",
+		EnableDecisionRouter: true,
+		DecisionModel:        config.DefaultAutoDecisionModel,
+	})
+	if err != nil {
+		t.Fatalf("paired ConnectKopilot: %v", err)
+	}
+	if pairedRes.RouterProfile == nil || pairedRes.RouterProfile.Name != "connect-decision" || pairedRes.RouterProfile.Provider != engine.ProviderGeminiDecision || pairedRes.RouterProfile.Model != "gemini-decision-1" {
+		t.Fatalf("unexpected paired RouterProfile: %+v", pairedRes.RouterProfile)
+	}
+	if pairedRes.Workspace.ActiveKopilotProfile != "connect-gemini" || pairedRes.Workspace.ActiveRouterModel != "gemini-decision-1" {
+		t.Fatalf("unexpected paired workspace: %+v", pairedRes.Workspace)
+	}
+	if snap := pairedStore.Snapshot(); snap.KopilotProfile != "connect-gemini" || snap.RouterProfile != "connect-decision" {
+		t.Fatalf("StateStore mismatch: %+v", snap)
+	}
+	cfgLoaded, err := config.Load(config.LoadOptions{ConfigDir: pairedDir, K9sConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Load after paired connect: %v", err)
+	}
+	if cfgLoaded.AI.System2Profile != "connect-gemini" || cfgLoaded.AI.System1Profile != "connect-decision" {
+		t.Fatalf("kais.yaml profiles mismatch: %+v", cfgLoaded.AI)
+	}
+
+	// 2. Paired non-Gemini (OpenAI) + S1 with separate DecisionAPIKey stores both keys in 0600 credentials.yaml.
+	mixedDir := t.TempDir()
+	mixedStore, _ := config.LoadStateStore(mixedDir)
+	mixedMM := &fakeUpserterModelManager{fakeModelManager: &fakeModelManager{}}
+	mixedOrch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: mixedMM,
+		StateStore:   mixedStore,
+		Scrubber:     redact.DefaultScrubber(),
+		ConfigDir:    mixedDir,
+	})
+	mixedRes, err := mixedOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider:             engine.ProviderOpenAICompat,
+		Model:                "gpt-5.4",
+		APIKey:               "sk-proj-mixed-openai-123456",
+		EnableDecisionRouter: true,
+		DecisionModel:        "gemini-decision-1",
+		DecisionAPIKey:       "AIzaMixedDecisionKey123456",
+	})
+	if err != nil {
+		t.Fatalf("mixed ConnectKopilot: %v", err)
+	}
+	if mixedRes.RouterProfile == nil || mixedRes.RouterProfile.APIKeyEnv != "GEMINI_API_KEY" {
+		t.Fatalf("unexpected mixed RouterProfile: %+v", mixedRes.RouterProfile)
+	}
+	credsMixed, err := config.LoadCredentials(mixedDir)
+	if err != nil || credsMixed["OPENAI_API_KEY"] != "sk-proj-mixed-openai-123456" || credsMixed["GEMINI_API_KEY"] != "AIzaMixedDecisionKey123456" {
+		t.Fatalf("mixed credentials mismatch: creds=%+v err=%v", credsMixed, err)
+	}
+
+	// 3. Standalone System 1 connect leaves Kopilot unconfigured/untouched and updates only router + StateStore.RouterProfile.
+	soloDir := t.TempDir()
+	soloStore, _ := config.LoadStateStore(soloDir)
+	soloMM := &fakeUpserterModelManager{
+		fakeModelManager: &fakeModelManager{
+			kopilotProf: "", kopilotModel: "unconfigured", kopilotStatus: "unconfigured",
+			routerProf: "", routerModel: "off", routerStatus: "disabled",
+		},
+	}
+	soloOrch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: soloMM,
+		StateStore:   soloStore,
+		Scrubber:     redact.DefaultScrubber(),
+		ConfigDir:    soloDir,
+	})
+	soloRes, err := soloOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider: engine.ProviderGeminiDecision,
+		Model:    "gemini-decision-1",
+		APIKey:   "AIzaSoloRouterKey12345678",
+	})
+	if err != nil {
+		t.Fatalf("standalone S1 ConnectKopilot: %v", err)
+	}
+	if soloRes.RouterProfile == nil || soloRes.RouterProfile.Name != "connect-decision" || soloRes.Workspace.ActiveRouterModel != "gemini-decision-1" {
+		t.Fatalf("unexpected standalone S1 result: %+v", soloRes)
+	}
+	if soloRes.Workspace.ActiveKopilotProfile != "" {
+		t.Fatalf("standalone S1 must not activate Kopilot, got %q", soloRes.Workspace.ActiveKopilotProfile)
+	}
+	if snap := soloStore.Snapshot(); snap.RouterProfile != "connect-decision" || snap.KopilotProfile != "" {
+		t.Fatalf("standalone S1 StateStore mismatch: %+v", snap)
+	}
+
+	// 4. UpsertAndActivateRouter failure rolls back newly created files cleanly.
+	rbDir := t.TempDir()
+	rbMM := &fakeUpserterModelManager{
+		fakeModelManager: &fakeModelManager{},
+		upsertRouterErr:  errors.New("router swap failed for AIzaRollbackSecret999"),
+	}
+	rbOrch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: rbMM,
+		Scrubber:     redact.DefaultScrubber(),
+		ConfigDir:    rbDir,
+	})
+	_, rbErr := rbOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider:             engine.ProviderGemini,
+		Model:                "gemini-3.8-flash",
+		APIKey:               "AIzaRollbackSecret999",
+		EnableDecisionRouter: true,
+	})
+	if rbErr == nil || strings.Contains(rbErr.Error(), "AIzaRollbackSecret999") {
+		t.Fatalf("expected scrubbed router activation error, got %v", rbErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(rbDir, config.CredentialsFileName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rollback failed to remove newly created credentials.yaml")
+	}
+	if _, statErr := os.Stat(filepath.Join(rbDir, "kais.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rollback failed to remove newly created kais.yaml")
+	}
+
+	// 5. Airgap blocks EnableDecisionRouter on local Ollama connect.
+	airDir := t.TempDir()
+	airOrch := orchestrator.New(orchestrator.Dependencies{
+		ModelManager: &fakeUpserterModelManager{fakeModelManager: &fakeModelManager{}},
+		ConfigDir:    airDir,
+		Airgapped:    true,
+	})
+	if _, err := airOrch.ConnectKopilot(ctx, engine.ConnectRequest{
+		Provider:             engine.ProviderOpenAICompat,
+		Model:                "gemma-4-26b-a4b-it",
+		BaseURL:              config.DefaultOllamaBaseURL,
+		EnableDecisionRouter: true,
+	}); err == nil {
+		t.Fatalf("expected airgap error when EnableDecisionRouter=true")
 	}
 }

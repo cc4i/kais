@@ -51,6 +51,7 @@ const (
 	DefaultLocalExecTimeoutSeconds = 15
 
 	// Default auto-bootstrap models and local Ollama endpoints (used only when LoadOptions.AutoBootstrap is enabled).
+	DefaultAutoDecisionModel  = "gemini-decision-1"
 	DefaultAutoGeminiModel    = "gemini-3.8-flash"
 	DefaultAutoAnthropicModel = "claude-sonnet-5"
 	DefaultAutoOpenAIModel    = "gpt-5.4"
