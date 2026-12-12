@@ -1,7 +1,8 @@
 ---
 slug: kopilot-zero-friction-onboarding
 kind: plan
-status: in-progress
+status: shipped
+shipped: c570877
 parent: docs/specs/2026-12-12-kopilot-zero-friction-onboarding-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-12-kopilot-zero-friction-onboarding-design.md
 **Linked Spec**: [`docs/specs/2026-12-12-kopilot-zero-friction-onboarding-design.md`](../specs/2026-12-12-kopilot-zero-friction-onboarding-design.md)  
 **Author**: @cc4i / Antigravity (Stage 2b Plan)  
 **Date**: 2026-12-12  
-**Status**: In Progress
+**Status**: Shipped (`c570877`)
 
 ---
 
@@ -81,7 +82,7 @@ parent: docs/specs/2026-12-12-kopilot-zero-friction-onboarding-design.md
 ### Execution Group 3: Phase C — Surface Map, Full Verification & Binary Budget
 - [x] **Step 3.1 (Docs & Feature Map)**:
   - Update `docs/FEATURE-MAP.md` (and `README.md` if applicable) and run `make docs-index`.
-- [ ] **Step 3.2 (Full Gates & Binary Budget)**:
+- [x] **Step 3.2 (Full Gates & Binary Budget)**:
   - Run `GOTOOLCHAIN=go1.26.11 make verify`, `make eval`, `make check-bands`, `make build-cli` + Linux `CGO_ENABLED=0` `< 35 MiB` static build check, `make build`, and `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main`.
 
 ---
@@ -99,10 +100,10 @@ parent: docs/specs/2026-12-12-kopilot-zero-friction-onboarding-design.md
 
 ## 5. Proof of Correctness & Harness
 
-- [ ] **Docs & Chain**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits `0`.
-- [ ] **Full Verification**: `GOTOOLCHAIN=go1.26.11 make verify` exits `0`.
-- [ ] **AI Evals & Bands**: `make eval` and `make check-bands` exit `0`.
-- [ ] **Cross-Arch Binary Budget**: `make build-cli` (`darwin/arm64`) and `GOOS=linux GOARCH=amd64 CGO_ENABLED=0` static build stay `< 36,700,160` bytes (`35 MiB`), and `make build` exits `0`.
+- [x] **Docs & Chain**: `python3 .sdlc/scripts/check_docs_chain.py --require-plan-for-code --base main` exits `0`.
+- [x] **Full Verification**: `GOTOOLCHAIN=go1.26.11 make verify` exits `0`.
+- [x] **AI Evals & Bands**: `make eval` and `make check-bands` exit `0`.
+- [x] **Cross-Arch Binary Budget**: `make build-cli` (`darwin/arm64`) and `GOOS=linux GOARCH=amd64 CGO_ENABLED=0` static build stay `< 36,700,160` bytes (`35 MiB`), and `make build` exits `0`.
 
 ---
 

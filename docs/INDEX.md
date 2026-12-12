@@ -77,7 +77,7 @@ Release milestones and roadmap tracking live in `docs/plans/00-ROADMAP.md`.
 |---|---|---|---|
 | [2026-12-12-kopilot-zero-friction-onboarding-intent.md](intent/2026-12-12-kopilot-zero-friction-onboarding-intent.md) | intent | accepted | - |
 | [2026-12-12-kopilot-zero-friction-onboarding-design.md](specs/2026-12-12-kopilot-zero-friction-onboarding-design.md) | spec | approved | - |
-| [2026-12-12-kopilot-zero-friction-onboarding-decision-router-plan.md](plans/2026-12-12-kopilot-zero-friction-onboarding-decision-router-plan.md) | plan | in-progress | - |
+| [2026-12-12-kopilot-zero-friction-onboarding-decision-router-plan.md](plans/2026-12-12-kopilot-zero-friction-onboarding-decision-router-plan.md) | plan | shipped | c570877 |
 | [2026-12-12-kopilot-zero-friction-onboarding-plan.md](plans/2026-12-12-kopilot-zero-friction-onboarding-plan.md) | plan | shipped | b0271b8 |
 
 ## llm-only-nl-local-kubectx
