@@ -1,7 +1,8 @@
 ---
 slug: daily-driver-scale-remote-accelerators
 kind: plan
-status: in-progress
+status: shipped
+shipped: 2b5d9b8
 parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-design.md
 ---
 
@@ -10,7 +11,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-re
 **Linked Spec**: [`docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-design.md`](../specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-remote-design.md)  
 **Author**: @cc4i  
 **Date**: 2026-12-12  
-**Status**: In Progress
+**Status**: Shipped
 
 ---
 
@@ -37,7 +38,7 @@ parent: docs/specs/2026-12-09-daily-driver-scale-remote-accelerators-s3-scale-re
 
 ## 3. Execution Tasks
 
-- [ ] Add `TestS3NamespaceDeleteLiveWatchAndSecretsExcluded` to `internal/tui/s3_tui_test.go` (Red)
-- [ ] Update `internal/tui/canvas_model.go` (`isLiveResourceGVR`, `isCoreLiveTableCmd`, `watchTarget`) (Green)
-- [ ] Update `docs/FEATURE-MAP.md` and regenerate `docs/INDEX.md`
-- [ ] Run `make verify && make eval && make check-bands`
+- [x] Add `TestS3NamespaceDeleteLiveWatchAndSecretsExcluded` to `internal/tui/s3_tui_test.go` (Red)
+- [x] Update `internal/tui/canvas_model.go` (`isLiveResourceGVR`, `isCoreLiveTableCmd`, `watchTarget`) (Green)
+- [x] Update `docs/FEATURE-MAP.md` and regenerate `docs/INDEX.md`
+- [x] Run `make verify && make eval && make check-bands`
